@@ -373,6 +373,14 @@ impl ParleyConfig {
         self.data_dir().join("jobs")
     }
 
+    pub fn rooms_dir(&self) -> PathBuf {
+        self.parley_home.join("rooms")
+    }
+
+    pub fn room_data_dir(&self, room_id: &str) -> PathBuf {
+        self.data_dir().join("rooms").join(room_id)
+    }
+
     pub fn worktrees_dir(&self) -> PathBuf {
         self.parley_home.join("worktrees")
     }
@@ -398,6 +406,7 @@ impl ParleyConfig {
             self.parley_home.clone(),
             self.data_dir(),
             self.jobs_dir(),
+            self.rooms_dir(),
             self.worktrees_dir(),
             self.hooks_dir(),
             self.claude_home(),

@@ -19,13 +19,14 @@ Local-first native Windows desktop workbench for multi-native-agent coding colla
 
 ```text
 crates/
-├── parley-core/   # Zero-UI in-process engine (SQLite WAL, Git worktrees, safety guard,
-│                  # Win32 Job Objects, Claude/Codex/agy runners, structured diff, ConPTY)
+├── parley-core/   # Zero-UI in-process engine (SQLite WAL, multi-AI group rooms, incremental sync,
+│                  # Git worktrees, safety guard, Win32 Job Objects, Claude/Codex/agy runners, ConPTY)
 ├── parley-ipc/    # Windows Named Pipe NDJSON IPC server & client (immune to HTTP_PROXY)
-├── parley-cli/    # Native `parley.exe` CLI (talks to desktop via Named Pipe, or --standalone)
+├── parley-cli/    # Native `parley.exe` CLI (rooms + delegate/consult/review via Pipe or --standalone)
 └── parley-app/    # GPUI 0.3 desktop workbench (`parley-desktop.exe`) + tray/hotkey/folder picker
 docs/
-└── CLAUDE_GPUI_HANDOFF.md   # Complete Rust API & UI handoff contract for Claude Code
+├── CLAUDE_CHAT_HANDOFF.md   # Multi-AI Group Chat frontend contract & API handoff (Phase 2)
+└── CLAUDE_GPUI_HANDOFF.md   # Archived classic workbench handoff (baseline tag v0.3.0-workbench-gpui)
 ```
 
 ---
@@ -66,7 +67,21 @@ $env:CLAUDE_CONFIG_DIR = "D:\agent\parley\claude-home"
 claude /login
 ```
 
-### 3. CLI commands (via Named Pipe to desktop, or `--standalone` without desktop)
+### 3. Group Chat Rooms CLI (`parley room`)
+```powershell
+# Create a topic room (bound to a git repo, or omit --repo for pure discussion)
+.\target\debug\parley.exe room create --title "Auth Refactor" --repo D:\path\to\repo --auto-chat
+
+# Send a message (no @ => all enabled members in parallel; @Claude => targeted)
+"@Claude @Codex compare locking options" | .\target\debug\parley.exe room send rm_1234abcd -
+
+# Opt-in one-shot code edit turn, inspect diff card, preview/merge or direct revert
+"@Claude implement the chosen lock design" | .\target\debug\parley.exe room send rm_1234abcd --write -
+.\target\debug\parley.exe room diff rm_1234abcd 4
+.\target\debug\parley.exe room merge rm_1234abcd 4 --preview
+```
+
+### 4. Legacy Task CLI commands (via Named Pipe to desktop, or `--standalone` without desktop)
 ```powershell
 # Register a git repository
 .\target\debug\parley.exe repos --add D:\path\to\repo

@@ -177,6 +177,9 @@ impl CodexRunner {
             last_msg_file.to_string_lossy().to_string(),
         ]);
 
+        if req.skip_git_repo_check {
+            argv.push("--skip-git-repo-check".to_string());
+        }
         if req.ephemeral && !is_resume {
             argv.push("--ephemeral".to_string());
         }

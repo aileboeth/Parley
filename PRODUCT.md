@@ -14,28 +14,31 @@ One user: the owner, a developer who runs several AI coding agents (Claude Code,
 
 ## Product Purpose
 
-Dispatch coding work to the official agent CLIs in isolated git worktrees, watch them work live, review their diffs, merge into the main repository, ask several vendors the same question side by side, and open a shell in any worktree, all in one app. Success: the user stops juggling three terminals and trusts what lands on their branch.
+A minimal, calm multi-AI group chat coding workbench for **Claude Code**, **Codex CLI**, and **Antigravity (`agy`)** on Windows 11. The user and all three official agents converse naturally in one unified timeline with real brand avatars—`@` mentioning specific agents, letting everyone chime in when no one is mentioned, optionally enabling bounded auto-discussion (default 3 rounds, read-only, interruptible at any time)—while code edits, safety scans, test runs, diffs, and merge previews stay neatly tucked inside lightweight chat cards rather than sprawling task/worktree panels.
 
 ## Positioning
 
-Every agent stays inside its own official client, keeping its subscription and prompt cache: no reverse proxy, no OAuth token extraction, no unified model wrapper. Parley orchestrates processes, worktrees, safety scans, tests and merges around those clients. Consult answers are shown verbatim, never summarized.
+Every agent stays inside its own official client, keeping its subscription and prompt cache: no reverse proxy, no OAuth token extraction, no unified model wrapper. Each room keeps a stable per-vendor `native_session_id` and stable `cwd`, syncing only incremental room messages since that agent last spoke so prompt caches stay warm across "discuss -> code -> review". Legacy CLI job commands (`delegate`, `consult`, `review`) remain supported under the hood for automation and inter-agent tooling.
 
 ## Operating Context
 
 - Large window, long sessions, at a desk in daylight and at night.
-- Jobs run from minutes to tens of minutes; the user switches away and comes back. Tray icon (minimize-to-tray on by default) and an optional global hotkey bring the window back.
-- `parley.exe` (also invoked by other agents) submits jobs over a named pipe; they appear in the desktop app live.
-- Repositories are the user's local git repos; per-vendor worktree slots live under `PARLEY_HOME` (default `D:\agent\parley`).
+- Rooms are created freely by topic: optionally bound to a local git repository (isolated branch + diff/merge card by default, with a per-room switch to direct working-tree edits) or unbound for pure discussion/brainstorming.
+- Writing code is opt-in per message (default read-only discussion; toggling "allow code edits" grants a one-shot write turn and automatically falls back to read-only unless locked sticky). Auto-chat rounds are strictly read-only.
+- Replies may run from seconds to minutes; tray icon (minimize-to-tray on by default) and an optional global hotkey bring the window back.
+- `parley.exe` talks to the desktop app over a Windows Named Pipe; rooms and jobs appear live.
+- Per-vendor worktree slots and room workspaces live under `PARLEY_HOME` (default `D:\agent\parley`).
 
 ## Capabilities and Constraints
 
-- All four workflows are used often: delegate a coding task and follow its live log; review the diff, run the merge preview, merge, clean up the vendor session; consult several vendors on one question and compare the answers; use the embedded ConPTY terminal (shell in the main repo or a vendor worktree, isolated Claude login).
-- Job kinds: delegate, consult (grouped), review (linked to a delegate job). Job states: queued, running, awaiting_review, completed, blocked, failed, merged, cancelled. Safety blocks carry a `blocked.patch`; jobs carry warnings, test command output and exit code, token usage, multi-turn history with native session resume.
-- Live per-line log events plus durable milestone events with replay.
-- UI language: Chinese by default, switchable to English. Product and vendor names, git branch names and job ids stay in their original form.
+- Minimal two-pane layout: left sidebar (rooms list, repo/pure-chat badges, vendor live state & quota, terminal/settings triggers) + right main timeline (natural Markdown messages, collapsible tool/thinking step capsules, inline diff/safety/test/merge cards, bottom composer with `@` mention & `@file` completion and one-shot write toggle).
+- Embedded ConPTY terminal (for isolated Claude login or quick repo shell) and diagnostics/settings stay in collapsible drawers/modals rather than competing with the chat stage.
+- Legacy `delegate` / `consult` / `review` APIs and `parley.exe` CLI stay intact and backward-compatible (consult answers remain verbatim, never summarized).
+- Live streaming deltas (`room.message.delta`, `room.message.step`) plus durable room & job events with replay.
+- UI language: Chinese by default, switchable to English. Product and vendor names, git branch names, room ids and job ids stay in their original form.
 - Global hotkey unbound by default; the user binds it in Settings.
 - Notifications (tray, toast) never contain prompt or code content.
-- UI is built from custom GPUI 0.3 primitives (no third-party GPUI component kit, to avoid version conflicts); vector icons via GPUI's built-in `svg()`.
+- UI is built from custom GPUI 0.3 primitives (plus lightweight Markdown parsing via `pulldown-cmark`, no conflicting third-party GPUI kit); vector icons via GPUI's built-in `svg()`.
 
 ## Brand Commitments
 

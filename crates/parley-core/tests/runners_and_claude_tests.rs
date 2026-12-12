@@ -198,6 +198,9 @@ fn agy_and_claude_argv_guards() {
             model: String::new(),
             effort: String::new(),
             extra_allowed_cmds: Vec::new(),
+            skip_git_repo_check: false,
+            stream_partial_text: false,
+            disable_all_tools: false,
             cancel: None,
             on_stdout_line: None,
         };

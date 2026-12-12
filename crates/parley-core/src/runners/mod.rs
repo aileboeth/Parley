@@ -73,6 +73,12 @@ pub struct TurnRequest {
     pub model: String,
     pub effort: String,
     pub extra_allowed_cmds: Vec<String>,
+    /// Allow running Codex outside a Git repository (e.g. pure-discussion rooms).
+    pub skip_git_repo_check: bool,
+    /// Enable token/chunk-level streaming deltas where supported (e.g. Claude `--include-partial-messages`).
+    pub stream_partial_text: bool,
+    /// Disable built-in file/bash tools completely (e.g. pure-discussion rooms with no repository).
+    pub disable_all_tools: bool,
     pub cancel: Option<Arc<AtomicBool>>,
     pub on_stdout_line: Option<Arc<dyn Fn(usize, &str) + Send + Sync>>,
 }

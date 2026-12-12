@@ -1,0 +1,779 @@
+//! SQLite WAL persistence methods for group chat rooms, members, messages, and tool steps.
+
+use std::collections::HashMap;
+use std::str::FromStr;
+
+use rusqlite::{params, OptionalExtension, Row};
+
+use crate::error::{ParleyError, Result};
+use crate::models::Vendor;
+use crate::rooms::models::{
+    RoomAttachment, RoomEditMode, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
+    RoomRecord, RoomSender, RoomStepRecord, RoomTurnMode,
+};
+use crate::storage::{utc_now_iso, Storage};
+
+#[derive(Debug, Clone)]
+pub struct NewRoomRecord {
+    pub room_id: String,
+    pub title: String,
+    pub repo_path: String,
+    pub base_branch: String,
+    pub edit_mode: RoomEditMode,
+    pub auto_chat_enabled: bool,
+    pub auto_chat_max_rounds: u8,
+    pub write_lock_sticky: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RoomUpdateFields {
+    pub title: Option<String>,
+    pub repo_path: Option<String>,
+    pub base_branch: Option<String>,
+    pub edit_mode: Option<RoomEditMode>,
+    pub auto_chat_enabled: Option<bool>,
+    pub auto_chat_max_rounds: Option<u8>,
+    pub write_lock_sticky: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RoomMemberUpdateFields {
+    pub enabled: Option<bool>,
+    pub native_session_id: Option<String>,
+    pub session_cwd: Option<String>,
+    pub branch_name: Option<String>,
+    pub last_seen_msg_id: Option<i64>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub add_input_tokens: i64,
+    pub add_cache_read_tokens: i64,
+    pub add_output_tokens: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewRoomMessage {
+    pub room_id: String,
+    pub sender: RoomSender,
+    pub status: RoomMessageStatus,
+    pub mode: RoomTurnMode,
+    pub content_md: String,
+    pub mentions: Vec<Vendor>,
+    pub reply_to_msg_id: Option<i64>,
+    pub auto_round: u8,
+    pub attachment: Option<RoomAttachment>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RoomMessageFinish {
+    pub status: RoomMessageStatus,
+    pub content_md: String,
+    pub mentions: Vec<Vendor>,
+    pub attachment: Option<RoomAttachment>,
+    pub duration_sec: f64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub error: String,
+}
+
+fn parse_mentions_json(raw: &str) -> Vec<Vendor> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| Vendor::from_str(&s).ok())
+        .collect()
+}
+
+fn parse_attachment_json(raw: &str) -> Option<RoomAttachment> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<RoomAttachment>(trimmed).ok()
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let single_line = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = single_line.chars().take(max_chars).collect();
+    if single_line.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn row_to_room(r: &Row<'_>) -> rusqlite::Result<RoomRecord> {
+    let edit_mode_s: String = r.get("edit_mode")?;
+    let preview_raw: String = r.get("last_message_preview").unwrap_or_default();
+    Ok(RoomRecord {
+        room_id: r.get("room_id")?,
+        title: r.get("title")?,
+        repo_path: r.get("repo_path")?,
+        base_branch: r.get("base_branch")?,
+        edit_mode: RoomEditMode::from_str(&edit_mode_s).unwrap_or(RoomEditMode::Isolated),
+        auto_chat_enabled: r.get::<_, i64>("auto_chat_enabled")? != 0,
+        auto_chat_max_rounds: r.get::<_, i64>("auto_chat_max_rounds")?.clamp(1, 6) as u8,
+        write_lock_sticky: r.get::<_, i64>("write_lock_sticky")? != 0,
+        archived: r.get::<_, i64>("archived")? != 0,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+        last_message_at: r.get("last_message_at")?,
+        message_count: r.get("message_count").unwrap_or(0),
+        last_message_preview: truncate_preview(&preview_raw, 100),
+        active_run_count: 0,
+        auto_chat_round: 0,
+    })
+}
+
+fn row_to_member(r: &Row<'_>) -> rusqlite::Result<RoomMemberRecord> {
+    let vendor_s: String = r.get("vendor")?;
+    let vendor = Vendor::from_str(&vendor_s).unwrap_or(Vendor::Claude);
+    Ok(RoomMemberRecord {
+        room_id: r.get("room_id")?,
+        vendor,
+        enabled: r.get::<_, i64>("enabled")? != 0,
+        native_session_id: r.get("native_session_id")?,
+        session_cwd: r.get("session_cwd")?,
+        branch_name: r.get("branch_name")?,
+        last_seen_msg_id: r.get("last_seen_msg_id")?,
+        model: r.get("model")?,
+        effort: r.get("effort")?,
+        total_input_tokens: r.get("total_input_tokens")?,
+        total_cache_read_tokens: r.get("total_cache_read_tokens")?,
+        total_output_tokens: r.get("total_output_tokens")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+fn row_to_message(r: &Row<'_>) -> rusqlite::Result<RoomMessageRecord> {
+    let sender_s: String = r.get("sender_type")?;
+    let status_s: String = r.get("status")?;
+    let mode_s: String = r.get("mode")?;
+    let mentions_raw: String = r.get("mentions_json")?;
+    let attachment_raw: String = r.get("attachment_json")?;
+    Ok(RoomMessageRecord {
+        msg_id: r.get("msg_id")?,
+        room_id: r.get("room_id")?,
+        sender: RoomSender::from_str(&sender_s).unwrap_or(RoomSender::System),
+        status: RoomMessageStatus::from_str(&status_s).unwrap_or(RoomMessageStatus::Done),
+        mode: RoomTurnMode::from_str(&mode_s).unwrap_or(RoomTurnMode::Readonly),
+        content_md: r.get("content_md")?,
+        mentions: parse_mentions_json(&mentions_raw),
+        reply_to_msg_id: r.get("reply_to_msg_id")?,
+        auto_round: r.get::<_, i64>("auto_round")?.clamp(0, 255) as u8,
+        attachment: parse_attachment_json(&attachment_raw),
+        steps: Vec::new(),
+        duration_sec: r.get("duration_sec")?,
+        input_tokens: r.get("input_tokens")?,
+        cache_read_tokens: r.get("cache_read_tokens")?,
+        output_tokens: r.get("output_tokens")?,
+        error: r.get("error")?,
+        created_at: r.get("created_at")?,
+        finished_at: r.get("finished_at")?,
+    })
+}
+
+fn row_to_step(r: &Row<'_>) -> rusqlite::Result<RoomStepRecord> {
+    Ok(RoomStepRecord {
+        id: r.get("id")?,
+        msg_id: r.get("msg_id")?,
+        step_no: r.get("step_no")?,
+        kind: r.get("kind")?,
+        label: r.get("label")?,
+        detail: r.get("detail")?,
+        ts: r.get("ts")?,
+    })
+}
+
+const ROOM_SELECT_SQL: &str = r#"
+SELECT
+    r.*,
+    (SELECT COUNT(*) FROM room_messages m WHERE m.room_id = r.room_id) AS message_count,
+    COALESCE(
+        (SELECT m.content_md FROM room_messages m
+         WHERE m.room_id = r.room_id AND m.content_md != ''
+         ORDER BY m.msg_id DESC LIMIT 1),
+        ''
+    ) AS last_message_preview
+FROM rooms r
+"#;
+
+impl Storage {
+    pub fn create_room(&self, rec: &NewRoomRecord, enabled_vendors: &[Vendor]) -> Result<RoomRecord> {
+        let now = utc_now_iso();
+        {
+            let mut conn = self.conn_lock();
+            let tx = conn.transaction()?;
+            tx.execute(
+                r#"
+                INSERT INTO rooms (
+                    room_id, title, repo_path, base_branch, edit_mode,
+                    auto_chat_enabled, auto_chat_max_rounds, write_lock_sticky,
+                    archived, created_at, updated_at, last_message_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '')
+                "#,
+                params![
+                    rec.room_id,
+                    rec.title,
+                    rec.repo_path,
+                    rec.base_branch,
+                    rec.edit_mode.as_str(),
+                    if rec.auto_chat_enabled { 1 } else { 0 },
+                    rec.auto_chat_max_rounds.clamp(1, 6) as i64,
+                    if rec.write_lock_sticky { 1 } else { 0 },
+                    now,
+                ],
+            )?;
+
+            for vendor in Vendor::ALL {
+                let enabled = if enabled_vendors.is_empty() {
+                    true
+                } else {
+                    enabled_vendors.contains(&vendor)
+                };
+                let branch_name = if rec.repo_path.is_empty() {
+                    String::new()
+                } else {
+                    format!("parley/{}-{}", rec.room_id, vendor.as_str())
+                };
+                tx.execute(
+                    r#"
+                    INSERT INTO room_members (
+                        room_id, vendor, enabled, native_session_id, session_cwd,
+                        branch_name, last_seen_msg_id, model, effort,
+                        total_input_tokens, total_cache_read_tokens, total_output_tokens,
+                        updated_at
+                    ) VALUES (?1, ?2, ?3, '', '', ?4, 0, '', '', 0, 0, 0, ?5)
+                    "#,
+                    params![
+                        rec.room_id,
+                        vendor.as_str(),
+                        if enabled { 1 } else { 0 },
+                        branch_name,
+                        now,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.get_room(&rec.room_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Room `{}` not found after create", rec.room_id)))
+    }
+
+    pub fn get_room(&self, room_id: &str) -> Result<Option<RoomRecord>> {
+        let conn = self.conn_lock();
+        let sql = format!("{ROOM_SELECT_SQL} WHERE r.room_id = ?1");
+        let rec = conn
+            .query_row(&sql, params![room_id], row_to_room)
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_rooms(&self, include_archived: bool, repo_path: Option<&str>) -> Result<Vec<RoomRecord>> {
+        let conn = self.conn_lock();
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if !include_archived {
+            clauses.push("r.archived = 0".to_string());
+        }
+        if let Some(rp) = repo_path {
+            clauses.push("r.repo_path = ?".to_string());
+            values.push(rusqlite::types::Value::Text(rp.to_string()));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "{ROOM_SELECT_SQL}{where_sql} ORDER BY CASE WHEN r.last_message_at != '' THEN r.last_message_at ELSE r.updated_at END DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), row_to_room)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_room(&self, room_id: &str, patch: &RoomUpdateFields) -> Result<RoomRecord> {
+        let Some(mut cur) = self.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        if let Some(t) = &patch.title {
+            cur.title = t.clone();
+        }
+        if let Some(rp) = &patch.repo_path {
+            cur.repo_path = rp.clone();
+        }
+        if let Some(bb) = &patch.base_branch {
+            cur.base_branch = bb.clone();
+        }
+        if let Some(em) = patch.edit_mode {
+            cur.edit_mode = em;
+        }
+        if let Some(ac) = patch.auto_chat_enabled {
+            cur.auto_chat_enabled = ac;
+        }
+        if let Some(mr) = patch.auto_chat_max_rounds {
+            cur.auto_chat_max_rounds = mr.clamp(1, 6);
+        }
+        if let Some(ws) = patch.write_lock_sticky {
+            cur.write_lock_sticky = ws;
+        }
+        if let Some(ar) = patch.archived {
+            cur.archived = ar;
+        }
+        let now = utc_now_iso();
+        {
+            let conn = self.conn_lock();
+            conn.execute(
+                r#"
+                UPDATE rooms
+                SET title = ?1, repo_path = ?2, base_branch = ?3, edit_mode = ?4,
+                    auto_chat_enabled = ?5, auto_chat_max_rounds = ?6,
+                    write_lock_sticky = ?7, archived = ?8, updated_at = ?9
+                WHERE room_id = ?10
+                "#,
+                params![
+                    cur.title,
+                    cur.repo_path,
+                    cur.base_branch,
+                    cur.edit_mode.as_str(),
+                    if cur.auto_chat_enabled { 1 } else { 0 },
+                    cur.auto_chat_max_rounds as i64,
+                    if cur.write_lock_sticky { 1 } else { 0 },
+                    if cur.archived { 1 } else { 0 },
+                    now,
+                    room_id,
+                ],
+            )?;
+        }
+        self.get_room(room_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Room `{room_id}` not found")))
+    }
+
+    pub fn delete_room(&self, room_id: &str) -> Result<bool> {
+        let conn = self.conn_lock();
+        let n = conn.execute("DELETE FROM rooms WHERE room_id = ?1", params![room_id])?;
+        Ok(n > 0)
+    }
+
+    // --- Room Members ---
+
+    pub fn list_room_members(&self, room_id: &str) -> Result<Vec<RoomMemberRecord>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT * FROM room_members
+            WHERE room_id = ?1
+            ORDER BY CASE vendor WHEN 'claude' THEN 0 WHEN 'codex' THEN 1 ELSE 2 END
+            "#,
+        )?;
+        let rows = stmt.query_map(params![room_id], row_to_member)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_room_member(&self, room_id: &str, vendor: Vendor) -> Result<Option<RoomMemberRecord>> {
+        let conn = self.conn_lock();
+        let rec = conn
+            .query_row(
+                "SELECT * FROM room_members WHERE room_id = ?1 AND vendor = ?2",
+                params![room_id, vendor.as_str()],
+                row_to_member,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn update_room_member(
+        &self,
+        room_id: &str,
+        vendor: Vendor,
+        patch: &RoomMemberUpdateFields,
+    ) -> Result<RoomMemberRecord> {
+        let Some(mut cur) = self.get_room_member(room_id, vendor)? else {
+            return Err(ParleyError::NotFound(format!(
+                "Member `{}` not found in room `{room_id}`",
+                vendor.as_str()
+            )));
+        };
+        if let Some(en) = patch.enabled {
+            cur.enabled = en;
+        }
+        if let Some(sid) = &patch.native_session_id {
+            cur.native_session_id = sid.clone();
+        }
+        if let Some(cwd) = &patch.session_cwd {
+            cur.session_cwd = cwd.clone();
+        }
+        if let Some(br) = &patch.branch_name {
+            cur.branch_name = br.clone();
+        }
+        if let Some(seen) = patch.last_seen_msg_id {
+            cur.last_seen_msg_id = seen;
+        }
+        if let Some(m) = &patch.model {
+            cur.model = m.clone();
+        }
+        if let Some(e) = &patch.effort {
+            cur.effort = e.clone();
+        }
+        cur.total_input_tokens += patch.add_input_tokens;
+        cur.total_cache_read_tokens += patch.add_cache_read_tokens;
+        cur.total_output_tokens += patch.add_output_tokens;
+        let now = utc_now_iso();
+        {
+            let conn = self.conn_lock();
+            conn.execute(
+                r#"
+                UPDATE room_members
+                SET enabled = ?1, native_session_id = ?2, session_cwd = ?3,
+                    branch_name = ?4, last_seen_msg_id = ?5, model = ?6, effort = ?7,
+                    total_input_tokens = ?8, total_cache_read_tokens = ?9,
+                    total_output_tokens = ?10, updated_at = ?11
+                WHERE room_id = ?12 AND vendor = ?13
+                "#,
+                params![
+                    if cur.enabled { 1 } else { 0 },
+                    cur.native_session_id,
+                    cur.session_cwd,
+                    cur.branch_name,
+                    cur.last_seen_msg_id,
+                    cur.model,
+                    cur.effort,
+                    cur.total_input_tokens,
+                    cur.total_cache_read_tokens,
+                    cur.total_output_tokens,
+                    now,
+                    room_id,
+                    vendor.as_str(),
+                ],
+            )?;
+        }
+        self.get_room_member(room_id, vendor)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Room member not found: {room_id}/{vendor}")))
+    }
+
+    pub fn reset_room_member_sessions(&self, room_id: &str, vendors: &[Vendor]) -> Result<()> {
+        let now = utc_now_iso();
+        let conn = self.conn_lock();
+        for v in vendors {
+            conn.execute(
+                r#"
+                UPDATE room_members
+                SET native_session_id = '', session_cwd = '', last_seen_msg_id = 0, updated_at = ?1
+                WHERE room_id = ?2 AND vendor = ?3
+                "#,
+                params![now, room_id, v.as_str()],
+            )?;
+        }
+        Ok(())
+    }
+
+    // --- Room Messages & Steps ---
+
+    pub fn insert_room_message(&self, msg: &NewRoomMessage) -> Result<RoomMessageRecord> {
+        let now = utc_now_iso();
+        let mentions_json = serde_json::to_string(
+            &msg.mentions
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+        )?;
+        let attachment_json = match &msg.attachment {
+            Some(att) => serde_json::to_string(att)?,
+            None => String::new(),
+        };
+        let finished_at = if msg.status.is_active() {
+            String::new()
+        } else {
+            now.clone()
+        };
+
+        let msg_id = {
+            let mut conn = self.conn_lock();
+            let tx = conn.transaction()?;
+            tx.execute(
+                r#"
+                INSERT INTO room_messages (
+                    room_id, sender_type, status, mode, content_md, mentions_json,
+                    reply_to_msg_id, auto_round, attachment_json,
+                    duration_sec, input_tokens, cache_read_tokens, output_tokens,
+                    error, created_at, finished_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0.0, 0, 0, 0, '', ?10, ?11)
+                "#,
+                params![
+                    msg.room_id,
+                    msg.sender.as_str(),
+                    msg.status.as_str(),
+                    msg.mode.as_str(),
+                    msg.content_md,
+                    mentions_json,
+                    msg.reply_to_msg_id,
+                    msg.auto_round as i64,
+                    attachment_json,
+                    now,
+                    finished_at,
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE rooms SET last_message_at = ?1, updated_at = ?1 WHERE room_id = ?2",
+                params![now, msg.room_id],
+            )?;
+            tx.commit()?;
+            id
+        };
+
+        self.get_room_message(msg_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Message {msg_id} missing after insert")))
+    }
+
+    pub fn update_room_message_status(&self, msg_id: i64, status: RoomMessageStatus) -> Result<()> {
+        let conn = self.conn_lock();
+        conn.execute(
+            "UPDATE room_messages SET status = ?1 WHERE msg_id = ?2",
+            params![status.as_str(), msg_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_room_message(&self, msg_id: i64, fin: &RoomMessageFinish) -> Result<RoomMessageRecord> {
+        let now = utc_now_iso();
+        let mentions_json = serde_json::to_string(
+            &fin.mentions
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+        )?;
+        let attachment_json = match &fin.attachment {
+            Some(att) => serde_json::to_string(att)?,
+            None => String::new(),
+        };
+        {
+            let mut conn = self.conn_lock();
+            let tx = conn.transaction()?;
+            tx.execute(
+                r#"
+                UPDATE room_messages
+                SET status = ?1, content_md = ?2, mentions_json = ?3,
+                    attachment_json = ?4, duration_sec = ?5,
+                    input_tokens = ?6, cache_read_tokens = ?7, output_tokens = ?8,
+                    error = ?9, finished_at = ?10
+                WHERE msg_id = ?11
+                "#,
+                params![
+                    fin.status.as_str(),
+                    fin.content_md,
+                    mentions_json,
+                    attachment_json,
+                    fin.duration_sec,
+                    fin.input_tokens,
+                    fin.cache_read_tokens,
+                    fin.output_tokens,
+                    fin.error,
+                    now,
+                    msg_id,
+                ],
+            )?;
+            tx.execute(
+                r#"
+                UPDATE rooms SET last_message_at = ?1, updated_at = ?1
+                WHERE room_id = (SELECT room_id FROM room_messages WHERE msg_id = ?2)
+                "#,
+                params![now, msg_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_room_message(msg_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Message {msg_id} not found")))
+    }
+
+    pub fn update_room_message_attachment(
+        &self,
+        msg_id: i64,
+        attachment: &RoomAttachment,
+    ) -> Result<RoomMessageRecord> {
+        let attachment_json = serde_json::to_string(attachment)?;
+        {
+            let conn = self.conn_lock();
+            conn.execute(
+                "UPDATE room_messages SET attachment_json = ?1 WHERE msg_id = ?2",
+                params![attachment_json, msg_id],
+            )?;
+        }
+        self.get_room_message(msg_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Message {msg_id} not found")))
+    }
+
+    pub fn append_room_step(
+        &self,
+        msg_id: i64,
+        step_no: i64,
+        kind: &str,
+        label: &str,
+        detail: &str,
+    ) -> Result<RoomStepRecord> {
+        let ts = utc_now_iso();
+        let conn = self.conn_lock();
+        conn.execute(
+            r#"
+            INSERT INTO room_message_steps (msg_id, step_no, kind, label, detail, ts)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![msg_id, step_no, kind, label, detail, ts],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(RoomStepRecord {
+            id,
+            msg_id,
+            step_no,
+            kind: kind.to_string(),
+            label: label.to_string(),
+            detail: detail.to_string(),
+            ts,
+        })
+    }
+
+    pub fn get_room_message(&self, msg_id: i64) -> Result<Option<RoomMessageRecord>> {
+        let conn = self.conn_lock();
+        let Some(mut msg) = conn
+            .query_row(
+                "SELECT * FROM room_messages WHERE msg_id = ?1",
+                params![msg_id],
+                row_to_message,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT * FROM room_message_steps WHERE msg_id = ?1 ORDER BY step_no ASC, id ASC",
+        )?;
+        let steps = stmt
+            .query_map(params![msg_id], row_to_step)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        msg.steps = steps;
+        Ok(Some(msg))
+    }
+
+    pub fn list_room_messages(
+        &self,
+        room_id: &str,
+        limit: usize,
+        before_msg_id: Option<i64>,
+    ) -> Result<Vec<RoomMessageRecord>> {
+        let conn = self.conn_lock();
+        let limit_i = limit.clamp(1, 500) as i64;
+        let mut msgs = if let Some(before) = before_msg_id {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT * FROM (
+                    SELECT * FROM room_messages
+                    WHERE room_id = ?1 AND msg_id < ?2
+                    ORDER BY msg_id DESC
+                    LIMIT ?3
+                ) ORDER BY msg_id ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![room_id, before, limit_i], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT * FROM (
+                    SELECT * FROM room_messages
+                    WHERE room_id = ?1
+                    ORDER BY msg_id DESC
+                    LIMIT ?2
+                ) ORDER BY msg_id ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![room_id, limit_i], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        if msgs.is_empty() {
+            return Ok(msgs);
+        }
+
+        let first_id = msgs.first().map(|m| m.msg_id).unwrap_or(0);
+        let last_id = msgs.last().map(|m| m.msg_id).unwrap_or(0);
+        let mut step_stmt = conn.prepare(
+            r#"
+            SELECT s.* FROM room_message_steps s
+            INNER JOIN room_messages m ON m.msg_id = s.msg_id
+            WHERE m.room_id = ?1 AND s.msg_id >= ?2 AND s.msg_id <= ?3
+            ORDER BY s.msg_id ASC, s.step_no ASC, s.id ASC
+            "#,
+        )?;
+        let mut step_map: HashMap<i64, Vec<RoomStepRecord>> = HashMap::new();
+        for s in step_stmt.query_map(params![room_id, first_id, last_id], row_to_step)? {
+            let step = s?;
+            step_map.entry(step.msg_id).or_default().push(step);
+        }
+        for m in &mut msgs {
+            if let Some(steps) = step_map.remove(&m.msg_id) {
+                m.steps = steps;
+            }
+        }
+        Ok(msgs)
+    }
+
+    /// Return completed messages strictly after `after_msg_id` up to (and excluding) `exclude_msg_id`,
+    /// used to build incremental delta envelopes while preserving prompt caches.
+    pub fn list_room_delta_messages(
+        &self,
+        room_id: &str,
+        after_msg_id: i64,
+        before_or_eq_msg_id: i64,
+    ) -> Result<Vec<RoomMessageRecord>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT * FROM room_messages
+            WHERE room_id = ?1
+              AND msg_id > ?2
+              AND msg_id <= ?3
+              AND status IN ('done', 'cancelled')
+              AND content_md != ''
+            ORDER BY msg_id ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![room_id, after_msg_id, before_or_eq_msg_id], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn recover_interrupted_room_messages(&self) -> Result<usize> {
+        let now = utc_now_iso();
+        let conn = self.conn_lock();
+        let n = conn.execute(
+            r#"
+            UPDATE room_messages
+            SET status = 'cancelled',
+                error = CASE WHEN error = '' THEN 'Interrupted by Parley restart' ELSE error END,
+                finished_at = ?1
+            WHERE status IN ('queued', 'streaming')
+            "#,
+            params![now],
+        )?;
+        Ok(n)
+    }
+}

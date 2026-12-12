@@ -1,0 +1,466 @@
+//! Domain models, request/response payloads, and chat-card attachments for multi-AI group rooms.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ParleyError;
+use crate::models::{CleanupResult, Vendor};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomEditMode {
+    /// Default: each vendor works on its own background `parley/rm-*` branch in its fixed worktree slot.
+    #[default]
+    Isolated,
+    /// Optional per-room mode: edits land directly in the bound repository under a repo-level write lock.
+    Direct,
+}
+
+impl RoomEditMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoomEditMode::Isolated => "isolated",
+            RoomEditMode::Direct => "direct",
+        }
+    }
+}
+
+impl fmt::Display for RoomEditMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoomEditMode {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "isolated" | "branch" | "worktree" => Ok(RoomEditMode::Isolated),
+            "direct" | "inplace" => Ok(RoomEditMode::Direct),
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown room edit mode `{other}` (expected: isolated, direct)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoomSender {
+    User,
+    Vendor(Vendor),
+    System,
+}
+
+impl RoomSender {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoomSender::User => "user",
+            RoomSender::Vendor(v) => v.as_str(),
+            RoomSender::System => "system",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            RoomSender::User => "用户",
+            RoomSender::Vendor(Vendor::Claude) => "Claude",
+            RoomSender::Vendor(Vendor::Codex) => "Codex",
+            RoomSender::Vendor(Vendor::Agy) => "Antigravity",
+            RoomSender::System => "系统",
+        }
+    }
+
+    pub fn as_vendor(&self) -> Option<Vendor> {
+        match self {
+            RoomSender::Vendor(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoomSender {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(RoomSender::User),
+            "system" => Ok(RoomSender::System),
+            "claude" => Ok(RoomSender::Vendor(Vendor::Claude)),
+            "codex" => Ok(RoomSender::Vendor(Vendor::Codex)),
+            "agy" | "antigravity" => Ok(RoomSender::Vendor(Vendor::Agy)),
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown room sender `{other}`"
+            ))),
+        }
+    }
+}
+
+impl Serialize for RoomSender {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RoomSender {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        RoomSender::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomMessageStatus {
+    Queued,
+    Streaming,
+    #[default]
+    Done,
+    Cancelled,
+    Error,
+}
+
+impl RoomMessageStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoomMessageStatus::Queued => "queued",
+            RoomMessageStatus::Streaming => "streaming",
+            RoomMessageStatus::Done => "done",
+            RoomMessageStatus::Cancelled => "cancelled",
+            RoomMessageStatus::Error => "error",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self, RoomMessageStatus::Queued | RoomMessageStatus::Streaming)
+    }
+}
+
+impl fmt::Display for RoomMessageStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoomMessageStatus {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "queued" => Ok(RoomMessageStatus::Queued),
+            "streaming" => Ok(RoomMessageStatus::Streaming),
+            "done" => Ok(RoomMessageStatus::Done),
+            "cancelled" => Ok(RoomMessageStatus::Cancelled),
+            "error" => Ok(RoomMessageStatus::Error),
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown room message status `{other}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomTurnMode {
+    #[default]
+    Readonly,
+    Write,
+}
+
+impl RoomTurnMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoomTurnMode::Readonly => "readonly",
+            RoomTurnMode::Write => "write",
+        }
+    }
+}
+
+impl fmt::Display for RoomTurnMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoomTurnMode {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "readonly" | "read" | "discuss" => Ok(RoomTurnMode::Readonly),
+            "write" | "edit" | "code" => Ok(RoomTurnMode::Write),
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown room turn mode `{other}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomRecord {
+    pub room_id: String,
+    pub title: String,
+    /// Empty string means a pure-discussion room not bound to any local git repository.
+    pub repo_path: String,
+    pub base_branch: String,
+    pub edit_mode: RoomEditMode,
+    pub auto_chat_enabled: bool,
+    pub auto_chat_max_rounds: u8,
+    pub write_lock_sticky: bool,
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_message_at: String,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub last_message_preview: String,
+    #[serde(default)]
+    pub active_run_count: usize,
+    #[serde(default)]
+    pub auto_chat_round: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMemberRecord {
+    pub room_id: String,
+    pub vendor: Vendor,
+    pub enabled: bool,
+    pub native_session_id: String,
+    pub session_cwd: String,
+    pub branch_name: String,
+    pub last_seen_msg_id: i64,
+    pub model: String,
+    pub effort: String,
+    pub total_input_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub total_output_tokens: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomStepRecord {
+    pub id: i64,
+    pub msg_id: i64,
+    pub step_no: i64,
+    pub kind: String,
+    pub label: String,
+    pub detail: String,
+    pub ts: String,
+}
+
+/// Structured chat-card payload attached to a room message when code edits, safety blocks,
+/// test runs, or read-only boundary violations occur.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomAttachment {
+    /// `"code_change"` | `"safety_blocked"` | `"readonly_violation"`
+    pub kind: String,
+    pub edit_mode: RoomEditMode,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub branch_name: String,
+    #[serde(default)]
+    pub commit_sha: String,
+    #[serde(default)]
+    pub diff_path: String,
+    #[serde(default)]
+    pub direct_snapshot_path: String,
+    #[serde(default)]
+    pub reverted: bool,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub merge_commit: String,
+    #[serde(default)]
+    pub total_files: usize,
+    #[serde(default)]
+    pub total_additions: usize,
+    #[serde(default)]
+    pub total_deletions: usize,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub hard_blocks: Vec<String>,
+    #[serde(default)]
+    pub blocked_patch_path: String,
+    #[serde(default)]
+    pub unblocked_action: String,
+    #[serde(default)]
+    pub test_exit_code: Option<i32>,
+    #[serde(default)]
+    pub test_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMessageRecord {
+    pub msg_id: i64,
+    pub room_id: String,
+    pub sender: RoomSender,
+    pub status: RoomMessageStatus,
+    pub mode: RoomTurnMode,
+    pub content_md: String,
+    pub mentions: Vec<Vendor>,
+    pub reply_to_msg_id: Option<i64>,
+    pub auto_round: u8,
+    pub attachment: Option<RoomAttachment>,
+    #[serde(default)]
+    pub steps: Vec<RoomStepRecord>,
+    pub duration_sec: f64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub error: String,
+    pub created_at: String,
+    pub finished_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomDetail {
+    pub room: RoomRecord,
+    pub members: Vec<RoomMemberRecord>,
+    pub messages: Vec<RoomMessageRecord>,
+}
+
+// --- Requests & Responses ---
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateRoomRequest {
+    #[serde(default)]
+    pub title: String,
+    /// Optional local git repository path; omit or empty for pure-discussion room.
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub edit_mode: RoomEditMode,
+    /// Enabled vendors; empty defaults to all three `[Claude, Codex, Agy]`.
+    #[serde(default)]
+    pub members: Vec<Vendor>,
+    #[serde(default)]
+    pub auto_chat_enabled: bool,
+    #[serde(default)]
+    pub auto_chat_max_rounds: Option<u8>,
+    #[serde(default)]
+    pub write_lock_sticky: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateRoomRequest {
+    pub title: Option<String>,
+    /// Set to `Some("")` to detach repository and turn into pure discussion, or `Some(path)` to bind.
+    pub repo_path: Option<String>,
+    pub base_branch: Option<String>,
+    pub edit_mode: Option<RoomEditMode>,
+    pub auto_chat_enabled: Option<bool>,
+    pub auto_chat_max_rounds: Option<u8>,
+    pub write_lock_sticky: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateRoomMemberRequest {
+    pub enabled: Option<bool>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SendRoomMessageRequest {
+    pub room_id: String,
+    pub text: String,
+    /// Explicit target vendors (e.g. quick "Ask Codex to review" button).
+    /// When empty: parses `@mentions` in `text`; if none present, targets ALL enabled members in parallel.
+    #[serde(default)]
+    pub targets: Vec<Vendor>,
+    /// Opt-in write permission for this user turn (default `false` = read-only discussion).
+    #[serde(default)]
+    pub allow_write: bool,
+    #[serde(default)]
+    pub reply_to_msg_id: Option<i64>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendRoomMessageResult {
+    pub room_id: String,
+    pub user_message: RoomMessageRecord,
+    pub triggered_messages: Vec<RoomMessageRecord>,
+    pub targets: Vec<Vendor>,
+    pub mode: RoomTurnMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomWaitRequest {
+    pub room_id: String,
+    #[serde(default)]
+    pub timeout_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomWaitResult {
+    pub room_id: String,
+    pub settled: bool,
+    pub timed_out: bool,
+    pub active_run_count: usize,
+    pub latest_messages: Vec<RoomMessageRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomMergeRequest {
+    #[serde(default = "default_true")]
+    pub no_ff: bool,
+    #[serde(default = "default_true")]
+    pub delete_branch: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomResetResult {
+    pub room_id: String,
+    pub cleanups: Vec<CleanupResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomRevertResult {
+    pub room_id: String,
+    pub msg_id: i64,
+    pub reverted: bool,
+    pub restored_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomDeleteResult {
+    pub room_id: String,
+    pub deleted: bool,
+    pub cleanups: Vec<CleanupResult>,
+}

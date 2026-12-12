@@ -194,6 +194,80 @@ impl Storage {
                 job_id TEXT DEFAULT '',
                 payload_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS rooms (
+                room_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                repo_path TEXT DEFAULT '',
+                base_branch TEXT DEFAULT '',
+                edit_mode TEXT NOT NULL DEFAULT 'isolated',
+                auto_chat_enabled INTEGER NOT NULL DEFAULT 0,
+                auto_chat_max_rounds INTEGER NOT NULL DEFAULT 3,
+                write_lock_sticky INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_message_at TEXT DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rooms_active
+                ON rooms(archived, last_message_at DESC, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS room_members (
+                room_id TEXT NOT NULL,
+                vendor TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                native_session_id TEXT DEFAULT '',
+                session_cwd TEXT DEFAULT '',
+                branch_name TEXT DEFAULT '',
+                last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+                model TEXT DEFAULT '',
+                effort TEXT DEFAULT '',
+                total_input_tokens INTEGER NOT NULL DEFAULT 0,
+                total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                total_output_tokens INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (room_id, vendor),
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS room_messages (
+                msg_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                sender_type TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'done',
+                mode TEXT NOT NULL DEFAULT 'readonly',
+                content_md TEXT NOT NULL DEFAULT '',
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                reply_to_msg_id INTEGER,
+                auto_round INTEGER NOT NULL DEFAULT 0,
+                attachment_json TEXT DEFAULT '',
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                error TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                finished_at TEXT DEFAULT '',
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_room_messages_room
+                ON room_messages(room_id, msg_id ASC);
+
+            CREATE TABLE IF NOT EXISTS room_message_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id INTEGER NOT NULL,
+                step_no INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                detail TEXT DEFAULT '',
+                ts TEXT NOT NULL,
+                FOREIGN KEY (msg_id) REFERENCES room_messages(msg_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_room_steps_msg
+                ON room_message_steps(msg_id, step_no ASC);
             "#,
         )?;
 
@@ -202,6 +276,10 @@ impl Storage {
             jobs_dir,
             conn: Mutex::new(conn),
         })
+    }
+
+    pub(crate) fn conn_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("storage lock poisoned")
     }
 
     pub fn job_dir(&self, job_id: &str) -> Result<PathBuf> {

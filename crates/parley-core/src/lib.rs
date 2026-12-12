@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod git_ops;
 pub mod models;
+pub mod rooms;
 pub mod runners;
 pub mod safety;
 pub mod storage;
@@ -22,8 +23,9 @@ pub mod win_job;
 pub use config::{default_parley_home, normalize_path, repo_slug, ParleyConfig, RepoConfig};
 pub use engine::{ParleyEngine, ENGINE_VERSION};
 pub use error::{ParleyError, Result};
-pub use events::{parse_live_log_line, EventBus};
+pub use events::{parse_live_log_line, parse_room_stream_line, EventBus, RoomStreamChunk};
 pub use models::*;
+pub use rooms::*;
 pub use runners::{TurnRequest, TurnResult, VendorRunner};
 pub use terminal::{
     TermColor, TerminalEvent, TerminalManager, TerminalRow, TerminalScreenSnapshot,

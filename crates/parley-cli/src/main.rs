@@ -12,9 +12,10 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use parley_core::{
-    default_parley_home, normalize_path, ConsultRequest, DelegateRequest, JobFilter, JobKind,
-    JobRecord, MergeRequest, ParleyConfig, ParleyEngine, ParleyError, ReviewRequest,
-    UnblockAction, Vendor,
+    default_parley_home, normalize_path, ConsultRequest, CreateRoomRequest, DelegateRequest,
+    JobFilter, JobKind, JobRecord, MergeRequest, ParleyConfig, ParleyEngine, ParleyError,
+    ReviewRequest, RoomDetail, RoomEditMode, RoomMergeRequest, RoomRecord, RoomWaitRequest,
+    SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
     WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
@@ -190,6 +191,112 @@ enum Commands {
 
     /// Resolve a safety-blocked job (discard or apply_patch)
     Unblock { job_id: String, action: String },
+
+    /// Multi-AI group chat room operations
+    Room {
+        #[command(subcommand)]
+        action: RoomCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RoomCommands {
+    /// List group chat rooms
+    List {
+        #[arg(long)]
+        archived: bool,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new group chat room (optionally bound to a git repository)
+    Create {
+        #[arg(long, default_value = "")]
+        title: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long, default_value = "isolated")]
+        mode: String,
+        #[arg(long)]
+        auto_chat: bool,
+        #[arg(long, default_value_t = 3)]
+        max_rounds: u8,
+        #[arg(long, default_value = "")]
+        members: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show room info, members, and recent messages
+    Show {
+        room_id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a message to a room (no @ mentions = all enabled members in parallel)
+    Send {
+        room_id: String,
+        /// Message text or '-' to read from stdin
+        prompt: Option<String>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        write: bool,
+        #[arg(long, default_value = "")]
+        targets: String,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Block until all active turns and auto-chat rounds in a room settle
+    Wait {
+        room_id: String,
+        #[arg(long, default_value_t = 0.0)]
+        timeout: f64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop all running replies and cancel auto-chat in a room
+    Stop { room_id: String },
+    /// Show diff for a room message code-change or safety-blocked card
+    Diff {
+        room_id: String,
+        msg_id: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview or merge an isolated-branch change card into the main repo
+    Merge {
+        room_id: String,
+        msg_id: i64,
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        ff: bool,
+        #[arg(long)]
+        keep_branch: bool,
+    },
+    /// Revert a direct-edit change card back to its pre-turn snapshot
+    Revert { room_id: String, msg_id: i64 },
+    /// Resolve a safety-blocked room message card (discard or apply_patch)
+    Unblock {
+        room_id: String,
+        msg_id: i64,
+        action: String,
+    },
+    /// Clean up and reset native CLI sessions for a room
+    Reset {
+        room_id: String,
+        #[arg(long)]
+        vendor: Option<String>,
+    },
+    /// Delete a room and clean up all its native CLI sessions
+    Delete { room_id: String },
 }
 
 enum Backend {
@@ -404,6 +511,156 @@ async fn dispatch_standalone(
             serde_json::to_value(engine.unblock_job(jid, act).await.map_err(map_err)?)
                 .map_err(json_err)
         }
+        "rooms.create" => {
+            let req: CreateRoomRequest = serde_json::from_value(params).map_err(json_err)?;
+            serde_json::to_value(engine.create_room(req).map_err(map_err)?).map_err(json_err)
+        }
+        "rooms.list" => {
+            let include_archived = params
+                .get("include_archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let repo_path = params.get("repo_path").and_then(Value::as_str);
+            Ok(json!({ "rooms": engine.list_rooms(include_archived, repo_path).map_err(map_err)? }))
+        }
+        "rooms.get" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let before = params.get("before_msg_id").and_then(Value::as_i64);
+            serde_json::to_value(
+                engine
+                    .get_room_detail(rid, limit, before)
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
+        "rooms.update" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let req: UpdateRoomRequest = serde_json::from_value(params).map_err(json_err)?;
+            serde_json::to_value(engine.update_room(&rid, req).map_err(map_err)?).map_err(json_err)
+        }
+        "rooms.member.update" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let v = Vendor::from_str(params.get("vendor").and_then(Value::as_str).unwrap_or(""))
+                .map_err(map_err)?;
+            let req: UpdateRoomMemberRequest = serde_json::from_value(params).map_err(json_err)?;
+            serde_json::to_value(
+                engine
+                    .update_room_member(&rid, v, req)
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
+        "rooms.send" => {
+            let req: SendRoomMessageRequest = serde_json::from_value(params).map_err(json_err)?;
+            serde_json::to_value(engine.send_room_message(req).await.map_err(map_err)?)
+                .map_err(json_err)
+        }
+        "rooms.stop" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let cancelled = engine.stop_room(rid).await.map_err(map_err)?;
+            Ok(json!({ "room_id": rid, "cancelled": cancelled }))
+        }
+        "rooms.wait" => {
+            let req: RoomWaitRequest = serde_json::from_value(params).map_err(json_err)?;
+            serde_json::to_value(engine.wait_for_room(req).await.map_err(map_err)?)
+                .map_err(json_err)
+        }
+        "rooms.reset" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s).map_err(map_err)?),
+                _ => None,
+            };
+            serde_json::to_value(
+                engine
+                    .reset_room_sessions(rid, vendor)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
+        "rooms.delete" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            serde_json::to_value(engine.delete_room(rid).await.map_err(map_err)?).map_err(json_err)
+        }
+        "rooms.diff" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            let fmt = params
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("structured");
+            if fmt == "raw" {
+                Ok(json!({
+                    "format": "raw",
+                    "diff": engine.get_room_message_raw_diff(rid, msg_id).map_err(map_err)?
+                }))
+            } else {
+                serde_json::to_value(
+                    engine
+                        .get_room_message_diff(rid, msg_id)
+                        .map_err(map_err)?,
+                )
+                .map_err(json_err)
+            }
+        }
+        "rooms.merge_preview" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            serde_json::to_value(
+                engine
+                    .preview_room_merge(rid, msg_id)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
+        "rooms.merge" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            let req = RoomMergeRequest {
+                no_ff: params.get("no_ff").and_then(Value::as_bool).unwrap_or(true),
+                delete_branch: params
+                    .get("delete_branch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            serde_json::to_value(
+                engine
+                    .merge_room_message(rid, msg_id, req)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
+        "rooms.unblock" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            let act_str = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("discard");
+            let act = UnblockAction::from_str(act_str).map_err(map_err)?;
+            serde_json::to_value(
+                engine
+                    .unblock_room_message(rid, msg_id, act)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
+        "rooms.revert" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            serde_json::to_value(
+                engine
+                    .revert_room_message(rid, msg_id)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }
         other => Err(format!("Unsupported standalone method: {other}")),
     }
 }
@@ -563,7 +820,7 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
         subcmd = tok.to_string();
         break;
     }
-    if subcmd != "delegate" && subcmd != "consult" {
+    if subcmd != "delegate" && subcmd != "consult" && subcmd != "room" {
         return raw;
     }
 
@@ -580,6 +837,11 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
         "--effort",
         "--timeout",
         "--files",
+        "--targets",
+        "--title",
+        "--mode",
+        "--members",
+        "--vendor",
     ];
     let mut out = Vec::with_capacity(raw.len());
     let mut skip_next = false;
@@ -1000,6 +1262,334 @@ async fn run(cmd: Commands, backend: &Backend) -> Result<i32, String> {
             let _ = UnblockAction::from_str(&action).map_err(|e| e.to_string())?;
             let res = backend
                 .call("jobs.unblock", json!({ "job_id": job_id, "action": action }))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        Commands::Room { action } => run_room_command(backend, action).await,
+    }
+}
+
+async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32, String> {
+    match action {
+        RoomCommands::List {
+            archived,
+            repo,
+            json: as_json,
+        } => {
+            let repo_path = repo.map(|p| normalize_path(&p).to_string_lossy().to_string());
+            let res = backend
+                .call(
+                    "rooms.list",
+                    json!({ "include_archived": archived, "repo_path": repo_path }),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let rooms: Vec<RoomRecord> = serde_json::from_value(
+                    res.get("rooms").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string())?;
+                if rooms.is_empty() {
+                    println!("(no rooms)");
+                } else {
+                    for r in rooms {
+                        let scope = if r.repo_path.is_empty() {
+                            "pure-chat".to_string()
+                        } else {
+                            format!("{} [{}]", r.repo_path, r.edit_mode)
+                        };
+                        println!(
+                            "{}  {}  ({} msgs, auto_chat={})  {}",
+                            r.room_id, r.title, r.message_count, r.auto_chat_enabled, scope
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+        RoomCommands::Create {
+            title,
+            repo,
+            mode,
+            auto_chat,
+            max_rounds,
+            members,
+            json: as_json,
+        } => {
+            let edit_mode = RoomEditMode::from_str(&mode).map_err(|e| e.to_string())?;
+            let member_list: Vec<Vendor> = members
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Vendor::from_str(s).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let req = CreateRoomRequest {
+                title,
+                repo_path: repo
+                    .map(|p| normalize_path(&p).to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                base_branch: String::new(),
+                edit_mode,
+                members: member_list,
+                auto_chat_enabled: auto_chat,
+                auto_chat_max_rounds: Some(max_rounds),
+                write_lock_sticky: false,
+            };
+            let res = backend
+                .call("rooms.create", serde_json::to_value(&req).unwrap())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let detail: RoomDetail =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "room_id={} title={} mode={} repo={}",
+                    detail.room.room_id,
+                    detail.room.title,
+                    detail.room.edit_mode,
+                    if detail.room.repo_path.is_empty() {
+                        "(pure-chat)"
+                    } else {
+                        &detail.room.repo_path
+                    }
+                );
+            }
+            Ok(0)
+        }
+        RoomCommands::Show {
+            room_id,
+            limit,
+            json: as_json,
+        } => {
+            let res = backend
+                .call("rooms.get", json!({ "room_id": room_id, "limit": limit }))
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let detail: RoomDetail =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "# {} ({})  mode={}  auto_chat={} (max {})",
+                    detail.room.title,
+                    detail.room.room_id,
+                    detail.room.edit_mode,
+                    detail.room.auto_chat_enabled,
+                    detail.room.auto_chat_max_rounds
+                );
+                for m in &detail.messages {
+                    println!(
+                        "\n[#{id} {sender} · {status} · {mode}]\n{body}",
+                        id = m.msg_id,
+                        sender = m.sender.display_label(),
+                        status = m.status,
+                        mode = m.mode,
+                        body = m.content_md
+                    );
+                    if let Some(att) = &m.attachment {
+                        println!(
+                            "  [card: {} · {} files +{} -{} · branch={}]",
+                            att.kind,
+                            att.total_files,
+                            att.total_additions,
+                            att.total_deletions,
+                            att.branch_name
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+        RoomCommands::Send {
+            room_id,
+            prompt,
+            stdin,
+            file,
+            write,
+            targets,
+            timeout,
+            json: as_json,
+        } => {
+            let text = read_prompt_text(prompt.as_deref(), file.as_deref(), stdin)?;
+            let parsed_targets: Vec<Vendor> = targets
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Vendor::from_str(s).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let req = SendRoomMessageRequest {
+                room_id: room_id.clone(),
+                text,
+                targets: parsed_targets,
+                allow_write: write,
+                reply_to_msg_id: None,
+                files: Vec::new(),
+                timeout_sec: timeout,
+            };
+            let res = backend
+                .call("rooms.send", serde_json::to_value(&req).unwrap())
+                .await?;
+            if let Some(engine) = backend.standalone_engine() {
+                if !as_json {
+                    eprintln!("[parley] --standalone: waiting for room `{room_id}` to settle (Ctrl+C stops)...");
+                }
+                let wait_fut = engine.wait_for_room(RoomWaitRequest {
+                    room_id: room_id.clone(),
+                    timeout_sec: 0.0,
+                });
+                tokio::select! {
+                    r = wait_fut => {
+                        let settled = r.map_err(|e| e.to_string())?;
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&settled).unwrap());
+                        } else {
+                            for m in settled.latest_messages {
+                                println!(
+                                    "\n[#{id} {sender} · {status}]\n{body}",
+                                    id = m.msg_id,
+                                    sender = m.sender.display_label(),
+                                    status = m.status,
+                                    body = m.content_md
+                                );
+                            }
+                        }
+                        Ok(0)
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = engine.stop_room(&room_id).await;
+                        engine.shutdown().await;
+                        eprintln!("[parley] room stopped");
+                        Ok(130)
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                Ok(0)
+            }
+        }
+        RoomCommands::Wait {
+            room_id,
+            timeout,
+            json: as_json,
+        } => {
+            let res = backend
+                .call(
+                    "rooms.wait",
+                    json!({ "room_id": room_id, "timeout_sec": timeout }),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let settled = res.get("settled").and_then(Value::as_bool).unwrap_or(false);
+                println!("room_id={room_id} settled={settled}");
+            }
+            Ok(0)
+        }
+        RoomCommands::Stop { room_id } => {
+            let res = backend
+                .call("rooms.stop", json!({ "room_id": room_id }))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Diff {
+            room_id,
+            msg_id,
+            json: as_json,
+        } => {
+            if as_json {
+                let res = backend
+                    .call(
+                        "rooms.diff",
+                        json!({ "room_id": room_id, "msg_id": msg_id, "format": "structured" }),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let res = backend
+                    .call(
+                        "rooms.diff",
+                        json!({ "room_id": room_id, "msg_id": msg_id, "format": "raw" }),
+                    )
+                    .await?;
+                if let Some(s) = res.get("diff").and_then(Value::as_str) {
+                    print!("{s}");
+                }
+            }
+            Ok(0)
+        }
+        RoomCommands::Merge {
+            room_id,
+            msg_id,
+            preview,
+            ff,
+            keep_branch,
+        } => {
+            let res = if preview {
+                backend
+                    .call(
+                        "rooms.merge_preview",
+                        json!({ "room_id": room_id, "msg_id": msg_id }),
+                    )
+                    .await?
+            } else {
+                backend
+                    .call(
+                        "rooms.merge",
+                        json!({
+                            "room_id": room_id,
+                            "msg_id": msg_id,
+                            "no_ff": !ff,
+                            "delete_branch": !keep_branch,
+                        }),
+                    )
+                    .await?
+            };
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Revert { room_id, msg_id } => {
+            let res = backend
+                .call(
+                    "rooms.revert",
+                    json!({ "room_id": room_id, "msg_id": msg_id }),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Unblock {
+            room_id,
+            msg_id,
+            action,
+        } => {
+            let _ = UnblockAction::from_str(&action).map_err(|e| e.to_string())?;
+            let res = backend
+                .call(
+                    "rooms.unblock",
+                    json!({ "room_id": room_id, "msg_id": msg_id, "action": action }),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Reset { room_id, vendor } => {
+            let res = backend
+                .call(
+                    "rooms.reset",
+                    json!({ "room_id": room_id, "vendor": vendor }),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Delete { room_id } => {
+            let res = backend
+                .call("rooms.delete", json!({ "room_id": room_id }))
                 .await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -32,6 +32,7 @@ use crate::models::{
     RepoDetail, RepoFilesResult, ReviewRequest, SettingsSnapshot, StatsSnapshot, StructuredDiff,
     UnblockAction, UsageSnapshot, Vendor, WaitMode, WaitRequest, WaitResult, WorktreeSlot,
 };
+use crate::rooms::orchestrator::RoomControl;
 use crate::runners::agy::AgyRunner;
 use crate::runners::claude::ClaudeRunner;
 use crate::runners::codex::CodexRunner;
@@ -233,26 +234,29 @@ fn acquire_instance_lock(config: &ParleyConfig) -> Result<std::fs::File> {
     }
 }
 
-struct EngineInner {
+pub(crate) struct EngineInner {
     /// Held for the engine's lifetime; released by the OS when the process exits.
     _instance_lock: std::fs::File,
-    config: RwLock<ParleyConfig>,
-    storage: Arc<Storage>,
-    events: Arc<EventBus>,
-    worktrees: WorktreeManager,
-    usage: UsageMonitor,
-    terminals: Arc<TerminalManager>,
-    runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
-    vendor_locks: HashMap<Vendor, Arc<AsyncMutex<()>>>,
-    cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    bg_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
-    state_notify: Notify,
+    pub(crate) config: RwLock<ParleyConfig>,
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) events: Arc<EventBus>,
+    pub(crate) worktrees: WorktreeManager,
+    pub(crate) usage: UsageMonitor,
+    pub(crate) terminals: Arc<TerminalManager>,
+    pub(crate) runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+    pub(crate) vendor_locks: HashMap<Vendor, Arc<AsyncMutex<()>>>,
+    pub(crate) resource_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    pub(crate) direct_repo_rwlocks: Mutex<HashMap<String, Arc<AsyncRwLock<()>>>>,
+    pub(crate) room_controls: Mutex<HashMap<String, Arc<RoomControl>>>,
+    pub(crate) cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub(crate) bg_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    pub(crate) state_notify: Notify,
 }
 
 /// Primary in-process handle to the native Parley backend engine.
 #[derive(Clone)]
 pub struct ParleyEngine {
-    inner: Arc<EngineInner>,
+    pub(crate) inner: Arc<EngineInner>,
 }
 
 impl ParleyEngine {
@@ -295,6 +299,9 @@ impl ParleyEngine {
                 terminals,
                 runners,
                 vendor_locks,
+                resource_locks: Mutex::new(HashMap::new()),
+                direct_repo_rwlocks: Mutex::new(HashMap::new()),
+                room_controls: Mutex::new(HashMap::new()),
                 cancel_flags: Mutex::new(HashMap::new()),
                 bg_tasks: Mutex::new(HashMap::new()),
                 state_notify: Notify::new(),
@@ -306,6 +313,7 @@ impl ParleyEngine {
 
     pub fn startup(&self) -> Result<()> {
         let _ = self.inner.storage.mark_interrupted_jobs_on_startup()?;
+        let _ = self.inner.storage.recover_interrupted_room_messages()?;
         let claude_home = self.config_snapshot().claude_home();
         sync_claude_env_block(&claude_home, None);
         Ok(())
@@ -326,6 +334,7 @@ impl ParleyEngine {
         // the flag every 80 ms; a tree kill waits up to 5 s). Aborting first left those jobs
         // `running` in the database, to be reported as "App restarted" on the next start.
         let deadline = Instant::now() + Duration::from_secs(8);
+        self.shutdown_rooms(deadline).await;
         for mut h in handles {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if tokio::time::timeout(remaining, &mut h).await.is_err() {
@@ -351,7 +360,7 @@ impl ParleyEngine {
         &self.inner.storage
     }
 
-    fn notify_state_change(&self) {
+    pub(crate) fn notify_state_change(&self) {
         self.inner.state_notify.notify_waiters();
     }
 
@@ -1458,6 +1467,9 @@ impl ParleyEngine {
                 model,
                 effort,
                 extra_allowed_cmds: Vec::new(),
+                skip_git_repo_check: false,
+                stream_partial_text: false,
+                disable_all_tools: false,
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -1831,6 +1843,9 @@ impl ParleyEngine {
                 model,
                 effort,
                 extra_allowed_cmds: Vec::new(),
+                skip_git_repo_check: false,
+                stream_partial_text: false,
+                disable_all_tools: false,
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -2046,6 +2061,9 @@ impl ParleyEngine {
                 model,
                 effort,
                 extra_allowed_cmds: extra_cmds,
+                skip_git_repo_check: false,
+                stream_partial_text: false,
+                disable_all_tools: false,
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };

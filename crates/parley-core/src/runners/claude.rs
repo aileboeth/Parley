@@ -112,6 +112,10 @@ impl ClaudeRunner {
             "--exclude-dynamic-system-prompt-sections".to_string(),
         ];
 
+        if req.stream_partial_text {
+            argv.push("--include-partial-messages".to_string());
+        }
+
         if req.ephemeral {
             argv.push("--no-session-persistence".to_string());
         } else if !req.session_id.is_empty() {
@@ -122,7 +126,14 @@ impl ClaudeRunner {
             argv.push(assigned_session_id.to_string());
         }
 
-        if req.readonly {
+        if req.readonly && req.disable_all_tools {
+            argv.extend([
+                "--tools".to_string(),
+                String::new(),
+                "--permission-prompts".to_string(),
+                "none".to_string(),
+            ]);
+        } else if req.readonly {
             let mut allowed_tools = vec![
                 "Read".to_string(),
                 "Grep".to_string(),

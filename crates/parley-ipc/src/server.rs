@@ -10,8 +10,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use parley_core::{
-    ConsultRequest, DelegateRequest, GlobalSettingsUpdate, JobFilter, MergeRequest, ParleyEngine,
-    ParleyError, RepoConfig, ReviewRequest, UnblockAction, Vendor, WaitRequest,
+    ConsultRequest, CreateRoomRequest, DelegateRequest, GlobalSettingsUpdate, JobFilter,
+    MergeRequest, ParleyEngine, ParleyError, RepoConfig, ReviewRequest, RoomMergeRequest,
+    RoomWaitRequest, SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest,
+    UpdateRoomRequest, Vendor, WaitRequest,
 };
 
 #[cfg(not(windows))]
@@ -150,7 +152,8 @@ where
             let since_seq = req.params.get("since_seq").and_then(Value::as_i64);
             let job_id_filter = req
                 .params
-                .get("job_id")
+                .get("room_id")
+                .or_else(|| req.params.get("job_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
 
@@ -449,8 +452,159 @@ async fn dispatch_request(
                 .get("since_seq")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let job_id = params.get("job_id").and_then(Value::as_str);
+            let job_id = params
+                .get("room_id")
+                .or_else(|| params.get("job_id"))
+                .and_then(Value::as_str);
             Ok(json!({ "events": engine.events().replay_since(since_seq, job_id)? }))
+        }
+        // --- Multi-AI Group Chat Rooms ---
+        "rooms.create" => {
+            let req: CreateRoomRequest = serde_json::from_value(params)?;
+            let eng = engine.clone();
+            let detail = tokio::task::spawn_blocking(move || eng.create_room(req))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(detail)?)
+        }
+        "rooms.list" => {
+            let include_archived = params
+                .get("include_archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let repo_path = params.get("repo_path").and_then(Value::as_str);
+            Ok(json!({ "rooms": engine.list_rooms(include_archived, repo_path)? }))
+        }
+        "rooms.get" => {
+            let room_id = require_str(&params, "room_id")?;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            let before_msg_id = params.get("before_msg_id").and_then(Value::as_i64);
+            Ok(serde_json::to_value(
+                engine.get_room_detail(room_id, limit, before_msg_id)?,
+            )?)
+        }
+        "rooms.update" => {
+            let room_id = require_str(&params, "room_id")?.to_string();
+            let req: UpdateRoomRequest = serde_json::from_value(params)?;
+            let eng = engine.clone();
+            let updated = tokio::task::spawn_blocking(move || eng.update_room(&room_id, req))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(updated)?)
+        }
+        "rooms.member.update" => {
+            let room_id = require_str(&params, "room_id")?.to_string();
+            let vendor = Vendor::from_str(require_str(&params, "vendor")?)?;
+            let req: UpdateRoomMemberRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(
+                engine.update_room_member(&room_id, vendor, req)?,
+            )?)
+        }
+        "rooms.send" => {
+            let req: SendRoomMessageRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.send_room_message(req).await?)?)
+        }
+        "rooms.stop" => {
+            let room_id = require_str(&params, "room_id")?;
+            let cancelled = engine.stop_room(room_id).await?;
+            Ok(json!({ "room_id": room_id, "cancelled": cancelled }))
+        }
+        "rooms.wait" => {
+            let req: RoomWaitRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.wait_for_room(req).await?)?)
+        }
+        "rooms.reset" => {
+            let room_id = require_str(&params, "room_id")?;
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s)?),
+                _ => None,
+            };
+            Ok(serde_json::to_value(
+                engine.reset_room_sessions(room_id, vendor).await?,
+            )?)
+        }
+        "rooms.delete" => {
+            let room_id = require_str(&params, "room_id")?;
+            Ok(serde_json::to_value(engine.delete_room(room_id).await?)?)
+        }
+        "rooms.diff" => {
+            let room_id = require_str(&params, "room_id")?.to_string();
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            let format = params
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("structured")
+                .to_string();
+            let eng = engine.clone();
+            if format == "raw" {
+                let raw = tokio::task::spawn_blocking(move || eng.get_room_message_raw_diff(&room_id, msg_id))
+                    .await
+                    .map_err(|e| ParleyError::Git(e.to_string()))??;
+                Ok(json!({ "format": "raw", "diff": raw }))
+            } else {
+                let diff = tokio::task::spawn_blocking(move || eng.get_room_message_diff(&room_id, msg_id))
+                    .await
+                    .map_err(|e| ParleyError::Git(e.to_string()))??;
+                Ok(serde_json::to_value(diff)?)
+            }
+        }
+        "rooms.merge_preview" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            Ok(serde_json::to_value(
+                engine.preview_room_merge(room_id, msg_id).await?,
+            )?)
+        }
+        "rooms.merge" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            let req = RoomMergeRequest {
+                no_ff: params.get("no_ff").and_then(Value::as_bool).unwrap_or(true),
+                delete_branch: params
+                    .get("delete_branch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            Ok(serde_json::to_value(
+                engine.merge_room_message(room_id, msg_id, req).await?,
+            )?)
+        }
+        "rooms.unblock" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            let action_str = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("discard");
+            let action = UnblockAction::from_str(action_str)?;
+            Ok(serde_json::to_value(
+                engine.unblock_room_message(room_id, msg_id, action).await?,
+            )?)
+        }
+        "rooms.revert" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            Ok(serde_json::to_value(
+                engine.revert_room_message(room_id, msg_id).await?,
+            )?)
         }
         other => Err(ParleyError::InvalidInput(format!(
             "Unknown IPC method: {other}"

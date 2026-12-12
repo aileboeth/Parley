@@ -111,6 +111,69 @@ fn matches_allowed(rel_posix: &str, allowed_paths: &[String]) -> bool {
     false
 }
 
+    pub fn is_sensitive_path(rel_posix: &str) -> bool {
+        is_sensitive_file(rel_posix)
+    }
+
+    /// Scan a specific set of modified/added/deleted paths directly on disk (used by direct-edit
+    /// room mode without touching the user's git staging area).
+    pub fn scan_direct_paths(
+        repo_path: &Path,
+        added_or_modified: &[String],
+        deleted: &[String],
+        repo_cfg: &RepoConfig,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut hard_blocks = Vec::new();
+        let warnings = Vec::new();
+
+        for rel in added_or_modified {
+            let norm = rel.replace('\\', "/");
+            if is_sensitive_file(&norm) {
+                hard_blocks.push(format!("Sensitive file modified: {norm}"));
+            }
+        }
+
+        if deleted.len() > repo_cfg.max_deleted_files {
+            hard_blocks.push(format!(
+                "Deleted {} files (threshold: {})",
+                deleted.len(),
+                repo_cfg.max_deleted_files
+            ));
+        }
+
+        let max_bytes = (repo_cfg.max_file_size_mb * 1024.0 * 1024.0) as u64;
+        for rel in added_or_modified {
+            let fpath = repo_path.join(rel);
+            if let Ok(meta) = std::fs::metadata(&fpath) {
+                if meta.is_file() && meta.len() > max_bytes {
+                    let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                    hard_blocks.push(format!(
+                        "File exceeds {:.1} MB limit: {} ({:.2} MB)",
+                        repo_cfg.max_file_size_mb, rel, mb
+                    ));
+                }
+            }
+            if let Ok(bytes) = std::fs::read(&fpath) {
+                if bytes.len() <= 2 * 1024 * 1024 && !bytes.contains(&0) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    'lines: for line in text.lines() {
+                        for (label, pat) in secret_content_patterns() {
+                            if pat.is_match(line) {
+                                hard_blocks.push(format!(
+                                    "Potential secret ({label}) detected in {}",
+                                    rel.replace('\\', "/")
+                                ));
+                                break 'lines;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (hard_blocks, warnings)
+    }
+
 /// Strictly executes: `git add -A` -> scan `git diff --cached` -> block+patch+reset OR commit.
 #[allow(clippy::too_many_arguments)]
 pub fn stage_scan_and_commit(

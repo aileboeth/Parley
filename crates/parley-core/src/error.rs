@@ -27,6 +27,9 @@ pub enum ParleyError {
     #[error("Terminal error: {0}")]
     Terminal(String),
 
+    #[error("Cancelled: {0}")]
+    Cancelled(String),
+
     #[error("Storage error: {0}")]
     Storage(#[from] rusqlite::Error),
 

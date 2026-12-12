@@ -329,7 +329,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Hash every file `git status` reports as changed or untracked (paths relative to `path`).
-fn worktree_fingerprint(path: &Path) -> BTreeMap<String, String> {
+pub(crate) fn worktree_fingerprint(path: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(res) = run_git(
         path,
@@ -533,7 +533,7 @@ impl WorktreeManager {
     /// Reproduce the user's uncommitted state inside the snapshot: tracked changes as a patch
     /// (left uncommitted, so `git diff` there shows the same thing as in the repository) and
     /// non-ignored untracked files copied over.
-    fn overlay_working_tree(&self, repo: &Path, snap: &Path, warnings: &mut Vec<String>) {
+    pub(crate) fn overlay_working_tree(&self, repo: &Path, snap: &Path, warnings: &mut Vec<String>) {
         if let Ok(diff) = run_git(repo, &["diff", "HEAD", "--binary"], false) {
             if diff.exit_code == 0 && !diff.stdout.trim().is_empty() {
                 let patch_path = snap.with_extension("overlay.patch");
