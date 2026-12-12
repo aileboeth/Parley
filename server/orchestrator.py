@@ -14,6 +14,7 @@ from server.claude_sync import sync_claude_env_block
 from server.config import RepoConfig, ServerConfig, repo_slug
 from server.events import EventBus
 from server.git_ops import (
+    GitError,
     WorktreeManager,
     ensure_pre_push_hook,
     get_current_branch,
@@ -202,6 +203,23 @@ class Orchestrator:
         if ev is not None:
             ev.set()
             self._state_event = asyncio.Event()
+
+    def _cancelled_before_start(
+        self, job_id: str, job: dict[str, Any] | None, cancel_ev: threading.Event
+    ) -> bool:
+        """True when a queued job was cancelled (or deleted) before it got its vendor slot.
+
+        Checks the stored status too: a cancel that lands before the background task has
+        registered its cancel event only updates the DB row.
+        """
+        if job is not None and job["status"] != "cancelled" and not cancel_ev.is_set():
+            return False
+        if job is not None and job["status"] != "cancelled":
+            self.storage.update_job(job_id, status="cancelled")
+            self.event_bus.emit(
+                "job.status_changed", {"job_id": job_id, "new_status": "cancelled"}, job_id=job_id
+            )
+        return True
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -484,10 +502,9 @@ class Orchestrator:
         try:
             async with self._vendor_locks[vendor]:
                 job = self.storage.get_job(job_id)
-                if not job or cancel_ev.is_set():
-                    self.storage.update_job(job_id, status="cancelled")
-                    self.event_bus.emit("job.status_changed", {"job_id": job_id, "new_status": "cancelled"}, job_id=job_id)
+                if self._cancelled_before_start(job_id, job, cancel_ev):
                     return
+                assert job is not None
 
                 turn_no = int(job["turn_count"]) + 1
                 log_path = self.storage.job_dir(job_id) / f"turn_{turn_no}.jsonl"
@@ -614,7 +631,7 @@ class Orchestrator:
 
                 test_exit_code: int | None = None
                 test_output = ""
-                if verdict.passed and repo_cfg.test_cmd:
+                if verdict.passed and repo_cfg.test_cmd and not cancel_ev.is_set():
                     self.event_bus.emit("job.test_started", {"job_id": job_id, "cmd": repo_cfg.test_cmd}, job_id=job_id)
                     t_env = os.environ.copy()
                     t_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
@@ -627,6 +644,7 @@ class Orchestrator:
                         env=t_env,
                         timeout_sec=300.0,
                         shell=True,
+                        cancel_event=cancel_ev,
                     )
                     test_exit_code = test_res.exit_code
                     combined_test = "\n".join(test_res.stdout_lines)
@@ -750,9 +768,7 @@ class Orchestrator:
         self._cancel_events[job_id] = cancel_ev
         try:
             async with self._vendor_locks[vendor]:
-                if cancel_ev.is_set():
-                    self.storage.update_job(job_id, status="cancelled")
-                    self.event_bus.emit("job.status_changed", {"job_id": job_id, "new_status": "cancelled"}, job_id=job_id)
+                if self._cancelled_before_start(job_id, self.storage.get_job(job_id), cancel_ev):
                     return
                 log_path = self.storage.job_dir(job_id) / "turn_1.jsonl"
                 self.storage.update_job(job_id, status="running", turn_count=1)
@@ -852,9 +868,7 @@ class Orchestrator:
         self._cancel_events[job_id] = cancel_ev
         try:
             async with self._vendor_locks[reviewer]:
-                if cancel_ev.is_set():
-                    self.storage.update_job(job_id, status="cancelled")
-                    self.event_bus.emit("job.status_changed", {"job_id": job_id, "new_status": "cancelled"}, job_id=job_id)
+                if self._cancelled_before_start(job_id, self.storage.get_job(job_id), cancel_ev):
                     return
                 log_path = self.storage.job_dir(job_id) / "turn_1.jsonl"
                 self.storage.update_job(job_id, status="running", turn_count=1)
@@ -1074,23 +1088,23 @@ class Orchestrator:
         wt_str = job.get("worktree_path", "")
         repo_str = job["repo_path"]
         vendor = job["vendor"]
-
+        patch_str = job.get("blocked_patch_path", "")
         if action == "apply_patch":
-            patch_str = job.get("blocked_patch_path", "")
             if not patch_str or not Path(patch_str).is_file():
                 raise ValueError("No blocked.patch file found for this job.")
             if not wt_str:
                 raise ValueError("No worktree_path recorded for this job.")
-            wt = Path(wt_str)
-            async with self._vendor_locks[vendor]:
+
+        async with self._vendor_locks[vendor]:
+            wt = Path(wt_str) if wt_str else None
+            if action == "apply_patch":
+                assert wt is not None
                 await asyncio.to_thread(run_git, wt, ["switch", job["branch_name"]])
                 await asyncio.to_thread(run_git, wt, ["apply", "--binary", patch_str])
                 await asyncio.to_thread(run_git, wt, ["add", "-A"])
                 await asyncio.to_thread(
                     run_git, wt, ["commit", "-m", f"parley({job_id}): human-approved blocked patch"]
                 )
-            updated = self.storage.update_job(job_id, status="awaiting_review", blocked_reason="")
-        else:
             updated = self.storage.update_job(job_id, status="awaiting_review", blocked_reason="")
 
         slot = self.storage.get_slot(repo_str, vendor)

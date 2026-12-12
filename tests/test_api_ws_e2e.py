@@ -260,6 +260,68 @@ def test_tauri_cors_repos_config_ws_streaming_and_full_flow(tmp_path: Path) -> N
         assert stats["vendors"]["codex"]["merged_jobs"] == 1
 
 
+def test_cancel_skips_tests_and_cancelled_queued_job_never_runs(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)  # .parley.toml has a test_cmd
+    cfg = ServerConfig(parley_home=tmp_path / "parley")
+    runners = {
+        "claude": MockRunner("claude", {"delay": 1.0}),
+        "codex": MockRunner("codex"),
+        "agy": MockRunner("agy"),
+    }
+    with TestClient(create_app(cfg, runners=runners)) as client:
+        body = {"vendor": "claude", "repo_path": str(repo)}
+        j1 = client.post("/api/v1/delegate", json={**body, "task": "long turn"}).json()["job_id"]
+        j2 = client.post("/api/v1/delegate", json={**body, "task": "waits for the seat"}).json()["job_id"]
+        for _ in range(200):
+            if client.get(f"/api/v1/jobs/{j1}").json()["status"] == "running":
+                break
+            time.sleep(0.02)
+        client.post(f"/api/v1/jobs/{j2}/cancel")
+        client.post(f"/api/v1/jobs/{j1}/cancel")
+        client.post("/api/v1/wait", json={"job_ids": [j1, j2], "mode": "all", "timeout_sec": 15})
+
+        d1 = client.get(f"/api/v1/jobs/{j1}").json()
+        d2 = client.get(f"/api/v1/jobs/{j2}").json()
+        assert d1["status"] == "cancelled"
+        assert d1["test_exit_code"] is None and d1["test_output"] == ""
+        assert d2["status"] == "cancelled" and d2["turn_count"] == 0
+        assert [c.job_id for c in runners["claude"].calls] == [j1]
+
+
+def _pending_unblock_test(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    cfg = ServerConfig(parley_home=tmp_path / "parley")
+    runners = {
+        "claude": MockRunner("claude", {"trigger_secret_block": True}),
+        "codex": MockRunner("codex"),
+        "agy": MockRunner("agy"),
+    }
+    app = create_app(cfg, runners=runners)
+    with TestClient(app) as client:
+        jid = client.post(
+            "/api/v1/delegate", json={"vendor": "claude", "repo_path": str(repo), "task": "leaks a secret"}
+        ).json()["job_id"]
+        client.post("/api/v1/wait", json={"job_ids": [jid], "mode": "all", "timeout_sec": 10})
+        job = client.get(f"/api/v1/jobs/{jid}").json()
+        assert job["status"] == "blocked"
+        wt = Path(job["worktree_path"])
+
+        # Simulate the case where the post-block reset failed: content left behind + quarantine.
+        (wt / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+        storage = app.state.storage
+        slot = storage.get_slot(job["repo_path"], "claude")
+        storage.upsert_slot(
+            repo_path=job["repo_path"], vendor="claude", worktree_path=slot["worktree_path"],
+            port=int(slot["port"]), quarantined=True, quarantine_job_id=jid, quarantine_reason="test",
+        )
+
+        res = client.post(f"/api/v1/jobs/{jid}/unblock", json={"action": "discard"})
+        assert res.status_code == 200 and res.json()["status"] == "awaiting_review"
+        assert not (wt / ".env").exists()
+        assert run_git(wt, ["status", "--porcelain"]).stdout.strip() == ""
+        assert storage.get_slot(job["repo_path"], "claude")["quarantined"] is False
+
+
 def test_shutdown_endpoint_asks_uvicorn_to_exit_gracefully(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
