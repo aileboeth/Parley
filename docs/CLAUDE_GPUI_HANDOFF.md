@@ -189,3 +189,23 @@ cargo test --workspace --offline `
 ```
 
 **Important Cargo hygiene**: Always pass `--config source.crates-io.replace-with='rsproxy'` on the CLI (or keep `.cargo/config.toml` untracked/gitignored). Never commit mirror config into git so `Cargo.lock` stays clean.
+
+---
+
+## 8. Backend Review Fixes (Claude Code, 2026-12-12, commits `822d431..d213f17`)
+
+User-approved fixes after Claude's review of `v0.2.0-native-core`. Each is its own commit with a regression test (`cargo test --workspace`: 31 tests).
+
+| Area | Change | API impact |
+| :--- | :--- | :--- |
+| Single instance | Engine takes an exclusive lock on `data/engine.lock` before startup recovery; a second engine gets `ParleyError::AlreadyRunning`. A second `parley-desktop` sends `app.show` over the pipe and exits. | New error variant; `start_named_pipe_server_with_hook` + `AppCommandHook`; IPC method `app.show` |
+| CLI `--standalone` | `delegate` / `consult` / `review` block until the jobs settle (Ctrl+C cancels) instead of exiting and killing them. | — |
+| Read-only turns | Consult/review run in `worktrees/<repo>/<vendor>-readonly` snapshot worktrees, never in the user's repo (agy `--sandbox` and `--mode plan` both still write files, verified). Consult snapshot = HEAD + uncommitted changes + untracked files; review snapshot = the job branch. Agent writes become job warnings and are discarded. | `JobRecord.warnings` on consult/review jobs; `job.safety_warning` events |
+| Merge | Refuses when the main repo has a different branch checked out than `base_branch`; `delete_branch` now detaches the vendor slot first and reports the result. | `MergePreview.base_branch` / `on_base_branch`; `MergeResult.branch_deleted` / `warnings` |
+| Worktree | Resumed jobs create a missing branch; fresh slots install dependencies; failed installs retry next turn. | — |
+| Processes | `test_cmd` / `install_cmds` keep inner quotes (`cmd /D /S /C` raw arg); a cancel is no longer reported as a timeout (`[wip]` commit tag, error "Cancelled"). | `ProcessResult.timed_out` = timeout only |
+| Shutdown | Waits up to 8 s for cancelled turns to record `cancelled` before aborting. | — |
+| Terminal | `TerminalEvent::Exited` now fires on Windows (ConPTY never EOFs by itself); VT query replies are not duplicated. | `resize` on an exited session returns an error |
+| Hotkey | `desktop::apply_global_hotkey(cx, spec) -> Result<(), String>` registers synchronously; persist with `update_settings` only on `Ok`. `host.set_global_hotkey` stays fire-and-forget. | New helper; `DesktopIntegration` is a GPUI global |
+
+Not changed (design questions left for the user): merging `failed` / `cancelled` jobs is allowed; vendor locks are global across repos (a long Claude delegate in repo A queues a Claude consult in repo B).
