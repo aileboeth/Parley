@@ -1,4 +1,4 @@
-//! Desktop-only UI preferences (language, last repository), stored next to the engine data
+//! Desktop-only UI preferences (language, last room), stored next to the engine data
 //! in `PARLEY_HOME/ui-prefs.json`. Engine settings stay in `config.toml`.
 
 use std::path::{Path, PathBuf};
@@ -13,6 +13,9 @@ pub struct UiPrefs {
     pub lang: Lang,
     #[serde(default)]
     pub last_repo: Option<String>,
+    /// Room open when the app last closed.
+    #[serde(default)]
+    pub last_room: Option<String>,
 }
 
 fn prefs_path(parley_home: &Path) -> PathBuf {

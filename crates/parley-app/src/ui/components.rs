@@ -1,10 +1,119 @@
 //! Shared primitives for the "清爽工具" look: icons, brand marks, status glyphs, buttons,
 //! chips, segmented controls, check boxes and callouts.
 
-use gpui::{div, img, prelude::*, px, svg, Div, ElementId, FontWeight, Img, SharedString, Stateful, Svg};
+use gpui::{
+    div, img, prelude::*, px, svg, AnyView, App, Context, Div, ElementId, FontWeight, Img,
+    SharedString, Stateful, Svg, Window,
+};
 use parley_core::Vendor;
 
 use super::theme::{self, c};
+
+/// Small ink tooltip bubble.
+pub struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(320.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(theme::R_CONTROL))
+            .bg(c(theme::INK))
+            .text_color(c(0xFFFFFF))
+            .text_size(px(theme::TEXT_SM))
+            .font_family(theme::FONT_UI)
+            .child(self.0.clone())
+    }
+}
+
+/// Builder for `.tooltip(...)`.
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
+/// 26×15 toggle switch (ink when on). The caller adds the id and `.on_click`.
+pub fn switch(on: bool, enabled: bool) -> Div {
+    let track = if !enabled {
+        0xECECEF
+    } else if on {
+        theme::INK
+    } else {
+        0xD5D6DB
+    };
+    div()
+        .relative()
+        .flex_none()
+        .w(px(26.))
+        .h(px(15.))
+        .rounded(px(8.))
+        .bg(c(track))
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .left(px(if on { 13. } else { 2. }))
+                .size(px(11.))
+                .rounded_full()
+                .bg(c(0xFFFFFF))
+                .shadow_xs(),
+        )
+}
+
+/// Brand mark on a white hairline tile (message avatars, member toggles).
+pub fn avatar(vendor: Vendor, tile: f32) -> Div {
+    div()
+        .size(px(tile))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px((tile * 0.28).round()))
+        .border_1()
+        .border_color(c(theme::BORDER))
+        .bg(c(theme::BG))
+        .child(brand(vendor, (tile * 0.6).round()))
+}
+
+/// The user's own avatar: a grey tile with a person glyph.
+pub fn user_avatar(tile: f32) -> Div {
+    div()
+        .size(px(tile))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px((tile * 0.28).round()))
+        .bg(c(theme::SEGMENT_BG))
+        .child(icon("user", (tile * 0.55).round(), theme::MUTED))
+}
+
+/// Square icon-only button (28px), quiet until hovered.
+pub fn icon_button(id: impl Into<ElementId>, name: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme::R_CONTROL))
+        .cursor_pointer()
+        .when(active, |d| d.bg(c(theme::SEGMENT_BG)))
+        .hover(|s| s.bg(c(theme::HOVER)))
+        .child(icon(name, 16., if active { theme::TEXT } else { theme::ICON }))
+}
+
+/// Small blue "live" dot with a soft halo.
+pub fn live_dot() -> Div {
+    div()
+        .size(px(6.))
+        .flex_none()
+        .rounded_full()
+        .bg(c(theme::BLUE))
+        .shadow(theme::focus_ring())
+}
 
 pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg()

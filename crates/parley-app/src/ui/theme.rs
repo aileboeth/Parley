@@ -31,7 +31,6 @@ pub const ICON: u32 = 0x7C8088;
 
 // State colours (glyphs, words, callouts)
 pub const BLUE: u32 = 0x2D6BE0; // running, links, focus
-pub const AMBER: u32 = 0xD97706; // needs you
 pub const RED: u32 = 0xD93025; // blocked, failed
 pub const RED_TEXT: u32 = 0xC93A2F; // destructive actions
 pub const INK: u32 = 0x1C1D21; // primary button, merged (green lives in the ok glyph and GREEN_*)
@@ -65,7 +64,6 @@ pub const TEXT_XS: f32 = 11.5;
 pub const TEXT_SM: f32 = 12.0;
 pub const TEXT_MD: f32 = 13.0;
 pub const TEXT_LG: f32 = 14.0;
-pub const TEXT_TITLE: f32 = 20.0;
 
 // Radii
 pub const R_CONTROL: f32 = 6.0;

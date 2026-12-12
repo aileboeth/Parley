@@ -1,50 +1,11 @@
-//! Display formatting: sort codes, status vocabulary, times, token counts.
+//! Display formatting: vendor names, times, durations, token counts, previews.
 
 use chrono::{DateTime, Local, Utc};
-use parley_core::{JobKind, JobRecord, JobStatus, Vendor};
+use parley_core::Vendor;
 
 use super::i18n::Lang;
 
-/// Waybill-style sort code: vendor (or kind) prefix + the first four hex digits of the id.
-pub fn sort_code(job: &JobRecord) -> String {
-    let prefix = match job.kind {
-        JobKind::Review => "RV",
-        JobKind::Consult => "CS",
-        JobKind::Delegate => vendor_prefix(job.vendor),
-    };
-    format!("{prefix}-{}", short_hex(&job.job_id))
-}
-
-pub fn group_code(group_id: &str) -> String {
-    format!("CS-{}", short_hex(group_id))
-}
-
-fn short_hex(id: &str) -> String {
-    id.split_once('_')
-        .map(|(_, rest)| rest)
-        .unwrap_or(id)
-        .chars()
-        .take(4)
-        .collect::<String>()
-        .to_uppercase()
-}
-
-pub fn vendor_prefix(v: Vendor) -> &'static str {
-    match v {
-        Vendor::Claude => "CL",
-        Vendor::Codex => "CX",
-        Vendor::Agy => "AG",
-    }
-}
-
-/// "第 3 回合" / "Turn 3".
-pub fn turn(n: impl std::fmt::Display, l: Lang) -> String {
-    match l {
-        Lang::Zh => format!("第 {n} 回合"),
-        Lang::En => format!("Turn {n}"),
-    }
-}
-
+/// Product name in lists and settings ("Claude Code").
 pub fn vendor_name(v: Vendor) -> &'static str {
     match v {
         Vendor::Claude => "Claude Code",
@@ -53,77 +14,20 @@ pub fn vendor_name(v: Vendor) -> &'static str {
     }
 }
 
-/// Plain status words for a job (the glyph carries the colour).
-pub fn status_words(job: &JobRecord, l: Lang) -> &'static str {
-    match job.status {
-        JobStatus::Queued => l.t("排队中", "Queued"),
-        JobStatus::Running => match job.kind {
-            JobKind::Delegate => l.t("运行中", "Running"),
-            JobKind::Review => l.t("审查中", "Reviewing"),
-            JobKind::Consult => l.t("思考中", "Thinking"),
-        },
-        JobStatus::AwaitingReview => l.t("待你审查", "Needs your review"),
-        JobStatus::Completed => match job.kind {
-            JobKind::Review => match review_verdict(job) {
-                Some(true) => l.t("审查通过", "Approved"),
-                Some(false) => l.t("要求修改", "Changes requested"),
-                None => l.t("已审查", "Reviewed"),
-            },
-            _ => l.t("已回答", "Answered"),
-        },
-        JobStatus::Blocked if job.blocked_patch_path.is_empty() => l.t("等你回答", "Waiting for you"),
-        JobStatus::Blocked => l.t("安全扫描拦下", "Blocked by safety scan"),
-        JobStatus::Failed => l.t("失败", "Failed"),
-        JobStatus::Merged => l.t("已合并", "Merged"),
-        JobStatus::Cancelled => l.t("已取消", "Cancelled"),
+/// Name a member goes by in the chat and in `@mentions` ("Claude").
+pub fn member_name(v: Vendor) -> &'static str {
+    match v {
+        Vendor::Claude => "Claude",
+        Vendor::Codex => "Codex",
+        Vendor::Agy => "Antigravity",
     }
 }
 
-/// Asset name of the circular status glyph for a job.
-pub fn glyph_name(job: &JobRecord) -> &'static str {
-    match job.status {
-        JobStatus::Queued => "queued",
-        JobStatus::Running => "running",
-        JobStatus::AwaitingReview => "review",
-        JobStatus::Completed => match job.kind {
-            JobKind::Review if review_verdict(job) == Some(false) => "review",
-            _ => "ok",
-        },
-        JobStatus::Blocked if job.blocked_patch_path.is_empty() => "review",
-        JobStatus::Blocked => "blocked",
-        JobStatus::Failed => "failed",
-        JobStatus::Merged => "merged",
-        JobStatus::Cancelled => "cancelled",
-    }
-}
-
-/// `Some(true)` approve, `Some(false)` request_changes, `None` no structured verdict.
-pub fn review_verdict(job: &JobRecord) -> Option<bool> {
-    match job
-        .structured
-        .as_ref()?
-        .get("verdict")?
-        .as_str()?
-    {
-        "approve" => Some(true),
-        "request_changes" => Some(false),
-        _ => None,
-    }
-}
 pub fn parse_ts(iso: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(iso)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(iso).ok().map(|d| d.with_timezone(&Utc))
 }
 
-/// Local wall-clock time, `HH:MM:SS`.
-pub fn clock(iso: &str) -> String {
-    parse_ts(iso)
-        .map(|d| d.with_timezone(&Local).format("%H:%M:%S").to_string())
-        .unwrap_or_default()
-}
-
-/// Local date + time for older items, time only for today.
+/// Local time for today, date + time for older items.
 pub fn when(iso: &str) -> String {
     let Some(d) = parse_ts(iso).map(|d| d.with_timezone(&Local)) else {
         return String::new();
@@ -135,20 +39,56 @@ pub fn when(iso: &str) -> String {
     }
 }
 
+/// Short relative label for the room list: "11:32", "昨天", "周二", "12-03".
+pub fn when_short(iso: &str, l: Lang) -> String {
+    let Some(d) = parse_ts(iso).map(|d| d.with_timezone(&Local)) else {
+        return String::new();
+    };
+    let today = Local::now().date_naive();
+    let day = d.date_naive();
+    let days = (today - day).num_days();
+    match days {
+        0 => d.format("%H:%M").to_string(),
+        1 => l.t("昨天", "Yesterday").to_string(),
+        2..=6 => {
+            use chrono::Datelike;
+            let ix = day.weekday().num_days_from_monday() as usize;
+            match l {
+                Lang::Zh => ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][ix].to_string(),
+                Lang::En => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][ix].to_string(),
+            }
+        }
+        _ => d.format("%m-%d").to_string(),
+    }
+}
+
+/// `m:ss` clock for running replies.
 pub fn duration(secs: i64) -> String {
     let secs = secs.max(0);
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
     } else {
-        format!("{m:02}:{s:02}")
+        format!("{m}:{s:02}")
     }
 }
 
 pub fn elapsed_since(iso: &str) -> String {
-    parse_ts(iso)
-        .map(|d| duration((Utc::now() - d).num_seconds()))
-        .unwrap_or_default()
+    parse_ts(iso).map(|d| duration((Utc::now() - d).num_seconds())).unwrap_or_default()
+}
+
+/// "41 秒" / "6 分 12 秒" / "1 小时 3 分".
+pub fn took(secs: f64, l: Lang) -> String {
+    let s = secs.round().max(0.) as i64;
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    match l {
+        Lang::Zh if h > 0 => format!("{h} 小时 {m} 分"),
+        Lang::Zh if m > 0 => format!("{m} 分 {sec} 秒"),
+        Lang::Zh => format!("{sec} 秒"),
+        Lang::En if h > 0 => format!("{h}h {m}m"),
+        Lang::En if m > 0 => format!("{m}m {sec}s"),
+        Lang::En => format!("{sec}s"),
+    }
 }
 
 pub fn tokens(n: i64) -> String {
@@ -167,7 +107,7 @@ pub fn cache_ratio(input: i64, cache_read: i64) -> Option<u32> {
     (total > 0).then(|| ((cache_read as f64 / total as f64) * 100.0).round() as u32)
 }
 
-/// One-line, length-capped title for list rows (verbatim text is shown in full elsewhere).
+/// One-line, length-capped text for list rows (the full text is shown elsewhere).
 pub fn one_line(text: &str, max_chars: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max_chars {
@@ -175,5 +115,29 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
         format!("{cut}…")
     } else {
         flat
+    }
+}
+
+/// Last path component of a repository path ("D:\\x\\parley" → "parley").
+pub fn repo_name(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(took(41.2, Lang::Zh), "41 秒");
+        assert_eq!(took(372.0, Lang::Zh), "6 分 12 秒");
+        assert_eq!(took(372.0, Lang::En), "6m 12s");
+        assert_eq!(duration(52), "0:52");
+    }
+
+    #[test]
+    fn repo_names() {
+        assert_eq!(repo_name(r"D:\agent\antigravity\parley"), "parley");
+        assert_eq!(repo_name("/home/u/micabar/"), "micabar");
     }
 }

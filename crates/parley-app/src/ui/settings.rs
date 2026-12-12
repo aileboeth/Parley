@@ -5,12 +5,12 @@ use gpui::{div, prelude::*, px, Context, Entity, FontWeight, SharedString, Subsc
 use parley_core::{GlobalSettingsUpdate, Vendor};
 
 use super::components::{brand, button, check_box, glyph, grow, segment, segmented, BtnKind, Tone};
+// Settings render as the body of the Settings dialog (see room_modal.rs).
 use super::format;
 use super::i18n::Lang;
-use super::jobs::header_bar;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, c};
-use super::{Load, MainView, Workbench};
+use super::{Load, Workbench};
 use crate::host::ParleyHost;
 
 pub struct SettingsState {
@@ -56,7 +56,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_settings_body(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
         let host = cx.global::<ParleyHost>();
         let settings = host.engine.settings();
@@ -172,11 +172,7 @@ impl Workbench {
                                     .when(!d.available && !d.hint.is_empty(), |el| el.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::RED_INK)).child(d.hint.clone()))),
                             )
                             .when(needs_login, |el| {
-                                el.child(button("claude-login", l.t("在内置终端登录", "Sign in"), BtnKind::Primary).on_click(cx.listener(|wb, _, window, cx| {
-                                    wb.terminals.update(cx, |t, cx| t.open_claude_login(window, cx));
-                                    wb.view = MainView::Terminal;
-                                    cx.notify();
-                                })))
+                                el.child(button("claude-login", l.t("在内置终端登录", "Sign in"), BtnKind::Primary).on_click(cx.listener(|wb, _, window, cx| wb.open_claude_login(window, cx))))
                             }),
                     );
                 }
@@ -194,45 +190,24 @@ impl Workbench {
             .when_some(self.doctor.ready().map(|d| d.proxy_env.https_proxy.clone()).filter(|p| !p.is_empty()), |d, p| d.child(kv("HTTPS_PROXY", p)));
 
         div()
+            .px(px(24.))
+            .py(px(20.))
             .flex()
             .flex_col()
-            .size_full()
-            .child(
-                header_bar()
-                    .px(px(24.))
-                    .child(grow().text_size(px(theme::TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child(l.t("设置", "Settings")))
-                    .child(button("recheck", l.t("重新检测", "Check again"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| {
-                        wb.doctor = Load::Loading;
-                        wb.load_doctor(cx);
-                        wb.load_usage(true, cx);
-                        cx.notify();
-                    }))),
-            )
-            .when_some(self.render_notice(cx), |d, n| d.child(n))
-            .child(
-                div().id("settings-body").flex_1().min_h(px(0.)).overflow_y_scroll().child(
-                    div()
-                        .max_w(px(760.))
-                        .px(px(36.))
-                        .py(px(24.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(28.))
-                        .child(section(l.t("界面语言", "Language"), None, lang_row))
-                        .child(section(
-                            l.t("全局快捷键", "Global hotkey"),
-                            Some(l.t("默认不绑定。设置后在任何地方按下都会把 Parley 叫到前台；被别的程序占用时不会保存。", "Unbound by default. Once set it brings Parley forward from anywhere; a combination another app already uses is not saved.")),
-                            hotkey_row,
-                        ))
-                        .child(section(l.t("关闭窗口时", "When the window closes"), None, tray_row))
-                        .child(section(
-                            l.t("三家代理", "Vendors"),
-                            Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),
-                            vendors,
-                        ))
-                        .child(section(l.t("运行环境", "Environment"), None, env)),
-                ),
-            )
+            .gap(px(26.))
+            .child(section(l.t("界面语言", "Language"), None, lang_row))
+            .child(section(
+                l.t("全局快捷键", "Global hotkey"),
+                Some(l.t("默认不绑定。设置后在任何地方按下都会把 Parley 叫到前台；被别的程序占用时不会保存。", "Unbound by default. Once set it brings Parley forward from anywhere; a combination another app already uses is not saved.")),
+                hotkey_row,
+            ))
+            .child(section(l.t("关闭窗口时", "When the window closes"), None, tray_row))
+            .child(section(
+                l.t("三家代理", "Vendors"),
+                Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),
+                vendors,
+            ))
+            .child(section(l.t("运行环境", "Environment"), None, env))
     }
 }
 

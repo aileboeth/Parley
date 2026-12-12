@@ -129,3 +129,29 @@ All room events set `ParleyEvent.job_id = room_id` AND include `"room_id"` in `p
   ```
 - **Visual testing on Windows**: Capture only the app's own HWND with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` and dispatch targeted `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` to that verified PID's HWND — **never** use global `SendKeys` / `mouse_event`.
 - **Tagging**: When Phase 2 UI MVP is reviewed and passes visual + build verification, commit cleanly and tag `v0.5.0-chat-ui-mvp`.
+
+---
+
+## 7. Frontend Status (Claude Code, 2026-12-12)
+
+**Layout chosen by the user from rendered mockups**: "A · all messages left-aligned" in one centred 780 px column; parallel replies stack in timeline order; diff = right slide-over drawer (below the header, so Stop stays reachable); terminal = bottom drawer (320 px); sidebar rows have two lines (title + time, then last line or "X、Y 正在回复…"). The legacy jobs / consult views are gone from the UI (`parley.exe` delegate / consult / review still work).
+
+| Module (`crates/parley-app/src/ui/`) | What it does |
+| :--- | :--- |
+| `mod.rs` | `Workbench` state: rooms, open `RoomView` (messages + `ListState`, bottom-aligned, tail-follow), live event handling (`room.*`), in-flight replies per vendor, composer + `@` completion, send / quick actions / stop, drafts per room, actions & keys |
+| `chat.rs` | Header (repo chip, edit-mode chip, member toggles, auto-chat switch + 1–6 rounds, Stop), timeline items (activity pill while replying, `查看过程 · N 步` afterwards, Markdown body, card, footer with duration / tokens / cache and hover actions), composer (target chip, `@ 提及`, one-shot "允许改代码" + sticky lock, Ctrl+Enter), `@` popover, diff drawer (spring slide-in), terminal drawer |
+| `cards.rs` | `code_change` (isolated: diff, ask a peer, preview → merge; direct: diff, two-click revert), `safety_blocked` (view patch, discard, two-click apply), `readonly_violation`, test result + expandable output, settled states (merged / reverted / discarded / applied) |
+| `markdown.rs` | pulldown-cmark → paragraphs, headings, lists, quotes, inline code, fenced code with copy, tables; `@mentions` tinted outside code; tolerant of unterminated (streaming) blocks |
+| `rail.rs` | Rooms sidebar, archived section, vendor status lines (replying / not signed in → one-click Claude login / Antigravity quota), terminal + settings |
+| `room_modal.rs` | New room / room settings dialog (name, repository or discussion-only, edit mode, members, auto-chat, reset sessions, archive, two-click delete) and the Settings dialog frame |
+| `diff_view.rs`, `settings.rs`, `terminal.rs`, `text_input.rs` | Reused: diff body for the drawer; settings body; ConPTY panel (`focus_active`); input gained auto-grow, `cursor` / `replace_range`, and nav capture for the completion list |
+
+**Keys**: Ctrl+N new room · Ctrl+K search rooms · Ctrl+Enter send · Ctrl+. stop the room · Ctrl+` terminal · Ctrl+, settings · Esc closes popover / dialog / drawer · ↑↓ + Enter/Tab in the `@` list.
+
+**Verified 2026-12-12** (sandbox `PARLEY_HOME=%TEMP%\parley-chat-ui-dev`, seeded rooms, PrintWindow + PostMessage to the app's own HWND only): every room type and card renders; diff drawer on a real branch; merge preview → merge into a sandbox repo; two-click revert prompt; `@co` + Enter completes to `@Codex` and the target chip follows; Settings / New room dialogs; terminal drawer; a live send reaches the engine and the finished (error) reply renders. `cargo test --workspace` 43 passed.
+
+**Not yet exercised live**: token streaming (`room.message.delta` / `.step`) — Codex rejected its configured model in this environment and the sandbox Claude home is not signed in; the code path shares `upsert` / `remeasure` with the verified ones.
+
+**Known gaps / next**: message text cannot be mouse-selected (use Copy); Markdown links are not clickable; no per-member model / effort override UI (`update_room_member` supports it); `@file` lists tracked files only.
+
+**Backend note for Antigravity**: a merge that fails because git has no committer identity is reported as "Merge conflict merging …" (seen in the sandbox repo); the message should say what actually failed.

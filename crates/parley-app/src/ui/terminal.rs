@@ -12,14 +12,11 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, ShapedLine,
     SharedString, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
-use parley_core::{TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest, Vendor};
+use parley_core::{TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest};
 
-use super::components::{brand, button, button_base, button_icon, icon, BtnKind};
-use super::format;
+use super::components::{button, icon, BtnKind};
 use super::i18n::Lang;
-use super::jobs::header_bar;
 use super::theme::{self, c};
-use super::Workbench;
 use crate::host::ParleyHost;
 
 const FONT_SIZE: f32 = 13.0;
@@ -655,8 +652,11 @@ impl TerminalPanel {
         Self { lang, tabs: Vec::new(), active: 0, error: None, _events: events }
     }
 
-    pub fn count(&self) -> usize {
-        self.tabs.len()
+    /// Give keyboard focus to the visible tab, if any.
+    pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active) {
+            window.focus(&view.focus_handle(cx), cx);
+        }
     }
 
     pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
@@ -838,8 +838,8 @@ impl Render for TerminalPanel {
                 .child(icon("terminal", 20., theme::ICON))
                 .child(div().font_weight(FontWeight::MEDIUM).child(l.t("还没有打开终端", "No terminal open")))
                 .child(div().max_w(px(460.)).text_center().text_color(c(theme::MUTED)).child(l.t(
-                    "用上面的按钮在主仓库或某家的工作区里开一个 PowerShell，或者登录 Claude 的独立账号目录。",
-                    "Use the buttons above to open PowerShell in the main repository or a vendor slot, or sign in to Claude's isolated home.",
+                    "用上面的按钮在仓库里开一个 PowerShell，或者登录 Claude 的独立账号目录。",
+                    "Use the buttons above to open PowerShell in the repository, or sign in to Claude's isolated home.",
                 )))
                 .into_any_element(),
         };
@@ -851,72 +851,5 @@ impl Render for TerminalPanel {
             .when(!self.tabs.is_empty(), |d| d.child(tabs))
             .when_some(self.error.clone(), |d, e| d.child(div().py(px(6.)).text_color(c(theme::RED_TEXT)).child(e)))
             .child(body)
-    }
-}
-
-impl Workbench {
-    pub(crate) fn render_terminal(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let l = self.lang;
-        let repo = self.repo_detail().cloned();
-        let mut launch = div().flex().flex_1().min_w(px(0.)).items_center().gap(px(8.));
-        if let Some(r) = &repo {
-            let path = r.path.clone();
-            let label = format!("{} · {}", l.t("主仓库", "main"), r.name);
-            launch = launch.child(
-                button_icon("term-main", "terminal", label.clone(), BtnKind::Secondary).on_click(cx.listener(move |wb, _, window, cx| {
-                    let (p, lb) = (path.clone(), label.clone());
-                    wb.terminals.update(cx, |t, cx| t.open_shell(p.into(), lb, window, cx));
-                })),
-            );
-            let slots = r.live.as_ref().map(|s| s.slots.clone()).unwrap_or_default();
-            for (ix, slot) in slots.into_iter().enumerate() {
-                let Ok(vendor) = slot.vendor.parse::<Vendor>() else { continue };
-                let path = slot.worktree_path.clone();
-                let label = format!("{} {}", format::vendor_name(vendor), l.t("工作区", "slot"));
-                launch = launch.child(
-                    button_base(("term-slot", ix), BtnKind::Secondary)
-                        .pl(px(8.))
-                        .child(brand(vendor, 14.))
-                        .child(label.clone())
-                        .on_click(cx.listener(move |wb, _, window, cx| {
-                            let (p, lb) = (path.clone(), label.clone());
-                            wb.terminals.update(cx, |t, cx| t.open_shell(p.into(), lb, window, cx));
-                        })),
-                );
-            }
-        }
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                header_bar()
-                    .px(px(24.))
-                    .gap(px(10.))
-                    .child(div().flex_none().text_size(px(theme::TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child(l.t("终端", "Terminal")))
-                    .child(div().flex_none().pl(px(6.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(l.t("新开", "Open")))
-                    .child(launch)
-                    .child(
-                        button_icon("term-login", "log-in", l.t("登录 Claude（独立账号目录）", "Sign in to Claude (isolated home)"), BtnKind::Secondary).on_click(cx.listener(|wb, _, window, cx| {
-                            wb.terminals.update(cx, |t, cx| t.open_claude_login(window, cx));
-                        })),
-                    ),
-            )
-            .when_some(self.render_notice(cx), |d, n| d.child(n))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .px(px(24.))
-                    .pt(px(14.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_col()
-                    .child(self.terminals.clone())
-                    .child(div().pt(px(8.)).text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(l.t(
-                        "拖动选择 · 有选区时 Ctrl+C 复制 · Ctrl+Shift+V 或右键粘贴 · 滚轮回看",
-                        "Drag to select · Ctrl+C copies a selection · Ctrl+Shift+V or right click pastes · wheel scrolls back",
-                    ))),
-            )
     }
 }

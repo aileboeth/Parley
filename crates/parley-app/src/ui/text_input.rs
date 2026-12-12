@@ -18,7 +18,7 @@ actions!(
     parley_input,
     [
         Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectAll, Home, End, Paste, Cut, Copy, Newline, Submit, Cancel
+        SelectAll, Home, End, Paste, Cut, Copy, Newline, Submit, Cancel, Tab
     ]
 );
 
@@ -47,6 +47,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Newline, ctx),
         KeyBinding::new("ctrl-enter", Submit, ctx),
         KeyBinding::new("escape", Cancel, ctx),
+        KeyBinding::new("tab", Tab, ctx),
     ]);
 }
 
@@ -56,6 +57,11 @@ pub enum InputEvent {
     /// Enter in a single-line input, Ctrl+Enter in a multi-line one.
     Submit,
     Cancel,
+    /// While a completion list is open (`set_capture_nav(true)`): Up / Down move in it,
+    /// Enter or Tab accepts the highlighted entry.
+    NavUp,
+    NavDown,
+    Accept,
 }
 
 struct LaidLine {
@@ -79,6 +85,13 @@ pub struct TextInput {
     placeholder: SharedString,
     multiline: bool,
     rows: usize,
+    /// Grow with the content up to this many rows (multi-line only; `rows` is the minimum).
+    max_rows: usize,
+    /// Rows the content occupied at the last paint (wrapped lines included).
+    visual_rows: usize,
+    capture_nav: bool,
+    font_px: f32,
+    line_px: f32,
     mono: bool,
     bare: bool,
     selected_range: Range<usize>,
@@ -113,6 +126,11 @@ impl TextInput {
             placeholder,
             multiline,
             rows,
+            max_rows: rows,
+            visual_rows: 1,
+            capture_nav: false,
+            font_px: theme::TEXT_MD,
+            line_px: 20.,
             mono: false,
             bare: false,
             selected_range: 0..0,
@@ -122,6 +140,13 @@ impl TextInput {
             scroll: Point::default(),
             is_selecting: false,
         }
+    }
+
+    /// Text size and line height (default 13 / 20).
+    pub fn text_px(mut self, size: f32, line: f32) -> Self {
+        self.font_px = size;
+        self.line_px = line;
+        self
     }
 
     pub fn mono(mut self) -> Self {
@@ -135,12 +160,41 @@ impl TextInput {
         self
     }
 
+    /// Multi-line: start at `rows` and grow with the content up to `max_rows`, then scroll.
+    pub fn auto_grow(mut self, max_rows: usize) -> Self {
+        self.max_rows = max_rows.max(self.rows);
+        self
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
     }
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// Byte offset of the caret.
+    pub fn cursor(&self) -> usize {
+        self.cursor_offset()
+    }
+
+    /// Replace a byte range (e.g. a half-typed `@co`) and put the caret after the new text.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let start = range.start.min(self.content.len());
+        let end = range.end.clamp(start, self.content.len());
+        self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]);
+        let caret = start + text.len();
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Route Up / Down / Enter / Tab to the owner's completion list instead of the text.
+    pub fn set_capture_nav(&mut self, on: bool) {
+        self.capture_nav = on;
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
@@ -176,13 +230,29 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_nav {
+            cx.emit(InputEvent::NavUp);
+            return;
+        }
         let target = self.vertical_target(-1.0);
         self.move_to(target, cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_nav {
+            cx.emit(InputEvent::NavDown);
+            return;
+        }
         let target = self.vertical_target(1.0);
         self.move_to(target, cx);
+    }
+
+    fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_nav {
+            cx.emit(InputEvent::Accept);
+        } else {
+            cx.propagate();
+        }
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -247,7 +317,9 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.multiline {
+        if self.capture_nav {
+            cx.emit(InputEvent::Accept);
+        } else if self.multiline {
             self.replace_text_in_range(None, "\n", window, cx);
         } else {
             cx.emit(InputEvent::Submit);
@@ -658,7 +730,8 @@ impl Element for InputElement {
         let input = self.input.read(cx);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = (window.line_height() * input.rows as f32).into();
+        let rows = if input.multiline { input.visual_rows.clamp(input.rows, input.max_rows) } else { input.rows };
+        style.size.height = (window.line_height() * rows as f32).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -831,10 +904,18 @@ impl Element for InputElement {
         let lines = std::mem::take(&mut prepaint.lines);
         let placeholder = prepaint.placeholder;
         let scroll = prepaint.scroll;
-        self.input.update(cx, |input, _| {
+        let content_h = lines.last().map(|l| l.y + l.height).unwrap_or(line_height);
+        let rows = if placeholder { 1 } else { ((content_h / line_height).ceil() as usize).max(1) };
+        let grew = self.input.update(cx, |input, _| {
             input.scroll = scroll;
             input.layout = Some(InputLayout { lines, bounds, line_height, placeholder });
+            let changed = input.multiline && input.max_rows > input.rows && input.visual_rows != rows;
+            input.visual_rows = rows;
+            changed
         });
+        if grew {
+            window.refresh();
+        }
     }
 }
 
@@ -864,6 +945,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::tab))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -871,8 +953,8 @@ impl Render for TextInput {
             .on_scroll(cx.listener(Self::on_scroll))
             .w_full()
             .text_color(c(theme::TEXT))
-            .text_size(px(theme::TEXT_MD))
-            .line_height(px(20.))
+            .text_size(px(self.font_px))
+            .line_height(px(self.line_px))
             .when(!self.bare, |d| {
                 d.px(px(10.))
                     .py(px(5.))

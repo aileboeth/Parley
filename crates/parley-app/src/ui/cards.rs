@@ -1,0 +1,529 @@
+//! Structured cards attached under an agent's message: code changes (isolated branch or
+//! direct edit), safety blocks, read-only violations and test results, with their actions
+//! (diff, merge preview + merge, revert this turn, discard / apply a held patch, ask a peer).
+
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use parley_core::{RoomAttachment, RoomEditMode, RoomMergeRequest, UnblockAction};
+
+use super::chat::{small_btn, small_solid};
+use super::components::{brand, code, glyph, icon, tip, Tone};
+use super::format;
+use super::i18n::Lang;
+use super::theme::{self, c};
+use super::{ChatMsg, Load, RoomView, Workbench};
+
+const MAX_FILES: usize = 6;
+
+impl Workbench {
+    pub(crate) fn render_card(&self, m: &ChatMsg, rv: &RoomView, cx: &mut Context<Self>) -> AnyElement {
+        let l = self.lang;
+        let Some(att) = m.rec.attachment.as_ref() else { return div().into_any_element() };
+        let id = m.rec.msg_id;
+
+        let (head_bg, head_ink, head_icon, head_text): (Option<u32>, u32, AnyElement, SharedString) = match att.kind.as_str() {
+            "safety_blocked" => (
+                Some(theme::RED_TINT),
+                theme::RED_INK,
+                glyph("blocked", 15.).into_any_element(),
+                l.t("安全扫描拦下了这次改动", "The safety scan held this change").into(),
+            ),
+            "readonly_violation" => (
+                Some(theme::AMBER_TINT),
+                theme::AMBER_INK,
+                icon("alert", 14., theme::AMBER_INK).into_any_element(),
+                l.t("只读讨论里有文件被改动", "Files changed during a read-only turn").into(),
+            ),
+            _ if att.edit_mode == RoomEditMode::Direct => (
+                None,
+                theme::TEXT,
+                icon("pencil", 14., theme::ICON).into_any_element(),
+                l.t("直接改了工作区", "Edited the working tree").into(),
+            ),
+            _ => (None, theme::TEXT, icon("git-branch", 14., theme::ICON).into_any_element(), l.t("代码改动", "Code change").into()),
+        };
+
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(c(theme::BORDER))
+            .text_size(px(12.5))
+            .when_some(head_bg, |d, bg| d.bg(c(bg)).rounded_t(px(theme::R_CARD)))
+            .child(head_icon)
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(theme::TEXT_MD)).text_color(c(head_ink)).child(head_text));
+        if att.kind == "code_change" && att.edit_mode == RoomEditMode::Isolated && !att.branch_name.is_empty() {
+            head = head
+                .child(code(att.branch_name.clone()))
+                .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::FAINT)).child(format!("→ {}", att.base_branch))));
+        }
+        head = head.child(div().flex_1());
+        let files = att.changed_files.len().max(att.total_files);
+        if files > 0 {
+            head = head.child(div().flex_none().text_color(c(theme::MUTED)).child(match l {
+                Lang::Zh => format!("{files} 个文件"),
+                Lang::En => format!("{files} files"),
+            }));
+        }
+        if att.total_additions + att.total_deletions > 0 {
+            head = head
+                .child(div().flex_none().text_color(c(theme::DIFF_ADD_FG)).child(format!("+{}", att.total_additions)))
+                .child(div().flex_none().text_color(c(theme::DIFF_DEL_FG)).child(format!("−{}", att.total_deletions)));
+        }
+        if let Some(code) = att.test_exit_code {
+            head = head.child(div().w(px(1.)).h(px(14.)).bg(c(theme::BORDER))).child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_color(c(if code == 0 { theme::GREEN_INK } else { theme::RED_INK }))
+                    .child(glyph(if code == 0 { "ok" } else { "failed" }, 14.))
+                    .child(if code == 0 { l.t("测试通过", "Tests passed").to_string() } else {
+                        match l {
+                            Lang::Zh => format!("测试失败 · 退出码 {code}"),
+                            Lang::En => format!("Tests failed · exit {code}"),
+                        }
+                    }),
+            );
+        }
+
+        let mut card = div()
+            .id(("card", id as usize))
+            .mt(px(10.))
+            .mb(px(2.))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::R_CARD))
+            .border_1()
+            .border_color(c(match att.kind.as_str() {
+                "safety_blocked" => theme::RED_LINE,
+                "readonly_violation" => theme::AMBER_LINE,
+                _ => theme::BORDER_CONTROL,
+            }))
+            .bg(c(theme::BG))
+            .shadow_xs()
+            .child(head);
+
+        // Files.
+        if !att.changed_files.is_empty() {
+            let mut list = div().flex().flex_col().py(px(5.));
+            for f in att.changed_files.iter().take(MAX_FILES) {
+                list = list.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(2.))
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::TEXT_SM))
+                        .text_color(c(theme::TEXT_2))
+                        .truncate()
+                        .child(f.clone()),
+                );
+            }
+            if att.changed_files.len() > MAX_FILES {
+                list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(match l {
+                    Lang::Zh => format!("还有 {} 个文件，看 Diff", att.changed_files.len() - MAX_FILES),
+                    Lang::En => format!("{} more files in the diff", att.changed_files.len() - MAX_FILES),
+                }));
+            }
+            card = card.child(list);
+        }
+
+        // Safety findings and warnings, verbatim.
+        if !att.hard_blocks.is_empty() || !att.warnings.is_empty() {
+            let mut notes = div().flex().flex_col().gap(px(3.)).px(px(12.)).py(px(8.)).border_t_1().border_color(c(theme::BORDER_SOFT)).text_size(px(theme::TEXT_SM));
+            for b in &att.hard_blocks {
+                notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::RED_INK)).child(div().pt(px(2.)).child(icon("shield", 12., theme::RED_INK))).child(div().flex_1().min_w(px(0.)).child(b.clone())));
+            }
+            for w in &att.warnings {
+                notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::AMBER_INK)).child(div().pt(px(2.)).child(icon("alert", 12., theme::AMBER_INK))).child(div().flex_1().min_w(px(0.)).child(w.clone())));
+            }
+            card = card.child(notes);
+        }
+
+        // Test output on demand.
+        if att.test_exit_code.is_some() && !att.test_output.trim().is_empty() {
+            let open = self.expanded_tests.contains(&id);
+            card = card.child(
+                div()
+                    .border_t_1()
+                    .border_color(c(theme::BORDER_SOFT))
+                    .child(
+                        div()
+                            .id("tests-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .h(px(30.))
+                            .cursor_pointer()
+                            .text_size(px(theme::TEXT_SM))
+                            .text_color(c(theme::MUTED))
+                            .hover(|s| s.text_color(c(theme::TEXT)))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if !wb.expanded_tests.remove(&id) {
+                                    wb.expanded_tests.insert(id);
+                                }
+                                wb.remeasure_msg(id);
+                                cx.notify();
+                            }))
+                            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::FAINT))
+                            .child(icon("flask", 13., theme::ICON))
+                            .child(l.t("测试输出", "Test output")),
+                    )
+                    .when(open, |d| {
+                        let tail: Vec<&str> = att.test_output.lines().collect();
+                        let start = tail.len().saturating_sub(60);
+                        d.child(
+                            div()
+                                .id("test-output")
+                                .mx(px(12.))
+                                .mb(px(10.))
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(theme::R_CONTROL))
+                                .bg(c(theme::SUBTLE))
+                                .border_1()
+                                .border_color(c(theme::BORDER))
+                                .overflow_x_scroll()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::TEXT_SM))
+                                .line_height(px(18.))
+                                .text_color(c(theme::TEXT_2))
+                                .whitespace_nowrap()
+                                .child(tail[start..].join("\n")),
+                        )
+                    }),
+            );
+        }
+
+        card.child(
+            div()
+                .border_t_1()
+                .border_color(c(theme::BORDER))
+                .bg(c(theme::SUBTLE))
+                .rounded_b(px(theme::R_CARD))
+                .px(px(10.))
+                .py(px(8.))
+                .child(self.card_actions(m, rv, false, cx)),
+        )
+        .into_any_element()
+    }
+
+    /// Actions and state line for a message's card; shared by the card and the diff drawer.
+    pub(crate) fn card_actions(&self, m: &ChatMsg, rv: &RoomView, in_drawer: bool, cx: &mut Context<Self>) -> AnyElement {
+        let l = self.lang;
+        let Some(att) = m.rec.attachment.as_ref() else { return div().into_any_element() };
+        let id = m.rec.msg_id;
+        let author = m.vendor();
+        let archived = rv.room.archived;
+        let mut row = div().flex().items_center().gap(px(6.)).text_size(px(theme::TEXT_SM));
+
+        if !in_drawer {
+            let label = if att.kind == "safety_blocked" { l.t("查看补丁", "View patch") } else { l.t("查看 Diff", "View diff") };
+            row = row.child(
+                small_btn("view-diff", false)
+                    .on_click(cx.listener(move |wb, _, _, cx| wb.open_diff(id, cx)))
+                    .child(icon("eye", 12., theme::ICON))
+                    .child(label),
+            );
+        }
+
+        let state = card_state(att, l);
+        let busy = |what: &'static str| self.busy.contains(&(id, what));
+
+        match att.kind.as_str() {
+            "code_change" if att.edit_mode == RoomEditMode::Isolated => {
+                if let (Some(a), false) = (author, archived || att.merged) {
+                    for other in rv.enabled_members().into_iter().filter(|v| *v != a).take(1) {
+                        row = row.child(
+                            small_btn(("review", other as usize), false)
+                                .tooltip(tip(match l {
+                                    Lang::Zh => format!("让 {} 评一下这次改动", format::member_name(other)),
+                                    Lang::En => format!("Ask {} to review this change", format::member_name(other)),
+                                }))
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.ask_member(id, other, false, cx)))
+                                .child(brand(other, 13.))
+                                .child(match l {
+                                    Lang::Zh => format!("让 {} 评一下", format::member_name(other)),
+                                    Lang::En => format!("Ask {}", format::member_name(other)),
+                                }),
+                        );
+                    }
+                }
+                row = row.child(div().flex_1());
+                if let Some(s) = state {
+                    row = row.child(s);
+                } else if !archived {
+                    row = row.child(self.merge_controls(id, att, cx));
+                }
+            }
+            "code_change" => {
+                row = row.child(div().flex_1());
+                if let Some(s) = state {
+                    row = row.child(s);
+                } else if !archived {
+                    let confirming = self.confirm == Some((id, "revert"));
+                    row = row
+                        .when(confirming, |d| d.child(div().text_color(c(theme::MUTED)).child(l.t("把这一轮改过的文件恢复原样？你自己的改动不受影响。", "Restore the files this turn touched? Your own edits stay."))))
+                        .child(
+                            (if confirming { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::RED_TEXT)) })
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.confirm == Some((id, "revert")) {
+                                        wb.confirm = None;
+                                        wb.revert_turn(id, cx);
+                                    } else {
+                                        wb.confirm = Some((id, "revert"));
+                                    }
+                                    wb.remeasure_msg(id);
+                                    cx.notify();
+                                }))
+                                .child(icon("rotate-ccw", 12., if confirming { 0xFFFFFF } else { theme::RED_TEXT }))
+                                .child(if busy("revert") {
+                                    l.t("正在撤回…", "Reverting…")
+                                } else if confirming {
+                                    l.t("确认撤回", "Confirm revert")
+                                } else {
+                                    l.t("撤回本轮", "Revert this turn")
+                                }),
+                        );
+                }
+            }
+            "safety_blocked" => {
+                row = row.child(div().flex_1());
+                if let Some(s) = state {
+                    row = row.child(s);
+                } else if !archived {
+                    let confirming = self.confirm == Some((id, "apply"));
+                    row = row
+                        .child(
+                            small_btn("discard", true)
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.unblock(id, UnblockAction::Discard, cx)))
+                                .child(if busy("unblock") { l.t("处理中…", "Working…") } else { l.t("丢弃", "Discard") }),
+                        )
+                        .when(confirming, |d| d.child(div().text_color(c(theme::RED_INK)).child(l.t("确认你看过补丁，且被拦下的内容可以提交？", "Reviewed the patch and the flagged content is safe to keep?"))))
+                        .child(
+                            (if confirming { small_solid("apply", true) } else { small_btn("apply", false) })
+                                .tooltip(tip(l.t("人工放行：把被拦下的补丁照原样应用", "Apply the held patch as it is")))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.confirm == Some((id, "apply")) {
+                                        wb.confirm = None;
+                                        wb.unblock(id, UnblockAction::ApplyPatch, cx);
+                                    } else {
+                                        wb.confirm = Some((id, "apply"));
+                                    }
+                                    wb.remeasure_msg(id);
+                                    cx.notify();
+                                }))
+                                .child(if confirming { l.t("确认放行", "Confirm apply") } else { l.t("人工放行", "Apply anyway") }),
+                        );
+                }
+            }
+            _ => {
+                row = row.child(div().flex_1());
+            }
+        }
+        row.into_any_element()
+    }
+
+    fn merge_controls(&self, id: i64, att: &RoomAttachment, cx: &mut Context<Self>) -> AnyElement {
+        let l = self.lang;
+        let base = if att.base_branch.is_empty() { "main".to_string() } else { att.base_branch.clone() };
+        let merging = self.busy.contains(&(id, "merge"));
+        match self.previews.get(&id) {
+            None => small_solid("preview-merge", false)
+                .on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx)))
+                .child(icon("git-merge", 12., 0xFFFFFF))
+                .child(l.t("预览并合并", "Preview & merge"))
+                .into_any_element(),
+            Some(Load::Loading) => div().text_color(c(theme::MUTED)).child(l.t("正在检查能否干净合并…", "Checking for a clean merge…")).into_any_element(),
+            Some(Load::Failed(e)) => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().max_w(px(360.)).truncate().text_color(c(theme::RED_INK)).child(e.clone()))
+                .child(small_btn("preview-retry", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("重试", "Retry")))
+                .into_any_element(),
+            Some(Load::Ready(p)) => {
+                if p.can_merge {
+                    let target = if p.target_branch.is_empty() { base } else { p.target_branch.clone() };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_color(c(theme::GREEN_INK))
+                                .child(glyph("ok", 13.))
+                                .child(match l {
+                                    Lang::Zh => format!("可以干净合并到 {target}"),
+                                    Lang::En => format!("Merges cleanly into {target}"),
+                                }),
+                        )
+                        .child(
+                            small_solid("merge", false)
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.merge(id, cx)))
+                                .child(icon("git-merge", 12., 0xFFFFFF))
+                                .child(if merging {
+                                    l.t("正在合并…", "Merging…").to_string()
+                                } else {
+                                    match l {
+                                        Lang::Zh => format!("合并到 {target}"),
+                                        Lang::En => format!("Merge into {target}"),
+                                    }
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    let why = if p.has_conflicts {
+                        match l {
+                            Lang::Zh => format!("和 {} 有冲突：{}", p.target_branch, p.conflict_files.join("、")),
+                            Lang::En => format!("Conflicts with {}: {}", p.target_branch, p.conflict_files.join(", ")),
+                        }
+                    } else if !p.main_is_clean {
+                        match l {
+                            Lang::Zh => format!("主仓库有 {} 个未提交的改动，先处理再合并", p.dirty_files.len()),
+                            Lang::En => format!("The main repository has {} uncommitted changes; handle them first", p.dirty_files.len()),
+                        }
+                    } else if !p.on_base_branch {
+                        match l {
+                            Lang::Zh => format!("主仓库现在在 {}，不是 {}", p.target_branch, p.base_branch),
+                            Lang::En => format!("The main repository is on {}, not {}", p.target_branch, p.base_branch),
+                        }
+                    } else {
+                        l.t("现在不能合并", "Cannot merge right now").to_string()
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(glyph("review", 13.))
+                        .child(div().max_w(px(420.)).truncate().text_color(c(theme::AMBER_INK)).child(why))
+                        .child(small_btn("preview-again", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("再检查", "Check again")))
+                        .into_any_element()
+                }
+            }
+        }
+    }
+
+    // --- actions ---
+
+    fn room_and_engine(&self, cx: &mut Context<Self>) -> Option<(String, parley_core::ParleyEngine)> {
+        Some((self.current_room_id()?.to_string(), Self::engine(cx)))
+    }
+
+    pub(crate) fn preview_merge(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        self.previews.insert(id, Load::Loading);
+        self.remeasure_msg(id);
+        self.run_async(cx, async move { engine.preview_room_merge(&room, id).await }, move |wb, res, _| {
+            wb.previews.insert(id, match res {
+                Ok(p) => Load::Ready(p),
+                Err(e) => Load::Failed(e),
+            });
+            wb.remeasure_msg(id);
+        });
+        cx.notify();
+    }
+
+    fn merge(&mut self, id: i64, cx: &mut Context<Self>) {
+        let l = self.lang;
+        if self.busy.contains(&(id, "merge")) {
+            return;
+        }
+        let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        self.busy.insert((id, "merge"));
+        let req = RoomMergeRequest { no_ff: true, delete_branch: true };
+        self.run_async(cx, async move { engine.merge_room_message(&room, id, req).await }, move |wb, res, _| {
+            wb.busy.remove(&(id, "merge"));
+            match res {
+                Ok(r) => {
+                    let mut text = match l {
+                        Lang::Zh => format!("已合并 {}（{}）。", r.branch, short(&r.merge_commit)),
+                        Lang::En => format!("Merged {} ({}).", r.branch, short(&r.merge_commit)),
+                    };
+                    if !r.warnings.is_empty() {
+                        text.push(' ');
+                        text.push_str(&r.warnings.join(" "));
+                    }
+                    wb.notify_user(if r.warnings.is_empty() { Tone::Success } else { Tone::Warn }, text);
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            }
+            wb.previews.remove(&id);
+            wb.remeasure_msg(id);
+        });
+        cx.notify();
+    }
+
+    fn revert_turn(&mut self, id: i64, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        self.busy.insert((id, "revert"));
+        self.run_async(cx, async move { engine.revert_room_message(&room, id).await }, move |wb, res, _| {
+            wb.busy.remove(&(id, "revert"));
+            match res {
+                Ok(r) if r.warnings.is_empty() => wb.notify_user(Tone::Success, match l {
+                    Lang::Zh => format!("已撤回：恢复 {} 个文件，删除 {} 个新文件。", r.restored_files.len(), r.deleted_files.len()),
+                    Lang::En => format!("Reverted: {} files restored, {} new files removed.", r.restored_files.len(), r.deleted_files.len()),
+                }),
+                Ok(r) => wb.notify_user(Tone::Warn, r.warnings.join(" ")),
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            }
+            wb.remeasure_msg(id);
+        });
+    }
+
+    fn unblock(&mut self, id: i64, action: UnblockAction, cx: &mut Context<Self>) {
+        if self.busy.contains(&(id, "unblock")) {
+            return;
+        }
+        let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        self.busy.insert((id, "unblock"));
+        self.run_async(cx, async move { engine.unblock_room_message(&room, id, action).await }, move |wb, res, _| {
+            wb.busy.remove(&(id, "unblock"));
+            match res {
+                Ok(rec) => {
+                    if let Some(rv) = wb.room.as_mut() {
+                        rv.upsert(rec);
+                    }
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            }
+        });
+        cx.notify();
+    }
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
+}
+
+/// The settled state of a card (merged, reverted, discarded, applied), if any.
+fn card_state(att: &RoomAttachment, l: Lang) -> Option<AnyElement> {
+    let line = |g: &'static str, text: String, ink: u32| {
+        div().flex().items_center().gap(px(6.)).text_color(c(ink)).child(glyph(g, 13.)).child(text).into_any_element()
+    };
+    if att.merged {
+        let base = if att.base_branch.is_empty() { "main" } else { att.base_branch.as_str() };
+        let commit = if att.merge_commit.is_empty() { String::new() } else { format!(" · {}", short(&att.merge_commit)) };
+        return Some(line("merged", match l {
+            Lang::Zh => format!("已合并到 {base}{commit}"),
+            Lang::En => format!("Merged into {base}{commit}"),
+        }, theme::TEXT_2));
+    }
+    if att.reverted {
+        return Some(line("cancelled", l.t("这一轮已撤回", "This turn was reverted").to_string(), theme::MUTED));
+    }
+    match att.unblocked_action.as_str() {
+        "discard" => Some(line("cancelled", l.t("已丢弃", "Discarded").to_string(), theme::MUTED)),
+        "apply_patch" => Some(line("ok", l.t("已人工放行", "Applied by you").to_string(), theme::GREEN_INK)),
+        "" => None,
+        other => Some(line("ok", other.to_string(), theme::MUTED)),
+    }
+}

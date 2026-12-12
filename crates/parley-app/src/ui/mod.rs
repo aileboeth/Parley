@@ -1,98 +1,74 @@
-//! Parley workbench UI (calm Linear/Raycast-style tool: white surfaces, hairlines, small
-//! radii, ink primary actions). Owned by Claude Code; the engine, IPC and desktop bridge it
-//! talks to live in `parley-core`, `parley-ipc` and `crate::host`.
+//! Parley group-chat workbench UI: a rooms sidebar beside one calm chat stage where the user,
+//! Claude Code, Codex and Antigravity talk in one timeline. Code changes, safety blocks and
+//! tests arrive as cards under the agent's message; diffs, the terminal and settings open in
+//! drawers and dialogs. Owned by Claude Code; the engine, IPC and desktop bridge live in
+//! `parley-core`, `parley-ipc` and `crate::host`.
 
 pub mod assets;
+mod cards;
+mod chat;
 pub mod components;
-mod consult;
 mod diff_view;
 pub mod format;
 pub mod i18n;
-mod jobs;
+pub mod markdown;
 pub mod prefs;
 mod rail;
+mod room_modal;
 mod settings;
 mod terminal;
 pub mod text_input;
 pub mod theme;
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    actions, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, KeyBinding,
-    ScrollHandle, SharedString, Subscription, Task, Window,
+    actions, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, FollowMode,
+    KeyBinding, ListAlignment, ListState, SharedString, Subscription, Task, Window,
 };
 use parley_core::{
-    ConsultGroup, DoctorReport, JobDetail, JobFilter, JobKind, JobRecord, JobStatus, MergePreview,
-    ParleyEngine, ParleyEvent, RepoDetail, StructuredDiff, UsageSnapshot, Vendor,
+    DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview, ParleyEngine, ParleyEvent,
+    RepoDetail, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord, RoomSender,
+    RoomStepRecord, SendRoomMessageRequest, StructuredDiff, UsageSnapshot, Vendor,
 };
 use serde_json::Value;
 
 use crate::host::ParleyHost;
 use components::Tone;
 use i18n::Lang;
+use markdown::Block;
 use prefs::UiPrefs;
+use room_modal::RoomForm;
 use terminal::TerminalPanel;
 use text_input::{InputEvent, TextInput};
 use theme::c;
 
-actions!(parley_workbench, [NewJob, ShowJobs, ShowConsult, ShowTerminal, ShowSettings, FocusSearch]);
+actions!(
+    parley_workbench,
+    [NewRoom, FocusSearch, ToggleTerminal, ShowSettings, StopRoom, CloseOverlay]
+);
+
+/// Messages loaded per page when a room opens or "earlier messages" is clicked.
+const PAGE: usize = 120;
 
 pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
     cx.bind_keys([
-        KeyBinding::new("ctrl-n", NewJob, Some("Workbench")),
+        KeyBinding::new("ctrl-n", NewRoom, Some("Workbench")),
         KeyBinding::new("ctrl-k", FocusSearch, Some("Workbench")),
-        KeyBinding::new("ctrl-1", ShowJobs, Some("Workbench")),
-        KeyBinding::new("ctrl-2", ShowConsult, Some("Workbench")),
-        KeyBinding::new("ctrl-3", ShowTerminal, Some("Workbench")),
+        KeyBinding::new("ctrl-`", ToggleTerminal, Some("Workbench")),
         KeyBinding::new("ctrl-,", ShowSettings, Some("Workbench")),
+        KeyBinding::new("ctrl-.", StopRoom, Some("Workbench")),
+        KeyBinding::new("escape", CloseOverlay, Some("Workbench")),
     ]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MainView {
-    Jobs,
-    Consult,
-    Terminal,
-    Settings,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ListFilter {
-    All,
-    Active,
-    Review,
-    Attention,
-    Merged,
-}
-
-impl ListFilter {
-    fn matches(self, s: JobStatus) -> bool {
-        match self {
-            ListFilter::All => true,
-            ListFilter::Active => s.is_active(),
-            ListFilter::Review => matches!(s, JobStatus::AwaitingReview | JobStatus::Completed),
-            ListFilter::Attention => matches!(s, JobStatus::Blocked | JobStatus::Failed),
-            ListFilter::Merged => s == JobStatus::Merged,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetailTab {
-    Log,
-    Diff,
-    Tests,
-    Turns,
-    Findings,
-}
-
 pub enum Load<T> {
-    Idle,
     Loading,
     Ready(T),
     Failed(String),
@@ -107,56 +83,145 @@ impl<T> Load<T> {
     }
 }
 
-#[derive(Clone)]
-pub struct LogLine {
-    pub ts: SharedString,
-    pub kind: SharedString,
+pub struct Notice {
+    pub tone: Tone,
     pub text: SharedString,
-    pub raw: SharedString,
 }
 
-impl LogLine {
-    fn from_parsed(ts: &str, parsed: &Value, raw: &str) -> Self {
-        let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("raw");
-        let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
-        Self {
-            ts: if ts.is_empty() { SharedString::default() } else { format::clock(ts).into() },
-            kind: kind.to_string().into(),
-            text: text.to_string().into(),
-            raw: raw.to_string().into(),
+/// One message in the open room plus its live (streaming) state.
+pub struct ChatMsg {
+    pub rec: RoomMessageRecord,
+    /// Text streamed so far (`room.message.delta`), replaced by `content_md` when finished.
+    pub live: String,
+    version: u64,
+    md: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
+}
+
+impl ChatMsg {
+    fn new(rec: RoomMessageRecord) -> Self {
+        Self { rec, live: String::new(), version: 0, md: RefCell::new(None) }
+    }
+
+    pub fn text(&self) -> &str {
+        if self.rec.content_md.is_empty() {
+            &self.live
+        } else {
+            &self.rec.content_md
+        }
+    }
+
+    /// Parsed Markdown, cached until the text changes.
+    pub fn blocks(&self) -> Rc<Vec<Block>> {
+        if let Some((v, blocks)) = self.md.borrow().as_ref() {
+            if *v == self.version {
+                return blocks.clone();
+            }
+        }
+        let blocks = Rc::new(markdown::parse(self.text()));
+        *self.md.borrow_mut() = Some((self.version, blocks.clone()));
+        blocks
+    }
+
+    fn touch(&mut self) {
+        self.version += 1;
+    }
+
+    pub fn vendor(&self) -> Option<Vendor> {
+        self.rec.sender.as_vendor()
+    }
+}
+
+pub struct RoomView {
+    pub room: RoomRecord,
+    pub members: Vec<RoomMemberRecord>,
+    pub msgs: Vec<ChatMsg>,
+    pub has_more: bool,
+    pub loading_more: bool,
+    /// Item 0 is the room intro / "earlier messages" row; item `i + 1` is `msgs[i]`.
+    pub list: ListState,
+}
+
+impl RoomView {
+    pub fn is_bound(&self) -> bool {
+        !self.room.repo_path.is_empty()
+    }
+
+    pub fn index_of(&self, msg_id: i64) -> Option<usize> {
+        self.msgs.binary_search_by_key(&msg_id, |m| m.rec.msg_id).ok()
+    }
+
+    pub fn member(&self, v: Vendor) -> Option<&RoomMemberRecord> {
+        self.members.iter().find(|m| m.vendor == v)
+    }
+
+    pub fn enabled_members(&self) -> Vec<Vendor> {
+        Vendor::ALL
+            .into_iter()
+            .filter(|v| self.member(*v).map(|m| m.enabled).unwrap_or(false))
+            .collect()
+    }
+
+    fn remeasure(&self, ix: usize) {
+        self.list.remeasure_items(ix + 1..ix + 2);
+    }
+
+    /// Insert or replace by id, keeping messages ordered.
+    fn upsert(&mut self, rec: RoomMessageRecord) -> usize {
+        match self.msgs.binary_search_by_key(&rec.msg_id, |m| m.rec.msg_id) {
+            Ok(ix) => {
+                let m = &mut self.msgs[ix];
+                // A finished record without text keeps whatever streamed (cancelled turns).
+                if rec.content_md.is_empty() && !rec.status.is_active() && !m.live.is_empty() {
+                    m.rec = RoomMessageRecord { content_md: m.live.clone(), ..rec };
+                } else {
+                    m.rec = rec;
+                }
+                if !m.rec.status.is_active() {
+                    m.live.clear();
+                }
+                m.touch();
+                self.remeasure(ix);
+                ix
+            }
+            Err(ix) => {
+                self.msgs.insert(ix, ChatMsg::new(rec));
+                self.list.splice(ix + 1..ix + 1, 1);
+                ix
+            }
         }
     }
 }
 
-/// Inline form shown in the detail pane (no modal dialogs for routine work).
-pub enum Composer {
-    NewJob {
-        vendor: Vendor,
-        task: Entity<TextInput>,
-        base: Entity<TextInput>,
-        scope: Entity<TextInput>,
-    },
-    Resume {
-        job_id: String,
-        task: Entity<TextInput>,
-    },
-    Review {
-        target: String,
-        reviewer: Vendor,
-        notes: Entity<TextInput>,
-    },
+#[derive(Clone, Debug, Default)]
+pub struct AutoState {
+    pub round: u8,
+    pub max_rounds: u8,
+    pub next_vendor: Option<Vendor>,
 }
 
-pub struct MergePanel {
-    pub job_id: String,
-    pub preview: Load<MergePreview>,
-    pub delete_branch: bool,
-    pub cleanup: bool,
+#[derive(Clone, Debug, PartialEq)]
+pub enum Completion {
+    Member(Vendor),
+    File(String),
 }
 
-pub struct Notice {
-    pub tone: Tone,
-    pub text: SharedString,
+pub struct Mention {
+    /// Byte offset of the `@`.
+    pub start: usize,
+    pub items: Vec<Completion>,
+    pub sel: usize,
+}
+
+pub struct DiffDrawer {
+    pub msg_id: i64,
+    pub diff: Load<StructuredDiff>,
+    pub file: usize,
+}
+
+pub enum Modal {
+    NewRoom(RoomForm),
+    EditRoom(RoomForm),
+    Settings,
 }
 
 pub struct Workbench {
@@ -164,48 +229,46 @@ pub struct Workbench {
     pub(crate) prefs: UiPrefs,
     pub(crate) parley_home: PathBuf,
     pub(crate) ipc_online: bool,
-    pub(crate) view: MainView,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) search: Entity<TextInput>,
 
-    // repositories
     pub(crate) repos: Load<Vec<RepoDetail>>,
-    pub(crate) repo: Option<String>,
+    pub(crate) rooms: Vec<RoomRecord>,
+    pub(crate) show_archived: bool,
+    pub(crate) room: Option<RoomView>,
+    pub(crate) auto: HashMap<String, AutoState>,
+    /// In-flight replies in every room: msg_id → (room_id, vendor).
+    pub(crate) active: HashMap<i64, (String, Vendor)>,
+    /// Legacy CLI jobs running right now (they share the vendors).
+    pub(crate) active_jobs: Vec<JobRecord>,
 
-    // jobs
-    pub(crate) jobs: Vec<JobRecord>,
-    pub(crate) active_all: Vec<JobRecord>,
-    pub(crate) filter: ListFilter,
-    pub(crate) selected: Option<String>,
-    pub(crate) detail: Option<JobDetail>,
-    pub(crate) log: Vec<LogLine>,
-    pub(crate) raw_log: bool,
-    pub(crate) follow_log: bool,
-    pub(crate) tab: DetailTab,
-    pub(crate) diff: Load<StructuredDiff>,
-    pub(crate) diff_key: Option<(String, String)>,
-    pub(crate) diff_file: usize,
-    pub(crate) merge: Option<MergePanel>,
-    pub(crate) composer: Option<Composer>,
-    pub(crate) composer_subs: Vec<Subscription>,
-    pub(crate) confirm: Option<String>,
-    pub(crate) busy: Option<String>,
+    // composer
+    pub(crate) composer: Entity<TextInput>,
+    pub(crate) allow_write: bool,
+    pub(crate) mention: Option<Mention>,
+    pub(crate) attach_files: Vec<String>,
+    pub(crate) drafts: HashMap<String, String>,
+    pub(crate) repo_files: HashMap<String, Load<Rc<Vec<String>>>>,
 
-    // consult
-    pub(crate) groups: Vec<ConsultGroup>,
-    pub(crate) group: Option<String>,
-    pub(crate) consult_raw: bool,
-    pub(crate) consult_form: Option<consult::ConsultForm>,
+    // message & card state
+    pub(crate) expanded_steps: HashSet<i64>,
+    pub(crate) expanded_tests: HashSet<i64>,
+    pub(crate) previews: HashMap<i64, Load<MergePreview>>,
+    pub(crate) busy: HashSet<(i64, &'static str)>,
+    pub(crate) confirm: Option<(i64, &'static str)>,
 
-    // side panels
+    // overlays
+    pub(crate) drawer: Option<DiffDrawer>,
+    pub(crate) terminal_open: bool,
     pub(crate) terminals: Entity<TerminalPanel>,
+    pub(crate) modal: Option<Modal>,
     pub(crate) settings: settings::SettingsState,
     pub(crate) doctor: Load<DoctorReport>,
     pub(crate) usage: Load<UsageSnapshot>,
 
     pub(crate) notice: Option<Notice>,
-    pub(crate) list_scroll: ScrollHandle,
-    pub(crate) log_scroll: ScrollHandle,
+    /// Move keyboard focus back to the composer on the next render (after a dialog closes).
+    pub(crate) pending_focus: bool,
     pub(crate) _subs: Vec<Subscription>,
     pub(crate) _tasks: Vec<Task<()>>,
 }
@@ -225,68 +288,60 @@ impl Workbench {
         let mut events = host.subscribe_events();
         let settings = settings::SettingsState::new(window, cx, lang);
         let terminals = cx.new(|cx| TerminalPanel::new(cx, lang));
-        let search = cx.new(|cx| TextInput::single(cx, lang.t("搜索任务、分支", "Search jobs, branches")).bare());
+
+        let search = cx.new(|cx| TextInput::single(cx, lang.t("搜索群聊", "Search rooms")).bare());
         let search_sub = cx.subscribe(&search, |wb, input, ev: &InputEvent, cx| match ev {
-            InputEvent::Changed => {
-                if wb.view != MainView::Jobs && !input.read(cx).text().is_empty() {
-                    wb.view = MainView::Jobs;
-                }
-                cx.notify();
-            }
             InputEvent::Submit => {
-                if let Some(id) = wb.visible_jobs(cx).first().map(|j| j.job_id.clone()) {
-                    wb.select_job(id, cx);
+                if let Some(id) = wb.visible_rooms(cx).first().map(|r| r.room_id.clone()) {
+                    wb.open_room(id, cx);
                 }
             }
-            InputEvent::Cancel => {
-                input.update(cx, |t, cx| t.set_text("", cx));
-                cx.notify();
-            }
+            InputEvent::Cancel => input.update(cx, |t, cx| t.set_text("", cx)),
+            _ => cx.notify(),
         });
+
+        let composer = cx.new(|cx| TextInput::multi(cx, "", 2).auto_grow(10).text_px(14., 22.).bare());
+        let composer_sub = cx.subscribe(&composer, |wb, _, ev: &InputEvent, cx| wb.on_composer_event(*ev, cx));
 
         let mut wb = Self {
             lang,
             prefs: prefs.clone(),
             parley_home,
             ipc_online,
-            view: MainView::Jobs,
             focus_handle: cx.focus_handle(),
             search,
             repos: Load::Loading,
-            repo: prefs.last_repo.clone(),
-            jobs: Vec::new(),
-            active_all: Vec::new(),
-            filter: ListFilter::All,
-            selected: None,
-            detail: None,
-            log: Vec::new(),
-            raw_log: false,
-            follow_log: true,
-            tab: DetailTab::Log,
-            diff: Load::Idle,
-            diff_key: None,
-            diff_file: 0,
-            merge: None,
-            composer: None,
-            composer_subs: Vec::new(),
+            rooms: Vec::new(),
+            show_archived: false,
+            room: None,
+            auto: HashMap::new(),
+            active: HashMap::new(),
+            active_jobs: Vec::new(),
+            composer,
+            allow_write: false,
+            mention: None,
+            attach_files: Vec::new(),
+            drafts: HashMap::new(),
+            repo_files: HashMap::new(),
+            expanded_steps: HashSet::new(),
+            expanded_tests: HashSet::new(),
+            previews: HashMap::new(),
+            busy: HashSet::new(),
             confirm: None,
-            busy: None,
-            groups: Vec::new(),
-            group: None,
-            consult_raw: false,
-            consult_form: None,
+            drawer: None,
+            terminal_open: false,
             terminals,
+            modal: None,
             settings,
             doctor: Load::Loading,
             usage: Load::Loading,
             notice: None,
-            list_scroll: ScrollHandle::new(),
-            log_scroll: ScrollHandle::new(),
-            _subs: vec![search_sub],
+            pending_focus: false,
+            _subs: vec![search_sub, composer_sub],
             _tasks: Vec::new(),
         };
 
-        // Live engine events (durable milestones + per-line agent output).
+        // Live engine events: durable milestones plus streaming deltas and steps.
         let event_task = cx.spawn(async move |this, cx| loop {
             match events.recv().await {
                 Ok(ev) => {
@@ -295,7 +350,7 @@ impl Workbench {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if this.update(cx, |wb, cx| wb.reload_jobs(cx)).is_err() {
+                    if this.update(cx, |wb, cx| wb.resync(cx)).is_err() {
                         break;
                     }
                 }
@@ -303,14 +358,14 @@ impl Workbench {
             }
         });
 
-        // One-second tick while anything is running (elapsed clocks), quota every 5 minutes.
+        // One-second tick while anything replies (elapsed clocks); quota every 5 minutes.
         let tick_task = cx.spawn(async move |this, cx| {
             let mut n: u64 = 0;
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 n += 1;
                 let alive = this.update(cx, |wb, cx| {
-                    if !wb.active_all.is_empty() {
+                    if !wb.active.is_empty() || !wb.active_jobs.is_empty() {
                         cx.notify();
                     }
                     if n % 300 == 0 {
@@ -326,10 +381,28 @@ impl Workbench {
         wb._tasks.push(tick_task);
 
         wb.load_repos(cx);
+        wb.reload_rooms(cx);
+        wb.seed_active(cx);
         wb.reload_jobs(cx);
         wb.load_doctor(cx);
         wb.load_usage(false, cx);
-        window.focus(&wb.focus_handle, cx);
+
+        let first = prefs
+            .last_room
+            .clone()
+            .filter(|id| wb.rooms.iter().any(|r| &r.room_id == id && !r.archived))
+            .or_else(|| wb.rooms.iter().find(|r| !r.archived).map(|r| r.room_id.clone()));
+        match first {
+            Some(id) => {
+                wb.open_room(id, cx);
+                let fh = wb.composer.focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+            None => {
+                wb.update_placeholder(cx);
+                window.focus(&wb.focus_handle, cx);
+            }
+        }
         wb
     }
 
@@ -390,23 +463,14 @@ impl Workbench {
         self.notice = Some(Notice { tone, text: text.into() });
     }
 
-    // --- data loading ---
+    // --- loading ---
 
     pub(crate) fn load_repos(&mut self, cx: &mut Context<Self>) {
-        self.run_blocking(cx, |eng| eng.list_repos(), |wb, res, cx| match res {
-            Ok(repos) => {
-                let valid = wb
-                    .repo
-                    .as_ref()
-                    .map(|p| repos.iter().any(|r| &r.path == p))
-                    .unwrap_or(false);
-                if !valid {
-                    wb.repo = repos.first().map(|r| r.path.clone());
-                }
-                wb.repos = Load::Ready(repos);
-                wb.reload_jobs(cx);
-            }
-            Err(e) => wb.repos = Load::Failed(e),
+        self.run_blocking(cx, |eng| eng.list_repos(), |wb, res, _| {
+            wb.repos = match res {
+                Ok(r) => Load::Ready(r),
+                Err(e) => Load::Failed(e),
+            };
         });
     }
 
@@ -428,106 +492,155 @@ impl Workbench {
         });
     }
 
-    /// Job lists come from SQLite only (milliseconds), so they load on the UI thread.
-    pub(crate) fn reload_jobs(&mut self, cx: &mut Context<Self>) {
-        let engine = Self::engine(cx);
-        self.active_all = engine
-            .list_jobs(&JobFilter { status: Some(JobStatus::Running), limit: Some(20), ..Default::default() })
-            .unwrap_or_default();
-        self.active_all.extend(
-            engine
-                .list_jobs(&JobFilter { status: Some(JobStatus::Queued), limit: Some(50), ..Default::default() })
-                .unwrap_or_default(),
-        );
-        self.jobs = match &self.repo {
-            Some(repo) => engine
-                .list_jobs(&JobFilter { repo_path: Some(repo.clone()), limit: Some(300), ..Default::default() })
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|j| j.kind != JobKind::Consult)
-                .collect(),
-            None => Vec::new(),
-        };
-        self.groups = match &self.repo {
-            Some(repo) => engine.list_consults(Some(repo), 60).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        if self.selected.is_none() {
-            self.selected = self.jobs.first().map(|j| j.job_id.clone());
-            self.reload_detail(true, cx);
-        }
-        if self.group.is_none() {
-            self.group = self.groups.first().map(|g| g.group_id.clone());
+    /// Room lists come from SQLite only (milliseconds), so they load on the UI thread.
+    pub(crate) fn reload_rooms(&mut self, cx: &mut Context<Self>) {
+        match Self::engine(cx).list_rooms(true, None) {
+            Ok(rooms) => self.rooms = rooms,
+            Err(e) => self.notify_user(Tone::Danger, e.to_string()),
         }
         cx.notify();
     }
 
-    pub(crate) fn reload_detail(&mut self, reset_log: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            self.detail = None;
-            self.log.clear();
-            return;
-        };
+    fn reload_jobs(&mut self, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
-        match engine.get_job_detail(&id, 400) {
-            Ok(detail) => {
-                if reset_log {
-                    self.log = detail
-                        .log_tail
-                        .iter()
-                        .map(|e| LogLine::from_parsed("", &e.parsed, &e.raw))
-                        .collect();
-                    coalesce_deltas(&mut self.log);
-                    self.follow_log = true;
-                    self.log_scroll.scroll_to_bottom();
-                }
-                let key = (detail.job.job_id.clone(), detail.job.updated_at.clone());
-                if self.diff_key.as_ref().map(|k| k.0 != key.0).unwrap_or(false) {
-                    self.diff = Load::Idle;
-                    self.diff_key = None;
-                }
-                if self.tab == DetailTab::Findings && detail.job.kind != JobKind::Review {
-                    self.tab = DetailTab::Log;
-                }
-                self.detail = Some(detail);
-                if self.tab == DetailTab::Diff {
-                    self.ensure_diff(cx);
+        self.active_jobs = engine
+            .list_jobs(&JobFilter { status: Some(JobStatus::Running), limit: Some(20), ..Default::default() })
+            .unwrap_or_default();
+    }
+
+    /// Replies already running when the window opens (started from the CLI over the pipe).
+    fn seed_active(&mut self, cx: &mut Context<Self>) {
+        let engine = Self::engine(cx);
+        for r in self.rooms.iter().filter(|r| r.active_run_count > 0) {
+            if let Ok(d) = engine.get_room_detail(&r.room_id, 30, None) {
+                for m in d.messages.iter().filter(|m| m.status.is_active()) {
+                    if let Some(v) = m.sender.as_vendor() {
+                        self.active.insert(m.msg_id, (r.room_id.clone(), v));
+                    }
                 }
             }
+        }
+    }
+
+    /// After a lagged event stream: reload what is on screen.
+    fn resync(&mut self, cx: &mut Context<Self>) {
+        self.reload_rooms(cx);
+        self.active.clear();
+        self.seed_active(cx);
+        if let Some(id) = self.room.as_ref().map(|r| r.room.room_id.clone()) {
+            self.load_room(id, false, cx);
+        }
+    }
+
+    pub(crate) fn visible_rooms(&self, cx: &App) -> Vec<RoomRecord> {
+        let q = self.search.read(cx).text().trim().to_lowercase();
+        self.rooms
+            .iter()
+            .filter(|r| q.is_empty() || r.title.to_lowercase().contains(&q) || r.last_message_preview.to_lowercase().contains(&q))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn current_room_id(&self) -> Option<&str> {
+        self.room.as_ref().map(|r| r.room.room_id.as_str())
+    }
+
+    pub(crate) fn open_room(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.current_room_id() == Some(id.as_str()) {
+            return;
+        }
+        // Keep the half-written message of the room being left.
+        if let Some(prev) = self.current_room_id().map(str::to_string) {
+            let text = self.composer.read(cx).text().to_string();
+            if text.trim().is_empty() {
+                self.drafts.remove(&prev);
+            } else {
+                self.drafts.insert(prev, text);
+            }
+        }
+        self.load_room(id, true, cx);
+    }
+
+    /// (Re)load a room's detail. `fresh` resets per-room UI state (switching rooms).
+    fn load_room(&mut self, id: String, fresh: bool, cx: &mut Context<Self>) {
+        let engine = Self::engine(cx);
+        match engine.get_room_detail(&id, PAGE, None) {
+            Ok(d) => {
+                let n = d.messages.len();
+                let list = ListState::new(n + 1, ListAlignment::Bottom, px(1600.));
+                list.set_follow_mode(FollowMode::Tail);
+                let sticky = d.room.write_lock_sticky && !d.room.repo_path.is_empty();
+                self.room = Some(RoomView {
+                    room: d.room,
+                    members: d.members,
+                    msgs: d.messages.into_iter().map(ChatMsg::new).collect(),
+                    has_more: n >= PAGE,
+                    loading_more: false,
+                    list,
+                });
+                if fresh {
+                    self.notice = None;
+                    let draft = self.drafts.remove(&id).unwrap_or_default();
+                    self.composer.update(cx, |t, cx| t.set_text(draft, cx));
+                    self.allow_write = sticky;
+                    self.close_mention(cx);
+                    self.attach_files.clear();
+                    self.drawer = None;
+                    self.previews.clear();
+                    self.confirm = None;
+                    self.expanded_steps.clear();
+                    self.expanded_tests.clear();
+                    self.prefs.last_room = Some(id);
+                    self.prefs.save(&self.parley_home);
+                }
+                self.update_placeholder(cx);
+            }
+            Err(e) => self.notify_user(Tone::Danger, e.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_earlier(&mut self, cx: &mut Context<Self>) {
+        let Some(rv) = self.room.as_mut() else { return };
+        let Some(first) = rv.msgs.first().map(|m| m.rec.msg_id) else { return };
+        if rv.loading_more {
+            return;
+        }
+        rv.loading_more = true;
+        let id = rv.room.room_id.clone();
+        match Self::engine(cx).get_room_detail(&id, PAGE, Some(first)) {
+            Ok(d) => {
+                let Some(rv) = self.room.as_mut().filter(|r| r.room.room_id == id) else { return };
+                let older: Vec<ChatMsg> = d.messages.into_iter().filter(|m| m.msg_id < first).map(ChatMsg::new).collect();
+                let k = older.len();
+                rv.has_more = k >= PAGE;
+                rv.loading_more = false;
+                rv.msgs.splice(0..0, older);
+                rv.list.splice(1..1, k);
+                rv.list.remeasure_items(0..1);
+            }
             Err(e) => {
-                self.detail = None;
+                if let Some(rv) = self.room.as_mut() {
+                    rv.loading_more = false;
+                }
                 self.notify_user(Tone::Danger, e.to_string());
             }
         }
-    }
-
-    pub(crate) fn select_repo(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.repo.as_deref() == Some(path.as_str()) {
-            return;
-        }
-        self.repo = Some(path.clone());
-        self.prefs.last_repo = Some(path);
-        self.prefs.save(&self.parley_home);
-        self.selected = None;
-        self.detail = None;
-        self.group = None;
-        self.composer = None;
-        self.merge = None;
-        self.consult_form = None;
-        self.reload_jobs(cx);
-    }
-
-    pub(crate) fn select_job(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.selected.as_deref() == Some(id.as_str()) && self.composer.is_none() {
-            return;
-        }
-        self.selected = Some(id);
-        self.composer = None;
-        self.merge = None;
-        self.confirm = None;
-        self.diff_file = 0;
-        self.reload_detail(true, cx);
         cx.notify();
+    }
+
+    pub(crate) fn update_placeholder(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let text = match &self.room {
+            None => l.t("先在左边新建一个群", "Create a room on the left first"),
+            Some(rv) if rv.room.archived => l.t("这个群已归档，恢复后才能发消息", "This room is archived; restore it to send messages"),
+            Some(rv) if rv.is_bound() => l.t(
+                "发给全部成员。用 @ 指定某一位，@文件 引用仓库里的文件",
+                "To everyone. Use @ to pick one member, @file to reference a file",
+            ),
+            Some(_) => l.t("发给全部成员。用 @ 指定某一位", "To everyone. Use @ to pick one member"),
+        };
+        self.composer.update(cx, |t, cx| t.set_placeholder(text, cx));
     }
 
     pub(crate) fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
@@ -538,181 +651,546 @@ impl Workbench {
         self.settings.hotkey.update(cx, |t, cx| {
             t.set_placeholder(lang.t("例如 Ctrl+Alt+P；留空表示不绑定", "e.g. Ctrl+Alt+P; leave empty to unbind"), cx)
         });
-        self.search.update(cx, |t, cx| t.set_placeholder(lang.t("搜索任务、分支", "Search jobs, branches"), cx));
-        // Open forms were labelled in the old language; close them rather than mix languages.
-        self.composer = None;
-        self.consult_form = None;
-        self.composer_subs.clear();
+        self.search.update(cx, |t, cx| t.set_placeholder(lang.t("搜索群聊", "Search rooms"), cx));
+        self.update_placeholder(cx);
+        if let Some(rv) = &self.room {
+            rv.list.remeasure();
+        }
         cx.notify();
-    }
-
-    pub(crate) fn ensure_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = self.detail.as_ref().map(|d| d.job.clone()) else { return };
-        if job.kind != JobKind::Delegate && job.kind != JobKind::Review {
-            return;
-        }
-        let key = (job.job_id.clone(), job.updated_at.clone());
-        if self.diff_key.as_ref() == Some(&key) && !matches!(self.diff, Load::Idle) {
-            return;
-        }
-        self.diff_key = Some(key.clone());
-        self.diff = Load::Loading;
-        let id = job.job_id.clone();
-        // A job stopped by the safety scan has nothing on its branch: show the blocked patch.
-        let blocked_patch = job.status == JobStatus::Blocked && !job.blocked_patch_path.is_empty();
-        let load = move |eng: ParleyEngine| -> parley_core::Result<StructuredDiff> {
-            if blocked_patch {
-                let text = eng.get_job_blocked_patch(&id)?;
-                Ok(parley_core::diff_parser::parse_unified_diff(&text, 2000))
-            } else {
-                eng.get_job_structured_diff(&id)
-            }
-        };
-        self.run_blocking(cx, load, move |wb, res, _| {
-            if wb.diff_key.as_ref() != Some(&key) {
-                return;
-            }
-            wb.diff = match res {
-                Ok(d) => Load::Ready(d),
-                Err(e) => Load::Failed(e),
-            };
-        });
     }
 
     // --- live events ---
 
     fn on_event(&mut self, ev: ParleyEvent, cx: &mut Context<Self>) {
-        if ev.event_type == "job.log_line" {
-            if self.selected.as_deref() == Some(ev.job_id.as_str()) {
-                let parsed = ev.payload.get("parsed").cloned().unwrap_or(Value::Null);
-                let raw = ev.payload.get("raw").and_then(Value::as_str).unwrap_or("");
-                self.log.push(LogLine::from_parsed(&ev.ts, &parsed, raw));
-                coalesce_tail(&mut self.log);
-                if self.log.len() > 4000 {
-                    self.log.drain(..1000);
-                }
-                if self.follow_log {
-                    self.log_scroll.scroll_to_bottom();
-                }
-                cx.notify();
-            }
+        let kind = ev.event_type.as_str();
+        if kind.starts_with("room.") {
+            self.on_room_event(kind, &ev.payload, cx);
             return;
         }
-
-        match ev.event_type.as_str() {
+        match kind {
+            "job.log_line" => {}
             "repo.updated" => self.load_repos(cx),
-            "settings.updated" => {}
-            "job.safety_warning" | "job.test_started" | "job.test_finished" | "job.safety_blocked"
-            | "job.turn_started" | "job.status_changed" | "job.created" | "job.merged" | "job.cleaned" => {
+            "job.created" | "job.turn_started" | "job.status_changed" | "job.merged" | "job.cleaned" => {
                 self.reload_jobs(cx);
-                if self.selected.as_deref() == Some(ev.job_id.as_str()) {
-                    // A new turn starts a fresh log file.
-                    let new_turn = ev.event_type == "job.turn_started";
-                    if new_turn {
-                        self.log.clear();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_room_event(&mut self, kind: &str, p: &Value, cx: &mut Context<Self>) {
+        let room_id = p
+            .get("room_id")
+            .and_then(Value::as_str)
+            .or_else(|| p.get("room").and_then(|r| r.get("room_id")).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let here = self.current_room_id() == Some(room_id.as_str()) && !room_id.is_empty();
+        let msg_id = p.get("msg_id").and_then(Value::as_i64);
+        match kind {
+            "room.message.delta" => {
+                let (Some(id), true) = (msg_id, here) else { return };
+                let delta = p.get("text_delta").and_then(Value::as_str).unwrap_or("");
+                if let Some(rv) = self.room.as_mut() {
+                    if let Some(ix) = rv.index_of(id) {
+                        let m = &mut rv.msgs[ix];
+                        if m.rec.status.is_active() {
+                            m.live.push_str(delta);
+                            m.rec.status = RoomMessageStatus::Streaming;
+                            m.touch();
+                            rv.remeasure(ix);
+                        }
                     }
-                    self.reload_detail(false, cx);
-                    if matches!(ev.event_type.as_str(), "job.status_changed" | "job.merged")
-                        && self.tab == DetailTab::Diff
-                    {
-                        self.diff_key = None;
-                        self.ensure_diff(cx);
-                    }
-                }
-                if ev.event_type == "job.status_changed" || ev.event_type == "job.turn_started" {
-                    self.load_usage(false, cx);
                 }
             }
-            _ => self.reload_jobs(cx),
+            "room.message.step" => {
+                let (Some(id), true) = (msg_id, here) else { return };
+                let Some(step) = p.get("step").cloned().and_then(|s| serde_json::from_value::<RoomStepRecord>(s).ok()) else { return };
+                if let Some(rv) = self.room.as_mut() {
+                    if let Some(ix) = rv.index_of(id) {
+                        let m = &mut rv.msgs[ix];
+                        if !m.rec.steps.iter().any(|s| s.id == step.id) {
+                            m.rec.steps.push(step);
+                        }
+                        if m.rec.status == RoomMessageStatus::Queued {
+                            m.rec.status = RoomMessageStatus::Streaming;
+                        }
+                        rv.remeasure(ix);
+                    }
+                }
+            }
+            "room.message.created" | "room.message.finished" | "room.message.updated" => {
+                let Some(rec) = p.get("message").cloned().and_then(|m| serde_json::from_value::<RoomMessageRecord>(m).ok()) else { return };
+                let id = rec.msg_id;
+                match (rec.status.is_active(), rec.sender.as_vendor()) {
+                    (true, Some(v)) => {
+                        self.active.insert(id, (room_id.clone(), v));
+                    }
+                    _ => {
+                        self.active.remove(&id);
+                    }
+                }
+                if kind != "room.message.created" {
+                    self.previews.remove(&id);
+                    self.busy.retain(|(m, _)| *m != id);
+                    if self.drawer.as_ref().map(|d| d.msg_id) == Some(id) {
+                        self.open_diff(id, cx);
+                    }
+                }
+                if here {
+                    if let Some(rv) = self.room.as_mut() {
+                        rv.upsert(rec);
+                    }
+                }
+                if kind != "room.message.updated" {
+                    self.reload_rooms(cx);
+                }
+                if kind == "room.message.finished" {
+                    self.reload_jobs(cx);
+                }
+            }
+            "room.auto_chat.state" => {
+                let active = p.get("active").and_then(Value::as_bool).unwrap_or(false);
+                if active {
+                    let st = AutoState {
+                        round: p.get("round").and_then(Value::as_u64).unwrap_or(0) as u8,
+                        max_rounds: p.get("max_rounds").and_then(Value::as_u64).unwrap_or(0) as u8,
+                        next_vendor: p.get("next_vendor").and_then(Value::as_str).and_then(|s| s.parse().ok()),
+                    };
+                    self.auto.insert(room_id, st);
+                } else {
+                    self.auto.remove(&room_id);
+                }
+            }
+            "room.member.updated" => {
+                let Some(member) = p.get("member").cloned().and_then(|m| serde_json::from_value::<RoomMemberRecord>(m).ok()) else { return };
+                if here {
+                    if let Some(rv) = self.room.as_mut() {
+                        match rv.members.iter_mut().find(|m| m.vendor == member.vendor) {
+                            Some(slot) => *slot = member,
+                            None => rv.members.push(member),
+                        }
+                    }
+                }
+            }
+            "room.updated" => {
+                if let Some(room) = p.get("room").cloned().and_then(|r| serde_json::from_value::<RoomRecord>(r).ok()) {
+                    if here {
+                        let mode_changed = self.room.as_ref().map(|rv| rv.room.edit_mode != room.edit_mode || rv.room.repo_path != room.repo_path).unwrap_or(false);
+                        if let Some(rv) = self.room.as_mut() {
+                            rv.room = room;
+                        }
+                        if mode_changed {
+                            self.allow_write = false;
+                        }
+                        self.update_placeholder(cx);
+                    }
+                }
+                self.reload_rooms(cx);
+            }
+            "room.created" => self.reload_rooms(cx),
+            "room.deleted" => {
+                self.active.retain(|_, (r, _)| *r != room_id);
+                self.auto.remove(&room_id);
+                self.drafts.remove(&room_id);
+                self.reload_rooms(cx);
+                if here {
+                    self.room = None;
+                    self.drawer = None;
+                    if let Some(next) = self.rooms.iter().find(|r| !r.archived).map(|r| r.room_id.clone()) {
+                        self.open_room(next, cx);
+                    } else {
+                        self.update_placeholder(cx);
+                    }
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }
 
-    pub(crate) fn repo_detail(&self) -> Option<&RepoDetail> {
-        let repo = self.repo.as_ref()?;
-        self.repos.ready()?.iter().find(|r| &r.path == repo)
+    // --- activity ---
+
+    /// Vendors replying in a room right now.
+    pub(crate) fn replying_in(&self, room_id: &str) -> Vec<Vendor> {
+        let mut v: Vec<Vendor> = self.active.values().filter(|(r, _)| r == room_id).map(|(_, v)| *v).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
-    /// Running/queued job per vendor across all repositories (fixed vendor furniture).
-    pub(crate) fn vendor_activity(&self) -> BTreeMap<Vendor, (Option<JobRecord>, usize)> {
-        let mut map: BTreeMap<Vendor, (Option<JobRecord>, usize)> = BTreeMap::new();
-        for v in Vendor::ALL {
-            map.insert(v, (None, 0));
-        }
-        for j in &self.active_all {
-            let entry = map.entry(j.vendor).or_insert((None, 0));
-            if j.status == JobStatus::Running {
-                entry.0 = Some(j.clone());
-            } else {
-                entry.1 += 1;
+    /// Replies (rooms) plus legacy jobs per vendor, across everything.
+    pub(crate) fn vendor_busy(&self, v: Vendor) -> usize {
+        self.active.values().filter(|(_, x)| *x == v).count() + self.active_jobs.iter().filter(|j| j.vendor == v).count()
+    }
+
+    // --- composer ---
+
+    fn on_composer_event(&mut self, ev: InputEvent, cx: &mut Context<Self>) {
+        match ev {
+            InputEvent::Changed => {
+                self.update_mention(cx);
+                cx.notify();
+            }
+            InputEvent::Submit => self.send(cx),
+            InputEvent::Cancel => {
+                if self.mention.is_some() {
+                    self.close_mention(cx);
+                } else if self.drawer.is_some() {
+                    self.drawer = None;
+                }
+                cx.notify();
+            }
+            InputEvent::NavUp | InputEvent::NavDown => {
+                if let Some(m) = self.mention.as_mut() {
+                    let n = m.items.len().max(1);
+                    m.sel = if ev == InputEvent::NavUp { (m.sel + n - 1) % n } else { (m.sel + 1) % n };
+                }
+                cx.notify();
+            }
+            InputEvent::Accept => {
+                let sel = self.mention.as_ref().map(|m| m.sel);
+                if let Some(ix) = sel {
+                    self.accept_mention(ix, cx);
+                }
             }
         }
-        map
     }
 
-    fn on_new_job(&mut self, _: &NewJob, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = MainView::Jobs;
-        self.open_new_job(window, cx);
+    pub(crate) fn close_mention(&mut self, cx: &mut Context<Self>) {
+        self.mention = None;
+        self.composer.update(cx, |t, _| t.set_capture_nav(false));
+    }
+
+    /// Find a half-typed `@token` right before the caret and list members / files for it.
+    fn update_mention(&mut self, cx: &mut Context<Self>) {
+        let (text, caret) = {
+            let t = self.composer.read(cx);
+            (t.text().to_string(), t.cursor())
+        };
+        let token = mention_token(&text, caret);
+        let Some((start, query)) = token else {
+            self.close_mention(cx);
+            return;
+        };
+        let Some(rv) = self.room.as_ref() else { return };
+        let q = query.to_lowercase();
+        let mut items: Vec<Completion> = rv
+            .enabled_members()
+            .into_iter()
+            .filter(|v| member_aliases(*v).iter().any(|a| a.starts_with(&q)))
+            .map(Completion::Member)
+            .collect();
+        if rv.is_bound() && !q.is_empty() {
+            let repo = rv.room.repo_path.clone();
+            match self.repo_files.get(&repo) {
+                Some(Load::Ready(files)) => {
+                    let mut hits: Vec<&String> = files.iter().filter(|f| f.to_lowercase().contains(&q)).collect();
+                    // File-name matches first, then shorter paths.
+                    hits.sort_by_key(|f| {
+                        let name = f.rsplit('/').next().unwrap_or(f).to_lowercase();
+                        (!name.starts_with(&q), !name.contains(&q), f.len())
+                    });
+                    items.extend(hits.into_iter().take(8).map(|f| Completion::File(f.clone())));
+                }
+                Some(_) => {}
+                None => self.load_repo_files(repo, cx),
+            }
+        }
+        if items.is_empty() {
+            self.close_mention(cx);
+            return;
+        }
+        let sel = self
+            .mention
+            .as_ref()
+            .filter(|m| m.start == start)
+            .map(|m| m.sel.min(items.len() - 1))
+            .unwrap_or(0);
+        self.mention = Some(Mention { start, items, sel });
+        self.composer.update(cx, |t, _| t.set_capture_nav(true));
+    }
+
+    fn load_repo_files(&mut self, repo: String, cx: &mut Context<Self>) {
+        self.repo_files.insert(repo.clone(), Load::Loading);
+        let path = repo.clone();
+        self.run_blocking(
+            cx,
+            move |_| Ok(parley_core::git_ops::list_tracked_files(std::path::Path::new(&path), "", 50_000)),
+            move |wb, res: Result<Vec<String>, String>, cx| {
+                wb.repo_files.insert(repo, match res {
+                    Ok(f) => Load::Ready(Rc::new(f)),
+                    Err(e) => Load::Failed(e),
+                });
+                if wb.mention.is_some() {
+                    wb.update_mention(cx);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn accept_mention(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.mention.take() else { return };
+        let Some(item) = m.items.get(ix).cloned() else { return };
+        let caret = self.composer.read(cx).cursor();
+        let insert = match &item {
+            Completion::Member(v) => format!("@{} ", format::member_name(*v)),
+            Completion::File(path) => {
+                if !self.attach_files.contains(path) {
+                    self.attach_files.push(path.clone());
+                }
+                format!("@{path} ")
+            }
+        };
+        self.composer.update(cx, |t, cx| {
+            t.set_capture_nav(false);
+            t.replace_range(m.start..caret, &insert, cx);
+        });
+        self.mention = None;
+        cx.notify();
+    }
+
+    /// Who will answer the text being typed (mentions, else every enabled member).
+    pub(crate) fn composer_targets(&self, cx: &App) -> (Vec<Vendor>, bool) {
+        let Some(rv) = self.room.as_ref() else { return (Vec::new(), false) };
+        let enabled = rv.enabled_members();
+        let text = self.composer.read(cx).text();
+        let (targets, mentioned) = parley_core::resolve_user_targets(text, &[], &enabled);
+        let explicit = !mentioned.is_empty();
+        (targets, explicit)
+    }
+
+    pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let text = self.composer.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.room.as_ref().map(|r| r.room.archived).unwrap_or(true) {
+            self.notify_user(Tone::Warn, l.t("这个群已归档，先在群设置里恢复。", "This room is archived; restore it in room settings first."));
+            cx.notify();
+            return;
+        }
+        if self.mention.is_some() {
+            self.close_mention(cx);
+        }
+        let Some(rv) = self.room.as_ref() else { return };
+        let files: Vec<String> = self.attach_files.iter().filter(|f| text.contains(f.as_str())).cloned().collect();
+        let req = SendRoomMessageRequest {
+            room_id: rv.room.room_id.clone(),
+            text: text.clone(),
+            targets: Vec::new(),
+            allow_write: self.allow_write && rv.is_bound(),
+            reply_to_msg_id: None,
+            files,
+            timeout_sec: None,
+        };
+        let sticky = rv.room.write_lock_sticky;
+        rv.list.set_follow_mode(FollowMode::Tail);
+        self.composer.update(cx, |t, cx| t.set_text("", cx));
+        self.attach_files.clear();
+        if !sticky {
+            self.allow_write = false;
+        }
+        self.dispatch(req, Some(text), cx);
+    }
+
+    /// Send a request; on failure put the text back into an empty composer.
+    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<String>, cx: &mut Context<Self>) {
+        let engine = Self::engine(cx);
+        let room_id = req.room_id.clone();
+        self.run_async(cx, async move { engine.send_room_message(req).await }, move |wb, res, cx| match res {
+            Ok(result) => {
+                if wb.current_room_id() == Some(room_id.as_str()) {
+                    if let Some(rv) = wb.room.as_mut() {
+                        rv.upsert(result.user_message);
+                        for m in result.triggered_messages {
+                            if rv.index_of(m.msg_id).is_none() {
+                                rv.upsert(m);
+                            }
+                        }
+                        rv.list.scroll_to_end();
+                    }
+                }
+            }
+            Err(e) => {
+                wb.notify_user(Tone::Danger, e);
+                if let Some(text) = restore {
+                    if wb.composer.read(cx).text().is_empty() && wb.current_room_id() == Some(room_id.as_str()) {
+                        wb.composer.update(cx, |t, cx| t.set_text(text, cx));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Quick action under a message: ask one member about it (read-only) or to build it.
+    pub(crate) fn ask_member(&mut self, msg_id: i64, target: Vendor, implement: bool, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let Some(rv) = self.room.as_ref() else { return };
+        let Some(ix) = rv.index_of(msg_id) else { return };
+        let msg = &rv.msgs[ix];
+        let author = match msg.rec.sender {
+            RoomSender::Vendor(v) => format::member_name(v),
+            _ => l.t("我", "my"),
+        };
+        let has_change = msg.rec.attachment.as_ref().map(|a| a.kind == "code_change").unwrap_or(false);
+        let name = format::member_name(target);
+        let text = if implement {
+            match l {
+                Lang::Zh => format!("@{name} 按 {author} 上面这条的方案实现。"),
+                Lang::En => format!("@{name} please implement {author}'s proposal above."),
+            }
+        } else if has_change {
+            match l {
+                Lang::Zh => format!("@{name} 请评一下 {author} 这次的改动。"),
+                Lang::En => format!("@{name} please review {author}'s change above."),
+            }
+        } else {
+            match l {
+                Lang::Zh => format!("@{name} 你怎么看 {author} 上面这条？"),
+                Lang::En => format!("@{name} what do you think of {author}'s message above?"),
+            }
+        };
+        let req = SendRoomMessageRequest {
+            room_id: rv.room.room_id.clone(),
+            text,
+            targets: vec![target],
+            allow_write: implement && rv.is_bound(),
+            reply_to_msg_id: Some(msg_id),
+            files: Vec::new(),
+            timeout_sec: None,
+        };
+        rv.list.set_follow_mode(FollowMode::Tail);
+        self.dispatch(req, None, cx);
+    }
+
+    pub(crate) fn stop_room(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current_room_id().map(str::to_string) else { return };
+        let engine = Self::engine(cx);
+        self.busy.insert((0, "stop"));
+        self.run_async(cx, async move { engine.stop_room(&id).await }, |wb, res, _| {
+            wb.busy.remove(&(0, "stop"));
+            if let Err(e) = res {
+                wb.notify_user(Tone::Danger, e);
+            }
+        });
+    }
+
+    // --- overlays ---
+
+    pub(crate) fn open_diff(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
+        // Reloading the same message keeps what is on screen until the new diff arrives, and
+        // keeps it if the reload comes back empty (e.g. the branch was merged and deleted).
+        let same = self.drawer.take().filter(|d| d.msg_id == msg_id);
+        let (keep_file, keep_diff) = match same {
+            Some(d) => (d.file, d.diff),
+            None => (0, Load::Loading),
+        };
+        let had_files = keep_diff.ready().map(|d| !d.files.is_empty()).unwrap_or(false);
+        self.drawer = Some(DiffDrawer { msg_id, diff: keep_diff, file: keep_file });
+        self.run_blocking(
+            cx,
+            move |eng| eng.get_room_message_diff(&room_id, msg_id),
+            move |wb, res, _| {
+                if let Some(d) = wb.drawer.as_mut().filter(|d| d.msg_id == msg_id) {
+                    match res {
+                        Ok(diff) if diff.files.is_empty() && had_files => {}
+                        Ok(diff) => d.diff = Load::Ready(diff),
+                        Err(e) => d.diff = Load::Failed(e),
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            self.focus_terminal(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminals.update(cx, |t, cx| t.focus_active(window, cx));
+    }
+
+    pub(crate) fn open_claude_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.terminal_open = true;
+        self.terminals.update(cx, |t, cx| t.open_claude_login(window, cx));
+        cx.notify();
+    }
+
+    fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            self.modal = None;
+        } else if self.drawer.is_some() {
+            self.drawer = None;
+        } else if self.mention.is_some() {
+            self.close_mention(cx);
+        } else {
+            cx.propagate();
+            return;
+        }
+        let fh = self.composer.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
     }
 }
 
-/// Antigravity streams one event per text delta; show them as one growing note.
-fn coalesce_deltas(lines: &mut Vec<LogLine>) {
-    let mut out: Vec<LogLine> = Vec::with_capacity(lines.len());
-    for l in lines.drain(..) {
-        match out.last_mut() {
-            Some(prev) if prev.kind == "delta" && l.kind == "delta" => {
-                prev.text = format!("{}{}", prev.text, l.text).into();
-                prev.raw = format!("{}\n{}", prev.raw, l.raw).into();
-            }
-            _ => out.push(l),
-        }
+/// `(start of '@', text after it)` when the caret sits right after `@word` (no spaces).
+pub(crate) fn mention_token(text: &str, caret: usize) -> Option<(usize, String)> {
+    let caret = caret.min(text.len());
+    if !text.is_char_boundary(caret) {
+        return None;
     }
-    *lines = out;
+    let before = &text[..caret];
+    let at = before.rfind('@')?;
+    let query = &before[at + 1..];
+    if query.chars().any(|ch| ch.is_whitespace() || ch == '@') || query.chars().count() > 80 {
+        return None;
+    }
+    let prev_ok = before[..at].chars().next_back().map(|ch| ch.is_whitespace() || !ch.is_ascii_alphanumeric()).unwrap_or(true);
+    prev_ok.then(|| (at, query.to_string()))
 }
 
-fn coalesce_tail(lines: &mut Vec<LogLine>) {
-    let n = lines.len();
-    if n >= 2 && lines[n - 1].kind == "delta" && lines[n - 2].kind == "delta" {
-        let last = lines.pop().expect("len checked");
-        let prev = lines.last_mut().expect("len checked");
-        prev.text = format!("{}{}", prev.text, last.text).into();
-        prev.raw = format!("{}\n{}", prev.raw, last.raw).into();
+fn member_aliases(v: Vendor) -> &'static [&'static str] {
+    match v {
+        Vendor::Claude => &["claude"],
+        Vendor::Codex => &["codex"],
+        Vendor::Agy => &["antigravity", "agy"],
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main = match self.view {
-            MainView::Jobs => self.render_jobs(window, cx).into_any_element(),
-            MainView::Consult => self.render_consult(window, cx).into_any_element(),
-            MainView::Terminal => self.render_terminal(window, cx).into_any_element(),
-            MainView::Settings => self.render_settings(window, cx).into_any_element(),
-        };
+        if self.pending_focus && self.modal.is_none() {
+            self.pending_focus = false;
+            let fh = self.composer.focus_handle(cx);
+            window.focus(&fh, cx);
+        }
         div()
             .key_context("Workbench")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_new_job))
+            .on_action(cx.listener(|wb, _: &NewRoom, window, cx| wb.open_new_room(window, cx)))
             .on_action(cx.listener(|wb, _: &FocusSearch, window, cx| {
-                window.focus(&wb.search.focus_handle(cx), cx);
+                let fh = wb.search.focus_handle(cx);
+                window.focus(&fh, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|wb, _: &ShowJobs, _, cx| {
-                wb.view = MainView::Jobs;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|wb, _: &ShowConsult, _, cx| {
-                wb.view = MainView::Consult;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|wb, _: &ShowTerminal, _, cx| {
-                wb.view = MainView::Terminal;
-                cx.notify();
-            }))
+            .on_action(cx.listener(|wb, _: &ToggleTerminal, window, cx| wb.toggle_terminal(window, cx)))
             .on_action(cx.listener(|wb, _: &ShowSettings, _, cx| {
-                wb.view = MainView::Settings;
+                wb.modal = Some(Modal::Settings);
+                wb.load_doctor(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|wb, _: &StopRoom, _, cx| wb.stop_room(cx)))
+            .on_action(cx.listener(Self::on_close_overlay))
+            .relative()
             .flex()
             .size_full()
             .bg(c(theme::BG))
@@ -720,6 +1198,22 @@ impl Render for Workbench {
             .font_family(theme::FONT_UI)
             .text_size(px(theme::TEXT_MD))
             .child(self.render_rail(window, cx))
-            .child(div().flex_1().min_w(px(0.)).h_full().flex().flex_col().child(main))
+            .child(self.render_stage(window, cx))
+            .when_some(self.render_modal(window, cx), |d, m| d.child(m))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mention_token;
+
+    #[test]
+    fn mention_token_needs_word_start() {
+        assert_eq!(mention_token("你好 @co", "你好 @co".len()), Some((7, "co".into())));
+        assert_eq!(mention_token("你好 @co", 9), Some((7, "c".into())));
+        assert_eq!(mention_token("@", 1), Some((0, String::new())));
+        assert_eq!(mention_token("mail a@b", 8), None);
+        assert_eq!(mention_token("@codex 看看", "@codex 看看".len()), None);
+        assert_eq!(mention_token("看看@src/ui", "看看@src/ui".len()), Some(("看看".len(), "src/ui".into())));
     }
 }
