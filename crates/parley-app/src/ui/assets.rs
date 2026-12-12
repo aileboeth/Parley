@@ -68,6 +68,16 @@ static FILES: &[(&str, &[u8])] = embedded![
     "status/review.svg",
     "status/running.svg",
     "status/stop.svg",
+    "status-warm/blocked.svg",
+    "status-warm/cancelled.svg",
+    "status-warm/consult.svg",
+    "status-warm/failed.svg",
+    "status-warm/merged.svg",
+    "status-warm/ok.svg",
+    "status-warm/queued.svg",
+    "status-warm/review.svg",
+    "status-warm/running.svg",
+    "status-warm/stop.svg",
 ];
 
 pub struct Assets;

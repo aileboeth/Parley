@@ -129,7 +129,7 @@ impl TextInput {
             max_rows: rows,
             visual_rows: 1,
             capture_nav: false,
-            font_px: theme::TEXT_MD,
+            font_px: theme::p().TEXT_MD,
             line_px: 20.,
             mono: false,
             bare: false,
@@ -750,7 +750,7 @@ impl Element for InputElement {
         let line_height = window.line_height();
         let placeholder = input.content.is_empty();
         let (text, color): (SharedString, gpui::Hsla) = if placeholder {
-            (input.placeholder.clone(), c(theme::PLACEHOLDER).into())
+            (input.placeholder.clone(), c(theme::p().PLACEHOLDER).into())
         } else {
             (input.content.clone().into(), style.color)
         };
@@ -837,13 +837,13 @@ impl Element for InputElement {
         }
 
         let origin = bounds.origin - scroll;
-        let sel_color = gpui::Hsla::from(c(theme::BLUE)).opacity(0.2);
+        let sel_color = gpui::Hsla::from(c(theme::p().BLUE)).opacity(0.2);
         let mut selection = Vec::new();
         let mut cursor = None;
         if input.selected_range.is_empty() || placeholder {
             cursor = Some(fill(
                 Bounds::new(origin + cursor_pt, size(px(1.5), line_height)),
-                c(theme::TEXT),
+                c(theme::p().TEXT),
             ));
         } else {
             let (s, e) = (input.selected_range.start, input.selected_range.end);
@@ -952,20 +952,20 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .w_full()
-            .text_color(c(theme::TEXT))
+            .text_color(c(theme::p().TEXT))
             .text_size(px(self.font_px))
             .line_height(px(self.line_px))
             .when(!self.bare, |d| {
                 d.px(px(10.))
                     .py(px(5.))
-                    .bg(c(theme::BG))
-                    .rounded(px(theme::R_CONTROL))
+                    .bg(c(theme::p().BG))
+                    .rounded(px(theme::p().R_CONTROL))
                     .border_1()
-                    .border_color(c(if focused { theme::BLUE } else { theme::BORDER_CONTROL }))
+                    .border_color(c(if focused { theme::p().BLUE } else { theme::p().BORDER_CONTROL }))
                     .when(focused, |d| d.shadow(theme::focus_ring()))
                     .when(!focused, |d| d.shadow_xs())
             })
-            .when(self.mono, |d| d.font_family(theme::FONT_MONO).text_size(px(theme::TEXT_SM)))
+            .when(self.mono, |d| d.font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)))
             .child(InputElement { input: cx.entity() })
     }
 }

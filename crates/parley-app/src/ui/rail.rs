@@ -26,10 +26,10 @@ impl Workbench {
             .mb(px(4.))
             .px(px(8.))
             .h(px(30.))
-            .rounded(px(theme::R_CONTROL))
-            .when(search_focused, |d| d.bg(c(theme::BG)).border_1().border_color(c(theme::BLUE)).shadow(theme::focus_ring()))
-            .when(!search_focused, |d| d.hover(|s| s.bg(c(theme::HOVER))))
-            .child(icon("search", 14., theme::FAINT))
+            .rounded(px(theme::p().R_CONTROL))
+            .when(search_focused, |d| d.bg(c(theme::p().BG)).border_1().border_color(c(theme::p().BLUE)).shadow(theme::focus_ring()))
+            .when(!search_focused, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
+            .child(icon("search", 14., theme::p().FAINT))
             .child(div().flex_1().min_w(px(0.)).child(self.search.clone()))
             .when(!search_focused, |d| d.child(kbd("Ctrl K")));
 
@@ -47,8 +47,8 @@ impl Workbench {
                 div()
                     .px(px(8.))
                     .py(px(6.))
-                    .text_size(px(theme::TEXT_SM))
-                    .text_color(c(theme::MUTED))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().MUTED))
                     .child(if q { l.t("没有匹配的群。", "No matching rooms.") } else { l.t("还没有群。点上面的「新建群」开始。", "No rooms yet. Click \"New room\" above.") }),
             );
         }
@@ -63,16 +63,16 @@ impl Workbench {
                     .mt(px(8.))
                     .px(px(8.))
                     .h(px(26.))
-                    .rounded(px(theme::R_CONTROL))
+                    .rounded(px(theme::p().R_CONTROL))
                     .cursor_pointer()
-                    .text_size(px(theme::TEXT_XS))
-                    .text_color(c(theme::FAINT))
-                    .hover(|s| s.text_color(c(theme::TEXT_2)))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().FAINT))
+                    .hover(|s| s.text_color(c(theme::p().TEXT_2)))
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.show_archived = !wb.show_archived;
                         cx.notify();
                     }))
-                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::FAINT))
+                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT))
                     .child(format!("{} {}", l.t("已归档", "Archived"), archived.len())),
             );
             if open {
@@ -91,9 +91,9 @@ impl Workbench {
             .px(px(8.))
             .pt(px(10.))
             .pb(px(8.))
-            .bg(c(theme::SIDEBAR))
+            .bg(c(theme::p().SIDEBAR))
             .border_r_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(theme::p().BORDER))
             .child(
                 div()
                     .flex()
@@ -102,14 +102,14 @@ impl Workbench {
                     .px(px(8.))
                     .py(px(4.))
                     .child(parley_mark(20.))
-                    .child(div().text_size(px(theme::TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child("Parley"))
+                    .child(div().font_family(theme::p().FONT_DISPLAY).text_size(px(theme::p().TITLE_SIZE)).font_weight(FontWeight::SEMIBOLD).child("Parley"))
                     .child(div().flex_1())
                     .when(!self.ipc_online, |d| {
                         d.child(
                             div()
                                 .id("ipc-offline")
-                                .text_size(px(theme::TEXT_XS))
-                                .text_color(c(theme::AMBER_INK))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().AMBER_INK))
                                 .tooltip(tip(l.t("命名管道没有启动，parley 命令行连不上这个窗口", "The named pipe is down; the parley CLI cannot reach this window")))
                                 .child(l.t("CLI 未连接", "CLI offline")),
                         )
@@ -125,16 +125,16 @@ impl Workbench {
                     .h(px(30.))
                     .pl(px(10.))
                     .pr(px(8.))
-                    .rounded(px(theme::R_CONTROL))
+                    .rounded(px(theme::p().R_CONTROL))
                     .border_1()
-                    .border_color(c(theme::BORDER_CONTROL))
-                    .bg(c(theme::BG))
+                    .border_color(c(theme::p().BORDER_CONTROL))
+                    .bg(c(theme::p().BG))
                     .shadow_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(theme::HOVER)))
+                    .hover(|s| s.bg(c(theme::p().HOVER)))
                     .on_click(cx.listener(|wb, _, window, cx| wb.open_new_room(window, cx)))
-                    .child(icon("plus", 14., theme::TEXT))
+                    .child(icon("plus", 14., theme::p().TEXT))
                     .child(div().flex_1().child(l.t("新建群", "New room")))
                     .child(kbd("Ctrl N")),
             )
@@ -145,9 +145,9 @@ impl Workbench {
                     .px(px(8.))
                     .pt(px(8.))
                     .pb(px(4.))
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::p().TEXT_XS))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(theme::FAINT))
+                    .text_color(c(theme::p().FAINT))
                     .child(div().flex_1().child(l.t("群聊", "Rooms")))
                     .child(SharedString::from(live.len().to_string())),
             )
@@ -160,7 +160,7 @@ impl Workbench {
                     .gap(px(2.))
                     .pt(px(6.))
                     .border_t_1()
-                    .border_color(c(theme::BORDER))
+                    .border_color(c(theme::p().BORDER))
                     .child(footer_btn("foot-term", "term", l.t("终端", "Terminal"), self.terminal_open).on_click(cx.listener(|wb, _, window, cx| wb.toggle_terminal(window, cx))))
                     .child(footer_btn("foot-settings", "settings", l.t("设置", "Settings"), matches!(self.modal, Some(Modal::Settings))).on_click(cx.listener(|wb, _, _, cx| {
                         wb.modal = Some(Modal::Settings);
@@ -177,7 +177,7 @@ impl Workbench {
         let pure = r.repo_path.is_empty();
         let id = r.room_id.clone();
         let mark = if pure {
-            div().size(px(8.)).flex_none().rounded(px(2.5)).border_1().border_color(c(theme::DISABLED))
+            div().size(px(8.)).flex_none().rounded(px(2.5)).border_1().border_color(c(theme::p().DISABLED))
         } else {
             div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(&format::repo_name(&r.repo_path))))
         };
@@ -188,7 +188,7 @@ impl Workbench {
                 .items_center()
                 .gap(px(6.))
                 .min_w(px(0.))
-                .text_color(c(theme::BLUE_INK))
+                .text_color(c(theme::p().BLUE_INK))
                 .child(live_dot())
                 .child(div().min_w(px(0.)).truncate().child(match l {
                     Lang::Zh => format!("{} 正在回复…", names.join("、")),
@@ -209,10 +209,10 @@ impl Workbench {
             .gap(px(1.))
             .px(px(8.))
             .py(px(7.))
-            .rounded(px(theme::R_CARD))
+            .rounded(px(theme::p().R_CARD))
             .cursor_pointer()
-            .when(on, |d| d.bg(c(theme::NAV_SELECTED)))
-            .when(!on, |d| d.hover(|s| s.bg(c(theme::HOVER))))
+            .when(on, |d| d.bg(c(theme::p().NAV_SELECTED)))
+            .when(!on, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
             .on_click(cx.listener(move |wb, _, window, cx| {
                 wb.open_room(id.clone(), cx);
                 let fh = gpui::Focusable::focus_handle(wb.composer.read(cx), cx);
@@ -230,8 +230,8 @@ impl Workbench {
                             .min_w(px(0.))
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(if on { theme::TEXT } else { theme::TEXT_2 }))
-                            .when(r.archived, |d| d.text_color(c(theme::MUTED)))
+                            .text_color(c(if on { theme::p().TEXT } else { theme::p().TEXT_2 }))
+                            .when(r.archived, |d| d.text_color(c(theme::p().MUTED)))
                             .child(r.title.clone()),
                     )
                     .when(pure, |d| {
@@ -240,16 +240,16 @@ impl Workbench {
                                 .flex_none()
                                 .px(px(5.))
                                 .rounded(px(4.))
-                                .bg(c(0xEDEDF0))
+                                .bg(c(theme::p().TAG_BG))
                                 .text_size(px(11.))
-                                .text_color(c(theme::MUTED))
+                                .text_color(c(theme::p().MUTED))
                                 .child(l.t("纯讨论", "talk")),
                         )
                     })
                     .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(format::when_short(&r.last_message_at, l))),
+                    .child(div().flex_none().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(format::when_short(&r.last_message_at, l))),
             )
-            .child(div().pl(px(16.)).flex().min_w(px(0.)).text_size(px(theme::TEXT_SM)).line_height(px(18.)).text_color(c(theme::MUTED)).child(second))
+            .child(div().pl(px(16.)).flex().min_w(px(0.)).text_size(px(theme::p().TEXT_SM)).line_height(px(18.)).text_color(c(theme::p().MUTED)).child(second))
     }
 
     fn render_vendor_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -265,7 +265,7 @@ impl Workbench {
                 .filter_map(|q| q.remaining_pct)
                 .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         });
-        let mut list = div().flex().flex_col().pt(px(6.)).pb(px(4.)).border_t_1().border_color(c(theme::BORDER));
+        let mut list = div().flex().flex_col().pt(px(6.)).pb(px(4.)).border_t_1().border_color(c(theme::p().BORDER));
         for v in Vendor::ALL {
             let busy = self.vendor_busy(v);
             let diag = doctor.and_then(|d| d.vendors.get(v.as_str()));
@@ -279,14 +279,14 @@ impl Workbench {
                         Lang::En if busy > 1 => format!("replying ×{busy}"),
                         Lang::En => "replying".to_string(),
                     },
-                    theme::BLUE_INK,
+                    theme::p().BLUE_INK,
                 )
             } else if missing {
-                (l.t("未安装", "not installed").to_string(), theme::RED_INK)
+                (l.t("未安装", "not installed").to_string(), theme::p().RED_INK)
             } else if signed_out {
-                (l.t("未登录", "signed out").to_string(), theme::AMBER_INK)
+                (l.t("未登录", "signed out").to_string(), theme::p().AMBER_INK)
             } else {
-                (l.t("空闲", "idle").to_string(), theme::FAINT)
+                (l.t("空闲", "idle").to_string(), theme::p().FAINT)
             };
             let quota = (v == Vendor::Agy).then_some(agy_quota).flatten().map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
             let claude_login = v == Vendor::Claude && signed_out;
@@ -298,10 +298,10 @@ impl Workbench {
                     .gap(px(10.))
                     .px(px(8.))
                     .py(px(5.))
-                    .rounded(px(theme::R_CONTROL))
+                    .rounded(px(theme::p().R_CONTROL))
                     .text_size(px(12.5))
                     .when(claude_login || missing, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(c(theme::HOVER))).tooltip(tip(if claude_login {
+                        d.cursor_pointer().hover(|s| s.bg(c(theme::p().HOVER))).tooltip(tip(if claude_login {
                             l.t("点击在内置终端登录 Claude（独立账号目录）", "Click to sign in to Claude in the built-in terminal (isolated home)")
                         } else {
                             l.t("没找到这家的命令行，点击查看设置里的诊断", "CLI not found; click for diagnostics in Settings")
@@ -316,18 +316,18 @@ impl Workbench {
                         }
                     }))
                     .child(brand(v, 16.))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_color(c(theme::TEXT_2)).child(format::vendor_name(v)))
+                    .child(div().flex_1().min_w(px(0.)).truncate().text_color(c(theme::p().TEXT_2)).child(format::vendor_name(v)))
                     .child(
                         div()
                             .flex()
                             .flex_none()
                             .items_center()
                             .gap(px(5.))
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::p().TEXT_XS))
                             .text_color(c(tone))
                             .when(busy > 0, |d| d.child(live_dot()))
                             .child(line)
-                            .when_some(quota, |d, q| d.child(div().text_color(c(theme::FAINT)).child(format!("· {q}")))),
+                            .when_some(quota, |d, q| d.child(div().text_color(c(theme::p().FAINT)).child(format!("· {q}")))),
                     ),
             );
         }
@@ -343,12 +343,12 @@ fn footer_btn(id: &'static str, icon_name: &'static str, label: &'static str, on
         .gap(px(6.))
         .h(px(28.))
         .px(px(8.))
-        .rounded(px(theme::R_CONTROL))
+        .rounded(px(theme::p().R_CONTROL))
         .cursor_pointer()
         .text_size(px(12.5))
-        .text_color(c(if on { theme::TEXT } else { theme::TEXT_2 }))
-        .when(on, |d| d.bg(c(theme::NAV_SELECTED)))
-        .hover(|s| s.bg(c(theme::HOVER)))
-        .child(icon(icon_name, 14., if on { theme::TEXT } else { theme::ICON }))
+        .text_color(c(if on { theme::p().TEXT } else { theme::p().TEXT_2 }))
+        .when(on, |d| d.bg(c(theme::p().NAV_SELECTED)))
+        .hover(|s| s.bg(c(theme::p().HOVER)))
+        .child(icon(icon_name, 14., if on { theme::p().TEXT } else { theme::p().ICON }))
         .child(label)
 }

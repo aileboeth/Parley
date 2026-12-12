@@ -2,7 +2,7 @@
 //! reset sessions, delete) and the Settings dialog frame.
 
 use gpui::{
-    div, hsla, prelude::*, px, relative, AnyElement, Context, Entity, Focusable, FontWeight, SharedString,
+    div, prelude::*, px, relative, AnyElement, Context, Entity, Focusable, FontWeight, SharedString,
     Subscription, Window,
 };
 use parley_core::{CreateRoomRequest, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor};
@@ -319,9 +319,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .rounded(px(10.))
-            .bg(c(theme::BG))
+            .bg(c(theme::p().BG))
             .border_1()
-            .border_color(c(theme::BORDER_CONTROL))
+            .border_color(c(theme::p().BORDER_CONTROL))
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
                 // Clicking the backdrop closes the dialog (not while a save is running).
@@ -340,8 +340,8 @@ impl Workbench {
                     .pl(px(22.))
                     .pr(px(10.))
                     .border_b_1()
-                    .border_color(c(theme::BORDER))
-                    .child(div().flex_1().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .border_color(c(theme::p().BORDER))
+                    .child(div().flex_1().font_family(theme::p().FONT_DISPLAY).text_size(px(theme::p().TITLE_SIZE.max(15.))).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(icon_button("modal-close", "x", false).on_click(cx.listener(|wb, _, _, cx| {
                         wb.modal = None;
                         cx.notify();
@@ -357,7 +357,7 @@ impl Workbench {
                     .px(px(18.))
                     .py(px(12.))
                     .border_t_1()
-                    .border_color(c(theme::BORDER))
+                    .border_color(c(theme::p().BORDER))
                     .child(footer),
             );
 
@@ -370,7 +370,7 @@ impl Workbench {
                 .right_0()
                 .bottom_0()
                 .occlude()
-                .bg(hsla(220. / 360., 0.3, 0.1, 0.18))
+                .bg(theme::shade(0.18))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -410,21 +410,21 @@ impl Workbench {
                 .gap(px(10.))
                 .px(px(10.))
                 .py(px(7.))
-                .rounded(px(theme::R_CONTROL))
+                .rounded(px(theme::p().R_CONTROL))
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(theme::SELECTED)))
-                .when(!on, |d| d.hover(|s| s.bg(c(theme::HOVER))))
+                .when(on, |d| d.bg(c(theme::p().SELECTED)))
+                .when(!on, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
                 .child(
                     div()
                         .size(px(14.))
                         .flex_none()
                         .rounded_full()
                         .border_1()
-                        .border_color(c(if on { theme::INK } else { theme::BORDER_CONTROL }))
+                        .border_color(c(if on { theme::p().INK } else { theme::p().BORDER_CONTROL }))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(on, |d| d.child(div().size(px(6.)).rounded_full().bg(c(theme::INK)))),
+                        .when(on, |d| d.child(div().size(px(6.)).rounded_full().bg(c(theme::p().INK)))),
                 )
         };
         let mut repo_list = div()
@@ -435,9 +435,9 @@ impl Workbench {
             .p(px(4.))
             .max_h(px(220.))
             .overflow_y_scroll()
-            .rounded(px(theme::R_CARD))
+            .rounded(px(theme::p().R_CARD))
             .border_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(theme::p().BORDER))
             .child(
                 row("repo-none".into(), chosen.is_none())
                     .on_click(cx.listener(|wb, _, _, cx| {
@@ -446,7 +446,7 @@ impl Workbench {
                         }
                         cx.notify();
                     }))
-                    .child(icon("message", 14., theme::ICON))
+                    .child(icon("message", 14., theme::p().ICON))
                     .child(div().flex_1().child(l.t("纯讨论，不绑定仓库", "Discussion only, no repository"))),
             );
         let mut listed_chosen = false;
@@ -464,7 +464,7 @@ impl Workbench {
                     }))
                     .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(name))))
                     .child(div().flex_none().child(name.clone()))
-                    .child(div().flex_1().min_w(px(0.)).truncate().font_family(theme::FONT_MONO).text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(path.clone())),
+                    .child(div().flex_1().min_w(px(0.)).truncate().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(path.clone())),
             );
         }
         if let (Some(p), false) = (&chosen, listed_chosen) {
@@ -472,7 +472,7 @@ impl Workbench {
                 row("repo-current".into(), true)
                     .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(&format::repo_name(p)))))
                     .child(div().flex_none().child(format::repo_name(p)))
-                    .child(div().flex_1().min_w(px(0.)).truncate().font_family(theme::FONT_MONO).text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(p.clone())),
+                    .child(div().flex_1().min_w(px(0.)).truncate().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(p.clone())),
             );
         }
         repo_list = repo_list.child(
@@ -483,12 +483,12 @@ impl Workbench {
                 .gap(px(10.))
                 .px(px(10.))
                 .py(px(7.))
-                .rounded(px(theme::R_CONTROL))
+                .rounded(px(theme::p().R_CONTROL))
                 .cursor_pointer()
-                .text_color(c(theme::MUTED))
-                .hover(|s| s.bg(c(theme::HOVER)).text_color(c(theme::TEXT)))
+                .text_color(c(theme::p().MUTED))
+                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
                 .on_click(cx.listener(|wb, _, _, cx| wb.pick_repo_for_form(cx)))
-                .child(icon("folder-plus", 14., theme::ICON))
+                .child(icon("folder-plus", 14., theme::p().ICON))
                 .child(l.t("选择其他文件夹…", "Choose another folder…")),
         );
 
@@ -515,12 +515,12 @@ impl Workbench {
                         }))),
                 ),
             )
-            .child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(if mode == RoomEditMode::Isolated {
+            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if mode == RoomEditMode::Isolated {
                 l.t("每家在自己的后台分支上改，改完出一张卡片：看 Diff、预览合并、再合并到主分支。", "Each member works on its own background branch; a card lets you diff, preview the merge and merge.")
             } else {
                 l.t("改动直接写进仓库的工作区，每一轮都能一键撤回（不会动你自己没提交的改动）。", "Edits land in the working tree; each turn can be reverted in one click (your own uncommitted edits stay).")
             }))
-            .when(editing, |d| d.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(l.t("切换后三家会带着最近的聊天记录重新开始会话。", "Switching restarts the members' sessions with the recent transcript."))));
+            .when(editing, |d| d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(l.t("切换后三家会带着最近的聊天记录重新开始会话。", "Switching restarts the members' sessions with the recent transcript."))));
 
         let mut members = div().flex().gap(px(18.));
         for v in Vendor::ALL {
@@ -564,7 +564,7 @@ impl Workbench {
                         }))
                     })),
                 )
-                .child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(l.t("轮", "rounds")))
+                .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t("轮", "rounds")))
             });
 
         let mut col = div()
@@ -589,7 +589,7 @@ impl Workbench {
                     .gap(px(10.))
                     .pt(px(14.))
                     .border_t_1()
-                    .border_color(c(theme::BORDER))
+                    .border_color(c(theme::p().BORDER))
                     .child(field_label(l.t("其他", "More")))
                     .child(
                         div()
@@ -615,7 +615,7 @@ impl Workbench {
                                     })),
                             ),
                     )
-                    .child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(if confirm {
+                    .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if confirm {
                         l.t("删除会停掉进行中的回复，清掉三家在这个群的会话和工作目录，聊天记录也一起删除。", "Deleting stops running replies and removes the members' sessions, room workspace and the transcript.")
                     } else {
                         l.t("重置会话：三家各自开新会话，聊天记录保留。", "Reset sessions: each member starts a new session; the transcript stays.")
@@ -623,7 +623,7 @@ impl Workbench {
             );
         }
         if let Some(e) = &form.error {
-            col = col.child(super::components::callout(Tone::Danger, div().text_size(px(theme::TEXT_SM)).child(e.clone())));
+            col = col.child(super::components::callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(e.clone())));
         }
         col.into_any_element()
     }
@@ -635,7 +635,7 @@ impl Workbench {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(if editing { "" } else { l.t("Enter 创建", "Enter to create") }))
+            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(if editing { "" } else { l.t("Enter 创建", "Enter to create") }))
             .child(button("form-cancel", l.t("取消", "Cancel"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| {
                 wb.modal = None;
                 cx.notify();

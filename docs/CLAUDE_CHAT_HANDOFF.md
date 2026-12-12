@@ -146,6 +146,8 @@ All room events set `ParleyEvent.job_id = room_id` AND include `"room_id"` in `p
 | `room_modal.rs` | New room / room settings dialog (name, repository or discussion-only, edit mode, members, auto-chat, reset sessions, archive, two-click delete) and the Settings dialog frame |
 | `diff_view.rs`, `settings.rs`, `terminal.rs`, `text_input.rs` | Reused: diff body for the drawer; settings body; ConPTY panel (`focus_active`); input gained auto-grow, `cursor` / `replace_range`, and nav capture for the completion list |
 
+**Looks** (user decision 2026-12-12, supersedes the "never ivory" line in §1.2): two switchable themes in Settings → 界面风格 — 清爽工具 (default) and 米白 (anthropic.com register, serif titles, optional serif AI replies). `theme.rs` holds both palettes (`theme::p()` = active one, `theme::set` + `cx.refresh_windows()` to switch; status glyphs come from `assets/status` or `assets/status-warm`). Saved in `ui-prefs.json` (`theme`, `serif_ai`).
+
 **Keys**: Ctrl+N new room · Ctrl+K search rooms · Ctrl+Enter send · Ctrl+. stop the room · Ctrl+` terminal · Ctrl+, settings · Esc closes popover / dialog / drawer · ↑↓ + Enter/Tab in the `@` list.
 
 **Verified 2026-12-12** (sandbox `PARLEY_HOME=%TEMP%\parley-chat-ui-dev`, seeded rooms, PrintWindow + PostMessage to the app's own HWND only): every room type and card renders; diff drawer on a real branch; merge preview → merge into a sandbox repo; two-click revert prompt; `@co` + Enter completes to `@Codex` and the target chip follows; Settings / New room dialogs; terminal drawer; a live send reaches the engine and the finished (error) reply renders. `cargo test --workspace` 43 passed.

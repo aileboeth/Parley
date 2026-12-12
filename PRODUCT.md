@@ -44,10 +44,10 @@ Every agent stays inside its own official client, keeping its subscription and p
 
 - Name: Parley.
 - Vendor identities use the real brand marks (lobe-icons, MIT) for Claude, OpenAI/Codex and Antigravity; never letter stand-ins.
-- Not the ivory editorial look the user used on TableZero (`#FAF9F5` cream, serif, clay accent): the user is tired of it.
+- Two switchable looks (Settings → 界面风格, applies at once), both picked by the user on 2026-12-12 from rendered comparisons: **清爽工具** (default, see below) and **米白** (anthropic.com register: ivory `#FAF9F5` / oat grounds, ink text and buttons, one clay accent for live state, @mentions and send, serif titles in Noto Serif SC, AI replies optionally in the serif). Mockup: `.impeccable/mocks/chat/ivory.html`.
 - No dark gloomy slabs, no purple-indigo gradients, no rainbow or neon glows, no decorative glassmorphism, no emoji as icons, no pill shapes everywhere.
 - Physics-based (spring) motion is welcome where it carries state.
-- Visual direction, chosen by the user on 2026-12-12 from rendered comparisons of the real screen: the refined light tool look of the Linear / Raycast family (cool neutral greys, hairline borders, small radii, circular status glyphs, ink primary buttons). Arc / Notion is the secondary reference for warmth and air. A bold "express waybill" direction (black rail, 2px black rules, courier yellow, condensed codes) was built first and rejected as ugly; do not return to heavy rules or black slabs.
+- 清爽工具 direction, chosen by the user on 2026-12-12 from rendered comparisons of the real screen: the refined light tool look of the Linear / Raycast family (cool neutral greys, hairline borders, small radii, circular status glyphs, ink primary buttons). Arc / Notion is the secondary reference for warmth and air. A bold "express waybill" direction (black rail, 2px black rules, courier yellow, condensed codes) was built first and rejected as ugly; do not return to heavy rules or black slabs.
 
 ## Evidence on Hand
 

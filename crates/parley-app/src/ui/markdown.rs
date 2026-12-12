@@ -439,18 +439,18 @@ fn highlight(style: Style) -> HighlightStyle {
         h.font_style = Some(FontStyle::Italic);
     }
     if style.code {
-        h.background_color = Some(Hsla::from(c(theme::CODE_BG)));
-        h.color = Some(Hsla::from(c(theme::TEXT_2)));
+        h.background_color = Some(Hsla::from(c(theme::p().CODE_BG)));
+        h.color = Some(Hsla::from(c(theme::p().TEXT_2)));
     }
     if style.strike {
         h.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None });
     }
     if style.link {
-        h.color = Some(Hsla::from(c(theme::BLUE_INK)));
+        h.color = Some(Hsla::from(c(theme::p().BLUE_INK)));
         h.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
     }
     if style.mention {
-        h.color = Some(Hsla::from(c(theme::BLUE_INK)));
+        h.color = Some(Hsla::from(c(theme::p().BLUE_INK)));
         h.font_weight = Some(FontWeight::MEDIUM);
     }
     h
@@ -463,7 +463,7 @@ pub fn render_inline(inline: &Inline) -> StyledText {
         .spans
         .iter()
         .filter(|(_, s)| s.code)
-        .map(|(r, _)| (r.clone(), SharedString::from(theme::FONT_MONO)))
+        .map(|(r, _)| (r.clone(), SharedString::from(theme::p().FONT_MONO)))
         .collect();
     let mut st = StyledText::new(text);
     if !highlights.is_empty() {
@@ -500,6 +500,7 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
             };
             div()
                 .pt(px(if *level <= 2 { 4. } else { 2. }))
+                .font_family(theme::p().FONT_DISPLAY)
                 .text_size(px(size))
                 .line_height(px(lh))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -520,7 +521,7 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                     div()
                         .flex()
                         .items_start()
-                        .child(div().w(px(22.)).flex_none().text_color(c(theme::MUTED)).child(marker))
+                        .child(div().w(px(22.)).flex_none().text_color(c(theme::p().MUTED)).child(marker))
                         .child(render_blocks(item, l, counter, depth + 1).flex_1().gap(px(4.))),
                 );
             }
@@ -529,8 +530,8 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
         Block::Quote(inner) => div()
             .pl(px(12.))
             .border_l_2()
-            .border_color(c(theme::BORDER_CONTROL))
-            .text_color(c(theme::MUTED))
+            .border_color(c(theme::p().BORDER_CONTROL))
+            .text_color(c(theme::p().MUTED))
             .child(render_blocks(inner, l, counter, depth))
             .into_any_element(),
         Block::Code { lang, text } => {
@@ -539,10 +540,10 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
             div()
                 .flex()
                 .flex_col()
-                .rounded(px(theme::R_CARD))
+                .rounded(px(theme::p().R_CARD))
                 .border_1()
-                .border_color(c(theme::BORDER))
-                .bg(c(theme::SUBTLE))
+                .border_color(c(theme::p().BORDER))
+                .bg(c(theme::p().SUBTLE))
                 .overflow_hidden()
                 .child(
                     div()
@@ -552,9 +553,9 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                         .pl(px(12.))
                         .pr(px(4.))
                         .border_b_1()
-                        .border_color(c(theme::BORDER_SOFT))
-                        .text_size(px(theme::TEXT_XS))
-                        .text_color(c(theme::FAINT))
+                        .border_color(c(theme::p().BORDER_SOFT))
+                        .text_size(px(theme::p().TEXT_XS))
+                        .text_color(c(theme::p().FAINT))
                         .child(div().flex_1().child(if lang.is_empty() { SharedString::from("") } else { SharedString::from(lang.clone()) }))
                         .child(
                             div()
@@ -566,9 +567,9 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                                 .px(px(6.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(c(theme::HOVER)).text_color(c(theme::TEXT)))
+                                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))
-                                .child(icon("copy", 12., theme::ICON))
+                                .child(icon("copy", 12., theme::p().ICON))
                                 .child(l.t("复制", "Copy")),
                         ),
                 )
@@ -578,16 +579,16 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                         .overflow_x_scroll()
                         .px(px(14.))
                         .py(px(10.))
-                        .font_family(theme::FONT_MONO)
+                        .font_family(theme::p().FONT_MONO)
                         .text_size(px(12.5))
                         .line_height(px(20.))
-                        .text_color(c(theme::TEXT))
+                        .text_color(c(theme::p().TEXT))
                         .whitespace_nowrap()
                         .child(SharedString::from(text.clone())),
                 )
                 .into_any_element()
         }
-        Block::Rule => div().h(px(1.)).my(px(4.)).bg(c(theme::BORDER)).into_any_element(),
+        Block::Rule => div().h(px(1.)).my(px(4.)).bg(c(theme::p().BORDER)).into_any_element(),
         Block::Table { head, rows } => {
             let cell = |inline: &Inline, head: bool| {
                 div()
@@ -601,20 +602,20 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
             let mut table = div()
                 .flex()
                 .flex_col()
-                .rounded(px(theme::R_CARD))
+                .rounded(px(theme::p().R_CARD))
                 .border_1()
-                .border_color(c(theme::BORDER))
+                .border_color(c(theme::p().BORDER))
                 .overflow_hidden()
                 .text_size(px(13.));
             if !head.is_empty() {
-                let mut row = div().flex().bg(c(theme::SUBTLE));
+                let mut row = div().flex().bg(c(theme::p().SUBTLE));
                 for h in head {
                     row = row.child(cell(h, true));
                 }
                 table = table.child(row);
             }
             for r in rows {
-                let mut row = div().flex().border_t_1().border_color(c(theme::BORDER_SOFT));
+                let mut row = div().flex().border_t_1().border_color(c(theme::p().BORDER_SOFT));
                 for x in r {
                     row = row.child(cell(x, false));
                 }

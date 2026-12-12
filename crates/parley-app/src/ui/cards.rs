@@ -22,24 +22,24 @@ impl Workbench {
 
         let (head_bg, head_ink, head_icon, head_text): (Option<u32>, u32, AnyElement, SharedString) = match att.kind.as_str() {
             "safety_blocked" => (
-                Some(theme::RED_TINT),
-                theme::RED_INK,
+                Some(theme::p().RED_TINT),
+                theme::p().RED_INK,
                 glyph("blocked", 15.).into_any_element(),
                 l.t("安全扫描拦下了这次改动", "The safety scan held this change").into(),
             ),
             "readonly_violation" => (
-                Some(theme::AMBER_TINT),
-                theme::AMBER_INK,
-                icon("alert", 14., theme::AMBER_INK).into_any_element(),
+                Some(theme::p().AMBER_TINT),
+                theme::p().AMBER_INK,
+                icon("alert", 14., theme::p().AMBER_INK).into_any_element(),
                 l.t("只读讨论里有文件被改动", "Files changed during a read-only turn").into(),
             ),
             _ if att.edit_mode == RoomEditMode::Direct => (
                 None,
-                theme::TEXT,
-                icon("pencil", 14., theme::ICON).into_any_element(),
+                theme::p().TEXT,
+                icon("pencil", 14., theme::p().ICON).into_any_element(),
                 l.t("直接改了工作区", "Edited the working tree").into(),
             ),
-            _ => (None, theme::TEXT, icon("git-branch", 14., theme::ICON).into_any_element(), l.t("代码改动", "Code change").into()),
+            _ => (None, theme::p().TEXT, icon("git-branch", 14., theme::p().ICON).into_any_element(), l.t("代码改动", "Code change").into()),
         };
 
         let mut head = div()
@@ -49,37 +49,37 @@ impl Workbench {
             .px(px(12.))
             .py(px(9.))
             .border_b_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(theme::p().BORDER))
             .text_size(px(12.5))
-            .when_some(head_bg, |d, bg| d.bg(c(bg)).rounded_t(px(theme::R_CARD)))
+            .when_some(head_bg, |d, bg| d.bg(c(bg)).rounded_t(px(theme::p().R_CARD)))
             .child(head_icon)
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(theme::TEXT_MD)).text_color(c(head_ink)).child(head_text));
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(theme::p().TEXT_MD)).text_color(c(head_ink)).child(head_text));
         if att.kind == "code_change" && att.edit_mode == RoomEditMode::Isolated && !att.branch_name.is_empty() {
             head = head
                 .child(code(att.branch_name.clone()))
-                .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::FAINT)).child(format!("→ {}", att.base_branch))));
+                .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::p().FAINT)).child(format!("→ {}", att.base_branch))));
         }
         head = head.child(div().flex_1());
         let files = att.changed_files.len().max(att.total_files);
         if files > 0 {
-            head = head.child(div().flex_none().text_color(c(theme::MUTED)).child(match l {
+            head = head.child(div().flex_none().text_color(c(theme::p().MUTED)).child(match l {
                 Lang::Zh => format!("{files} 个文件"),
                 Lang::En => format!("{files} files"),
             }));
         }
         if att.total_additions + att.total_deletions > 0 {
             head = head
-                .child(div().flex_none().text_color(c(theme::DIFF_ADD_FG)).child(format!("+{}", att.total_additions)))
-                .child(div().flex_none().text_color(c(theme::DIFF_DEL_FG)).child(format!("−{}", att.total_deletions)));
+                .child(div().flex_none().text_color(c(theme::p().DIFF_ADD_FG)).child(format!("+{}", att.total_additions)))
+                .child(div().flex_none().text_color(c(theme::p().DIFF_DEL_FG)).child(format!("−{}", att.total_deletions)));
         }
         if let Some(code) = att.test_exit_code {
-            head = head.child(div().w(px(1.)).h(px(14.)).bg(c(theme::BORDER))).child(
+            head = head.child(div().w(px(1.)).h(px(14.)).bg(c(theme::p().BORDER))).child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(5.))
-                    .text_color(c(if code == 0 { theme::GREEN_INK } else { theme::RED_INK }))
+                    .text_color(c(if code == 0 { theme::p().GREEN_INK } else { theme::p().RED_INK }))
                     .child(glyph(if code == 0 { "ok" } else { "failed" }, 14.))
                     .child(if code == 0 { l.t("测试通过", "Tests passed").to_string() } else {
                         match l {
@@ -96,14 +96,14 @@ impl Workbench {
             .mb(px(2.))
             .flex()
             .flex_col()
-            .rounded(px(theme::R_CARD))
+            .rounded(px(theme::p().R_CARD))
             .border_1()
             .border_color(c(match att.kind.as_str() {
-                "safety_blocked" => theme::RED_LINE,
-                "readonly_violation" => theme::AMBER_LINE,
-                _ => theme::BORDER_CONTROL,
+                "safety_blocked" => theme::p().RED_LINE,
+                "readonly_violation" => theme::p().AMBER_LINE,
+                _ => theme::p().BORDER_CONTROL,
             }))
-            .bg(c(theme::BG))
+            .bg(c(theme::p().CARD_BG))
             .shadow_xs()
             .child(head);
 
@@ -115,15 +115,15 @@ impl Workbench {
                     div()
                         .px(px(12.))
                         .py(px(2.))
-                        .font_family(theme::FONT_MONO)
-                        .text_size(px(theme::TEXT_SM))
-                        .text_color(c(theme::TEXT_2))
+                        .font_family(theme::p().FONT_MONO)
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().TEXT_2))
                         .truncate()
                         .child(f.clone()),
                 );
             }
             if att.changed_files.len() > MAX_FILES {
-                list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(match l {
+                list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(match l {
                     Lang::Zh => format!("还有 {} 个文件，看 Diff", att.changed_files.len() - MAX_FILES),
                     Lang::En => format!("{} more files in the diff", att.changed_files.len() - MAX_FILES),
                 }));
@@ -133,12 +133,12 @@ impl Workbench {
 
         // Safety findings and warnings, verbatim.
         if !att.hard_blocks.is_empty() || !att.warnings.is_empty() {
-            let mut notes = div().flex().flex_col().gap(px(3.)).px(px(12.)).py(px(8.)).border_t_1().border_color(c(theme::BORDER_SOFT)).text_size(px(theme::TEXT_SM));
+            let mut notes = div().flex().flex_col().gap(px(3.)).px(px(12.)).py(px(8.)).border_t_1().border_color(c(theme::p().BORDER_SOFT)).text_size(px(theme::p().TEXT_SM));
             for b in &att.hard_blocks {
-                notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::RED_INK)).child(div().pt(px(2.)).child(icon("shield", 12., theme::RED_INK))).child(div().flex_1().min_w(px(0.)).child(b.clone())));
+                notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::p().RED_INK)).child(div().pt(px(2.)).child(icon("shield", 12., theme::p().RED_INK))).child(div().flex_1().min_w(px(0.)).child(b.clone())));
             }
             for w in &att.warnings {
-                notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::AMBER_INK)).child(div().pt(px(2.)).child(icon("alert", 12., theme::AMBER_INK))).child(div().flex_1().min_w(px(0.)).child(w.clone())));
+                notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::p().AMBER_INK)).child(div().pt(px(2.)).child(icon("alert", 12., theme::p().AMBER_INK))).child(div().flex_1().min_w(px(0.)).child(w.clone())));
             }
             card = card.child(notes);
         }
@@ -149,7 +149,7 @@ impl Workbench {
             card = card.child(
                 div()
                     .border_t_1()
-                    .border_color(c(theme::BORDER_SOFT))
+                    .border_color(c(theme::p().BORDER_SOFT))
                     .child(
                         div()
                             .id("tests-toggle")
@@ -159,9 +159,9 @@ impl Workbench {
                             .px(px(12.))
                             .h(px(30.))
                             .cursor_pointer()
-                            .text_size(px(theme::TEXT_SM))
-                            .text_color(c(theme::MUTED))
-                            .hover(|s| s.text_color(c(theme::TEXT)))
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().MUTED))
+                            .hover(|s| s.text_color(c(theme::p().TEXT)))
                             .on_click(cx.listener(move |wb, _, _, cx| {
                                 if !wb.expanded_tests.remove(&id) {
                                     wb.expanded_tests.insert(id);
@@ -169,8 +169,8 @@ impl Workbench {
                                 wb.remeasure_msg(id);
                                 cx.notify();
                             }))
-                            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::FAINT))
-                            .child(icon("flask", 13., theme::ICON))
+                            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT))
+                            .child(icon("flask", 13., theme::p().ICON))
                             .child(l.t("测试输出", "Test output")),
                     )
                     .when(open, |d| {
@@ -183,15 +183,15 @@ impl Workbench {
                                 .mb(px(10.))
                                 .px(px(10.))
                                 .py(px(8.))
-                                .rounded(px(theme::R_CONTROL))
-                                .bg(c(theme::SUBTLE))
+                                .rounded(px(theme::p().R_CONTROL))
+                                .bg(c(theme::p().SUBTLE))
                                 .border_1()
-                                .border_color(c(theme::BORDER))
+                                .border_color(c(theme::p().BORDER))
                                 .overflow_x_scroll()
-                                .font_family(theme::FONT_MONO)
-                                .text_size(px(theme::TEXT_SM))
+                                .font_family(theme::p().FONT_MONO)
+                                .text_size(px(theme::p().TEXT_SM))
                                 .line_height(px(18.))
-                                .text_color(c(theme::TEXT_2))
+                                .text_color(c(theme::p().TEXT_2))
                                 .whitespace_nowrap()
                                 .child(tail[start..].join("\n")),
                         )
@@ -202,9 +202,9 @@ impl Workbench {
         card.child(
             div()
                 .border_t_1()
-                .border_color(c(theme::BORDER))
-                .bg(c(theme::SUBTLE))
-                .rounded_b(px(theme::R_CARD))
+                .border_color(c(theme::p().BORDER))
+                .bg(c(theme::p().SUBTLE))
+                .rounded_b(px(theme::p().R_CARD))
                 .px(px(10.))
                 .py(px(8.))
                 .child(self.card_actions(m, rv, false, cx)),
@@ -219,14 +219,14 @@ impl Workbench {
         let id = m.rec.msg_id;
         let author = m.vendor();
         let archived = rv.room.archived;
-        let mut row = div().flex().items_center().gap(px(6.)).text_size(px(theme::TEXT_SM));
+        let mut row = div().flex().items_center().gap(px(6.)).text_size(px(theme::p().TEXT_SM));
 
         if !in_drawer {
             let label = if att.kind == "safety_blocked" { l.t("查看补丁", "View patch") } else { l.t("查看 Diff", "View diff") };
             row = row.child(
                 small_btn("view-diff", false)
                     .on_click(cx.listener(move |wb, _, _, cx| wb.open_diff(id, cx)))
-                    .child(icon("eye", 12., theme::ICON))
+                    .child(icon("eye", 12., theme::p().ICON))
                     .child(label),
             );
         }
@@ -267,9 +267,9 @@ impl Workbench {
                 } else if !archived {
                     let confirming = self.confirm == Some((id, "revert"));
                     row = row
-                        .when(confirming, |d| d.child(div().text_color(c(theme::MUTED)).child(l.t("把这一轮改过的文件恢复原样？你自己的改动不受影响。", "Restore the files this turn touched? Your own edits stay."))))
+                        .when(confirming, |d| d.child(div().text_color(c(theme::p().MUTED)).child(l.t("把这一轮改过的文件恢复原样？你自己的改动不受影响。", "Restore the files this turn touched? Your own edits stay."))))
                         .child(
-                            (if confirming { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::RED_TEXT)) })
+                            (if confirming { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::p().RED_TEXT)) })
                                 .on_click(cx.listener(move |wb, _, _, cx| {
                                     if wb.confirm == Some((id, "revert")) {
                                         wb.confirm = None;
@@ -280,7 +280,7 @@ impl Workbench {
                                     wb.remeasure_msg(id);
                                     cx.notify();
                                 }))
-                                .child(icon("rotate-ccw", 12., if confirming { 0xFFFFFF } else { theme::RED_TEXT }))
+                                .child(icon("rotate-ccw", 12., if confirming { theme::p().ON_INK } else { theme::p().RED_TEXT }))
                                 .child(if busy("revert") {
                                     l.t("正在撤回…", "Reverting…")
                                 } else if confirming {
@@ -303,7 +303,7 @@ impl Workbench {
                                 .on_click(cx.listener(move |wb, _, _, cx| wb.unblock(id, UnblockAction::Discard, cx)))
                                 .child(if busy("unblock") { l.t("处理中…", "Working…") } else { l.t("丢弃", "Discard") }),
                         )
-                        .when(confirming, |d| d.child(div().text_color(c(theme::RED_INK)).child(l.t("确认你看过补丁，且被拦下的内容可以提交？", "Reviewed the patch and the flagged content is safe to keep?"))))
+                        .when(confirming, |d| d.child(div().text_color(c(theme::p().RED_INK)).child(l.t("确认你看过补丁，且被拦下的内容可以提交？", "Reviewed the patch and the flagged content is safe to keep?"))))
                         .child(
                             (if confirming { small_solid("apply", true) } else { small_btn("apply", false) })
                                 .tooltip(tip(l.t("人工放行：把被拦下的补丁照原样应用", "Apply the held patch as it is")))
@@ -335,15 +335,15 @@ impl Workbench {
         match self.previews.get(&id) {
             None => small_solid("preview-merge", false)
                 .on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx)))
-                .child(icon("git-merge", 12., 0xFFFFFF))
+                .child(icon("git-merge", 12., theme::p().ON_INK))
                 .child(l.t("预览并合并", "Preview & merge"))
                 .into_any_element(),
-            Some(Load::Loading) => div().text_color(c(theme::MUTED)).child(l.t("正在检查能否干净合并…", "Checking for a clean merge…")).into_any_element(),
+            Some(Load::Loading) => div().text_color(c(theme::p().MUTED)).child(l.t("正在检查能否干净合并…", "Checking for a clean merge…")).into_any_element(),
             Some(Load::Failed(e)) => div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().max_w(px(360.)).truncate().text_color(c(theme::RED_INK)).child(e.clone()))
+                .child(div().max_w(px(360.)).truncate().text_color(c(theme::p().RED_INK)).child(e.clone()))
                 .child(small_btn("preview-retry", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("重试", "Retry")))
                 .into_any_element(),
             Some(Load::Ready(p)) => {
@@ -358,7 +358,7 @@ impl Workbench {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .text_color(c(theme::GREEN_INK))
+                                .text_color(c(theme::p().GREEN_INK))
                                 .child(glyph("ok", 13.))
                                 .child(match l {
                                     Lang::Zh => format!("可以干净合并到 {target}"),
@@ -368,7 +368,7 @@ impl Workbench {
                         .child(
                             small_solid("merge", false)
                                 .on_click(cx.listener(move |wb, _, _, cx| wb.merge(id, cx)))
-                                .child(icon("git-merge", 12., 0xFFFFFF))
+                                .child(icon("git-merge", 12., theme::p().ON_INK))
                                 .child(if merging {
                                     l.t("正在合并…", "Merging…").to_string()
                                 } else {
@@ -403,7 +403,7 @@ impl Workbench {
                         .items_center()
                         .gap(px(6.))
                         .child(glyph("review", 13.))
-                        .child(div().max_w(px(420.)).truncate().text_color(c(theme::AMBER_INK)).child(why))
+                        .child(div().max_w(px(420.)).truncate().text_color(c(theme::p().AMBER_INK)).child(why))
                         .child(small_btn("preview-again", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("再检查", "Check again")))
                         .into_any_element()
                 }
@@ -515,15 +515,15 @@ fn card_state(att: &RoomAttachment, l: Lang) -> Option<AnyElement> {
         return Some(line("merged", match l {
             Lang::Zh => format!("已合并到 {base}{commit}"),
             Lang::En => format!("Merged into {base}{commit}"),
-        }, theme::TEXT_2));
+        }, theme::p().TEXT_2));
     }
     if att.reverted {
-        return Some(line("cancelled", l.t("这一轮已撤回", "This turn was reverted").to_string(), theme::MUTED));
+        return Some(line("cancelled", l.t("这一轮已撤回", "This turn was reverted").to_string(), theme::p().MUTED));
     }
     match att.unblocked_action.as_str() {
-        "discard" => Some(line("cancelled", l.t("已丢弃", "Discarded").to_string(), theme::MUTED)),
-        "apply_patch" => Some(line("ok", l.t("已人工放行", "Applied by you").to_string(), theme::GREEN_INK)),
+        "discard" => Some(line("cancelled", l.t("已丢弃", "Discarded").to_string(), theme::p().MUTED)),
+        "apply_patch" => Some(line("ok", l.t("已人工放行", "Applied by you").to_string(), theme::p().GREEN_INK)),
         "" => None,
-        other => Some(line("ok", other.to_string(), theme::MUTED)),
+        other => Some(line("ok", other.to_string(), theme::p().MUTED)),
     }
 }

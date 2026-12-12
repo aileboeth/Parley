@@ -3,7 +3,7 @@
 //! drawers. Layout "A": every message left-aligned in one centred 780px column.
 
 use gpui::{
-    div, hsla, list, point, prelude::*, px, relative, AnimationExt, AnyElement, BoxShadow,
+    div, list, point, prelude::*, px, relative, AnimationExt, AnyElement, BoxShadow,
     ClipboardItem, Context, Div, ElementId, Focusable, FollowMode, FontWeight, MouseButton, SharedString,
     SpringAnimation, SpringConfig, Stateful, Window,
 };
@@ -34,23 +34,24 @@ pub(crate) fn small_btn(id: impl Into<ElementId>, ghost: bool) -> Stateful<Div> 
         .gap(px(5.))
         .h(px(24.))
         .px(px(8.))
-        .rounded(px(theme::R_CONTROL))
-        .text_size(px(theme::TEXT_SM))
-        .text_color(c(theme::TEXT_2))
+        .rounded(px(theme::p().R_CONTROL))
+        .text_size(px(theme::p().TEXT_SM))
+        .text_color(c(theme::p().TEXT_2))
         .whitespace_nowrap()
         .cursor_pointer()
         .when(!ghost, |d| {
-            d.bg(c(theme::BG))
+            d.bg(c(theme::p().BG))
                 .border_1()
-                .border_color(c(theme::BORDER_CONTROL))
+                .border_color(c(theme::p().BORDER_CONTROL))
                 .shadow_xs()
         })
-        .hover(|s| s.bg(c(theme::HOVER)))
+        .hover(|s| s.bg(c(theme::p().HOVER)))
 }
 
 /// Small solid button: ink for the primary action, red for a confirming destructive click.
 pub(crate) fn small_solid(id: impl Into<ElementId>, red: bool) -> Stateful<Div> {
-    let (bg, hover) = if red { (theme::RED, 0xC22A1F) } else { (theme::INK, 0x2E3036) };
+    let t = theme::p();
+    let (bg, hover) = if red { (t.RED, t.RED_HOVER) } else { (t.INK, t.INK_HOVER) };
     div()
         .id(id)
         .flex()
@@ -59,11 +60,11 @@ pub(crate) fn small_solid(id: impl Into<ElementId>, red: bool) -> Stateful<Div> 
         .gap(px(5.))
         .h(px(24.))
         .px(px(9.))
-        .rounded(px(theme::R_CONTROL))
+        .rounded(px(theme::p().R_CONTROL))
         .bg(c(bg))
-        .text_size(px(theme::TEXT_SM))
+        .text_size(px(theme::p().TEXT_SM))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(c(0xFFFFFF))
+        .text_color(c(t.ON_INK))
         .whitespace_nowrap()
         .cursor_pointer()
         .shadow_xs()
@@ -82,7 +83,7 @@ fn tag(icon_name: Option<&'static str>, text: impl Into<SharedString>, bg: u32, 
         .rounded(px(4.))
         .bg(c(bg))
         .text_color(c(fg))
-        .text_size(px(theme::TEXT_XS))
+        .text_size(px(theme::p().TEXT_XS))
         .when_some(icon_name, |d, n| d.child(icon(n, 11., fg)))
         .child(text.into())
 }
@@ -121,7 +122,7 @@ impl Workbench {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .bg(hsla(220. / 360., 0.3, 0.1, 0.07))
+                        .bg(theme::shade(0.07))
                         .occlude()
                         .on_click(cx.listener(|wb, _, _, cx| {
                             wb.drawer = None;
@@ -157,7 +158,7 @@ impl Workbench {
                                         wb.notice = None;
                                         cx.notify();
                                     }))
-                                    .child(icon("x", 14., theme::MUTED)),
+                                    .child(icon("x", 14., theme::p().MUTED)),
                             ),
                     )),
                 )
@@ -181,8 +182,8 @@ impl Workbench {
                     .justify_center()
                     .gap(px(10.))
                     .child(parley_mark(32.))
-                    .child(div().pt(px(6.)).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(l.t("开一个群，和三家一起聊", "Start a room and talk with all three")))
-                    .child(div().max_w(px(460.)).text_center().text_color(c(theme::MUTED)).child(l.t(
+                    .child(div().pt(px(6.)).font_family(theme::p().FONT_DISPLAY).text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(l.t("开一个群，和三家一起聊", "Start a room and talk with all three")))
+                    .child(div().max_w(px(460.)).text_center().text_color(c(theme::p().MUTED)).child(l.t(
                         "群可以绑定一个 git 仓库，也可以只是讨论。直接说话 Claude、Codex、Antigravity 都会回复；用 @ 只叫某一位。",
                         "A room can be bound to a git repository or be discussion only. Say something and Claude, Codex and Antigravity all reply; use @ to ask just one.",
                     )))
@@ -192,7 +193,7 @@ impl Workbench {
                                 .on_click(cx.listener(|wb, _, window, cx| wb.open_new_room(window, cx))),
                         ),
                     )
-                    .child(div().pt(px(4.)).flex().items_center().gap(px(6.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(kbd("Ctrl N")).child(l.t("新建群", "new room"))),
+                    .child(div().pt(px(4.)).flex().items_center().gap(px(6.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(kbd("Ctrl N")).child(l.t("新建群", "new room"))),
             )
     }
 
@@ -215,21 +216,22 @@ impl Workbench {
             .pl(px(20.))
             .pr(px(12.))
             .border_b_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(theme::p().BORDER))
             .child(
                 div()
                     .id("room-title")
                     .min_w(px(0.))
                     .max_w(px(320.))
                     .truncate()
-                    .text_size(px(theme::TEXT_LG))
+                    .font_family(theme::p().FONT_DISPLAY)
+                    .text_size(px(theme::p().TITLE_SIZE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(cx.listener(|wb, _, window, cx| wb.open_edit_room(window, cx)))
                     .tooltip(tip(l.t("群设置", "Room settings")))
                     .child(room.title.clone()),
             )
-            .when(room.archived, |d| d.child(tag(Some("archive"), l.t("已归档", "Archived"), theme::SEGMENT_BG, theme::MUTED)));
+            .when(room.archived, |d| d.child(tag(Some("archive"), l.t("已归档", "Archived"), theme::p().SEGMENT_BG, theme::p().MUTED)));
 
         if rv.is_bound() {
             let path = room.repo_path.clone();
@@ -242,8 +244,8 @@ impl Workbench {
                         .child(div().size(px(7.)).rounded(px(2.)).bg(c(theme::swatch(&name))))
                         .child(name)
                         .when(!room.base_branch.is_empty(), |d| {
-                            d.child(div().text_color(c(theme::FAINT)).child("·"))
-                                .child(div().font_family(theme::FONT_MONO).text_size(px(theme::TEXT_XS)).child(room.base_branch.clone()))
+                            d.child(div().text_color(c(theme::p().FAINT)).child("·"))
+                                .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).child(room.base_branch.clone()))
                         }),
                 )
                 .child({
@@ -251,18 +253,18 @@ impl Workbench {
                     super::components::chip()
                         .id("mode-chip")
                         .cursor_pointer()
-                        .hover(|s| s.bg(c(theme::HOVER)))
+                        .hover(|s| s.bg(c(theme::p().HOVER)))
                         .on_click(cx.listener(|wb, _, window, cx| wb.open_edit_room(window, cx)))
                         .tooltip(tip(if direct {
                             l.t("改动直接写进仓库的工作区，每一轮都能撤回。点这里切换。", "Edits land in the working tree; each turn can be reverted. Click to change.")
                         } else {
                             l.t("改动先放在每家自己的独立分支，看过 Diff 再合并。点这里切换。", "Edits go to each member's own branch; review the diff, then merge. Click to change.")
                         }))
-                        .child(icon(if direct { "pencil" } else { "git-branch" }, 12., theme::ICON))
+                        .child(icon(if direct { "pencil" } else { "git-branch" }, 12., theme::p().ICON))
                         .child(if direct { l.t("直接改", "Direct edit") } else { l.t("隔离分支", "Isolated branch") })
                 });
         } else {
-            bar = bar.child(super::components::chip().child(icon("message", 12., theme::ICON)).child(l.t("纯讨论", "Discussion only")));
+            bar = bar.child(super::components::chip().child(icon("message", 12., theme::p().ICON)).child(l.t("纯讨论", "Discussion only")));
         }
 
         bar = bar.child(div().flex_1());
@@ -277,18 +279,18 @@ impl Workbench {
                     .gap(px(7.))
                     .h(px(26.))
                     .px(px(10.))
-                    .rounded(px(theme::R_CONTROL))
-                    .bg(c(theme::BLUE_TINT))
-                    .text_color(c(theme::BLUE_INK))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(theme::p().BLUE_TINT))
+                    .text_color(c(theme::p().BLUE_INK))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(icon("repeat", 14., theme::BLUE_INK))
+                    .child(icon("repeat", 14., theme::p().BLUE_INK))
                     .child(match l {
                         super::i18n::Lang::Zh => format!("自动互聊 第 {}/{} 轮", a.round, a.max_rounds.max(a.round)),
                         super::i18n::Lang::En => format!("Auto-chat round {}/{}", a.round, a.max_rounds.max(a.round)),
                     })
                     .when(!next.is_empty(), |d| {
-                        d.child(div().font_weight(FontWeight::NORMAL).text_size(px(theme::TEXT_SM)).child(match l {
+                        d.child(div().font_weight(FontWeight::NORMAL).text_size(px(theme::p().TEXT_SM)).child(match l {
                             super::i18n::Lang::Zh => format!("· {next} 回复中"),
                             super::i18n::Lang::En => format!("· {next} replying"),
                         }))
@@ -302,8 +304,8 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .mr(px(2.))
-                    .text_size(px(theme::TEXT_SM))
-                    .text_color(c(theme::BLUE_INK))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().BLUE_INK))
                     .child(live_dot())
                     .child(match l {
                         super::i18n::Lang::Zh => format!("{} 位回复中", replying.len()),
@@ -331,7 +333,7 @@ impl Workbench {
                     .cursor_pointer()
                     .tooltip(tip(tooltip))
                     .on_click(cx.listener(move |wb, _, _, cx| wb.toggle_member(v, cx)))
-                    .child(avatar(v, 26.).when(!enabled, |d| d.opacity(0.38)).hover(|s| s.border_color(c(theme::BORDER_CONTROL))))
+                    .child(avatar(v, 26.).when(!enabled, |d| d.opacity(0.38)).hover(|s| s.border_color(c(theme::p().BORDER_CONTROL))))
                     .when(busy, |d| {
                         d.child(
                             div()
@@ -340,9 +342,9 @@ impl Workbench {
                                 .bottom(px(-3.))
                                 .size(px(9.))
                                 .rounded_full()
-                                .bg(c(theme::BLUE))
+                                .bg(c(theme::p().BLUE))
                                 .border_2()
-                                .border_color(c(theme::BG)),
+                                .border_color(c(theme::p().BG)),
                         )
                     }),
             );
@@ -361,10 +363,10 @@ impl Workbench {
                 .gap(px(7.))
                 .h(px(28.))
                 .px(px(4.))
-                .rounded(px(theme::R_CONTROL))
+                .rounded(px(theme::p().R_CONTROL))
                 .cursor_pointer()
                 .text_size(px(12.5))
-                .text_color(c(theme::TEXT_2))
+                .text_color(c(theme::p().TEXT_2))
                 .tooltip(tip(l.t(
                     "开启后，AI 在回复里 @ 另一位时，对方会接着回答（只读，最多 N 轮，随时可停）。",
                     "When on, an AI that @mentions another hands over to it (read-only, at most N rounds, stoppable).",
@@ -380,11 +382,11 @@ impl Workbench {
                     .flex_none()
                     .items_center()
                     .h(px(24.))
-                    .rounded(px(theme::R_CONTROL))
+                    .rounded(px(theme::p().R_CONTROL))
                     .border_1()
-                    .border_color(c(theme::BORDER_CHIP))
-                    .text_size(px(theme::TEXT_SM))
-                    .text_color(c(theme::TEXT_2))
+                    .border_color(c(theme::p().BORDER_CHIP))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2))
                     .child(
                         div()
                             .id("rounds-minus")
@@ -393,13 +395,13 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::HOVER)))
+                            .hover(|s| s.bg(c(theme::p().HOVER)))
                             .on_click(cx.listener(move |wb, _, _, cx| {
                                 if rounds > 1 {
                                     wb.patch_room(UpdateRoomRequest { auto_chat_max_rounds: Some(rounds - 1), ..Default::default() }, cx);
                                 }
                             }))
-                            .child(icon("minus", 12., if rounds > 1 { theme::ICON } else { theme::DISABLED })),
+                            .child(icon("minus", 12., if rounds > 1 { theme::p().ICON } else { theme::p().DISABLED })),
                     )
                     .child(div().px(px(4.)).child(match l {
                         super::i18n::Lang::Zh => format!("最多 {rounds} 轮"),
@@ -413,13 +415,13 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::HOVER)))
+                            .hover(|s| s.bg(c(theme::p().HOVER)))
                             .on_click(cx.listener(move |wb, _, _, cx| {
                                 if rounds < 6 {
                                     wb.patch_room(UpdateRoomRequest { auto_chat_max_rounds: Some(rounds + 1), ..Default::default() }, cx);
                                 }
                             }))
-                            .child(icon("plus", 12., if rounds < 6 { theme::ICON } else { theme::DISABLED })),
+                            .child(icon("plus", 12., if rounds < 6 { theme::p().ICON } else { theme::p().DISABLED })),
                     ),
             );
         }
@@ -429,7 +431,7 @@ impl Workbench {
             bar = bar.child(vr()).child(
                 super::components::button_base("stop-room", BtnKind::Secondary)
                     .pl(px(8.))
-                    .text_color(c(theme::RED_TEXT))
+                    .text_color(c(theme::p().RED_TEXT))
                     .tooltip(tip(l.t("停止本群所有正在进行的回复和自动互聊（Ctrl+.）", "Stop every reply and auto-chat in this room (Ctrl+.)")))
                     .on_click(cx.listener(|wb, _, _, cx| wb.stop_room(cx)))
                     .child(glyph("stop", 14.))
@@ -516,20 +518,20 @@ impl Workbench {
                             .h(px(28.))
                             .px(px(12.))
                             .rounded(px(14.))
-                            .bg(c(theme::BG))
+                            .bg(c(theme::p().BG))
                             .border_1()
-                            .border_color(c(theme::BORDER_CONTROL))
+                            .border_color(c(theme::p().BORDER_CONTROL))
                             .shadow_md()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::p().TEXT_SM))
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::HOVER)))
+                            .hover(|s| s.bg(c(theme::p().HOVER)))
                             .on_click(cx.listener(move |wb, _, _, cx| {
                                 if let Some(rv) = wb.room.as_ref() {
                                     rv.list.set_follow_mode(FollowMode::Tail);
                                 }
                                 cx.notify();
                             }))
-                            .child(icon("arrow-down", 13., theme::ICON))
+                            .child(icon("arrow-down", 13., theme::p().ICON))
                             .child(l.t("回到最新", "Jump to latest")),
                     ),
                 )
@@ -591,11 +593,11 @@ impl Workbench {
             .items_center()
             .gap(px(10.))
             .py(px(10.))
-            .text_size(px(theme::TEXT_SM))
-            .text_color(c(theme::FAINT))
-            .child(div().flex_1().h(px(1.)).bg(c(theme::BORDER)))
+            .text_size(px(theme::p().TEXT_SM))
+            .text_color(c(theme::p().FAINT))
+            .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)))
             .child(what)
-            .child(div().flex_1().h(px(1.)).bg(c(theme::BORDER)));
+            .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)));
         let mut col = div().flex().flex_col().child(line);
         if rv.msgs.is_empty() {
             let n = rv.enabled_members().len();
@@ -604,20 +606,20 @@ impl Workbench {
                     .mt(px(6.))
                     .px(px(16.))
                     .py(px(14.))
-                    .rounded(px(theme::R_CARD))
-                    .bg(c(theme::SUBTLE))
+                    .rounded(px(theme::p().R_CARD))
+                    .bg(c(theme::p().SUBTLE))
                     .border_1()
-                    .border_color(c(theme::BORDER_CHIP))
+                    .border_color(c(theme::p().BORDER_CHIP))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .text_color(c(theme::TEXT_2))
+                    .text_color(c(theme::p().TEXT_2))
                     .child(div().flex().items_center().gap(px(8.)).children(rv.enabled_members().into_iter().map(|v| brand(v, 16.))).child(match l {
                         super::i18n::Lang::Zh => format!("直接说话，群里的 {n} 位都会回复；用 @ 只叫某一位。"),
                         super::i18n::Lang::En => format!("Just talk: all {n} members reply. Use @ to ask only one."),
                     }))
                     .when(rv.is_bound(), |d| {
-                        d.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(l.t(
+                        d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t(
                             "默认只读讨论。需要改代码时打开输入框下面的「允许改代码」，改动会以卡片出现，合并前可以先看 Diff。",
                             "Read-only by default. Turn on \"Allow code edits\" below the composer when you want changes; they arrive as cards you can diff before merging.",
                         )))
@@ -671,10 +673,10 @@ impl Workbench {
             .gap(px(8.))
             .h(px(20.))
             .mt(px(4.))
-            .child(div().flex_none().text_size(px(theme::TEXT_MD)).font_weight(FontWeight::SEMIBOLD).child(name))
-            .child(div().flex_none().text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(meta));
+            .child(div().flex_none().text_size(px(theme::p().TEXT_MD)).font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(div().flex_none().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(meta));
         if rec.mode == RoomTurnMode::Write {
-            who = who.child(tag(Some("pencil"), l.t("可改代码", "Can edit code"), theme::AMBER_TINT, theme::AMBER_INK));
+            who = who.child(tag(Some("pencil"), l.t("可改代码", "Can edit code"), theme::p().AMBER_TINT, theme::p().AMBER_INK));
         }
         if rec.auto_round > 0 {
             who = who.child(tag(
@@ -683,8 +685,8 @@ impl Workbench {
                     super::i18n::Lang::Zh => format!("自动 · 第 {} 轮", rec.auto_round),
                     super::i18n::Lang::En => format!("auto · round {}", rec.auto_round),
                 },
-                theme::BLUE_TINT,
-                theme::BLUE_INK,
+                theme::p().BLUE_TINT,
+                theme::p().BLUE_INK,
             ));
         }
         match rec.status {
@@ -695,14 +697,14 @@ impl Workbench {
                         .flex_none()
                         .items_center()
                         .gap(px(6.))
-                        .text_size(px(theme::TEXT_SM))
-                        .text_color(c(theme::BLUE_INK))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().BLUE_INK))
                         .child(live_dot())
                         .child(format!("{} {}", l.t("回复中", "replying"), format::elapsed_since(&rec.created_at))),
                 )
             }
-            RoomMessageStatus::Cancelled => who = who.child(tag(None, l.t("已停止", "Stopped"), theme::SEGMENT_BG, theme::MUTED)),
-            RoomMessageStatus::Error => who = who.child(tag(None, l.t("出错", "Error"), theme::RED_TINT, theme::RED_INK)),
+            RoomMessageStatus::Cancelled => who = who.child(tag(None, l.t("已停止", "Stopped"), theme::p().SEGMENT_BG, theme::p().MUTED)),
+            RoomMessageStatus::Error => who = who.child(tag(None, l.t("出错", "Error"), theme::p().RED_TINT, theme::p().RED_INK)),
             _ => {}
         }
         if vendor.is_none() {
@@ -716,14 +718,14 @@ impl Workbench {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(theme::R_CONTROL))
+                    .rounded(px(theme::p().R_CONTROL))
                     .cursor_pointer()
                     .opacity(0.)
                     .group_hover(group.clone(), |s| s.opacity(1.))
-                    .hover(|s| s.bg(c(theme::HOVER)))
+                    .hover(|s| s.bg(c(theme::p().HOVER)))
                     .tooltip(tip(l.t("复制", "Copy")))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))
-                    .child(icon("copy", 13., theme::ICON)),
+                    .child(icon("copy", 13., theme::p().ICON)),
             );
         }
 
@@ -744,11 +746,11 @@ impl Workbench {
                         .h(px(24.))
                         .px(px(6.))
                         .ml(px(-6.))
-                        .rounded(px(theme::R_CONTROL))
-                        .text_size(px(theme::TEXT_SM))
-                        .text_color(c(theme::MUTED))
+                        .rounded(px(theme::p().R_CONTROL))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().MUTED))
                         .cursor_pointer()
-                        .hover(|s| s.bg(c(theme::HOVER)))
+                        .hover(|s| s.bg(c(theme::p().HOVER)))
                         .on_click(cx.listener(move |wb, _, _, cx| {
                             if !wb.expanded_steps.remove(&id) {
                                 wb.expanded_steps.insert(id);
@@ -756,7 +758,7 @@ impl Workbench {
                             wb.remeasure_msg(id);
                             cx.notify();
                         }))
-                        .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::FAINT))
+                        .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT))
                         .child(match l {
                             super::i18n::Lang::Zh => format!("查看过程 · {} 步", rec.steps.len()),
                             super::i18n::Lang::En => format!("Show steps · {}", rec.steps.len()),
@@ -770,19 +772,22 @@ impl Workbench {
 
         let text = m.text();
         if !text.trim().is_empty() {
+            // AI replies may use the serif reading face (Ivory); your own words stay in the UI face.
+            let (face, size, lh) = if vendor.is_some() { theme::ai_body() } else { (theme::p().FONT_UI, 14., 23.) };
             body = body.child(
                 div()
                     .mt(px(3.))
-                    .text_size(px(14.))
-                    .line_height(px(23.))
-                    .text_color(c(theme::TEXT))
+                    .font_family(face)
+                    .text_size(px(size))
+                    .line_height(px(lh))
+                    .text_color(c(theme::p().TEXT))
                     .child(markdown::render(&m.blocks(), l)),
             );
         } else if !active && rec.status == RoomMessageStatus::Done && vendor.is_some() && rec.attachment.is_none() {
-            body = body.child(div().mt(px(3.)).text_color(c(theme::FAINT)).child(l.t("（没有文字回复）", "(no text reply)")));
+            body = body.child(div().mt(px(3.)).text_color(c(theme::p().FAINT)).child(l.t("（没有文字回复）", "(no text reply)")));
         }
         if rec.status == RoomMessageStatus::Error && !rec.error.trim().is_empty() {
-            body = body.child(div().mt(px(6.)).child(callout(Tone::Danger, div().text_size(px(theme::TEXT_SM)).child(rec.error.clone()))));
+            body = body.child(div().mt(px(6.)).child(callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(rec.error.clone()))));
         }
         if rec.attachment.is_some() {
             body = body.child(self.render_card(m, rv, cx));
@@ -814,7 +819,7 @@ impl Workbench {
         let l = self.lang;
         let rec = &m.rec;
         let id = rec.msg_id;
-        let mut row = div().flex().items_center().gap(px(6.)).mt(px(6.)).min_h(px(24.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT));
+        let mut row = div().flex().items_center().gap(px(6.)).mt(px(6.)).min_h(px(24.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT));
         let mut parts: Vec<String> = Vec::new();
         if rec.duration_sec > 0. {
             parts.push(format::took(rec.duration_sec, l));
@@ -840,7 +845,7 @@ impl Workbench {
             .child(
                 small_btn("copy", true)
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))
-                    .child(icon("copy", 12., theme::ICON))
+                    .child(icon("copy", 12., theme::p().ICON))
                     .child(l.t("复制", "Copy")),
             );
         // An isolated change card carries its own "ask X to review" button.
@@ -916,10 +921,10 @@ impl Workbench {
                     .h(px(26.))
                     .pl(px(6.))
                     .pr(px(8.))
-                    .rounded(px(theme::R_CONTROL))
-                    .bg(c(theme::HOVER))
-                    .text_size(px(theme::TEXT_SM))
-                    .text_color(c(if targets.is_empty() { theme::RED_INK } else { theme::TEXT_2 }))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(theme::p().HOVER))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(if targets.is_empty() { theme::p().RED_INK } else { theme::p().TEXT_2 }))
                     .child(l.t("发给", "To"))
                     .child(div().flex().gap(px(2.)).children(targets.iter().map(|v| brand(*v, 14.))))
                     .child(to_label),
@@ -936,7 +941,7 @@ impl Workbench {
                         let fh = wb.composer.focus_handle(cx);
                         window.focus(&fh, cx);
                     }))
-                    .child(icon("at-sign", 14., theme::ICON))
+                    .child(icon("at-sign", 14., theme::p().ICON))
                     .child(l.t("提及", "Mention")),
             );
         for (ix, f) in self.attach_files.iter().filter(|f| text.contains(f.as_str())).enumerate() {
@@ -945,7 +950,7 @@ impl Workbench {
                 super::components::chip()
                     .id(("attached", ix))
                     .tooltip(tip(f.clone()))
-                    .child(icon("file", 12., theme::ICON))
+                    .child(icon("file", 12., theme::p().ICON))
                     .child(div().max_w(px(160.)).truncate().child(name)),
             );
         }
@@ -974,14 +979,14 @@ impl Workbench {
                 .gap(px(7.))
                 .h(px(26.))
                 .px(px(4.))
-                .rounded(px(theme::R_CONTROL))
+                .rounded(px(theme::p().R_CONTROL))
                 .text_size(px(12.5))
                 .text_color(c(if !can_write {
-                    theme::DISABLED
+                    theme::p().DISABLED
                 } else if on {
-                    theme::AMBER_INK
+                    theme::p().AMBER_INK
                 } else {
-                    theme::TEXT_2
+                    theme::p().TEXT_2
                 }))
                 .tooltip(tip(write_tip))
                 .when(can_write, |d| {
@@ -992,8 +997,8 @@ impl Workbench {
                 })
                 .child(switch(on, can_write))
                 .child(l.t("允许改代码", "Allow code edits"))
-                .when(on && !sticky, |d| d.child(div().text_color(c(theme::FAINT)).child(l.t("· 仅本条", "· this message"))))
-                .when(on && sticky, |d| d.child(div().text_color(c(theme::FAINT)).child(l.t("· 已锁定", "· locked")))),
+                .when(on && !sticky, |d| d.child(div().text_color(c(theme::p().FAINT)).child(l.t("· 仅本条", "· this message"))))
+                .when(on && sticky, |d| d.child(div().text_color(c(theme::p().FAINT)).child(l.t("· 已锁定", "· locked")))),
         );
         if can_write {
             toolbar = toolbar.child(
@@ -1004,10 +1009,10 @@ impl Workbench {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(theme::R_CONTROL))
+                    .rounded(px(theme::p().R_CONTROL))
                     .cursor_pointer()
-                    .when(sticky, |d| d.bg(c(theme::AMBER_TINT)))
-                    .hover(|s| s.bg(c(theme::HOVER)))
+                    .when(sticky, |d| d.bg(c(theme::p().AMBER_TINT)))
+                    .hover(|s| s.bg(c(theme::p().HOVER)))
                     .tooltip(tip(if sticky {
                         l.t("解除锁定：发出一条后自动回到只读", "Unlock: back to read-only after each message")
                     } else {
@@ -1017,14 +1022,14 @@ impl Workbench {
                         wb.allow_write = !sticky;
                         wb.patch_room(UpdateRoomRequest { write_lock_sticky: Some(!sticky), ..Default::default() }, cx);
                     }))
-                    .child(icon(if sticky { "lock" } else { "unlock" }, 13., if sticky { theme::AMBER_INK } else { theme::ICON })),
+                    .child(icon(if sticky { "lock" } else { "unlock" }, 13., if sticky { theme::p().AMBER_INK } else { theme::p().ICON })),
             );
         }
 
         let can_send = !empty && !archived && !targets.is_empty();
         toolbar = toolbar
             .child(div().flex_1())
-            .child(div().flex().flex_none().items_center().gap(px(4.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(kbd("Ctrl")).child(kbd("Enter")).child(l.t("发送", "send")))
+            .child(div().flex().flex_none().items_center().gap(px(4.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(kbd("Ctrl")).child(kbd("Enter")).child(l.t("发送", "send")))
             .child(
                 div()
                     .id("send")
@@ -1034,17 +1039,17 @@ impl Workbench {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(theme::R_CONTROL))
-                    .bg(c(if can_send { theme::INK } else { 0xD5D6DB }))
-                    .when(can_send, |d| d.cursor_pointer().hover(|s| s.bg(c(0x2E3036))).on_click(cx.listener(|wb, _, _, cx| wb.send(cx))))
-                    .child(icon("send", 15., 0xFFFFFF)),
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(if can_send { theme::p().SEND } else { theme::p().SWITCH_OFF }))
+                    .when(can_send, |d| d.cursor_pointer().hover(|s| s.bg(c(theme::p().SEND_HOVER))).on_click(cx.listener(|wb, _, _, cx| wb.send(cx))))
+                    .child(icon("send", 15., theme::p().ON_INK)),
             );
 
         let shadow = if focused {
             theme::focus_ring()
         } else {
             vec![BoxShadow {
-                color: hsla(220. / 360., 0.3, 0.1, 0.05),
+                color: theme::shade(0.05),
                 offset: point(px(0.), px(2.)),
                 blur_radius: px(8.),
                 spread_radius: px(0.),
@@ -1055,10 +1060,10 @@ impl Workbench {
             .relative()
             .w_full()
             .max_w(px(COL))
-            .rounded(px(theme::R_CARD))
+            .rounded(px(theme::p().R_COMPOSER))
             .border_1()
-            .border_color(c(if focused { 0xB9CBEF } else { theme::BORDER_CONTROL }))
-            .bg(c(theme::BG))
+            .border_color(c(if focused { theme::p().FOCUS_BORDER } else { theme::p().BORDER_CONTROL }))
+            .bg(c(theme::p().CARD_BG))
             .shadow(shadow)
             .child(
                 div()
@@ -1089,16 +1094,16 @@ impl Workbench {
         let mut card = div()
             .w(px(340.))
             .p(px(5.))
-            .rounded(px(theme::R_CARD))
-            .bg(c(theme::BG))
+            .rounded(px(theme::p().R_CARD + 2.))
+            .bg(c(theme::p().CARD_BG))
             .border_1()
-            .border_color(c(theme::BORDER_CONTROL))
+            .border_color(c(theme::p().BORDER_CONTROL))
             .shadow_lg()
             .flex()
             .flex_col()
             .gap(px(1.));
         if has_member {
-            card = card.child(div().px(px(8.)).py(px(4.)).text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(l.t("提到成员 · 只让被 @ 的人回复", "Mention · only those you @ reply")));
+            card = card.child(div().px(px(8.)).py(px(4.)).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(l.t("提到成员 · 只让被 @ 的人回复", "Mention · only those you @ reply")));
         }
         let mut files_header = false;
         for (ix, item) in m.items.iter().enumerate() {
@@ -1109,9 +1114,9 @@ impl Workbench {
                         .px(px(8.))
                         .pt(px(if has_member { 6. } else { 4. }))
                         .pb(px(4.))
-                        .when(has_member, |d| d.mt(px(3.)).border_t_1().border_color(c(theme::BORDER)))
-                        .text_size(px(theme::TEXT_XS))
-                        .text_color(c(theme::FAINT))
+                        .when(has_member, |d| d.mt(px(3.)).border_t_1().border_color(c(theme::p().BORDER)))
+                        .text_size(px(theme::p().TEXT_XS))
+                        .text_color(c(theme::p().FAINT))
                         .child(l.t("引用仓库里的文件", "Reference a repository file")),
                 );
             }
@@ -1123,10 +1128,10 @@ impl Workbench {
                 .gap(px(10.))
                 .h(px(32.))
                 .px(px(8.))
-                .rounded(px(theme::R_CONTROL))
+                .rounded(px(theme::p().R_CONTROL))
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(theme::SELECTED)))
-                .when(!on, |d| d.hover(|s| s.bg(c(theme::HOVER))))
+                .when(on, |d| d.bg(c(theme::p().SELECTED)))
+                .when(!on, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
                 .on_click(cx.listener(move |wb, _, window, cx| {
                     wb.accept_mention(ix, cx);
                     let fh = wb.composer.focus_handle(cx);
@@ -1136,7 +1141,7 @@ impl Workbench {
                 Completion::Member(v) => row
                     .child(div().w(px(20.)).flex().justify_center().child(brand(*v, 17.)))
                     .child(div().flex_1().child(format::member_name(*v)))
-                    .child(div().font_family(theme::FONT_MONO).text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(match v {
+                    .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(match v {
                         Vendor::Claude => "@claude",
                         Vendor::Codex => "@codex",
                         Vendor::Agy => "@agy",
@@ -1144,9 +1149,9 @@ impl Workbench {
                 Completion::File(path) => {
                     let name = path.rsplit('/').next().unwrap_or(path).to_string();
                     let dir = path.strip_suffix(&name).unwrap_or("").trim_end_matches('/').to_string();
-                    row.child(div().w(px(20.)).flex().justify_center().child(icon("file", 14., theme::ICON)))
+                    row.child(div().w(px(20.)).flex().justify_center().child(icon("file", 14., theme::p().ICON)))
                         .child(div().flex_none().max_w(px(150.)).truncate().child(name))
-                        .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(dir))
+                        .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(dir))
                 }
             };
             card = card.child(row);
@@ -1158,9 +1163,9 @@ impl Workbench {
                 .pt(px(6.))
                 .pb(px(2.))
                 .border_t_1()
-                .border_color(c(theme::BORDER))
-                .text_size(px(theme::TEXT_XS))
-                .text_color(c(theme::FAINT))
+                .border_color(c(theme::p().BORDER))
+                .text_size(px(theme::p().TEXT_XS))
+                .text_color(c(theme::p().FAINT))
                 .child(l.t("↑↓ 选择 · Enter 或 Tab 确认 · 不写 @ 就是全部成员一起回复", "↑↓ choose · Enter or Tab to pick · no @ means everyone replies")),
         );
         Some(
@@ -1187,8 +1192,8 @@ impl Workbench {
         let body = match &ready {
             Some(diff) => self.render_diff_body(diff, file, cx).into_any_element(),
             None => match &self.drawer.as_ref().expect("drawer open").diff {
-                Load::Failed(e) => div().p(px(20.)).text_color(c(theme::RED_INK)).child(e.clone()).into_any_element(),
-                _ => div().p(px(20.)).text_color(c(theme::MUTED)).child(l.t("正在读取改动…", "Reading the change…")).into_any_element(),
+                Load::Failed(e) => div().p(px(20.)).text_color(c(theme::p().RED_INK)).child(e.clone()).into_any_element(),
+                _ => div().p(px(20.)).text_color(c(theme::p().MUTED)).child(l.t("正在读取改动…", "Reading the change…")).into_any_element(),
             },
         };
         let rv = self.room.as_ref().expect("room open");
@@ -1214,23 +1219,23 @@ impl Workbench {
             .pl(px(20.))
             .pr(px(10.))
             .border_b_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(theme::p().BORDER))
             .when_some(vendor, |d, v| d.child(brand(v, 18.)))
-            .child(div().flex_none().text_size(px(theme::TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child(title));
+            .child(div().flex_none().font_family(theme::p().FONT_DISPLAY).text_size(px(theme::p().TITLE_SIZE.max(15.))).font_weight(FontWeight::SEMIBOLD).child(title));
         if !att.branch_name.is_empty() {
             head = head
                 .child(super::components::code(att.branch_name.clone()))
-                .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::FAINT)).child(format!("→ {}", att.base_branch))));
+                .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::p().FAINT)).child(format!("→ {}", att.base_branch))));
         }
         head = head.child(div().flex_1());
         if let Some(diff) = &ready {
             head = head
-                .child(div().flex_none().text_color(c(theme::MUTED)).text_size(px(theme::TEXT_SM)).child(match l {
+                .child(div().flex_none().text_color(c(theme::p().MUTED)).text_size(px(theme::p().TEXT_SM)).child(match l {
                     super::i18n::Lang::Zh => format!("{} 个文件", diff.total_files),
                     super::i18n::Lang::En => format!("{} files", diff.total_files),
                 }))
-                .child(div().flex_none().text_color(c(theme::DIFF_ADD_FG)).child(format!("+{}", diff.total_additions)))
-                .child(div().flex_none().text_color(c(theme::DIFF_DEL_FG)).child(format!("−{}", diff.total_deletions)));
+                .child(div().flex_none().text_color(c(theme::p().DIFF_ADD_FG)).child(format!("+{}", diff.total_additions)))
+                .child(div().flex_none().text_color(c(theme::p().DIFF_DEL_FG)).child(format!("−{}", diff.total_deletions)));
         }
         head = head.child(
             icon_button("diff-close", "x", false).on_click(cx.listener(|wb, _, _, cx| {
@@ -1252,11 +1257,11 @@ impl Workbench {
             .max_w(relative(0.94))
             .flex()
             .flex_col()
-            .bg(c(theme::BG))
+            .bg(c(theme::p().BG))
             .border_l_1()
-            .border_color(c(theme::BORDER_CONTROL))
+            .border_color(c(theme::p().BORDER_CONTROL))
             .shadow(vec![BoxShadow {
-                color: hsla(220. / 360., 0.3, 0.1, 0.10),
+                color: theme::shade(0.10),
                 offset: point(px(-16.), px(0.)),
                 blur_radius: px(40.),
                 spread_radius: px(0.),
@@ -1264,7 +1269,7 @@ impl Workbench {
             }])
             .child(head)
             .child(div().flex_1().min_h(px(0.)).flex().child(body))
-            .when_some(foot, |d, f| d.child(div().flex_none().border_t_1().border_color(c(theme::BORDER)).px(px(16.)).py(px(10.)).child(f)))
+            .when_some(foot, |d, f| d.child(div().flex_none().border_t_1().border_color(c(theme::p().BORDER)).px(px(16.)).py(px(10.)).child(f)))
             .with_spring(
                 SharedString::from(format!("diff-drawer-{msg_id}")),
                 SpringAnimation::new(SpringConfig::new(420.0, 38.0, 1.0)).to(0.0f32).from(48.0f32),
@@ -1284,8 +1289,8 @@ impl Workbench {
             .pl(px(16.))
             .pr(px(8.))
             .border_b_1()
-            .border_color(c(theme::BORDER))
-            .child(icon("term", 14., theme::ICON))
+            .border_color(c(theme::p().BORDER))
+            .child(icon("term", 14., theme::p().ICON))
             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(l.t("终端", "Terminal")))
             .child(div().w(px(6.)));
         if let Some((path, name)) = repo {
@@ -1297,7 +1302,7 @@ impl Workbench {
                         let (p, lb) = (path.clone(), label.clone());
                         wb.terminals.update(cx, |t, cx| t.open_shell(p.into(), lb, window, cx));
                     }))
-                    .child(icon("plus", 12., theme::ICON))
+                    .child(icon("plus", 12., theme::p().ICON))
                     .child(format!("{} {name}", l.t("在仓库里开", "Open in"))),
             );
         }
@@ -1324,15 +1329,15 @@ impl Workbench {
             .flex()
             .flex_col()
             .border_t_1()
-            .border_color(c(theme::BORDER_CONTROL))
-            .bg(c(theme::BG))
+            .border_color(c(theme::p().BORDER_CONTROL))
+            .bg(c(theme::p().BG))
             .child(bar)
             .child(div().flex_1().min_h(px(0.)).px(px(14.)).pt(px(8.)).pb(px(10.)).flex().flex_col().child(self.terminals.clone()))
     }
 }
 
 fn vr() -> Div {
-    div().w(px(1.)).h(px(18.)).flex_none().mx(px(2.)).bg(c(theme::BORDER))
+    div().w(px(1.)).h(px(18.)).flex_none().mx(px(2.)).bg(c(theme::p().BORDER))
 }
 
 fn activity_pill(m: &ChatMsg, l: super::i18n::Lang) -> impl IntoElement {
@@ -1359,12 +1364,12 @@ fn activity_pill(m: &ChatMsg, l: super::i18n::Lang) -> impl IntoElement {
         .px(px(10.))
         .max_w_full()
         .self_start()
-        .rounded(px(theme::R_CONTROL))
+        .rounded(px(theme::p().R_CONTROL))
         .border_1()
-        .border_color(c(theme::BORDER_CHIP))
-        .bg(c(theme::SUBTLE))
+        .border_color(c(theme::p().BORDER_CHIP))
+        .bg(c(theme::p().SUBTLE))
         .text_size(px(12.5))
-        .text_color(c(theme::TEXT_2))
+        .text_color(c(theme::p().TEXT_2))
         .child(glyph(glyph_name, 14.))
         .child(div().flex_none().child(label))
         .when_some(detail, |d, text| {
@@ -1372,13 +1377,13 @@ fn activity_pill(m: &ChatMsg, l: super::i18n::Lang) -> impl IntoElement {
                 div()
                     .min_w(px(0.))
                     .truncate()
-                    .text_color(c(theme::MUTED))
-                    .when(mono, |d| d.font_family(theme::FONT_MONO).text_size(px(theme::TEXT_SM)))
+                    .text_color(c(theme::p().MUTED))
+                    .when(mono, |d| d.font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)))
                     .child(text),
             )
         })
         .when(n > 0, |d| {
-            d.child(div().flex_none().text_color(c(theme::FAINT)).child(match l {
+            d.child(div().flex_none().text_color(c(theme::p().FAINT)).child(match l {
                 super::i18n::Lang::Zh => format!("· 第 {n} 步"),
                 super::i18n::Lang::En => format!("· step {n}"),
             }))
@@ -1390,16 +1395,16 @@ fn step_list(steps: &[RoomStepRecord], l: super::i18n::Lang) -> impl IntoElement
         .mt(px(2.))
         .mb(px(6.))
         .py(px(4.))
-        .rounded(px(theme::R_CARD))
+        .rounded(px(theme::p().R_CARD))
         .border_1()
-        .border_color(c(theme::BORDER_CHIP))
-        .bg(c(theme::SUBTLE))
+        .border_color(c(theme::p().BORDER_CHIP))
+        .bg(c(theme::p().SUBTLE))
         .flex()
         .flex_col()
-        .text_size(px(theme::TEXT_SM));
+        .text_size(px(theme::p().TEXT_SM));
     let skip = steps.len().saturating_sub(80);
     if skip > 0 {
-        col = col.child(div().px(px(12.)).py(px(3.)).text_color(c(theme::FAINT)).child(match l {
+        col = col.child(div().px(px(12.)).py(px(3.)).text_color(c(theme::p().FAINT)).child(match l {
             super::i18n::Lang::Zh => format!("前面还有 {skip} 步"),
             super::i18n::Lang::En => format!("{skip} earlier steps"),
         }));
@@ -1418,10 +1423,10 @@ fn step_list(steps: &[RoomStepRecord], l: super::i18n::Lang) -> impl IntoElement
                 .px(px(12.))
                 .py(px(3.))
                 .min_w(px(0.))
-                .child(icon(step_icon(&s.kind), 13., theme::ICON))
-                .child(div().flex_none().max_w(px(260.)).truncate().text_color(c(theme::TEXT_2)).when(mono && s.kind == "command", |d| d.font_family(theme::FONT_MONO)).child(label))
+                .child(icon(step_icon(&s.kind), 13., theme::p().ICON))
+                .child(div().flex_none().max_w(px(260.)).truncate().text_color(c(theme::p().TEXT_2)).when(mono && s.kind == "command", |d| d.font_family(theme::p().FONT_MONO)).child(label))
                 .when(!s.detail.trim().is_empty() && s.kind != "command", |d| {
-                    d.child(div().flex_1().min_w(px(0.)).truncate().text_color(c(theme::FAINT)).when(mono, |d| d.font_family(theme::FONT_MONO)).child(format::one_line(&s.detail, 160)))
+                    d.child(div().flex_1().min_w(px(0.)).truncate().text_color(c(theme::p().FAINT)).when(mono, |d| d.font_family(theme::p().FONT_MONO)).child(format::one_line(&s.detail, 160)))
                 }),
         );
     }

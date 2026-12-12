@@ -9,7 +9,7 @@ use super::components::{brand, button, check_box, glyph, grow, segment, segmente
 use super::format;
 use super::i18n::Lang;
 use super::text_input::{InputEvent, TextInput};
-use super::theme::{self, c};
+use super::theme::{self, c, ThemeKind};
 use super::{Load, Workbench};
 use crate::host::ParleyHost;
 
@@ -68,6 +68,26 @@ impl Workbench {
                 .child(segment("lang-en", "English", l == Lang::En).on_click(cx.listener(|wb, _, _, cx| wb.set_lang(Lang::En, cx)))),
         );
 
+        let look = theme::kind();
+        let serif = self.prefs.serif_ai;
+        let look_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div().flex().child(
+                    segmented()
+                        .child(segment("look-crisp", l.t("清爽工具", "Crisp"), look == ThemeKind::Crisp).on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(ThemeKind::Crisp, serif, cx))))
+                        .child(segment("look-ivory", l.t("米白", "Ivory"), look == ThemeKind::Ivory).on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(ThemeKind::Ivory, serif, cx)))),
+                ),
+            )
+            .when(look == ThemeKind::Ivory, |d| {
+                d.child(
+                    check_box("serif-ai", serif, l.t("AI 回复用衬线字（像 claude.ai 的对话）", "Set AI replies in a serif (like claude.ai)"))
+                        .on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(ThemeKind::Ivory, !serif, cx))),
+                )
+            });
+
         let hotkey_status = self.settings.hotkey_status.clone();
         let hotkey_row = div()
             .flex()
@@ -94,7 +114,7 @@ impl Workbench {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .text_color(c(if ok { theme::GREEN_INK } else { theme::RED_INK }))
+                        .text_color(c(if ok { theme::p().GREEN_INK } else { theme::p().RED_INK }))
                         .child(glyph(if ok { "ok" } else { "failed" }, 13.))
                         .child(msg),
                 )
@@ -113,7 +133,7 @@ impl Workbench {
             cx.notify();
         }));
 
-        let mut vendors = div().flex().flex_col().rounded(px(theme::R_CARD)).border_1().border_color(c(theme::BORDER)).overflow_hidden();
+        let mut vendors = div().flex().flex_col().rounded(px(theme::p().R_CARD)).border_1().border_color(c(theme::p().BORDER)).overflow_hidden();
         match &self.doctor {
             Load::Ready(report) => {
                 for (ix, v) in Vendor::ALL.into_iter().enumerate() {
@@ -145,7 +165,7 @@ impl Workbench {
                             .gap(px(12.))
                             .px(px(14.))
                             .py(px(12.))
-                            .when(ix > 0, |el| el.border_t_1().border_color(c(theme::BORDER)))
+                            .when(ix > 0, |el| el.border_t_1().border_color(c(theme::p().BORDER)))
                             .child(div().pt(px(1.)).child(brand(v, 20.)))
                             .child(
                                 grow()
@@ -159,17 +179,17 @@ impl Workbench {
                                             .gap(px(8.))
                                             .child(div().font_weight(FontWeight::SEMIBOLD).child(format::vendor_name(v)))
                                             .child(glyph(glyph_name, 13.))
-                                            .child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(state)),
+                                            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(state)),
                                     )
-                                    .child(div().font_family(theme::FONT_MONO).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
-                                    .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::TEXT_2)).child(facts.join(" · "))))
+                                    .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
+                                    .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
                                     .when(needs_login, |el| {
-                                        el.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(l.t(
+                                        el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t(
                                             "Parley 用一个独立的账号目录运行 Claude，需要在这里登录一次；不影响你平时用的 Claude。",
                                             "Parley runs Claude with its own isolated home; sign in once here. Your everyday Claude is not affected.",
                                         )))
                                     })
-                                    .when(!d.available && !d.hint.is_empty(), |el| el.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::RED_INK)).child(d.hint.clone()))),
+                                    .when(!d.available && !d.hint.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().RED_INK)).child(d.hint.clone()))),
                             )
                             .when(needs_login, |el| {
                                 el.child(button("claude-login", l.t("在内置终端登录", "Sign in"), BtnKind::Primary).on_click(cx.listener(|wb, _, window, cx| wb.open_claude_login(window, cx))))
@@ -177,8 +197,8 @@ impl Workbench {
                     );
                 }
             }
-            Load::Failed(e) => vendors = vendors.child(div().p(px(12.)).text_color(c(theme::RED_INK)).child(e.clone())),
-            _ => vendors = vendors.child(div().p(px(12.)).text_color(c(theme::MUTED)).child(l.t("正在检测三家 CLI…", "Checking the three CLIs…"))),
+            Load::Failed(e) => vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().RED_INK)).child(e.clone())),
+            _ => vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().MUTED)).child(l.t("正在检测三家 CLI…", "Checking the three CLIs…"))),
         }
 
         let env = div()
@@ -196,6 +216,11 @@ impl Workbench {
             .flex_col()
             .gap(px(26.))
             .child(section(l.t("界面语言", "Language"), None, lang_row))
+            .child(section(
+                l.t("界面风格", "Look"),
+                Some(l.t("清爽工具：冷白、细线，像 Linear / Raycast。米白：米白底、墨黑字、陶土橙点缀、衬线标题，像 anthropic.com。切换马上生效。", "Crisp: cool white and hairlines, like Linear / Raycast. Ivory: ivory ground, ink text, a clay accent and serif titles, like anthropic.com. Applies at once.")),
+                look_row,
+            ))
             .child(section(
                 l.t("全局快捷键", "Global hotkey"),
                 Some(l.t("默认不绑定。设置后在任何地方按下都会把 Parley 叫到前台；被别的程序占用时不会保存。", "Unbound by default. Once set it brings Parley forward from anywhere; a combination another app already uses is not saved.")),
@@ -221,8 +246,8 @@ fn section(title: &'static str, note: Option<&'static str>, body: impl IntoEleme
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(theme::TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child(title))
-                .when_some(note, |d, n| d.child(div().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(n))),
+                .child(div().text_size(px(theme::p().TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .when_some(note, |d, n| d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(n))),
         )
         .child(body)
 }
@@ -231,6 +256,6 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .gap(px(12.))
-        .child(div().w(px(120.)).flex_none().text_size(px(theme::TEXT_SM)).text_color(c(theme::MUTED)).child(label))
-        .child(grow().font_family(theme::FONT_MONO).text_size(px(theme::TEXT_SM)).text_color(c(theme::TEXT_2)).child(value.into()))
+        .child(div().w(px(120.)).flex_none().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(label))
+        .child(grow().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(value.into()))
 }

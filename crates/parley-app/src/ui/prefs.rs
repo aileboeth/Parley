@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::i18n::Lang;
+use super::theme::ThemeKind;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
     pub lang: Lang,
@@ -16,6 +17,22 @@ pub struct UiPrefs {
     /// Room open when the app last closed.
     #[serde(default)]
     pub last_room: Option<String>,
+    /// Look: "crisp" (清爽工具, default) or "ivory" (米白).
+    #[serde(default)]
+    pub theme: ThemeKind,
+    /// In the ivory look, set AI replies in the serif reading face.
+    #[serde(default = "default_true")]
+    pub serif_ai: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self { lang: Lang::default(), last_repo: None, last_room: None, theme: ThemeKind::default(), serif_ai: true }
+    }
 }
 
 fn prefs_path(parley_home: &Path) -> PathBuf {

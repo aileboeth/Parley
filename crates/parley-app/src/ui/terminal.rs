@@ -315,7 +315,7 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::on_scroll))
             .cursor(CursorStyle::IBeam)
             .size_full()
-            .bg(c(theme::BG))
+            .bg(c(theme::p().BG))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -341,10 +341,10 @@ fn prepaint_terminal(
     cx: &mut App,
 ) -> Frame {
     let terms = cx.global::<ParleyHost>().terminals().clone();
-    let base = font(theme::FONT_MONO);
+    let base = font(theme::p().FONT_MONO);
     let font_size = px(FONT_SIZE);
     let line_h = px(LINE_HEIGHT);
-    let ink: Hsla = c(theme::TEXT).into();
+    let ink: Hsla = c(theme::p().TEXT).into();
     let probe = window.text_system().shape_line(
         "MMMMMMMMMM".into(),
         font_size,
@@ -366,7 +366,7 @@ fn prepaint_terminal(
 
     // Selection highlight under the text.
     if let Some(((r1, c1), (r2, c2))) = selection {
-        let sel: Hsla = Hsla::from(c(theme::BLUE)).opacity(0.2);
+        let sel: Hsla = Hsla::from(c(theme::p().BLUE)).opacity(0.2);
         for r in r1..=r2.min(rows.saturating_sub(1)) {
             let start = if r == r1 { c1 } else { 0 };
             let end = if r == r2 { c2 } else { cols };
@@ -392,7 +392,7 @@ fn prepaint_terminal(
                 len: marked.len(),
                 font: base.clone(),
                 color: ink,
-                background_color: Some(c(theme::BLUE_TINT).into()),
+                background_color: Some(c(theme::p().BLUE_TINT).into()),
                 underline: Some(UnderlineStyle { color: Some(ink), thickness: px(1.), wavy: false }),
                 strikethrough: None,
             };
@@ -411,10 +411,10 @@ fn paint_rows(snap: &TerminalScreenSnapshot, base: &Font, font_size: Pixels, gri
             let (mut fg, mut bg) = (term_fg(span.fg), term_bg(span.bg));
             if span.inverse {
                 let fg_as_bg = fg;
-                fg = bg.unwrap_or(theme::BG);
+                fg = bg.unwrap_or(theme::p().BG);
                 bg = Some(fg_as_bg);
             }
-            let fg = readable_on(fg, bg.unwrap_or(theme::BG));
+            let fg = readable_on(fg, bg.unwrap_or(theme::p().BG));
             let span_cols: usize = span.text.chars().map(char_cols).sum();
             if let Some(bg) = bg {
                 frame.quads.push(fill(
@@ -486,7 +486,7 @@ fn paint_terminal(
             let _ = line.paint(*origin, frame.grid.line_h, TextAlign::Left, None, window, cx);
         }
         if let Some(cur) = frame.cursor {
-            window.paint_quad(fill(cur, c(theme::TEXT)));
+            window.paint_quad(fill(cur, c(theme::p().TEXT)));
         }
         if let Some((origin, line)) = &frame.marked {
             let _ = line.paint(*origin, frame.grid.line_h, TextAlign::Left, None, window, cx);
@@ -584,7 +584,7 @@ fn index_color(i: u8, table: &[u32; 16]) -> u32 {
 
 fn term_fg(color: TermColor) -> u32 {
     match color {
-        TermColor::Default => theme::TEXT,
+        TermColor::Default => theme::p().TEXT,
         TermColor::Indexed { index } => index_color(index, &ANSI_FG),
         TermColor::Rgb { r, g, b } => ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
     }
@@ -609,7 +609,7 @@ fn readable_on(fg: u32, bg: u32) -> u32 {
     if lb < 0.35 && lf < 0.5 {
         0xFFFFFF
     } else if lb > 0.65 && lf > 0.75 {
-        theme::TEXT
+        theme::p().TEXT
     } else {
         fg
     }
@@ -740,7 +740,7 @@ impl TerminalPanel {
 impl Render for TerminalPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
-        let mut tabs = div().flex().flex_none().items_end().gap(px(18.)).px(px(2.)).border_b_1().border_color(c(theme::BORDER));
+        let mut tabs = div().flex().flex_none().items_end().gap(px(18.)).px(px(2.)).border_b_1().border_color(c(theme::p().BORDER));
         for (ix, view) in self.tabs.iter().enumerate() {
             let v = view.read(cx);
             let on = ix == self.active;
@@ -753,8 +753,8 @@ impl Render for TerminalPanel {
                     .gap(px(6.))
                     .pb(px(8.))
                     .cursor_pointer()
-                    .when(on, |d| d.border_b_2().border_color(c(theme::INK)).text_color(c(theme::TEXT)).font_weight(FontWeight::MEDIUM))
-                    .when(!on, |d| d.text_color(c(theme::MUTED)).hover(|s| s.text_color(c(theme::TEXT))))
+                    .when(on, |d| d.border_b_2().border_color(c(theme::p().INK)).text_color(c(theme::p().TEXT)).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.text_color(c(theme::p().MUTED)).hover(|s| s.text_color(c(theme::p().TEXT))))
                     .on_click(cx.listener(move |p, _, window, cx| {
                         p.active = ix;
                         if let Some(view) = p.tabs.get(ix) {
@@ -762,9 +762,9 @@ impl Render for TerminalPanel {
                         }
                         cx.notify();
                     }))
-                    .child(icon("terminal", 13., if on { theme::TEXT } else { theme::ICON }))
+                    .child(icon("terminal", 13., if on { theme::p().TEXT } else { theme::p().ICON }))
                     .child(v.label.clone())
-                    .when(exited, |d| d.child(div().text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).font_weight(FontWeight::NORMAL).child(l.t("已退出", "exited"))))
+                    .when(exited, |d| d.child(div().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).font_weight(FontWeight::NORMAL).child(l.t("已退出", "exited"))))
                     .child(
                         div()
                             .id(("term-close", ix))
@@ -772,12 +772,12 @@ impl Render for TerminalPanel {
                             .p(px(2.))
                             .rounded(px(4.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::HOVER)))
+                            .hover(|s| s.bg(c(theme::p().HOVER)))
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 cx.stop_propagation();
                                 p.close(ix, cx);
                             }))
-                            .child(icon("x", 12., theme::ICON)),
+                            .child(icon("x", 12., theme::p().ICON)),
                     ),
             );
         }
@@ -791,9 +791,9 @@ impl Render for TerminalPanel {
                     .flex_1()
                     .min_h(px(0.))
                     .mt(px(12.))
-                    .rounded(px(theme::R_CARD))
+                    .rounded(px(theme::p().R_CARD))
                     .border_1()
-                    .border_color(c(theme::BORDER))
+                    .border_color(c(theme::p().BORDER))
                     .overflow_hidden()
                     .child(view)
                     .when_some(exited, |d, code| {
@@ -808,12 +808,12 @@ impl Render for TerminalPanel {
                                 .pl(px(12.))
                                 .pr(px(6.))
                                 .py(px(6.))
-                                .rounded(px(theme::R_CARD))
-                                .bg(c(theme::BG))
+                                .rounded(px(theme::p().R_CARD))
+                                .bg(c(theme::p().BG))
                                 .border_1()
-                                .border_color(c(theme::BORDER_CONTROL))
+                                .border_color(c(theme::p().BORDER_CONTROL))
                                 .shadow_md()
-                                .text_color(c(theme::TEXT_2))
+                                .text_color(c(theme::p().TEXT_2))
                                 .child(format!(
                                     "{} {}",
                                     l.t("进程已退出，退出码", "The process exited with code"),
@@ -831,13 +831,13 @@ impl Render for TerminalPanel {
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
-                .rounded(px(theme::R_CARD))
-                .bg(c(theme::SUBTLE))
+                .rounded(px(theme::p().R_CARD))
+                .bg(c(theme::p().SUBTLE))
                 .border_1()
-                .border_color(c(theme::BORDER))
-                .child(icon("terminal", 20., theme::ICON))
+                .border_color(c(theme::p().BORDER))
+                .child(icon("terminal", 20., theme::p().ICON))
                 .child(div().font_weight(FontWeight::MEDIUM).child(l.t("还没有打开终端", "No terminal open")))
-                .child(div().max_w(px(460.)).text_center().text_color(c(theme::MUTED)).child(l.t(
+                .child(div().max_w(px(460.)).text_center().text_color(c(theme::p().MUTED)).child(l.t(
                     "用上面的按钮在仓库里开一个 PowerShell，或者登录 Claude 的独立账号目录。",
                     "Use the buttons above to open PowerShell in the repository, or sign in to Claude's isolated home.",
                 )))
@@ -849,7 +849,7 @@ impl Render for TerminalPanel {
             .flex_col()
             .size_full()
             .when(!self.tabs.is_empty(), |d| d.child(tabs))
-            .when_some(self.error.clone(), |d, e| d.child(div().py(px(6.)).text_color(c(theme::RED_TEXT)).child(e)))
+            .when_some(self.error.clone(), |d, e| d.child(div().py(px(6.)).text_color(c(theme::p().RED_TEXT)).child(e)))
             .child(body)
     }
 }

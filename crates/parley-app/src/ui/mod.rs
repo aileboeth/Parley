@@ -284,6 +284,7 @@ impl Workbench {
         let host = cx.global::<ParleyHost>();
         let parley_home = host.engine.config_snapshot().parley_home;
         let prefs = UiPrefs::load(&parley_home);
+        theme::set(prefs.theme, prefs.serif_ai);
         let lang = prefs.lang;
         let mut events = host.subscribe_events();
         let settings = settings::SettingsState::new(window, cx, lang);
@@ -641,6 +642,19 @@ impl Workbench {
             Some(_) => l.t("发给全部成员。用 @ 指定某一位", "To everyone. Use @ to pick one member"),
         };
         self.composer.update(cx, |t, cx| t.set_placeholder(text, cx));
+    }
+
+    /// Switch between 清爽工具 and 米白 (and the serif AI body); applies at once.
+    pub(crate) fn set_theme(&mut self, kind: theme::ThemeKind, serif_ai: bool, cx: &mut Context<Self>) {
+        theme::set(kind, serif_ai);
+        self.prefs.theme = kind;
+        self.prefs.serif_ai = serif_ai;
+        self.prefs.save(&self.parley_home);
+        // Faces and sizes change, so every message needs measuring again.
+        if let Some(rv) = &self.room {
+            rv.list.remeasure();
+        }
+        cx.refresh_windows();
     }
 
     pub(crate) fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
@@ -1193,10 +1207,10 @@ impl Render for Workbench {
             .relative()
             .flex()
             .size_full()
-            .bg(c(theme::BG))
-            .text_color(c(theme::TEXT))
-            .font_family(theme::FONT_UI)
-            .text_size(px(theme::TEXT_MD))
+            .bg(c(theme::p().BG))
+            .text_color(c(theme::p().TEXT))
+            .font_family(theme::p().FONT_UI)
+            .text_size(px(theme::p().TEXT_MD))
             .child(self.render_rail(window, cx))
             .child(self.render_stage(window, cx))
             .when_some(self.render_modal(window, cx), |d, m| d.child(m))
