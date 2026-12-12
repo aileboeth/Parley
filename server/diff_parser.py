@@ -16,11 +16,62 @@ def parse_unified_diff(diff_text: str, *, max_lines_per_file: int = 2000) -> dic
     current_hunk: dict[str, Any] | None = None
     old_no = 0
     new_no = 0
+    # Lines still expected in the current hunk (from its `@@ -a,b +c,d @@` header).
+    # While either is positive, every line is hunk content, even one that starts
+    # with `--- ` / `+++ ` (a deleted `-- comment` or an added `++ x`).
+    old_left = 0
+    new_left = 0
     file_line_count = 0
     total_additions = 0
     total_deletions = 0
 
     for line in diff_text.splitlines():
+        if current_hunk is not None and (old_left > 0 or new_left > 0):
+            if line.startswith("+"):
+                kind = "add"
+            elif line.startswith("-"):
+                kind = "del"
+            elif line.startswith(" ") or line == "":
+                kind = "ctx"
+            elif line.startswith("\\"):
+                kind = "meta"
+            else:
+                kind = ""
+            if kind:
+                assert current_file is not None
+                if kind == "meta":
+                    if file_line_count < max_lines_per_file:
+                        current_hunk["lines"].append(
+                            {"kind": "meta", "old_no": None, "new_no": None, "text": line}
+                        )
+                    continue
+                if kind == "add":
+                    current_file["additions"] += 1
+                    total_additions += 1
+                    entry = {"kind": "add", "old_no": None, "new_no": new_no, "text": line[1:]}
+                    new_no += 1
+                    new_left -= 1
+                elif kind == "del":
+                    current_file["deletions"] += 1
+                    total_deletions += 1
+                    entry = {"kind": "del", "old_no": old_no, "new_no": None, "text": line[1:]}
+                    old_no += 1
+                    old_left -= 1
+                else:
+                    entry = {"kind": "ctx", "old_no": old_no, "new_no": new_no, "text": line[1:] if line else ""}
+                    old_no += 1
+                    new_no += 1
+                    old_left -= 1
+                    new_left -= 1
+                if file_line_count < max_lines_per_file:
+                    current_hunk["lines"].append(entry)
+                    file_line_count += 1
+                else:
+                    current_file["truncated"] = True
+                continue
+            # Anything else means the hunk header counts were off: fall through as a header.
+            old_left = new_left = 0
+
         m_diff = _DIFF_HEADER_RE.match(line)
         if m_diff:
             old_path, new_path = m_diff.group(1), m_diff.group(2)
@@ -36,6 +87,7 @@ def parse_unified_diff(diff_text: str, *, max_lines_per_file: int = 2000) -> dic
             }
             files.append(current_file)
             current_hunk = None
+            old_left = new_left = 0
             file_line_count = 0
             continue
 
@@ -70,6 +122,8 @@ def parse_unified_diff(diff_text: str, *, max_lines_per_file: int = 2000) -> dic
             new_lines = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
             old_no = old_start
             new_no = new_start
+            old_left = old_lines
+            new_left = new_lines
             current_hunk = {
                 "header": line,
                 "old_start": old_start,

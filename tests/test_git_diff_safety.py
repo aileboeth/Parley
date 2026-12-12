@@ -252,3 +252,38 @@ def test_structured_diff_and_merge_tree_preview(tmp_path: Path) -> None:
     parsed = parse_unified_diff("")
     assert parsed["total_files"] == 0
     storage.close()
+
+
+def test_diff_parser_keeps_lines_that_look_like_file_headers() -> None:
+    # A deleted `-- comment` shows up as `--- comment`, an added `++ x` as `+++ x`.
+    diff = (
+        "diff --git a/q.sql b/q.sql\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/q.sql\n"
+        "+++ b/q.sql\n"
+        "@@ -1,3 +1,3 @@\n"
+        " select 1;\n"
+        "--- old comment\n"
+        "+++ counter\n"
+        " select 2;\n"
+        "\\ No newline at end of file\n"
+        "diff --git a/b.txt b/b.txt\n"
+        "--- a/b.txt\n"
+        "+++ b/b.txt\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    )
+    parsed = parse_unified_diff(diff)
+    assert parsed["total_files"] == 2
+    assert parsed["total_additions"] == 2
+    assert parsed["total_deletions"] == 2
+    q = parsed["files"][0]
+    assert (q["additions"], q["deletions"]) == (1, 1)
+    lines = q["hunks"][0]["lines"]
+    assert [ln["kind"] for ln in lines] == ["ctx", "del", "add", "ctx", "meta"]
+    assert lines[1] == {"kind": "del", "old_no": 2, "new_no": None, "text": "-- old comment"}
+    assert lines[2] == {"kind": "add", "old_no": None, "new_no": 2, "text": "++ counter"}
+    assert (lines[3]["old_no"], lines[3]["new_no"]) == (3, 3)
+    b = parsed["files"][1]
+    assert b["path"] == "b.txt" and (b["additions"], b["deletions"]) == (1, 1)
