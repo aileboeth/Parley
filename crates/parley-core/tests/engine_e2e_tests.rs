@@ -356,8 +356,21 @@ async fn delegate_review_diff_merge_and_cleanup_e2e() {
     assert_eq!(detail.reviews.len(), 1);
     assert_eq!(detail.turns.len(), 1);
 
-    // 4. Dry-run preview & merge with cleanup
+    // 4. The merge lands on the checked-out branch, so it must be the job's base branch.
+    run_git(&repo, &["switch", "-c", "elsewhere"], true).unwrap();
+    let wrong = engine.preview_merge(&job.job_id).await.unwrap();
+    assert!(!wrong.on_base_branch);
+    assert!(!wrong.can_merge);
+    assert_eq!(wrong.base_branch, "main");
+    assert!(engine
+        .merge_job(&job.job_id, MergeRequest::default())
+        .await
+        .is_err());
+    run_git(&repo, &["switch", "main"], true).unwrap();
+
+    // Dry-run preview & merge with cleanup
     let preview = engine.preview_merge(&job.job_id).await.unwrap();
+    assert!(preview.on_base_branch);
     assert!(preview.can_merge);
 
     let merged = engine
@@ -372,6 +385,9 @@ async fn delegate_review_diff_merge_and_cleanup_e2e() {
         .await
         .unwrap();
     assert!(merged.merged);
+    // The codex slot still had the job branch checked out; it must be detached, not skipped.
+    assert!(merged.branch_deleted, "warnings: {:?}", merged.warnings);
+    assert!(!parley_core::git_ops::branch_exists(&repo, &job.branch_name));
     assert!(merged.cleanup.unwrap().cleaned);
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     assert!(repo.join("feature.txt").is_file());

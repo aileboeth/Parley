@@ -2243,7 +2243,8 @@ impl ParleyEngine {
         let eng = self.clone();
         let rp = PathBuf::from(job.repo_path);
         let bn = job.branch_name;
-        tokio::task::spawn_blocking(move || eng.inner.worktrees.preview_merge(&rp, &bn))
+        let bb = job.base_branch;
+        tokio::task::spawn_blocking(move || eng.inner.worktrees.preview_merge_into(&rp, &bn, &bb))
             .await
             .map_err(|e| ParleyError::Git(format!("merge preview join error: {e}")))?
     }
@@ -2273,12 +2274,13 @@ impl ParleyEngine {
         }
 
         let eng = self.clone();
-        let rp = PathBuf::from(job.repo_path);
-        let bn = job.branch_name;
+        let rp = PathBuf::from(&job.repo_path);
+        let bn = job.branch_name.clone();
+        let bb = job.base_branch.clone();
         let mut res = tokio::task::spawn_blocking(move || {
             eng.inner
                 .worktrees
-                .merge_branch_into_main(&rp, &bn, req.no_ff, req.delete_branch)
+                .merge_branch_into_main(&rp, &bn, &bb, req.no_ff)
         })
         .await
         .map_err(|e| ParleyError::Git(format!("merge join error: {e}")))??;
@@ -2290,6 +2292,17 @@ impl ParleyEngine {
                 ..Default::default()
             },
         )?;
+
+        if req.delete_branch {
+            match self.delete_merged_branch(&job).await {
+                Ok(()) => res.branch_deleted = true,
+                Err(e) => res.warnings.push(format!(
+                    "Merged, but branch {} was kept: {e}",
+                    job.branch_name
+                )),
+            }
+        }
+
         self.inner.events.emit(
             "job.merged",
             json!({
@@ -2297,6 +2310,8 @@ impl ParleyEngine {
                 "merged": res.merged,
                 "merge_commit": res.merge_commit,
                 "branch": res.branch,
+                "branch_deleted": res.branch_deleted,
+                "warnings": res.warnings,
                 "job": updated
             }),
             job_id,
@@ -2307,6 +2322,30 @@ impl ParleyEngine {
         }
         self.notify_state_change();
         Ok(res)
+    }
+
+    /// Delete a merged job branch, detaching the vendor slot first when it still has the
+    /// branch checked out. The slot is only touched while its vendor lock is free: if another
+    /// job holds it, that job has switched the slot to its own branch already.
+    async fn delete_merged_branch(&self, job: &JobRecord) -> std::result::Result<(), String> {
+        let vlock = self.inner.vendor_locks[&job.vendor].clone();
+        let guard = vlock.try_lock_owned().ok();
+        let slot = if guard.is_some() && !job.worktree_path.is_empty() {
+            Some(PathBuf::from(&job.worktree_path))
+        } else {
+            None
+        };
+        let eng = self.clone();
+        let rp = PathBuf::from(&job.repo_path);
+        let bn = job.branch_name.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let r = eng.inner.worktrees.delete_merged_branch(&rp, &bn, slot.as_deref());
+            drop(guard);
+            r
+        })
+        .await
+        .map_err(|e| format!("join error: {e}"))?;
+        res
     }
 
     pub async fn cleanup_job_session(&self, job_id: &str) -> Result<CleanupResult> {

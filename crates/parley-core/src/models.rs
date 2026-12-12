@@ -586,8 +586,15 @@ impl Default for MergeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergePreview {
+    /// Branch currently checked out in the main repository (the merge would land here).
     pub target_branch: String,
     pub branch_name: String,
+    /// Branch the job was started from.
+    #[serde(default)]
+    pub base_branch: String,
+    /// False when the main repository has a different branch checked out than `base_branch`.
+    #[serde(default = "default_true")]
+    pub on_base_branch: bool,
     pub main_is_clean: bool,
     pub dirty_files: Vec<String>,
     pub has_conflicts: bool,
@@ -600,6 +607,12 @@ pub struct MergeResult {
     pub merged: bool,
     pub merge_commit: String,
     pub branch: String,
+    /// True when `delete_branch` was requested and the job branch is gone.
+    #[serde(default)]
+    pub branch_deleted: bool,
+    /// Non-fatal problems after a successful merge (e.g. the branch could not be deleted).
+    #[serde(default)]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub cleanup: Option<CleanupResult>,
 }

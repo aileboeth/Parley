@@ -798,8 +798,20 @@ impl WorktreeManager {
 
     /// Non-destructive dry-run merge conflict check using `git merge-tree --write-tree`.
     pub fn preview_merge(&self, repo_path: &Path, branch_name: &str) -> Result<MergePreview> {
+        self.preview_merge_into(repo_path, branch_name, "")
+    }
+
+    /// Like [`Self::preview_merge`], also checking that the main repository still has the
+    /// job's base branch checked out (the merge lands on whatever is checked out).
+    pub fn preview_merge_into(
+        &self,
+        repo_path: &Path,
+        branch_name: &str,
+        base_branch: &str,
+    ) -> Result<MergePreview> {
         let dirty = get_dirty_files(repo_path)?;
         let current_branch = get_current_branch(repo_path)?;
+        let on_base_branch = !base_branch_mismatch(repo_path, &current_branch, base_branch);
         if !branch_exists(repo_path, branch_name) {
             return Err(ParleyError::Git(format!(
                 "Branch {branch_name} does not exist."
@@ -835,21 +847,32 @@ impl WorktreeManager {
         Ok(MergePreview {
             target_branch: current_branch,
             branch_name: branch_name.to_string(),
+            base_branch: base_branch.to_string(),
+            on_base_branch,
             main_is_clean,
             dirty_files: dirty.into_iter().take(30).collect(),
             has_conflicts,
             conflict_files,
-            can_merge: main_is_clean && !has_conflicts,
+            can_merge: main_is_clean && !has_conflicts && on_base_branch,
         })
     }
 
+    /// Merge `branch_name` into the main repository's checked-out branch, which must be the
+    /// job's `base_branch` when that names a branch.
     pub fn merge_branch_into_main(
         &self,
         repo_path: &Path,
         branch_name: &str,
+        base_branch: &str,
         no_ff: bool,
-        delete_branch: bool,
     ) -> Result<MergeResult> {
+        let current = get_current_branch(repo_path)?;
+        if base_branch_mismatch(repo_path, &current, base_branch) {
+            return Err(ParleyError::Conflict(format!(
+                "The main repository has `{current}` checked out, but this job was based on `{base_branch}`. \
+                 Switch to `{base_branch}` before merging."
+            )));
+        }
         let dirty = get_dirty_files(repo_path)?;
         if !dirty.is_empty() {
             let sample: Vec<&str> = dirty.iter().take(15).map(String::as_str).collect();
@@ -891,15 +914,43 @@ impl WorktreeManager {
             .stdout
             .trim()
             .to_string();
-        if delete_branch {
-            let _ = run_git(repo_path, &["branch", "-d", branch_name], false);
-        }
 
         Ok(MergeResult {
             merged: true,
             merge_commit: merge_sha,
             branch: branch_name.to_string(),
+            branch_deleted: false,
+            warnings: Vec::new(),
             cleanup: None,
         })
     }
+
+    /// Delete a merged job branch. The vendor slot that ran the job usually still has it
+    /// checked out (git refuses to delete such a branch), so detach the slot first when given.
+    /// Callers pass `slot_worktree` only while holding that vendor's lock.
+    pub fn delete_merged_branch(
+        &self,
+        repo_path: &Path,
+        branch_name: &str,
+        slot_worktree: Option<&Path>,
+    ) -> std::result::Result<(), String> {
+        if let Some(wt) = slot_worktree.filter(|wt| wt.join(".git").exists()) {
+            let on_branch = run_git(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"], false)
+                .map(|r| r.exit_code == 0 && r.stdout.trim() == branch_name)
+                .unwrap_or(false);
+            if on_branch {
+                run_git(wt, &["switch", "--detach", "--quiet"], true).map_err(|e| e.to_string())?;
+            }
+        }
+        run_git(repo_path, &["branch", "-d", branch_name], true)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// True when `base_branch` names a branch and a different one is checked out. A job started
+/// from a detached HEAD records a commit sha instead; there is no branch to compare against.
+fn base_branch_mismatch(repo_path: &Path, current: &str, base_branch: &str) -> bool {
+    let base = base_branch.trim();
+    !base.is_empty() && current != base && branch_exists(repo_path, base)
 }
