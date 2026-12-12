@@ -423,13 +423,14 @@ impl WorktreeManager {
                 true,
             )?;
             self.copy_bootstrap_files(&resolved_repo, &wt_path, &repo_cfg.bootstrap_files);
-            let initial_hashes = compute_lockfile_hashes(&wt_path, &repo_cfg.lockfiles);
+            // A fresh checkout has no installed dependencies: record no lockfile as synced so
+            // the first turn's sync installs them.
             return self.storage.upsert_slot(
                 &repo_str,
                 vendor,
                 &wt_str,
                 port,
-                Some(initial_hashes),
+                Some(BTreeMap::new()),
                 Some(false),
                 None,
                 None,
@@ -684,6 +685,20 @@ impl WorktreeManager {
         env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
         env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
 
+        // Lockfiles recorded as synced afterwards: unchanged ones, installed ones, and ones no
+        // install command applies to. A missing tool or a failed install keeps the old hash
+        // so the next turn retries instead of silently running without dependencies.
+        let mut synced: BTreeMap<String, String> = new_hashes
+            .iter()
+            .filter(|(rel, _)| !changed.contains(rel))
+            .map(|(rel, h)| (rel.clone(), h.clone()))
+            .collect();
+        let keep_old = |rel: &String, synced: &mut BTreeMap<String, String>| {
+            if let Some(old) = old_hashes.get(rel) {
+                synced.insert(rel.clone(), old.clone());
+            }
+        };
+
         let mut installed = Vec::new();
         for rel in &changed {
             let lf_path = wt_path.join(rel);
@@ -702,6 +717,7 @@ impl WorktreeManager {
                 ProcessCommand::Shell(cmd_str.clone())
             } else if let Some(default_argv) = default_lockfile_install_cmd(lf_name) {
                 if which::which(default_argv[0]).is_err() {
+                    keep_old(rel, &mut synced);
                     continue;
                 }
                 #[cfg(windows)]
@@ -715,10 +731,12 @@ impl WorktreeManager {
                     ProcessCommand::Argv(default_argv.iter().map(|s| (*s).to_string()).collect())
                 }
             } else {
+                // No install command applies to this lockfile type: nothing to retry.
+                synced.insert(rel.clone(), new_hashes[rel].clone());
                 continue;
             };
 
-            if let Ok(res) = run_process_in_job(RunProcessOptions {
+            let ok = run_process_in_job(RunProcessOptions {
                 cmd: proc_cmd,
                 cwd: lf_dir,
                 env: &env,
@@ -727,10 +745,14 @@ impl WorktreeManager {
                 log_path: None,
                 cancel: None,
                 on_stdout_line: None,
-            }) {
-                if res.exit_code == 0 {
-                    installed.push(rel.clone());
-                }
+            })
+            .map(|res| res.exit_code == 0 && !res.timed_out)
+            .unwrap_or(false);
+            if ok {
+                installed.push(rel.clone());
+                synced.insert(rel.clone(), new_hashes[rel].clone());
+            } else {
+                keep_old(rel, &mut synced);
             }
         }
 
@@ -741,7 +763,7 @@ impl WorktreeManager {
             vendor,
             &wt_str,
             port,
-            Some(new_hashes),
+            Some(synced),
             None,
             None,
             None,

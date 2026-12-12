@@ -143,6 +143,61 @@ fn safety_guard_allows_env_example_and_warns_out_of_scope() {
 }
 
 #[test]
+fn fresh_slot_installs_dependencies_and_failed_installs_retry() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+    std::fs::write(repo.join("deps.lock"), "dep-a 1.0\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "lockfile"], true).unwrap();
+
+    let ok_log = tmp.path().join("ok_installs.txt");
+    let fail_log = tmp.path().join("failed_installs.txt");
+    let mut ok_cfg = RepoConfig::default();
+    ok_cfg.lockfiles = vec!["deps.lock".to_string()];
+    // Unquoted on purpose (temp paths have no spaces); quoting is covered separately.
+    ok_cfg
+        .install_cmds
+        .insert("deps.lock".to_string(), format!("echo x>>{}", ok_log.display()));
+    let mut fail_cfg = ok_cfg.clone();
+    fail_cfg.install_cmds.insert(
+        "deps.lock".to_string(),
+        format!("echo x>>{} & exit 1", fail_log.display()),
+    );
+    let lines = |p: &Path| {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // A brand-new slot has no dependencies installed: the first turn installs them once.
+    let first = wm
+        .prepare_branch_for_turn(&cfg, &repo, "codex", "parley/j_dep1", "main", true, &ok_cfg)
+        .unwrap();
+    assert_eq!(first.installed_lockfiles, vec!["deps.lock".to_string()]);
+    let again = wm
+        .prepare_branch_for_turn(&cfg, &repo, "codex", "parley/j_dep1", "main", false, &ok_cfg)
+        .unwrap();
+    assert!(again.installed_lockfiles.is_empty());
+    assert_eq!(lines(&ok_log), 1);
+
+    // A failed install is not recorded as synced, so every turn retries it.
+    for _ in 0..2 {
+        let prep = wm
+            .prepare_branch_for_turn(&cfg, &repo, "agy", "parley/j_dep2", "main", true, &fail_cfg)
+            .unwrap();
+        assert!(prep.installed_lockfiles.is_empty());
+    }
+    assert_eq!(lines(&fail_log), 2);
+}
+
+#[test]
 fn worktree_push_is_blocked_non_invasively_and_merge_preview_detects_conflicts() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("parley-home");
