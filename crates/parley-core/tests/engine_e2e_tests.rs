@@ -30,6 +30,9 @@ enum MockBehavior {
     WriteSecretEnv,
     SlowCancelable { delay_ms: u64, started_flag: Arc<AtomicBool> },
     ConsultOpinion { stance: String },
+    /// Reads the user's uncommitted work, then tries to write (like agy, which has no
+    /// read-only mode).
+    ConsultWriter,
     ReviewApprove,
 }
 
@@ -170,12 +173,40 @@ impl VendorRunner for MockRunner {
                 duration_sec: 0.05,
                 error: String::new(),
             }),
+            MockBehavior::ConsultWriter => {
+                let wip = std::fs::read_to_string(req.cwd.join("wip.txt")).unwrap_or_default();
+                let hello = std::fs::read_to_string(req.cwd.join("hello.txt")).unwrap_or_default();
+                std::fs::write(req.cwd.join("hello.txt"), "agent wrote\n")?;
+                std::fs::write(req.cwd.join("sneaky.txt"), "x\n")?;
+                let stance = format!("saw:{}|{}", wip.trim(), hello.trim());
+                Ok(TurnResult {
+                    ok: true,
+                    exit_code: 0,
+                    timed_out: false,
+                    session_id: String::new(),
+                    raw_text: stance.clone(),
+                    structured: Some(json!({
+                        "stance": stance,
+                        "proposal": "",
+                        "risks": [],
+                        "files_checked": []
+                    })),
+                    input_tokens: 1,
+                    cache_read_tokens: 0,
+                    output_tokens: 1,
+                    duration_sec: 0.01,
+                    error: String::new(),
+                })
+            }
             MockBehavior::ReviewApprove => Ok(TurnResult {
                 ok: true,
                 exit_code: 0,
                 timed_out: false,
                 session_id: String::new(),
-                raw_text: "LGTM".to_string(),
+                raw_text: format!(
+                    "LGTM feature_present={}",
+                    req.cwd.join("feature.txt").is_file()
+                ),
                 structured: Some(json!({
                     "verdict": "approve",
                     "summary": "Looks clean and well-tested",
@@ -316,6 +347,10 @@ async fn delegate_review_diff_merge_and_cleanup_e2e() {
         .unwrap();
     assert_eq!(rev_waited.jobs[0].status, JobStatus::Completed);
     assert!(rev_waited.jobs[0].summary.contains("[approve]"));
+    assert!(
+        rev_waited.jobs[0].raw_text.contains("feature_present=true"),
+        "the reviewer must run in a checkout of the job branch"
+    );
 
     let detail = engine.get_job_detail(&job.job_id, 20).unwrap();
     assert_eq!(detail.reviews.len(), 1);
@@ -434,6 +469,68 @@ async fn safety_block_and_unblock_discard_resets_worktree_cleanly() {
     assert!(
         get_dirty_files(wt).unwrap().is_empty(),
         "unblock(Discard) must reset worktree clean before lifting block"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn readonly_consult_sees_uncommitted_work_but_cannot_write_to_the_repo() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    // Uncommitted state the consult should see.
+    std::fs::write(repo.join("hello.txt"), "user wip edit\n").unwrap();
+    std::fs::write(repo.join("wip.txt"), "draft\n").unwrap();
+
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::ConsultWriter,
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+
+    let submitted = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Agy],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "What do you see?".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let waited = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: submitted.job_ids.clone(),
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let job = &waited.jobs[0];
+    assert_eq!(job.status, JobStatus::Completed, "error: {}", job.error);
+    assert_eq!(job.summary, "saw:draft|user wip edit");
+
+    assert_eq!(std::fs::read_to_string(repo.join("hello.txt")).unwrap(), "user wip edit\n");
+    assert!(!repo.join("sneaky.txt").exists());
+    assert_eq!(std::fs::read_to_string(repo.join("wip.txt")).unwrap(), "draft\n");
+    assert!(
+        job.warnings.iter().any(|w| w.contains("read-only turn") && w.contains("sneaky.txt")),
+        "warnings: {:?}",
+        job.warnings
     );
 
     engine.shutdown().await;

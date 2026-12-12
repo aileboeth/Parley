@@ -22,7 +22,7 @@ use crate::error::{ParleyError, Result};
 use crate::events::{parse_live_log_line, EventBus};
 use crate::git_ops::{
     ensure_pre_push_hook, get_current_branch, inspect_repo_live, list_tracked_files, run_git,
-    validate_git_repo, WorktreeManager,
+    validate_git_repo, ReadonlySnapshot, SnapshotBase, WorktreeManager,
 };
 use crate::models::{
     consult_result_schema, delegate_result_schema, review_result_schema, CleanupResult,
@@ -155,8 +155,9 @@ fn build_review_prompt(
     let mut sections = vec![format!(
         "[Parley Cross-Vendor Code Review for job `{}` (author: `{}`, branch: `{}`)]\n\
          RULES: STRICTLY READ-ONLY. Inspect the diff, test output, and surrounding codebase to catch \
-         real bugs, edge cases, contract mismatches, or security regressions.",
-        target_job.job_id, target_job.vendor, target_job.branch_name
+         real bugs, edge cases, contract mismatches, or security regressions.\n\
+         Your working directory is a checkout of `{}` with the author's changes applied.",
+        target_job.job_id, target_job.vendor, target_job.branch_name, target_job.branch_name
     )];
     if !target_job.user_verbatim.is_empty() {
         sections.push(format!(
@@ -348,6 +349,58 @@ impl ParleyEngine {
 
     fn notify_state_change(&self) {
         self.inner.state_notify.notify_waiters();
+    }
+
+    async fn prepare_readonly_snapshot(
+        &self,
+        repo_path: &Path,
+        vendor: Vendor,
+        base: SnapshotBase,
+    ) -> Result<ReadonlySnapshot> {
+        let eng = self.clone();
+        let cfg = self.config_snapshot();
+        let rp = repo_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            eng.inner
+                .worktrees
+                .prepare_readonly_snapshot(&cfg, &rp, vendor.as_str(), &base)
+        })
+        .await
+        .map_err(|e| ParleyError::Git(format!("snapshot join error: {e}")))?
+    }
+
+    /// Reset the snapshot after a read-only turn and turn any write the agent made into a
+    /// warning (the user's repository was never exposed to it).
+    async fn finish_readonly_snapshot(
+        &self,
+        job_id: &str,
+        vendor: Vendor,
+        snap: ReadonlySnapshot,
+    ) -> Vec<String> {
+        let eng = self.clone();
+        let mut warnings = snap.warnings.clone();
+        let touched = tokio::task::spawn_blocking(move || {
+            eng.inner.worktrees.finish_readonly_snapshot(&snap)
+        })
+        .await
+        .unwrap_or_default();
+        if !touched.is_empty() {
+            let preview: Vec<&str> = touched.iter().take(10).map(String::as_str).collect();
+            warnings.push(format!(
+                "{} wrote {} file(s) during a read-only turn; the writes stayed in Parley's snapshot and were discarded: {}",
+                vendor.display_name(),
+                touched.len(),
+                preview.join(", ")
+            ));
+        }
+        if !warnings.is_empty() {
+            self.inner.events.emit(
+                "job.safety_warning",
+                json!({"job_id": job_id, "warnings": warnings}),
+                job_id,
+            );
+        }
+        warnings
     }
 
     fn resolve_model_effort(
@@ -1734,6 +1787,10 @@ impl ParleyEngine {
             );
             self.notify_state_change();
 
+            let snapshot = self
+                .prepare_readonly_snapshot(&repo_path, vendor, SnapshotBase::WorkingTree)
+                .await?;
+
             let prompt = build_consult_prompt(&question, &user_verbatim, &files);
             let turn_id = self.inner.storage.create_turn(
                 &job_id,
@@ -1757,7 +1814,7 @@ impl ParleyEngine {
                 turn_no: 1,
                 kind: JobKind::Consult,
                 vendor,
-                cwd: repo_path,
+                cwd: snapshot.path.clone(),
                 prompt,
                 log_path,
                 port,
@@ -1776,7 +1833,9 @@ impl ParleyEngine {
             let runner = self.inner.runners[&vendor].clone();
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
-                .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))??;
+                .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))?;
+            let warnings = self.finish_readonly_snapshot(&job_id, vendor, snapshot).await;
+            let t_res = t_res?;
 
             let status = if cancel_flag.load(Ordering::SeqCst) {
                 JobStatus::Cancelled
@@ -1818,6 +1877,7 @@ impl ParleyEngine {
                     summary: Some(summary),
                     raw_text: Some(t_res.raw_text),
                     structured: Some(t_res.structured),
+                    warnings: Some(warnings),
                     error: Some(t_res.error),
                     last_active_at: Some(utc_now_iso()),
                     total_input_tokens: Some(t_res.input_tokens),
@@ -1931,6 +1991,14 @@ impl ParleyEngine {
                 .unwrap_or_default()
             };
 
+            let snapshot = self
+                .prepare_readonly_snapshot(
+                    &repo_path,
+                    reviewer,
+                    SnapshotBase::Ref(target_job.branch_name.clone()),
+                )
+                .await?;
+
             let prompt = build_review_prompt(&target_job, &diff_stat, &diff_text, &instructions);
             let turn_id = self.inner.storage.create_turn(
                 &job_id,
@@ -1961,7 +2029,7 @@ impl ParleyEngine {
                 turn_no: 1,
                 kind: JobKind::Review,
                 vendor: reviewer,
-                cwd: repo_path,
+                cwd: snapshot.path.clone(),
                 prompt,
                 log_path,
                 port,
@@ -1980,7 +2048,9 @@ impl ParleyEngine {
             let runner = self.inner.runners[&reviewer].clone();
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
-                .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))??;
+                .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))?;
+            let warnings = self.finish_readonly_snapshot(&job_id, reviewer, snapshot).await;
+            let t_res = t_res?;
 
             let status = if cancel_flag.load(Ordering::SeqCst) {
                 JobStatus::Cancelled
@@ -2036,6 +2106,7 @@ impl ParleyEngine {
                     raw_text: Some(t_res.raw_text),
                     structured: Some(t_res.structured),
                     diff_stat: Some(diff_stat),
+                    warnings: Some(warnings),
                     error: Some(t_res.error),
                     last_active_at: Some(utc_now_iso()),
                     total_input_tokens: Some(t_res.input_tokens),

@@ -298,6 +298,66 @@ pub fn compute_lockfile_hashes(
     hashes
 }
 
+/// What a read-only snapshot worktree should contain.
+#[derive(Debug, Clone)]
+pub enum SnapshotBase {
+    /// The main repository as the user sees it: `HEAD` plus uncommitted changes to tracked
+    /// files and non-ignored untracked files.
+    WorkingTree,
+    /// A committed ref (e.g. a job branch under review), checked out detached.
+    Ref(String),
+}
+
+/// A per-(repo, vendor) detached worktree that read-only turns (consult / review) run in, so
+/// a vendor without an enforced read-only mode can never write into the user's repository.
+#[derive(Debug, Clone)]
+pub struct ReadonlySnapshot {
+    pub path: PathBuf,
+    /// Content fingerprint of every changed/untracked file right before the turn.
+    baseline: BTreeMap<String, String>,
+    /// Problems reproducing the working tree (overlay patch failed, files skipped, ...).
+    pub warnings: Vec<String>,
+}
+
+const SNAPSHOT_UNTRACKED_MAX_FILES: usize = 500;
+const SNAPSHOT_UNTRACKED_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Hash every file `git status` reports as changed or untracked (paths relative to `path`).
+fn worktree_fingerprint(path: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(res) = run_git(
+        path,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+        false,
+    ) else {
+        return out;
+    };
+    let mut entries = res.stdout.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let code = &entry[..2];
+        let rel = &entry[3..];
+        if code.starts_with('R') || code.starts_with('C') {
+            // `-z` puts the rename source in the next field.
+            let _ = entries.next();
+        }
+        let hash = match std::fs::read(path.join(rel)) {
+            Ok(bytes) => sha256_hex(&bytes),
+            Err(_) => "<missing>".to_string(),
+        };
+        out.insert(rel.to_string(), hash);
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedWorktree {
     pub worktree_path: PathBuf,
@@ -407,6 +467,146 @@ impl WorktreeManager {
             }
             let _ = std::fs::copy(&src, &dst);
         }
+    }
+
+    pub fn readonly_snapshot_path_for(
+        config: &ParleyConfig,
+        repo_path: &Path,
+        vendor: &str,
+    ) -> PathBuf {
+        config
+            .worktrees_dir()
+            .join(repo_slug(repo_path))
+            .join(format!("{vendor}-readonly"))
+    }
+
+    /// Create or refresh the read-only snapshot worktree for `(repo, vendor)`.
+    /// Callers hold the vendor lock, so one snapshot per vendor is never shared by two turns.
+    pub fn prepare_readonly_snapshot(
+        &self,
+        config: &ParleyConfig,
+        repo_path: &Path,
+        vendor: &str,
+        base: &SnapshotBase,
+    ) -> Result<ReadonlySnapshot> {
+        let repo = normalize_path(repo_path);
+        let snap_path = Self::readonly_snapshot_path_for(config, &repo, vendor);
+        let commit = match base {
+            SnapshotBase::WorkingTree => "HEAD".to_string(),
+            SnapshotBase::Ref(r) => r.clone(),
+        };
+        // Resolve in the main repository; worktrees share refs and objects.
+        let sha = run_git(&repo, &["rev-parse", "--verify", &format!("{commit}^{{commit}}")], true)?
+            .stdout
+            .trim()
+            .to_string();
+
+        if snap_path.join(".git").exists() {
+            run_git(&snap_path, &["reset", "--hard", "--quiet"], true)?;
+            run_git(&snap_path, &["clean", "-fdq"], true)?;
+            run_git(&snap_path, &["checkout", "--detach", "--force", "--quiet", &sha], true)?;
+        } else {
+            if let Some(parent) = snap_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let _ = run_git(&repo, &["worktree", "prune"], false);
+            if snap_path.exists() {
+                let _ = std::fs::remove_dir_all(&snap_path);
+            }
+            let snap_str = snap_path.to_string_lossy().to_string();
+            run_git(&repo, &["worktree", "add", "--detach", "--quiet", &snap_str, &sha], true)?;
+        }
+
+        let mut warnings = Vec::new();
+        if matches!(base, SnapshotBase::WorkingTree) {
+            self.overlay_working_tree(&repo, &snap_path, &mut warnings);
+        }
+
+        Ok(ReadonlySnapshot {
+            baseline: worktree_fingerprint(&snap_path),
+            path: snap_path,
+            warnings,
+        })
+    }
+
+    /// Reproduce the user's uncommitted state inside the snapshot: tracked changes as a patch
+    /// (left uncommitted, so `git diff` there shows the same thing as in the repository) and
+    /// non-ignored untracked files copied over.
+    fn overlay_working_tree(&self, repo: &Path, snap: &Path, warnings: &mut Vec<String>) {
+        if let Ok(diff) = run_git(repo, &["diff", "HEAD", "--binary"], false) {
+            if diff.exit_code == 0 && !diff.stdout.trim().is_empty() {
+                let patch_path = snap.with_extension("overlay.patch");
+                let applied = std::fs::write(&patch_path, diff.stdout.as_bytes())
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| {
+                        let p = patch_path.to_string_lossy().to_string();
+                        run_git(snap, &["apply", "--binary", "--whitespace=nowarn", &p], true)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    });
+                let _ = std::fs::remove_file(&patch_path);
+                if let Err(e) = applied {
+                    warnings.push(format!(
+                        "Uncommitted changes could not be reproduced in the read-only snapshot; the agent saw HEAD only ({e})"
+                    ));
+                }
+            }
+        }
+
+        let Ok(untracked) = run_git(
+            repo,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            false,
+        ) else {
+            return;
+        };
+        let mut copied = 0usize;
+        let mut skipped = 0usize;
+        for rel in untracked.stdout.split('\0').filter(|s| !s.is_empty()) {
+            let src = repo.join(rel);
+            let Ok(meta) = std::fs::metadata(&src) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if copied >= SNAPSHOT_UNTRACKED_MAX_FILES || meta.len() > SNAPSHOT_UNTRACKED_MAX_BYTES {
+                skipped += 1;
+                continue;
+            }
+            let dst = snap.join(rel);
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "{skipped} untracked file(s) were too large or too many to copy into the read-only snapshot"
+            ));
+        }
+    }
+
+    /// After a read-only turn: report every file the agent changed in the snapshot, then reset
+    /// it. Returns the changed paths (empty when the agent stayed read-only).
+    pub fn finish_readonly_snapshot(&self, snap: &ReadonlySnapshot) -> Vec<String> {
+        let after = worktree_fingerprint(&snap.path);
+        let mut touched: BTreeSet<String> = BTreeSet::new();
+        for (rel, hash) in &after {
+            if snap.baseline.get(rel) != Some(hash) {
+                touched.insert(rel.clone());
+            }
+        }
+        for rel in snap.baseline.keys() {
+            if !after.contains_key(rel) {
+                touched.insert(rel.clone());
+            }
+        }
+        let _ = run_git(&snap.path, &["reset", "--hard", "--quiet"], false);
+        let _ = run_git(&snap.path, &["clean", "-fdq"], false);
+        touched.into_iter().collect()
     }
 
     #[allow(clippy::too_many_arguments)]
