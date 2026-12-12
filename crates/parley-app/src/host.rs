@@ -59,6 +59,8 @@ impl ParleyHost {
     }
 
     /// Dynamically bind (or unbind when empty) the system-wide global hotkey on the UI thread.
+    /// Fire-and-forget: failures are only logged. On the UI thread prefer
+    /// `crate::desktop::apply_global_hotkey`, which returns the OS result.
     pub fn set_global_hotkey(&self, spec: impl Into<String>) {
         let _ = self
             .desktop_cmd_tx

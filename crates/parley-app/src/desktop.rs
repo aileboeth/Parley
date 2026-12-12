@@ -187,6 +187,19 @@ mod win_desktop {
 
 pub use win_desktop::DesktopIntegration;
 
+// Lives on the UI thread as a GPUI global so the frontend can register hotkeys synchronously.
+impl gpui::Global for DesktopIntegration {}
+
+/// Register (or clear, with `""`) the system-wide hotkey now and report whether the OS
+/// accepted it. Settings UI: call this first and persist with `engine.update_settings` only
+/// on `Ok`, so an invalid or already-taken combination is never saved.
+pub fn apply_global_hotkey(cx: &mut gpui::App, spec: &str) -> Result<(), String> {
+    if !cx.has_global::<DesktopIntegration>() {
+        return Err("Desktop integration is not initialised".to_string());
+    }
+    cx.global_mut::<DesktopIntegration>().set_hotkey(spec)
+}
+
 pub fn create_desktop_channel() -> broadcast::Sender<DesktopCommand> {
     let (tx, _) = broadcast::channel(64);
     tx

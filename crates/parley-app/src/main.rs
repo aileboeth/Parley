@@ -168,8 +168,8 @@ fn main() {
         .detach();
 
         // Keep tray icon & global hotkey alive on the GPUI UI thread for the app lifetime.
-        let mut desktop_guard = DesktopIntegration::init(&initial_hotkey, desktop_cmd_tx.clone());
-        let mut desktop_rx = desktop_guard.subscribe();
+        cx.set_global(DesktopIntegration::init(&initial_hotkey, desktop_cmd_tx.clone()));
+        let mut desktop_rx = cx.global::<DesktopIntegration>().subscribe();
 
         open_main_window(cx, ipc_online);
 
@@ -186,9 +186,11 @@ fn main() {
                         });
                     }
                     Ok(DesktopCommand::UpdateHotkey(spec)) => {
-                        if let Err(e) = desktop_guard.set_hotkey(&spec) {
-                            warn!("Failed updating global hotkey: {e}");
-                        }
+                        let _ = cx.update(|cx| {
+                            if let Err(e) = crate::desktop::apply_global_hotkey(cx, &spec) {
+                                warn!("Failed updating global hotkey: {e}");
+                            }
+                        });
                     }
                     Ok(DesktopCommand::Quit) => {
                         let _ = cx.update(|cx| {
