@@ -277,3 +277,40 @@ fn conpty_terminal_manager_spawns_and_captures_screen_snapshot() {
     }
     mgr.kill_all();
 }
+
+#[cfg(windows)]
+#[test]
+fn conpty_reports_exit_when_the_child_exits() {
+    use parley_core::terminal::TerminalEvent;
+
+    let tmp = TempDir::new().unwrap();
+    let mgr = TerminalManager::new();
+    let mut rx = mgr.subscribe();
+    let info = mgr
+        .spawn(TerminalSpawnRequest {
+            cwd: tmp.path().to_path_buf(),
+            program: Some("cmd.exe".to_string()),
+            args: vec!["/C".to_string(), "exit 3".to_string()],
+            env: Default::default(),
+            cols: 80,
+            rows: 24,
+            label: "exit".to_string(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exit_code = None;
+    while Instant::now() < deadline && exit_code.is_none() {
+        match rx.try_recv() {
+            Ok(TerminalEvent::Exited { session_id, exit_code: code }) if session_id == info.session_id => {
+                exit_code = Some(code);
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let snap = mgr.screen_snapshot(&info.session_id, 0).unwrap();
+    assert_eq!(exit_code, Some(Some(3)), "Exited event must fire when the child exits");
+    assert!(!snap.alive);
+    mgr.kill_all();
+}

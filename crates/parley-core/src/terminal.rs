@@ -159,8 +159,67 @@ struct SessionState {
     raw_ring: VecDeque<u8>,
 }
 
+/// Answer the VT status queries ConPTY blocks on (`ESC[6n` cursor position, `ESC[5n` status,
+/// `ESC[c` / `ESC[0c` device attributes). `tail` carries up to 3 unanswered bytes between reads
+/// so a query split across two reads is still seen; bytes of an answered query are never kept,
+/// so a query ending a read is not answered twice.
+pub(crate) fn answer_vt_queries(
+    tail: &mut Vec<u8>,
+    chunk: &[u8],
+    cursor_row: u16,
+    cursor_col: u16,
+) -> Vec<u8> {
+    let mut scan = Vec::with_capacity(tail.len() + chunk.len());
+    scan.extend_from_slice(tail);
+    scan.extend_from_slice(chunk);
+
+    let mut reply: Vec<u8> = Vec::new();
+    let mut idx = 0usize;
+    let mut consumed = 0usize;
+    while idx < scan.len() {
+        let rest = &scan[idx..];
+        let matched = if rest.starts_with(b"\x1b[6n") {
+            reply.extend_from_slice(format!("\x1b[{};{}R", cursor_row + 1, cursor_col + 1).as_bytes());
+            4
+        } else if rest.starts_with(b"\x1b[5n") {
+            reply.extend_from_slice(b"\x1b[0n");
+            4
+        } else if rest.starts_with(b"\x1b[0c") {
+            reply.extend_from_slice(b"\x1b[?62;c");
+            4
+        } else if rest.starts_with(b"\x1b[c") {
+            reply.extend_from_slice(b"\x1b[?62;c");
+            3
+        } else {
+            0
+        };
+        if matched > 0 {
+            idx += matched;
+            consumed = idx;
+        } else {
+            idx += 1;
+        }
+    }
+    let keep_from = consumed.max(scan.len().saturating_sub(3));
+    tail.clear();
+    tail.extend_from_slice(&scan[keep_from..]);
+    reply
+}
+
+/// Record the child's exit once. Returns true for the caller that made the transition.
+fn mark_exited(state: &Mutex<SessionState>, exit_code: Option<i32>) -> bool {
+    let mut st = state.lock().expect("terminal state lock");
+    if !st.info.alive {
+        return false;
+    }
+    st.info.alive = false;
+    st.info.exit_code = exit_code;
+    true
+}
+
 struct TerminalSession {
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// `None` once the child has exited and the pseudoconsole was closed.
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     state: Arc<Mutex<SessionState>>,
@@ -280,7 +339,7 @@ impl TerminalManager {
         }));
 
         let session = Arc::new(TerminalSession {
-            master: Mutex::new(pair.master),
+            master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(writer),
             child: Mutex::new(child),
             state: state.clone(),
@@ -320,37 +379,8 @@ impl TerminalManager {
 
                         // Respond to standard VT100/ConPTY status queries so Windows ConPTY
                         // never stalls waiting for a Cursor Position Report.
-                        let mut scan = Vec::with_capacity(query_tail.len() + chunk.len());
-                        scan.extend_from_slice(&query_tail);
-                        scan.extend_from_slice(chunk);
-
-                        let mut reply: Vec<u8> = Vec::new();
-                        let mut idx = 0usize;
-                        while idx < scan.len() {
-                            if scan[idx..].starts_with(b"\x1b[6n") {
-                                reply.extend_from_slice(
-                                    format!("\x1b[{};{}R", cursor_row + 1, cursor_col + 1)
-                                        .as_bytes(),
-                                );
-                                idx += 4;
-                            } else if scan[idx..].starts_with(b"\x1b[5n") {
-                                reply.extend_from_slice(b"\x1b[0n");
-                                idx += 4;
-                            } else if scan[idx..].starts_with(b"\x1b[0c") {
-                                reply.extend_from_slice(b"\x1b[?62;c");
-                                idx += 4;
-                            } else if scan[idx..].starts_with(b"\x1b[c") {
-                                reply.extend_from_slice(b"\x1b[?62;c");
-                                idx += 3;
-                            } else {
-                                idx += 1;
-                            }
-                        }
-                        query_tail.clear();
-                        let keep = scan.len().min(3);
-                        if keep > 0 {
-                            query_tail.extend_from_slice(&scan[scan.len() - keep..]);
-                        }
+                        let reply =
+                            answer_vt_queries(&mut query_tail, chunk, cursor_row, cursor_col);
                         if !reply.is_empty() {
                             if let Some(sess) = session_weak.upgrade() {
                                 if let Ok(mut w) = sess.writer.lock() {
@@ -373,20 +403,56 @@ impl TerminalManager {
                 }
             }
 
-            let exit_code = session_weak.upgrade().and_then(|sess| {
+            // EOF: report the exit unless the waiter already did. Never block on `wait()` while
+            // holding the child lock (`kill` needs it).
+            let exited = session_weak.upgrade().and_then(|sess| {
                 let mut child = sess.child.lock().ok()?;
-                child.wait().ok().map(|st| st.exit_code() as i32)
+                child.try_wait().ok().flatten().map(|st| st.exit_code() as i32)
             });
-
-            {
-                let mut st = state.lock().expect("terminal state lock");
-                st.info.alive = false;
-                st.info.exit_code = exit_code;
+            if let Some(code) = exited {
+                if mark_exited(&state, Some(code)) {
+                    let _ = events_tx.send(TerminalEvent::Exited {
+                        session_id: sid_clone,
+                        exit_code: Some(code),
+                    });
+                }
             }
-            let _ = events_tx.send(TerminalEvent::Exited {
-                session_id: sid_clone,
-                exit_code,
-            });
+        });
+
+        // Exit waiter. ConPTY keeps the output pipe open after the child exits (until the
+        // pseudoconsole is closed), so the reader above never sees EOF by itself and the
+        // session would look alive forever. Poll the child; on exit report it and close the
+        // pseudoconsole, which lets the reader drain the remaining output and finish.
+        let waiter_session = Arc::downgrade(&session);
+        let waiter_tx = self.events_tx.clone();
+        let waiter_sid = session_id.clone();
+        thread::spawn(move || loop {
+            thread::sleep(std::time::Duration::from_millis(100));
+            // Gone once `kill` removed it from the manager.
+            let Some(sess) = waiter_session.upgrade() else {
+                break;
+            };
+            let status = match sess.child.lock() {
+                Ok(mut child) => child.try_wait(),
+                Err(_) => break,
+            };
+            match status {
+                Ok(Some(st)) => {
+                    let code = Some(st.exit_code() as i32);
+                    if mark_exited(&sess.state, code) {
+                        let _ = waiter_tx.send(TerminalEvent::Exited {
+                            session_id: waiter_sid.clone(),
+                            exit_code: code,
+                        });
+                    }
+                    if let Ok(mut master) = sess.master.lock() {
+                        master.take();
+                    }
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
         });
 
         Ok(info)
@@ -425,6 +491,11 @@ impl TerminalManager {
         let sess = self.get_session(session_id)?;
         {
             let master = sess.master.lock().expect("terminal master lock");
+            let Some(master) = master.as_ref() else {
+                return Err(ParleyError::Terminal(format!(
+                    "Terminal session {session_id} has exited"
+                )));
+            };
             master
                 .resize(PtySize {
                     rows,
@@ -576,5 +647,22 @@ impl TerminalManager {
 impl Default for TerminalManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::answer_vt_queries;
+
+    #[test]
+    fn vt_queries_are_answered_once_even_across_reads() {
+        let mut tail = Vec::new();
+        // A device-attributes query that ends one read must not be answered again next read.
+        assert_eq!(answer_vt_queries(&mut tail, b"abc\x1b[c", 0, 0), b"\x1b[?62;c");
+        assert_eq!(answer_vt_queries(&mut tail, b"xyz", 0, 0), b"");
+        // A cursor-position query split across two reads is answered once, on the second.
+        assert_eq!(answer_vt_queries(&mut tail, b"..\x1b[", 4, 9), b"");
+        assert_eq!(answer_vt_queries(&mut tail, b"6n", 4, 9), b"\x1b[5;10R");
+        assert_eq!(answer_vt_queries(&mut tail, b"", 4, 9), b"");
     }
 }
