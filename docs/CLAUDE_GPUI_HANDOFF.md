@@ -194,7 +194,7 @@ cargo test --workspace --offline `
 
 ## 8. Backend Review Fixes (Claude Code, 2026-12-12, commits `822d431..d213f17`)
 
-User-approved fixes after Claude's review of `v0.2.0-native-core`. Each is its own commit with a regression test (`cargo test --workspace`: 31 tests).
+User-approved fixes after Claude's review of `v0.2.0-native-core`. Each is its own commit with a regression test (`cargo test --workspace`: 24 tests, was 15).
 
 | Area | Change | API impact |
 | :--- | :--- | :--- |
