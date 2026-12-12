@@ -317,8 +317,29 @@ impl RepoConfig {
     }
 }
 
+pub fn default_isolate_codex_home() -> bool {
+    true
+}
+
+pub fn default_agy_context_window_tokens() -> u64 {
+    128_000
+}
+
+pub fn default_agy_auto_rollover_ratio() -> f32 {
+    0.70
+}
+
+pub fn default_events_max_rows() -> usize {
+    20_000
+}
+
+pub fn default_spill_ttl_days() -> u64 {
+    14
+}
+
 /// Global Parley runtime configuration rooted at `PARLEY_HOME`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ParleyConfig {
     pub parley_home: PathBuf,
     pub vendor_ports: BTreeMap<String, u16>,
@@ -326,6 +347,34 @@ pub struct ParleyConfig {
     pub routing_table: Vec<RoutingRule>,
     pub global_hotkey: String,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_isolate_codex_home")]
+    pub isolate_codex_home: bool,
+    #[serde(default = "default_agy_context_window_tokens")]
+    pub agy_context_window_tokens: u64,
+    #[serde(default = "default_agy_auto_rollover_ratio")]
+    pub agy_auto_rollover_ratio: f32,
+    #[serde(default = "default_events_max_rows")]
+    pub events_max_rows: usize,
+    #[serde(default = "default_spill_ttl_days")]
+    pub spill_ttl_days: u64,
+}
+
+impl Default for ParleyConfig {
+    fn default() -> Self {
+        Self {
+            parley_home: default_parley_home(),
+            vendor_ports: default_vendor_ports(),
+            default_vendor_models: BTreeMap::new(),
+            routing_table: default_routing_table(),
+            global_hotkey: String::new(),
+            minimize_to_tray: true,
+            isolate_codex_home: default_isolate_codex_home(),
+            agy_context_window_tokens: default_agy_context_window_tokens(),
+            agy_auto_rollover_ratio: default_agy_auto_rollover_ratio(),
+            events_max_rows: default_events_max_rows(),
+            spill_ttl_days: default_spill_ttl_days(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -334,12 +383,27 @@ struct GlobalConfigFile {
     vendor_models: Option<BTreeMap<String, BTreeMap<String, String>>>,
     routing_table: Option<Vec<RoutingRule>>,
     desktop: Option<DesktopConfigSection>,
+    runtime: Option<RuntimeConfigSection>,
+    isolate_codex_home: Option<bool>,
+    agy_context_window_tokens: Option<u64>,
+    agy_auto_rollover_ratio: Option<f32>,
+    events_max_rows: Option<usize>,
+    spill_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct DesktopConfigSection {
     global_hotkey: Option<String>,
     minimize_to_tray: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RuntimeConfigSection {
+    isolate_codex_home: Option<bool>,
+    agy_context_window_tokens: Option<u64>,
+    agy_auto_rollover_ratio: Option<f32>,
+    events_max_rows: Option<usize>,
+    spill_ttl_days: Option<u64>,
 }
 
 impl ParleyConfig {
@@ -350,12 +414,7 @@ impl ParleyConfig {
     pub fn new(parley_home: PathBuf) -> Self {
         let mut cfg = Self {
             parley_home,
-            vendor_ports: default_vendor_ports(),
-            default_vendor_models: BTreeMap::new(),
-            routing_table: default_routing_table(),
-            // Unbound by default per user preference (configure in settings).
-            global_hotkey: String::new(),
-            minimize_to_tray: true,
+            ..Self::default()
         };
         cfg.load_global_overrides();
         cfg
@@ -393,6 +452,14 @@ impl ParleyConfig {
         self.parley_home.join("claude-home")
     }
 
+    pub fn codex_home(&self) -> PathBuf {
+        self.parley_home.join("codex-home")
+    }
+
+    pub fn spills_dir(&self) -> PathBuf {
+        self.data_dir().join("spills")
+    }
+
     pub fn schemas_dir(&self) -> PathBuf {
         self.parley_home.join("schemas")
     }
@@ -410,6 +477,8 @@ impl ParleyConfig {
             self.worktrees_dir(),
             self.hooks_dir(),
             self.claude_home(),
+            self.codex_home(),
+            self.spills_dir(),
             self.schemas_dir(),
         ] {
             std::fs::create_dir_all(d)?;
@@ -480,6 +549,48 @@ impl ParleyConfig {
                 self.minimize_to_tray = min_tray;
             }
         }
+        if let Some(v) = parsed
+            .runtime
+            .as_ref()
+            .and_then(|r| r.isolate_codex_home)
+            .or(parsed.isolate_codex_home)
+        {
+            self.isolate_codex_home = v;
+        }
+        if let Some(v) = parsed
+            .runtime
+            .as_ref()
+            .and_then(|r| r.agy_context_window_tokens)
+            .or(parsed.agy_context_window_tokens)
+        {
+            self.agy_context_window_tokens = v.clamp(16_000, 2_000_000);
+        }
+        if let Some(v) = parsed
+            .runtime
+            .as_ref()
+            .and_then(|r| r.agy_auto_rollover_ratio)
+            .or(parsed.agy_auto_rollover_ratio)
+        {
+            if v.is_finite() {
+                self.agy_auto_rollover_ratio = v.clamp(0.30, 0.95);
+            }
+        }
+        if let Some(v) = parsed
+            .runtime
+            .as_ref()
+            .and_then(|r| r.events_max_rows)
+            .or(parsed.events_max_rows)
+        {
+            self.events_max_rows = v.clamp(1_000, 500_000);
+        }
+        if let Some(v) = parsed
+            .runtime
+            .as_ref()
+            .and_then(|r| r.spill_ttl_days)
+            .or(parsed.spill_ttl_days)
+        {
+            self.spill_ttl_days = v.clamp(1, 365);
+        }
     }
 
     pub fn save_global_overrides(&self) -> Result<PathBuf> {
@@ -489,6 +600,20 @@ impl ParleyConfig {
         lines.push("[desktop]".to_string());
         lines.push(format!("global_hotkey = {}", toml_str(&self.global_hotkey)));
         lines.push(format!("minimize_to_tray = {}", self.minimize_to_tray));
+        lines.push(String::new());
+
+        lines.push("[runtime]".to_string());
+        lines.push(format!("isolate_codex_home = {}", self.isolate_codex_home));
+        lines.push(format!(
+            "agy_context_window_tokens = {}",
+            self.agy_context_window_tokens
+        ));
+        lines.push(format!(
+            "agy_auto_rollover_ratio = {:.2}",
+            self.agy_auto_rollover_ratio
+        ));
+        lines.push(format!("events_max_rows = {}", self.events_max_rows));
+        lines.push(format!("spill_ttl_days = {}", self.spill_ttl_days));
         lines.push(String::new());
 
         lines.push("[vendor_ports]".to_string());

@@ -157,3 +157,124 @@ All room events set `ParleyEvent.job_id = room_id` AND include `"room_id"` in `p
 **Known gaps / next**: message text cannot be mouse-selected (use Copy); Markdown links are not clickable; no per-member model / effort override UI (`update_room_member` supports it); `@file` lists tracked files only.
 
 **Backend note for Antigravity**: a merge that fails because git has no committer identity is reported as "Merge conflict merging …" (seen in the sandbox repo); the message should say what actually failed.
+
+---
+
+## 8. Phase A Backend Hardening & Phase B Frontend Contract (2026-12-12)
+
+Phase A backend hardening is complete across `parley-core`, `parley-ipc`, and `parley-cli` (workspace version stays `0.1.0`; do not commit `.cargo/config.toml`). The backend note above about false "Merge conflict" errors when git identity is unset is now fixed.
+
+### 8.1 Phase A Backend Milestones Summary
+- **Universal Codex Shadow Home Isolation (`codex_sync.rs`, `runners/codex.rs`)**: When `ParleyConfig.isolate_codex_home == true` (default), Parley runs Codex under `CODEX_HOME=<PARLEY_HOME>/codex-home`, symlink-safely syncing `auth.json`, `config.toml`, `instructions.md`, and `skills/` while isolating `sessions/`, `archived_sessions/`, `sqlite/`, `history.jsonl`, and `hooks.json` from the user's personal Codex CLI / IDE (`VendorDiagnostic.isolated_from_ide` reports this).
+- **Claude Isolation & Cache-Stable Read-Only Guard (`claude_sync.rs`, `runners/claude.rs`)**:
+  - Case-insensitively strips all 12 host session/telemetry vars (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, etc.) + `ELECTRON_RUN_AS_NODE`.
+  - Universal binary discovery (`PATH`, npm/pnpm `.cmd` shim resolution, WinGet packages — zero hardcoded personal paths).
+  - Pre-trusts `req.cwd` in isolated `.claude.json` (`projects["<posix>"].hasTrustDialogAccepted = true`) and gates `--strict-mcp-config` on absence of enterprise `managed-mcp.json`.
+  - Repo-bound rooms keep tool definitions **identical** across read-only and write turns (preserving Anthropic prompt cache) and enforce read-only turns via a Parley-managed `--settings <claude-readonly-settings.json>` `PreToolUse` hook blocking `Edit|Write|MultiEdit|NotebookEdit` and write-capable `Bash|PowerShell`.
+- **Antigravity Headless `stream-json` + `--mode plan` + Auto-Rollover (`runners/agy.rs`, `rooms/orchestrator.rs`)**:
+  - Prompt delivery moved to stdin `--input-format stream-json` (eliminating Windows `-p=` command-line limits and spill temp files), strips & forces `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and passes `--mode plan` on read-only turns.
+  - Supports native `agy conversations compact -y <id>` and automatic pre-turn rollover at `agy_context_window_tokens * agy_auto_rollover_ratio` (default `128_000 * 0.70 = 89_600`) touching only Agy's session.
+  - Hardened `cleanup_session` symlink-safely removes `.db`/`.db-wal`/`.db-shm`/`.db-journal`/`.meta`, `brain/<id>`, and `annotations/<id>.pbtxt`.
+- **Dead-Session Self-Healing & TokenPulse Coexistence (`runners/*`, `rooms/orchestrator.rs`, `engine.rs`)**:
+  - Typed `SessionErrorKind` (`SessionMissing`, `SessionArchived`, `SessionInUse`, `ContextFull`, `RateLimited { reset_hint }`, `Other`); runners never persist a dead `fallback_session_id`.
+  - On `SessionMissing` / `SessionArchived`, only that member's session is cleared, an `info` step + `room.session.recovered` event are emitted, and the turn retries once seamlessly with a budgeted room handoff.
+  - On `ContextFull`, the old session is cleaned up and rolled over with `room.session.rolled_over`.
+  - On `SessionInUse` / `RateLimited`, the native session is preserved and a clear explanation (including `reset_hint` when available) is surfaced on the message card.
+- **L1/L2/L3 Prompt & Deterministic Context Engine (`rooms/context.rs`, `rooms/prompt.rs`)**:
+  - **L1 System Protocol**: Concise English protocol (`<= 1,800 B` core budget; `"Reply in the user's language."`; zero git/worktree bytes for pure-chat rooms; optional `<room-custom-instructions>` capped at 4,000 chars) delivered via native system channel (Claude `--append-system-prompt`, Codex Turn 1 `developer_instructions`, Agy Turn 1 prepend). Note: Parley passes `custom_system_prompt` to Claude via `--append-system-prompt`, but Claude CLI's `--system-prompt-snapshot` defaults to `on` (reusing Turn 1's snapshotted system prompt across `-r` resumes until compacted/reset), and Codex/Agy likewise inject instructions on Turn 1 only — so mid-session edits take full effect after a fresh session (compact/reset).
+  - **L2 State Delta**: Compact `RoomStateFingerprint` emits `[Parley state update: ...]` only when room state changes (`None` when unchanged).
+  - **L3 Budgeted Deltas & Recovery Handoff**: Per-vendor budgets (`Claude` 24k/6k/16k/16k, `Codex` 20k/5k/14k/14k, `Agy` 5.5k/1.8k/5k/6k + slash-command neutralization), `<parley-history>` anti-injection envelope, 5-level priority retention, fair-budget diff excerpts on `reply_to_msg_id` `code_change` cards, and SHA-256 spill files under `<PARLEY_HOME>/data/spills/<room_id>/`.
+  - Markdown-aware `@mention` parser ignores fenced code, inline code, blockquotes, and passive citations (`@Codex's`, `agree with @Codex`, `赞同 @Codex`).
+- **Archive/Delete Lifecycle Cleanup & Storage GC (`rooms/orchestrator.rs`, `engine.rs`)**:
+  - Archiving a room stops active turns and releases all native CLI sessions in the background while preserving Parley's transcript (unarchive + send rebuilds context via handoff).
+  - Deleting a room detaches worktrees, deletes all `parley/<room_id>-*` branches, removes room/spill dirs, and prunes room events.
+  - `gc_storage` prunes excess `events` rows (`events_max_rows`), expired spill transcripts (`spill_ttl_days`), orphan `parley/rm_*` branches, and conservatively stale orphan Agy `brain/<uuid>` folders (`dry_run` supported).
+- **Windows / Git Hardening & Token Semantics (`git_ops.rs`, `safety.rs`, `win_job.rs`, `runners/codex.rs`)**:
+  - Fixed `merge_branch_into_main` false-conflict bug: verifies unmerged paths (`git diff --name-only --diff-filter=U`) before reporting `"Merge conflict"`, aborts only when `MERGE_HEAD` exists, and injects fallback `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars when user git identity is unset (never mutating `.git/config`).
+  - Hardened local git env (`GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""` on reads, `LC_ALL=C`, `-c core.longpaths=true`, bounded `index.lock` wait), ignores empty `.gemini/skills` & `.agents/skills` dirs, and drains subprocess stdout/stderr up to 1s on clean exit in `win_job.rs`.
+  - Fixed OpenAI `cached_input_tokens` double-counting: `runners/codex.rs` now stores **uncached** input in `input_tokens` (matching Claude's semantics), so `rec.input_tokens + rec.cache_read_tokens` and `format::cache_ratio(rec.input_tokens, rec.cache_read_tokens)` are exact for both Claude and Codex. Note: Claude's `cache_creation_input_tokens` is captured in `RoomMemberRecord.last_turn_context_tokens` (accurate context occupancy) rather than stored as a separate column on `RoomMessageRecord`.
+  - `vendor_stats` (`stats` RPC) now counts room vendor replies alongside legacy jobs.
+
+### 8.2 New Engine, IPC & CLI APIs
+
+| Engine Method (`ParleyEngine`) | IPC Method (`parley-ipc`) | CLI Command (`parley.exe`) | Request / Response |
+| :--- | :--- | :--- | :--- |
+| `compact_room_member(&room_id, vendor, force_rollover)` *(async)* | `rooms.compact` | `parley room compact <ROOM_ID> <VENDOR> [--force-rollover] [--json]` | Req: `{ room_id, vendor, force_rollover?: bool }` → Res: `CompactMemberResult { room_id, vendor, mode: "native_compact" \| "rollover" \| "noop", previous_session_id, cleared_context_tokens, message }` |
+| `gc_storage(RoomGcRequest)` *(async)* | `system.gc` *(alias `storage.gc`)* | `parley gc [--dry-run] [--no-events] [--no-spills] [--no-branches] [--no-sessions] [--json]` | Req: `RoomGcRequest { dry_run: false, prune_events: true, prune_spills: true, prune_orphan_branches: true, prune_orphan_sessions: true }` → Res: `RoomGcReport { dry_run, pruned_events, pruned_spill_files, deleted_branches, cleaned_orphan_dirs, warnings }` |
+| `update_room(&room_id, UpdateRoomRequest)` *(sync/blocking)* | `rooms.update` | `parley room update <ROOM_ID> [--title] [--repo] [--edit-mode] [--auto-chat] [--auto-chat-max-rounds 1..6] [--write-lock-sticky] [--archived] [--system-prompt] [--json]` | Now accepts `custom_system_prompt: Option<String>` (`Some("")` clears); setting `archived: Some(true)` stops active turns and releases native CLI sessions |
+| `create_room(CreateRoomRequest)` *(blocking)* | `rooms.create` | `parley room create ... [--system-prompt <TEXT>]` | Accepts `custom_system_prompt: Option<String>` |
+| `update_room_member(&room_id, vendor, UpdateRoomMemberRequest)` *(sync)* | `rooms.member.update` | `parley room member <ROOM_ID> <VENDOR> [--enabled] [--model] [--effort] [--json]` | Per-member enable/model/effort override |
+| `send_room_message(SendRoomMessageRequest)` *(async)* | `rooms.send` | `parley room send <ROOM_ID> ... [--files <PATH>...] [--reply-to <MSG_ID>]` | Replying to a `code_change` card auto-attaches a fair-budget diff excerpt |
+
+*(Note: `rooms.detail` is also accepted as an IPC alias for `rooms.get`.)*
+
+### 8.3 New Model & Config Fields (all `#[serde(default)]` backward-compatible)
+
+- **`RoomRecord`** (`rooms/models.rs`):
+  - `custom_system_prompt: String`
+- **`RoomMemberRecord`** (`rooms/models.rs`):
+  - `last_turn_context_tokens: u64` — context-window occupancy of the last LLM request of the latest completed turn (includes Claude `cache_creation_input_tokens`)
+  - `turn_count: u64` — completed turns in the current native session (resets to `0` on reset/rollover/archive)
+  - `last_state_fingerprint: String` — compact JSON `RoomStateFingerprint` last sent to this session
+  - `last_active_at: Option<String>` — RFC 3339 UTC timestamp of last turn activity
+- **`RoomDeleteResult`** (`rooms/models.rs`):
+  - `deleted_branches: Vec<String>`
+  - `pruned_events: usize`
+- **`ParleyConfig`** (`config.rs`, persisted under `[runtime]` in `config.toml`; read via `engine.config_snapshot()`):
+  - `isolate_codex_home: bool` (default `true`)
+  - `agy_context_window_tokens: u64` (default `128_000`, clamped `16_000..=2_000_000`)
+  - `agy_auto_rollover_ratio: f32` (default `0.70`, clamped `0.30..=0.95`)
+  - `events_max_rows: usize` (default `20_000`, clamped `1_000..=500_000`)
+  - `spill_ttl_days: u64` (default `14`, clamped `1..=365`)
+  - *(Note: `SettingsSnapshot` / `GlobalSettingsUpdate` currently cover desktop & vendor defaults; if Phase B adds a live toggle for `isolate_codex_home` in `settings.rs`, either extend `SettingsSnapshot`/`GlobalSettingsUpdate` or write `config.toml` via a small engine helper.)*
+
+### 8.4 New Durable Event Contracts (`host.subscribe_events()`)
+
+All room events set `ParleyEvent.job_id = room_id`; `storage.gc` uses `job_id = ""`:
+
+- **`room.session.recovered`**:
+  ```json
+  { "room_id": "rm_...", "vendor": "claude|codex|agy", "previous_session_id": "...", "new_session_id": "..." }
+  ```
+- **`room.session.rolled_over`**:
+  ```json
+  { "room_id": "rm_...", "vendor": "claude|codex|agy", "reason": "threshold|context_full", "previous_session_id": "...", "previous_context_tokens": 92000, "new_session_id": "..." }
+  ```
+- **`room.member.updated`** *(extended)*:
+  ```json
+  { "room_id": "rm_...", "member": { "...RoomMemberRecord..." }, "compacted": "native|rollover" }
+  ```
+  (`compacted` is present on `compact_room_member` updates and omitted on regular turn/setting updates.)
+- **`room.updated`** *(archive session reset)*:
+  ```json
+  { "room_id": "rm_...", "sessions_reset": true, "reason": "archived" }
+  ```
+- **`room.deleted`** *(extended)*:
+  ```json
+  { "room_id": "rm_...", "deleted": true, "deleted_branches": ["parley/rm_...-claude"] }
+  ```
+- **`storage.gc`**:
+  ```json
+  { "report": { "dry_run": false, "pruned_events": 0, "pruned_spill_files": 0, "deleted_branches": [], "cleaned_orphan_dirs": [], "warnings": [] } }
+  ```
+
+### 8.5 Prioritized Phase B Frontend Checklist (for Claude Code)
+
+1. **P0 · Per-Member Controls & Context Badge** (`chat.rs` / `room_modal.rs`):
+   - Surface per-member `model` / `effort` override UI backed by `engine.update_room_member`.
+   - Show each member's context occupancy from `member.last_turn_context_tokens` (and `turn_count` in tooltip; highlight Agy approaching `agy_context_window_tokens * agy_auto_rollover_ratio`).
+   - Add single-member **Compact / Rollover** (`engine.compact_room_member(room_id, vendor, false)`) and single-member **Reset** (`engine.reset_room_sessions(room_id, Some(vendor))`) controls without disrupting sibling vendors.
+2. **P0 · Room Custom System Prompt** (`room_modal.rs`):
+   - Add a multi-line optional "房间系统提示词 / Room instructions" input (`<= 4,000` chars counter) wired to `CreateRoomRequest.custom_system_prompt` and `UpdateRoomRequest.custom_system_prompt` (sending `Some("")` when cleared).
+   - Note inline that edits apply to fresh sessions (after compact/reset), because Claude CLI's default `--system-prompt-snapshot=on` reuses Turn 1's snapshotted system prompt across `-r` resumes and Codex/Antigravity inject system instructions on Turn 1 only.
+3. **P0 · Session Recovery & Rollover Timeline Notices** (`mod.rs`, `chat.rs`):
+   - Subscribe to `room.session.recovered`, `room.session.rolled_over`, and `room.member.updated` (`compacted`) to show calm, non-intrusive inline notices / toasts (e.g., "Antigravity 上下文达上限，已平滑续接到新会话") and refresh `RoomView.members`.
+4. **P1 · Peer Review Card `.take(1)` Removal & Message Retry** (`cards.rs`, `chat.rs`):
+   - Remove `.take(1)` on `cards.rs:240` so users can ask **any** enabled peer (not just the first vendor) to review an isolated `code_change` card.
+   - Add a one-click **Retry** action on `RoomMessageStatus::Error` / `Cancelled` messages (re-sending to the same vendor / write mode / `reply_to_msg_id`).
+5. **P1 · Settings Storage GC & Codex Isolation Controls** (`settings.rs`):
+   - Add a **"清理存储 / Storage GC"** action calling `engine.gc_storage` (preview with `dry_run: true`, confirm and apply with `dry_run: false`, show `RoomGcReport` counts).
+   - Surface `isolate_codex_home` status/toggle (currently shown read-only via `VendorDiagnostic.isolated_from_ide`; wire toggle to `ParleyConfig` `[runtime]` if editable in-app).
+6. **P2 · Diff Inline Review Comments & Privacy-Safe Tray Notifications** (`diff_view.rs`, `desktop.rs`):
+   - Allow clicking a line/hunk in the Diff drawer to insert a `@file:line` comment directly into the composer with `reply_to_msg_id` pre-set.
+   - Add optional desktop tray completion alerts when a background room finishes while unfocused — **privacy-safe by default** (show only room title + vendor name, never leak message body or code content into OS notification banners).

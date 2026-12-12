@@ -145,6 +145,7 @@ impl Workbench {
                     auto_chat_enabled: auto,
                     auto_chat_max_rounds: Some(rounds),
                     write_lock_sticky: false,
+                    custom_system_prompt: None,
                 };
                 self.run_blocking(cx, move |eng| eng.create_room(req), |wb, res, cx| match res {
                     Ok(detail) => {

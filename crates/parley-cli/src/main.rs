@@ -3,8 +3,10 @@
 //! Connects to the running `parley-desktop` main workbench over Windows Named Pipe IPC
 //! (zero port contention, immune to HTTP_PROXY), or runs in-process with `--standalone`.
 
+use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -12,11 +14,11 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use parley_core::{
-    default_parley_home, normalize_path, ConsultRequest, CreateRoomRequest, DelegateRequest,
-    JobFilter, JobKind, JobRecord, MergeRequest, ParleyConfig, ParleyEngine, ParleyError,
-    ReviewRequest, RoomDetail, RoomEditMode, RoomMergeRequest, RoomRecord, RoomWaitRequest,
-    SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
-    WaitMode, WaitRequest,
+    default_parley_home, normalize_path, CompactMemberResult, ConsultRequest, CreateRoomRequest,
+    DelegateRequest, JobFilter, JobKind, JobRecord, MergeRequest, ParleyConfig, ParleyEngine,
+    ParleyError, ReviewRequest, RoomDetail, RoomEditMode, RoomGcReport, RoomGcRequest,
+    RoomMemberRecord, RoomMergeRequest, RoomRecord, RoomWaitRequest, SendRoomMessageRequest,
+    UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -192,6 +194,22 @@ enum Commands {
     /// Resolve a safety-blocked job (discard or apply_patch)
     Unblock { job_id: String, action: String },
 
+    /// Garbage-collect old events, expired spills, orphan room branches, and orphan sessions
+    Gc {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        no_events: bool,
+        #[arg(long)]
+        no_spills: bool,
+        #[arg(long)]
+        no_branches: bool,
+        #[arg(long)]
+        no_sessions: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Multi-AI group chat room operations
     Room {
         #[command(subcommand)]
@@ -224,6 +242,56 @@ enum RoomCommands {
         max_rounds: u8,
         #[arg(long, default_value = "")]
         members: String,
+        /// Optional room-specific system instructions appended to the L1 protocol
+        #[arg(long)]
+        system_prompt: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update room metadata, repository binding, edit mode, auto-chat, archive state, or system prompt
+    Update {
+        room_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Bind to a local git repo path, or pass "" to detach into pure discussion
+        #[arg(long)]
+        repo: Option<String>,
+        /// isolated | direct
+        #[arg(long)]
+        edit_mode: Option<String>,
+        #[arg(long)]
+        auto_chat: Option<bool>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=6))]
+        auto_chat_max_rounds: Option<u8>,
+        #[arg(long)]
+        write_lock_sticky: Option<bool>,
+        #[arg(long)]
+        archived: Option<bool>,
+        /// Set room custom system prompt (pass "" to clear)
+        #[arg(long)]
+        system_prompt: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a room member's enabled flag, model override, or reasoning effort
+    Member {
+        room_id: String,
+        vendor: String,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compact or roll over a single room member's native CLI session
+    Compact {
+        room_id: String,
+        vendor: String,
+        #[arg(long)]
+        force_rollover: bool,
         #[arg(long)]
         json: bool,
     },
@@ -248,6 +316,12 @@ enum RoomCommands {
         write: bool,
         #[arg(long, default_value = "")]
         targets: String,
+        /// Focus file paths (repeatable and/or comma-separated)
+        #[arg(long = "files", value_delimiter = ',')]
+        files: Vec<String>,
+        /// Reply to an existing message ID
+        #[arg(long)]
+        reply_to: Option<i64>,
         #[arg(long)]
         timeout: Option<u64>,
         #[arg(long)]
@@ -305,15 +379,21 @@ enum Backend {
 }
 
 impl Backend {
-    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        match self {
-            Backend::Ipc(client) => client.call(method, params).await.map_err(|e| {
-                format!(
-                    "{e}\nHint: Launch parley-desktop first, or pass --standalone for direct in-process execution."
-                )
-            }),
-            Backend::Standalone(engine) => dispatch_standalone(engine, method, params).await,
-        }
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+        Box::pin(async move {
+            match self {
+                Backend::Ipc(client) => client.call(method, params).await.map_err(|e| {
+                    format!(
+                        "{e}\nHint: Launch parley-desktop first, or pass --standalone for direct in-process execution."
+                    )
+                }),
+                Backend::Standalone(engine) => dispatch_standalone(engine, method, params).await,
+            }
+        })
     }
 
     fn standalone_engine(&self) -> Option<&ParleyEngine> {
@@ -326,136 +406,172 @@ impl Backend {
     /// Print a submit result. Over IPC the desktop runs the jobs, so the CLI can exit at once.
     /// With `--standalone` the jobs run inside this process: exiting would kill them, so block
     /// until they settle (Ctrl+C cancels them) and print the outcome.
-    async fn finish_submit(
-        &self,
+    fn finish_submit<'a>(
+        &'a self,
         submitted: Value,
         job_ids: Vec<String>,
         as_json: bool,
-        print_brief: impl FnOnce(&Value),
-    ) -> Result<i32, String> {
-        let Some(engine) = self.standalone_engine() else {
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&submitted).unwrap());
-            } else {
-                print_brief(&submitted);
-            }
-            return Ok(0);
-        };
-        if !as_json {
-            print_brief(&submitted);
-            eprintln!(
-                "[parley] --standalone: the job runs inside this process; waiting for it to finish (Ctrl+C cancels)..."
-            );
-        }
-
-        let wait_all = async {
-            loop {
-                let res = engine
-                    .wait_for_jobs(WaitRequest {
-                        job_ids: job_ids.clone(),
-                        mode: WaitMode::All,
-                        timeout_sec: 25.0,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if res.done {
-                    return Ok::<Vec<JobRecord>, String>(res.jobs);
-                }
-            }
-        };
-
-        tokio::select! {
-            settled = wait_all => {
-                let jobs = settled?;
+        print_brief: impl FnOnce(&Value) + 'a,
+    ) -> Pin<Box<dyn Future<Output = Result<i32, String>> + 'a>> {
+        Box::pin(async move {
+            let Some(engine) = self.standalone_engine() else {
                 if as_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({ "submitted": submitted, "jobs": jobs })).unwrap()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&submitted).unwrap());
                 } else {
-                    for j in &jobs {
-                        println!("{}\n", format_job_brief(j, true));
+                    print_brief(&submitted);
+                }
+                return Ok(0);
+            };
+            if !as_json {
+                print_brief(&submitted);
+                eprintln!(
+                    "[parley] --standalone: the job runs inside this process; waiting for it to finish (Ctrl+C cancels)..."
+                );
+            }
+
+            let wait_all = async {
+                loop {
+                    let res = engine
+                        .wait_for_jobs(WaitRequest {
+                            job_ids: job_ids.clone(),
+                            mode: WaitMode::All,
+                            timeout_sec: 25.0,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if res.done {
+                        return Ok::<Vec<JobRecord>, String>(res.jobs);
                     }
                 }
-                engine.shutdown().await;
-                let failed = jobs.iter().any(|j| j.status == parley_core::JobStatus::Failed);
-                Ok(if failed { 1 } else { 0 })
-            }
-            _ = tokio::signal::ctrl_c() => {
-                for id in &job_ids {
-                    let _ = engine.cancel_job(id).await;
+            };
+
+            tokio::select! {
+                settled = wait_all => {
+                    let jobs = settled?;
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({ "submitted": submitted, "jobs": jobs })).unwrap()
+                        );
+                    } else {
+                        for j in &jobs {
+                            println!("{}\n", format_job_brief(j, true));
+                        }
+                    }
+                    engine.shutdown().await;
+                    let failed = jobs.iter().any(|j| j.status == parley_core::JobStatus::Failed);
+                    Ok(if failed { 1 } else { 0 })
                 }
-                // Give the cancelled turns time to kill their process trees and record status.
-                let _ = engine
-                    .wait_for_jobs(WaitRequest {
-                        job_ids: job_ids.clone(),
-                        mode: WaitMode::All,
-                        timeout_sec: 10.0,
-                    })
-                    .await;
-                engine.shutdown().await;
-                eprintln!("[parley] cancelled");
-                Ok(130)
+                _ = tokio::signal::ctrl_c() => {
+                    for id in &job_ids {
+                        let _ = engine.cancel_job(id).await;
+                    }
+                    // Give the cancelled turns time to kill their process trees and record status.
+                    let _ = engine
+                        .wait_for_jobs(WaitRequest {
+                            job_ids: job_ids.clone(),
+                            mode: WaitMode::All,
+                            timeout_sec: 10.0,
+                        })
+                        .await;
+                    engine.shutdown().await;
+                    eprintln!("[parley] cancelled");
+                    Ok(130)
+                }
             }
-        }
+        })
     }
 }
 
-async fn dispatch_standalone(
-    engine: &ParleyEngine,
-    method: &str,
+fn dispatch_standalone<'a>(
+    engine: &'a ParleyEngine,
+    method: &'a str,
     params: Value,
-) -> Result<Value, String> {
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
     let map_err = |e: parley_core::ParleyError| e.to_string();
     let json_err = |e: serde_json::Error| e.to_string();
     match method {
-        "health" => serde_json::to_value(engine.health().map_err(map_err)?).map_err(json_err),
-        "doctor" => serde_json::to_value(engine.doctor().map_err(map_err)?).map_err(json_err),
+        "health" => {
+            let res = engine
+                .health()
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "doctor" => {
+            let res = engine
+                .doctor()
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
         "usage" => {
             let refresh = params.get("refresh").and_then(Value::as_bool).unwrap_or(false);
-            serde_json::to_value(engine.usage(refresh, None).map_err(map_err)?).map_err(json_err)
+            let res = engine
+                .usage(refresh, None)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
-        "repos.list" => Ok(json!({ "repos": engine.list_repos().map_err(map_err)? })),
+        "repos.list" => {
+            let res = engine
+                .list_repos()
+                .map_err(map_err)
+                .map(|r| json!({ "repos": r }));
+            Box::pin(std::future::ready(res))
+        }
         "repos.register" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("");
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            serde_json::to_value(engine.register_repo(path, name).map_err(map_err)?)
-                .map_err(json_err)
+            let res = engine
+                .register_repo(path, name)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
-        "delegate" => {
+        "delegate" => Box::pin(async move {
             let req: DelegateRequest = serde_json::from_value(params).map_err(json_err)?;
             serde_json::to_value(engine.submit_delegate(req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "consult" => {
+        }),
+        "consult" => Box::pin(async move {
             let req: ConsultRequest = serde_json::from_value(params).map_err(json_err)?;
             serde_json::to_value(engine.submit_consult(req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "review" => {
+        }),
+        "review" => Box::pin(async move {
             let req: ReviewRequest = serde_json::from_value(params).map_err(json_err)?;
             serde_json::to_value(engine.submit_review(req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "wait" => {
+        }),
+        "wait" => Box::pin(async move {
             let req: WaitRequest = serde_json::from_value(params).map_err(json_err)?;
             serde_json::to_value(engine.wait_for_jobs(req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
+        }),
         "jobs.list" => {
-            let filter: JobFilter = serde_json::from_value(params).map_err(json_err)?;
-            Ok(json!({ "jobs": engine.list_jobs(&filter).map_err(map_err)? }))
+            let res = serde_json::from_value::<JobFilter>(params)
+                .map_err(json_err)
+                .and_then(|filter| engine.list_jobs(&filter).map_err(map_err))
+                .map(|jobs| json!({ "jobs": jobs }));
+            Box::pin(std::future::ready(res))
         }
         "jobs.get" => {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
-            serde_json::to_value(engine.get_job_detail(jid, 60).map_err(map_err)?)
-                .map_err(json_err)
+            let res = engine
+                .get_job_detail(jid, 60)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
         "jobs.log" => {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
             let tail = params.get("tail").and_then(Value::as_u64).unwrap_or(80) as usize;
-            serde_json::to_value(engine.get_job_log(jid, tail, None).map_err(map_err)?)
-                .map_err(json_err)
+            let res = engine
+                .get_job_log(jid, tail, None)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
         "jobs.diff" => {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
@@ -463,19 +579,25 @@ async fn dispatch_standalone(
                 .get("format")
                 .and_then(Value::as_str)
                 .unwrap_or("structured");
-            if fmt == "raw" {
-                Ok(json!({ "format": "raw", "diff": engine.get_job_raw_diff(jid).map_err(map_err)? }))
+            let res = if fmt == "raw" {
+                engine
+                    .get_job_raw_diff(jid)
+                    .map_err(map_err)
+                    .map(|diff| json!({ "format": "raw", "diff": diff }))
             } else {
-                serde_json::to_value(engine.get_job_structured_diff(jid).map_err(map_err)?)
-                    .map_err(json_err)
-            }
+                engine
+                    .get_job_structured_diff(jid)
+                    .map_err(map_err)
+                    .and_then(|v| serde_json::to_value(v).map_err(json_err))
+            };
+            Box::pin(std::future::ready(res))
         }
-        "jobs.merge_preview" => {
+        "jobs.merge_preview" => Box::pin(async move {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
             serde_json::to_value(engine.preview_merge(jid).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "jobs.merge" => {
+        }),
+        "jobs.merge" => Box::pin(async move {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
             let req = MergeRequest {
                 no_ff: params.get("no_ff").and_then(Value::as_bool).unwrap_or(true),
@@ -490,18 +612,18 @@ async fn dispatch_standalone(
             };
             serde_json::to_value(engine.merge_job(jid, req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "jobs.cleanup" => {
+        }),
+        "jobs.cleanup" => Box::pin(async move {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
             serde_json::to_value(engine.cleanup_job_session(jid).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "jobs.cancel" => {
+        }),
+        "jobs.cancel" => Box::pin(async move {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
             let ok = engine.cancel_job(jid).await.map_err(map_err)?;
             Ok(json!({ "job_id": jid, "cancel_requested": ok }))
-        }
-        "jobs.unblock" => {
+        }),
+        "jobs.unblock" => Box::pin(async move {
             let jid = params.get("job_id").and_then(Value::as_str).unwrap_or("");
             let act_str = params
                 .get("action")
@@ -510,10 +632,22 @@ async fn dispatch_standalone(
             let act = UnblockAction::from_str(act_str).map_err(map_err)?;
             serde_json::to_value(engine.unblock_job(jid, act).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
+        }),
+        "system.gc" | "storage.gc" => Box::pin(async move {
+            let req: RoomGcRequest = if params.is_null() {
+                RoomGcRequest::default()
+            } else {
+                serde_json::from_value(params).map_err(json_err)?
+            };
+            serde_json::to_value(engine.gc_storage(req).await.map_err(map_err)?)
+                .map_err(json_err)
+        }),
         "rooms.create" => {
-            let req: CreateRoomRequest = serde_json::from_value(params).map_err(json_err)?;
-            serde_json::to_value(engine.create_room(req).map_err(map_err)?).map_err(json_err)
+            let res = serde_json::from_value::<CreateRoomRequest>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.create_room(req).map_err(map_err))
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
         "rooms.list" => {
             let include_archived = params
@@ -521,52 +655,67 @@ async fn dispatch_standalone(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let repo_path = params.get("repo_path").and_then(Value::as_str);
-            Ok(json!({ "rooms": engine.list_rooms(include_archived, repo_path).map_err(map_err)? }))
+            let res = engine
+                .list_rooms(include_archived, repo_path)
+                .map_err(map_err)
+                .map(|rooms| json!({ "rooms": rooms }));
+            Box::pin(std::future::ready(res))
         }
-        "rooms.get" => {
+        "rooms.get" | "rooms.detail" => {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
             let before = params.get("before_msg_id").and_then(Value::as_i64);
-            serde_json::to_value(
-                engine
-                    .get_room_detail(rid, limit, before)
-                    .map_err(map_err)?,
-            )
-            .map_err(json_err)
+            let res = engine
+                .get_room_detail(rid, limit, before)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
         "rooms.update" => {
-            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let req: UpdateRoomRequest = serde_json::from_value(params).map_err(json_err)?;
-            serde_json::to_value(engine.update_room(&rid, req).map_err(map_err)?).map_err(json_err)
+            let rid = params
+                .get("room_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let res = serde_json::from_value::<UpdateRoomRequest>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.update_room(&rid, req).map_err(map_err))
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
         "rooms.member.update" => {
-            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let v = Vendor::from_str(params.get("vendor").and_then(Value::as_str).unwrap_or(""))
-                .map_err(map_err)?;
-            let req: UpdateRoomMemberRequest = serde_json::from_value(params).map_err(json_err)?;
-            serde_json::to_value(
-                engine
-                    .update_room_member(&rid, v, req)
-                    .map_err(map_err)?,
-            )
-            .map_err(json_err)
+            let rid = params
+                .get("room_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let vendor_s = params.get("vendor").and_then(Value::as_str).unwrap_or("");
+            let res = Vendor::from_str(vendor_s)
+                .map_err(map_err)
+                .and_then(|v| {
+                    let req: UpdateRoomMemberRequest =
+                        serde_json::from_value(params).map_err(json_err)?;
+                    engine.update_room_member(&rid, v, req).map_err(map_err)
+                })
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
         }
-        "rooms.send" => {
+        "rooms.send" => Box::pin(async move {
             let req: SendRoomMessageRequest = serde_json::from_value(params).map_err(json_err)?;
             serde_json::to_value(engine.send_room_message(req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "rooms.stop" => {
+        }),
+        "rooms.stop" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let cancelled = engine.stop_room(rid).await.map_err(map_err)?;
             Ok(json!({ "room_id": rid, "cancelled": cancelled }))
-        }
-        "rooms.wait" => {
+        }),
+        "rooms.wait" => Box::pin(async move {
             let req: RoomWaitRequest = serde_json::from_value(params).map_err(json_err)?;
             serde_json::to_value(engine.wait_for_room(req).await.map_err(map_err)?)
                 .map_err(json_err)
-        }
-        "rooms.reset" => {
+        }),
+        "rooms.reset" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let vendor = match params.get("vendor").and_then(Value::as_str) {
                 Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s).map_err(map_err)?),
@@ -579,11 +728,27 @@ async fn dispatch_standalone(
                     .map_err(map_err)?,
             )
             .map_err(json_err)
-        }
-        "rooms.delete" => {
+        }),
+        "rooms.compact" => Box::pin(async move {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let v = Vendor::from_str(params.get("vendor").and_then(Value::as_str).unwrap_or(""))
+                .map_err(map_err)?;
+            let force_rollover = params
+                .get("force_rollover")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            serde_json::to_value(
+                engine
+                    .compact_room_member(rid, v, force_rollover)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }),
+        "rooms.delete" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             serde_json::to_value(engine.delete_room(rid).await.map_err(map_err)?).map_err(json_err)
-        }
+        }),
         "rooms.diff" => {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
@@ -591,21 +756,20 @@ async fn dispatch_standalone(
                 .get("format")
                 .and_then(Value::as_str)
                 .unwrap_or("structured");
-            if fmt == "raw" {
-                Ok(json!({
-                    "format": "raw",
-                    "diff": engine.get_room_message_raw_diff(rid, msg_id).map_err(map_err)?
-                }))
+            let res = if fmt == "raw" {
+                engine
+                    .get_room_message_raw_diff(rid, msg_id)
+                    .map_err(map_err)
+                    .map(|diff| json!({ "format": "raw", "diff": diff }))
             } else {
-                serde_json::to_value(
-                    engine
-                        .get_room_message_diff(rid, msg_id)
-                        .map_err(map_err)?,
-                )
-                .map_err(json_err)
-            }
+                engine
+                    .get_room_message_diff(rid, msg_id)
+                    .map_err(map_err)
+                    .and_then(|v| serde_json::to_value(v).map_err(json_err))
+            };
+            Box::pin(std::future::ready(res))
         }
-        "rooms.merge_preview" => {
+        "rooms.merge_preview" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
             serde_json::to_value(
@@ -615,8 +779,8 @@ async fn dispatch_standalone(
                     .map_err(map_err)?,
             )
             .map_err(json_err)
-        }
-        "rooms.merge" => {
+        }),
+        "rooms.merge" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
             let req = RoomMergeRequest {
@@ -633,8 +797,8 @@ async fn dispatch_standalone(
                     .map_err(map_err)?,
             )
             .map_err(json_err)
-        }
-        "rooms.unblock" => {
+        }),
+        "rooms.unblock" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
             let act_str = params
@@ -649,8 +813,8 @@ async fn dispatch_standalone(
                     .map_err(map_err)?,
             )
             .map_err(json_err)
-        }
-        "rooms.revert" => {
+        }),
+        "rooms.revert" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
             serde_json::to_value(
@@ -660,8 +824,10 @@ async fn dispatch_standalone(
                     .map_err(map_err)?,
             )
             .map_err(json_err)
-        }
-        other => Err(format!("Unsupported standalone method: {other}")),
+        }),
+        other => Box::pin(std::future::ready(Err(format!(
+            "Unsupported standalone method: {other}"
+        )))),
     }
 }
 
@@ -838,10 +1004,17 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
         "--timeout",
         "--files",
         "--targets",
+        "--reply-to",
         "--title",
         "--mode",
+        "--edit-mode",
         "--members",
         "--vendor",
+        "--system-prompt",
+        "--auto-chat-max-rounds",
+        "--write-lock-sticky",
+        "--archived",
+        "--enabled",
     ];
     let mut out = Vec::with_capacity(raw.len());
     let mut skip_next = false;
@@ -865,10 +1038,34 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
     out
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Windows defaults the primary thread stack to 1 MiB, which unoptimized debug builds of
+    // clap's derived subcommand builder can exceed (Linux/macOS default to 8 MiB).
+    let code = std::thread::Builder::new()
+        .name("parley-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_cli)
+        .expect("failed to spawn parley main thread")
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    std::process::exit(code);
+}
+
+#[inline(never)]
+fn run_cli() -> i32 {
     let args_vec = normalize_stdin_dash(std::env::args().collect());
     let cli = Cli::parse_from(args_vec);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("[parley error] Failed to start async runtime: {e}");
+            std::process::exit(1);
+        });
+    rt.block_on(Box::pin(async_main(cli)))
+}
+
+async fn async_main(cli: Cli) -> i32 {
     let parley_home = cli.parley_home.unwrap_or_else(default_parley_home);
 
     let backend = if cli.standalone {
@@ -879,11 +1076,11 @@ async fn main() {
                 eprintln!(
                     "[parley error] {detail}.\nDrop --standalone to send this command to the running desktop app."
                 );
-                std::process::exit(1);
+                return 1;
             }
             Err(e) => {
                 eprintln!("[parley error] Failed to initialize standalone engine: {e}");
-                std::process::exit(1);
+                return 1;
             }
         }
     } else {
@@ -901,11 +1098,18 @@ async fn main() {
             1
         }
     };
-    std::process::exit(code);
+    if let Some(eng) = backend.standalone_engine() {
+        eng.shutdown().await;
+    }
+    code
 }
 
-async fn run(cmd: Commands, backend: &Backend) -> Result<i32, String> {
-    match cmd {
+fn run<'a>(
+    cmd: Commands,
+    backend: &'a Backend,
+) -> Pin<Box<dyn Future<Output = Result<i32, String>> + 'a>> {
+    Box::pin(async move {
+        match cmd {
         Commands::Health => {
             let res = backend.call("health", Value::Null).await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
@@ -1266,12 +1470,60 @@ async fn run(cmd: Commands, backend: &Backend) -> Result<i32, String> {
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
+        Commands::Gc {
+            dry_run,
+            no_events,
+            no_spills,
+            no_branches,
+            no_sessions,
+            json: as_json,
+        } => {
+            let req = RoomGcRequest {
+                dry_run,
+                prune_events: !no_events,
+                prune_spills: !no_spills,
+                prune_orphan_branches: !no_branches,
+                prune_orphan_sessions: !no_sessions,
+            };
+            let res = backend
+                .call("system.gc", serde_json::to_value(&req).unwrap())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let report: RoomGcReport =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                let mode = if report.dry_run { "dry-run" } else { "applied" };
+                println!(
+                    "gc ({mode}): events={} spills={} branches={} orphan_dirs={}",
+                    report.pruned_events,
+                    report.pruned_spill_files,
+                    report.deleted_branches.len(),
+                    report.cleaned_orphan_dirs.len(),
+                );
+                for b in &report.deleted_branches {
+                    println!("  branch: {b}");
+                }
+                for d in &report.cleaned_orphan_dirs {
+                    println!("  orphan_dir: {d}");
+                }
+                for w in &report.warnings {
+                    println!("  WARN: {w}");
+                }
+            }
+            Ok(0)
+        }
         Commands::Room { action } => run_room_command(backend, action).await,
-    }
+        }
+    })
 }
 
-async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32, String> {
-    match action {
+fn run_room_command<'a>(
+    backend: &'a Backend,
+    action: RoomCommands,
+) -> Pin<Box<dyn Future<Output = Result<i32, String>> + 'a>> {
+    Box::pin(async move {
+        match action {
         RoomCommands::List {
             archived,
             repo,
@@ -1316,6 +1568,7 @@ async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32
             auto_chat,
             max_rounds,
             members,
+            system_prompt,
             json: as_json,
         } => {
             let edit_mode = RoomEditMode::from_str(&mode).map_err(|e| e.to_string())?;
@@ -1336,6 +1589,7 @@ async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32
                 auto_chat_enabled: auto_chat,
                 auto_chat_max_rounds: Some(max_rounds),
                 write_lock_sticky: false,
+                custom_system_prompt: system_prompt,
             };
             let res = backend
                 .call("rooms.create", serde_json::to_value(&req).unwrap())
@@ -1355,6 +1609,141 @@ async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32
                     } else {
                         &detail.room.repo_path
                     }
+                );
+            }
+            Ok(0)
+        }
+        RoomCommands::Update {
+            room_id,
+            title,
+            repo,
+            edit_mode,
+            auto_chat,
+            auto_chat_max_rounds,
+            write_lock_sticky,
+            archived,
+            system_prompt,
+            json: as_json,
+        } => {
+            let parsed_edit_mode = match edit_mode {
+                Some(m) => Some(RoomEditMode::from_str(&m).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let repo_path = repo.map(|r| {
+                let trimmed = r.trim();
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    normalize_path(Path::new(trimmed))
+                        .to_string_lossy()
+                        .to_string()
+                }
+            });
+            let req = UpdateRoomRequest {
+                title,
+                repo_path,
+                base_branch: None,
+                edit_mode: parsed_edit_mode,
+                auto_chat_enabled: auto_chat,
+                auto_chat_max_rounds,
+                write_lock_sticky,
+                archived,
+                custom_system_prompt: system_prompt,
+            };
+            let mut payload = serde_json::to_value(&req).unwrap();
+            payload["room_id"] = json!(room_id);
+            let res = backend.call("rooms.update", payload).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let room: RoomRecord = serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "room_id={} title={} mode={} archived={} auto_chat={} (max {}) sticky={} repo={}",
+                    room.room_id,
+                    room.title,
+                    room.edit_mode,
+                    room.archived,
+                    room.auto_chat_enabled,
+                    room.auto_chat_max_rounds,
+                    room.write_lock_sticky,
+                    if room.repo_path.is_empty() {
+                        "(pure-chat)"
+                    } else {
+                        &room.repo_path
+                    }
+                );
+            }
+            Ok(0)
+        }
+        RoomCommands::Member {
+            room_id,
+            vendor,
+            enabled,
+            model,
+            effort,
+            json: as_json,
+        } => {
+            let v = Vendor::from_str(&vendor).map_err(|e| e.to_string())?;
+            let req = UpdateRoomMemberRequest {
+                enabled,
+                model,
+                effort,
+            };
+            let mut payload = serde_json::to_value(&req).unwrap();
+            payload["room_id"] = json!(room_id);
+            payload["vendor"] = json!(v.as_str());
+            let res = backend.call("rooms.member.update", payload).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let m: RoomMemberRecord =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "room_id={} vendor={} enabled={} model={} effort={} ctx={} turns={}",
+                    m.room_id,
+                    m.vendor,
+                    m.enabled,
+                    if m.model.is_empty() {
+                        "(default)"
+                    } else {
+                        &m.model
+                    },
+                    if m.effort.is_empty() {
+                        "(default)"
+                    } else {
+                        &m.effort
+                    },
+                    m.last_turn_context_tokens,
+                    m.turn_count
+                );
+            }
+            Ok(0)
+        }
+        RoomCommands::Compact {
+            room_id,
+            vendor,
+            force_rollover,
+            json: as_json,
+        } => {
+            let v = Vendor::from_str(&vendor).map_err(|e| e.to_string())?;
+            let res = backend
+                .call(
+                    "rooms.compact",
+                    json!({
+                        "room_id": room_id,
+                        "vendor": v.as_str(),
+                        "force_rollover": force_rollover,
+                    }),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let c: CompactMemberResult =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "room_id={} vendor={} mode={} cleared_ctx={} {}",
+                    c.room_id, c.vendor, c.mode, c.cleared_context_tokens, c.message
                 );
             }
             Ok(0)
@@ -1410,6 +1799,8 @@ async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32
             file,
             write,
             targets,
+            files,
+            reply_to,
             timeout,
             json: as_json,
         } => {
@@ -1420,13 +1811,22 @@ async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32
                 .filter(|s| !s.is_empty())
                 .map(|s| Vendor::from_str(s).map_err(|e| e.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
+            let parsed_files: Vec<String> = files
+                .into_iter()
+                .flat_map(|item| {
+                    item.split(',')
+                        .map(|s| s.trim().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
             let req = SendRoomMessageRequest {
                 room_id: room_id.clone(),
                 text,
                 targets: parsed_targets,
                 allow_write: write,
-                reply_to_msg_id: None,
-                files: Vec::new(),
+                reply_to_msg_id: reply_to,
+                files: parsed_files,
                 timeout_sec: timeout,
             };
             let res = backend
@@ -1593,6 +1993,305 @@ async fn run_room_command(backend: &Backend, action: RoomCommands) -> Result<i32
                 .await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
+        }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let raw: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        Cli::try_parse_from(normalize_stdin_dash(raw))
+    }
+
+    #[test]
+    fn parse_room_create_with_system_prompt() {
+        let cli = parse(&[
+            "parley",
+            "room",
+            "create",
+            "--title",
+            "Arch Review",
+            "--mode",
+            "direct",
+            "--auto-chat",
+            "--max-rounds",
+            "4",
+            "--members",
+            "claude,codex",
+            "--system-prompt",
+            "Be concise and cite line numbers.",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Create {
+                        title,
+                        mode,
+                        auto_chat,
+                        max_rounds,
+                        members,
+                        system_prompt,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(title, "Arch Review");
+                assert_eq!(mode, "direct");
+                assert!(auto_chat);
+                assert_eq!(max_rounds, 4);
+                assert_eq!(members, "claude,codex");
+                assert_eq!(
+                    system_prompt.as_deref(),
+                    Some("Be concise and cite line numbers.")
+                );
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_room_update_all_flags_and_clear_system_prompt() {
+        let cli = parse(&[
+            "parley",
+            "room",
+            "update",
+            "rm_abc12345",
+            "--title",
+            "Renamed",
+            "--repo",
+            "",
+            "--edit-mode",
+            "direct",
+            "--auto-chat",
+            "true",
+            "--auto-chat-max-rounds",
+            "6",
+            "--write-lock-sticky",
+            "false",
+            "--archived",
+            "true",
+            "--system-prompt",
+            "",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Update {
+                        room_id,
+                        title,
+                        repo,
+                        edit_mode,
+                        auto_chat,
+                        auto_chat_max_rounds,
+                        write_lock_sticky,
+                        archived,
+                        system_prompt,
+                        json,
+                    },
+            } => {
+                assert_eq!(room_id, "rm_abc12345");
+                assert_eq!(title.as_deref(), Some("Renamed"));
+                assert_eq!(repo.as_deref(), Some(""));
+                assert_eq!(edit_mode.as_deref(), Some("direct"));
+                assert_eq!(auto_chat, Some(true));
+                assert_eq!(auto_chat_max_rounds, Some(6));
+                assert_eq!(write_lock_sticky, Some(false));
+                assert_eq!(archived, Some(true));
+                assert_eq!(system_prompt.as_deref(), Some(""));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Reject out-of-range auto-chat-max-rounds (valid range is 1..=6).
+        assert!(parse(&[
+            "parley",
+            "room",
+            "update",
+            "rm_abc12345",
+            "--auto-chat-max-rounds",
+            "0",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "parley",
+            "room",
+            "update",
+            "rm_abc12345",
+            "--auto-chat-max-rounds",
+            "7",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parse_room_member_and_compact() {
+        let cli = parse(&[
+            "parley",
+            "room",
+            "member",
+            "rm_abc12345",
+            "codex",
+            "--enabled",
+            "false",
+            "--model",
+            "gpt-5.3-codex",
+            "--effort",
+            "high",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Member {
+                        room_id,
+                        vendor,
+                        enabled,
+                        model,
+                        effort,
+                        json,
+                    },
+            } => {
+                assert_eq!(room_id, "rm_abc12345");
+                assert_eq!(vendor, "codex");
+                assert_eq!(enabled, Some(false));
+                assert_eq!(model.as_deref(), Some("gpt-5.3-codex"));
+                assert_eq!(effort.as_deref(), Some("high"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let compact = parse(&[
+            "parley",
+            "room",
+            "compact",
+            "rm_abc12345",
+            "agy",
+            "--force-rollover",
+        ])
+        .unwrap();
+        match compact.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Compact {
+                        room_id,
+                        vendor,
+                        force_rollover,
+                        json,
+                    },
+            } => {
+                assert_eq!(room_id, "rm_abc12345");
+                assert_eq!(vendor, "agy");
+                assert!(force_rollover);
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_room_send_files_and_reply_to() {
+        // Repeatable and comma-separated --files plus --reply-to and positional prompt
+        let cli = parse(&[
+            "parley",
+            "room",
+            "send",
+            "rm_abc12345",
+            "--files",
+            "src/a.rs,src/b.rs",
+            "--files",
+            "src/c.rs",
+            "--reply-to",
+            "42",
+            "--write",
+            "Please review these changes",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Send {
+                        room_id,
+                        prompt,
+                        write,
+                        files,
+                        reply_to,
+                        ..
+                    },
+            } => {
+                assert_eq!(room_id, "rm_abc12345");
+                assert_eq!(prompt.as_deref(), Some("Please review these changes"));
+                assert!(write);
+                assert_eq!(files, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+                assert_eq!(reply_to, Some(42));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_gc_flags() {
+        let defaults = parse(&["parley", "gc"]).unwrap();
+        match defaults.command {
+            Commands::Gc {
+                dry_run,
+                no_events,
+                no_spills,
+                no_branches,
+                no_sessions,
+                json,
+            } => {
+                assert!(!dry_run);
+                assert!(!no_events);
+                assert!(!no_spills);
+                assert!(!no_branches);
+                assert!(!no_sessions);
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let custom = parse(&[
+            "parley",
+            "--standalone",
+            "gc",
+            "--dry-run",
+            "--no-events",
+            "--no-spills",
+            "--no-branches",
+            "--no-sessions",
+            "--json",
+        ])
+        .unwrap();
+        assert!(custom.standalone);
+        match custom.command {
+            Commands::Gc {
+                dry_run,
+                no_events,
+                no_spills,
+                no_branches,
+                no_sessions,
+                json,
+            } => {
+                assert!(dry_run);
+                assert!(no_events);
+                assert!(no_spills);
+                assert!(no_branches);
+                assert!(no_sessions);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

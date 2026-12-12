@@ -1,4 +1,6 @@
-//! Codex CLI headless runner (AppX `codex.exe exec` / `exec resume` / `delete --force`).
+//! Codex CLI headless runner (`codex.exe exec` / `exec resume` / `delete --force`)
+//! with universal Codex Shadow Home isolation, accurate OpenAI token accounting
+//! (non-double-counted `cached_input_tokens`), and typed session error classification.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -6,12 +8,20 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
+use crate::codex_sync::prepare_codex_shadow_home;
 use crate::config::ParleyConfig;
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
-use crate::runners::{extract_json_fallback, TurnRequest, TurnResult, VendorRunner};
+use crate::runners::claude::sanitize_claude_env;
+use crate::runners::{
+    extract_json_fallback, extract_rate_limit_reset_hint, SessionErrorKind, TurnRequest,
+    TurnResult, VendorRunner,
+};
 use crate::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProcessOptions};
+
+/// Safe per-section byte budget for Codex `developer_instructions` (below Codex's 4KB truncation cap).
+pub const MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES: usize = 3_900;
 
 /// Locate `codex.exe` from PATH or dynamically from the Windows `OpenAI.Codex` AppX package.
 pub fn find_codex_binary() -> Option<String> {
@@ -58,11 +68,16 @@ pub struct CodexUserConfigMeta {
     pub model_reasoning_effort: String,
 }
 
-/// Read ONLY sanitized non-secret model metadata from `~/.codex/config.toml`.
+/// Read ONLY sanitized non-secret model metadata from `$CODEX_HOME/config.toml` or `~/.codex/config.toml`.
 pub fn inspect_codex_user_config(config_path: Option<&Path>) -> CodexUserConfigMeta {
-    let path = config_path
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".codex").join("config.toml")));
+    let path = config_path.map(PathBuf::from).or_else(|| {
+        for (k, v) in std::env::vars() {
+            if k.eq_ignore_ascii_case("CODEX_HOME") && !v.trim().is_empty() {
+                return Some(PathBuf::from(v.trim()).join("config.toml"));
+            }
+        }
+        dirs::home_dir().map(|h| h.join(".codex").join("config.toml"))
+    });
     let Some(p) = path else {
         return CodexUserConfigMeta::default();
     };
@@ -93,6 +108,61 @@ pub fn inspect_codex_user_config(config_path: Option<&Path>) -> CodexUserConfigM
             .unwrap_or("")
             .to_string(),
     }
+}
+
+/// Truncate UTF-8 text cleanly at a character boundary so it fits within `max_bytes`.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Classify a failed Codex turn into a typed `SessionErrorKind`.
+pub fn classify_codex_error(error_msg: &str, stderr_text: &str) -> SessionErrorKind {
+    let combined = format!("{error_msg}\n{stderr_text}");
+    let lower = combined.to_ascii_lowercase();
+
+    if lower.contains("no rollout found")
+        || lower.contains("thread not found")
+        || lower.contains("conversation not found")
+        || lower.contains("session not found")
+    {
+        return SessionErrorKind::SessionMissing;
+    }
+    if lower.contains("is archived") || lower.contains("thread archived") {
+        return SessionErrorKind::SessionArchived;
+    }
+    if lower.contains("already has an active writer")
+        || lower.contains("is closing")
+        || lower.contains("active writer")
+    {
+        return SessionErrorKind::SessionInUse;
+    }
+    if lower.contains("context_length_exceeded")
+        || lower.contains("context window")
+        || lower.contains("context length")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+    {
+        return SessionErrorKind::ContextFull;
+    }
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("usage limit")
+        || lower.contains("quota exceeded")
+    {
+        let hint = extract_rate_limit_reset_hint(&combined);
+        return SessionErrorKind::RateLimited { reset_hint: hint };
+    }
+
+    SessionErrorKind::Other
 }
 
 pub struct CodexRunner {
@@ -144,13 +214,24 @@ impl CodexRunner {
         let exe = self.binary().ok_or_else(|| {
             ParleyError::Runner("Codex CLI (`codex.exe`) not found on PATH or AppX.".to_string())
         })?;
+        self.build_argv_for_binary(exe, req, schema_file, last_msg_file)
+    }
 
+    /// Build Codex CLI argv for a specific binary path (also used by unit tests).
+    pub fn build_argv_for_binary(
+        &self,
+        exe: String,
+        req: &TurnRequest,
+        schema_file: Option<&Path>,
+        last_msg_file: &Path,
+    ) -> Result<Vec<String>> {
         let sandbox = if req.readonly {
             "read-only"
         } else {
             "workspace-write"
         };
-        let is_resume = !req.session_id.is_empty() && !req.ephemeral;
+        let ephemeral = req.is_ephemeral();
+        let is_resume = !req.session_id.is_empty() && !ephemeral;
 
         let mut argv = if is_resume {
             vec![
@@ -177,10 +258,26 @@ impl CodexRunner {
             last_msg_file.to_string_lossy().to_string(),
         ]);
 
+        // Inject immutable launch system prompt ONLY on fresh turns (never on `exec resume`),
+        // staying strictly under Codex's 4KB per-section truncation cap.
+        if !is_resume {
+            if let Some(sp) = req
+                .system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let bounded = truncate_utf8_bytes(sp, MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES);
+                let encoded = serde_json::to_string(bounded)?;
+                argv.push("-c".to_string());
+                argv.push(format!("developer_instructions={encoded}"));
+            }
+        }
+
         if req.skip_git_repo_check {
             argv.push("--skip-git-repo-check".to_string());
         }
-        if req.ephemeral && !is_resume {
+        if ephemeral && !is_resume {
             argv.push("--ephemeral".to_string());
         }
         if !req.model.is_empty() {
@@ -205,11 +302,12 @@ impl CodexRunner {
         fallback_session_id: &str,
         last_msg_file: Option<&Path>,
     ) -> TurnResult {
-        let mut thread_id = fallback_session_id.to_string();
+        let mut observed_thread_id: Option<String> = None;
         let mut agent_messages: Vec<String> = Vec::new();
-        let mut input_tokens: i64 = 0;
+        let mut uncached_input_tokens: i64 = 0;
         let mut cache_read_tokens: i64 = 0;
         let mut output_tokens: i64 = 0;
+        let mut last_turn_context_tokens: Option<u64> = None;
         let mut error_msg = String::new();
         let mut turn_failed = false;
 
@@ -229,7 +327,7 @@ impl CodexRunner {
                 Some("thread.started") => {
                     if let Some(tid) = obj.get("thread_id").and_then(Value::as_str) {
                         if !tid.is_empty() {
-                            thread_id = tid.to_string();
+                            observed_thread_id = Some(tid.to_string());
                         }
                     }
                 }
@@ -247,12 +345,30 @@ impl CodexRunner {
                 }
                 Some("turn.completed") => {
                     if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-                        input_tokens += usage.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        cache_read_tokens += usage
+                        // OpenAI `cached_input_tokens` is a SUBSET of `input_tokens` —
+                        // NEVER add them together! Store uncached input in `input_tokens`
+                        // so downstream `input_tokens + cache_read_tokens` equals true total
+                        // input without double-counting, and record exact `raw_input` as
+                        // `last_turn_context_tokens`.
+                        let raw_input = usage
+                            .get("input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let cached = usage
                             .get("cached_input_tokens")
                             .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        output_tokens += usage.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                            .unwrap_or(0)
+                            .max(0)
+                            .min(raw_input);
+                        uncached_input_tokens += raw_input - cached;
+                        cache_read_tokens += cached;
+                        output_tokens += usage
+                            .get("output_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        last_turn_context_tokens = Some(raw_input as u64);
                     }
                 }
                 Some("error") | Some("turn.failed") => {
@@ -305,18 +421,43 @@ impl CodexRunner {
             && !proc_res.timed_out
             && !proc_res.cancelled
             && !turn_failed;
+
+        let session_error_kind = if ok {
+            None
+        } else {
+            Some(classify_codex_error(&error_msg, &proc_res.stderr_text))
+        };
+
+        // CRITICAL: Never return a dead fallback_session_id when resume fails with
+        // SessionMissing / SessionArchived or before Codex reports a real `thread.started` ID.
+        let session_id = if matches!(
+            session_error_kind,
+            Some(SessionErrorKind::SessionMissing | SessionErrorKind::SessionArchived)
+        ) {
+            String::new()
+        } else if let Some(tid) = observed_thread_id {
+            tid
+        } else if ok {
+            fallback_session_id.to_string()
+        } else {
+            String::new()
+        };
+
         TurnResult {
             ok,
             exit_code: proc_res.exit_code,
             timed_out: proc_res.timed_out,
-            session_id: thread_id,
+            session_id,
             raw_text,
             structured,
-            input_tokens,
+            input_tokens: uncached_input_tokens,
             cache_read_tokens,
             output_tokens,
             duration_sec: proc_res.duration_sec,
             error: error_msg,
+            session_error_kind,
+            last_turn_context_tokens,
+            cache_creation_tokens: None,
         }
     }
 }
@@ -346,11 +487,15 @@ impl VendorRunner for CodexRunner {
             configured_model: Some(meta.configured_model),
             model_provider: Some(meta.model_provider),
             model_reasoning_effort: Some(meta.model_reasoning_effort),
-            isolated_from_ide: None,
+            isolated_from_ide: Some(self.config.isolate_codex_home),
         }
     }
 
     fn run_turn(&self, req: &TurnRequest) -> Result<TurnResult> {
+        let shadow_home = self.config.codex_home();
+        let shadow_report =
+            prepare_codex_shadow_home(&shadow_home, None, self.config.isolate_codex_home);
+
         let schema_file = match &req.schema {
             Some(s) => Some(self.write_schema_file(req.kind.as_str(), s)?),
             None => None,
@@ -362,12 +507,20 @@ impl VendorRunner for CodexRunner {
             .join(format!("turn_{}_last.txt", req.turn_no));
 
         let argv = self.build_argv(req, schema_file.as_deref(), &last_msg_file)?;
-        let env = build_seat_env(
+        let mut env = build_seat_env(
             &self.config.hooks_dir(),
             self.vendor().as_str(),
             req.port,
             None,
         )?;
+        sanitize_claude_env(&mut env);
+        if shadow_report.isolated {
+            env.retain(|k, _| !k.eq_ignore_ascii_case("CODEX_HOME"));
+            env.insert(
+                "CODEX_HOME".to_string(),
+                shadow_home.to_string_lossy().to_string(),
+            );
+        }
 
         let proc_res = run_process_in_job(RunProcessOptions {
             cmd: ProcessCommand::Argv(argv),
@@ -420,6 +573,12 @@ impl VendorRunner for CodexRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        let shadow_home = self.config.codex_home();
+        if self.config.isolate_codex_home && shadow_home.is_dir() {
+            cmd.env("CODEX_HOME", &shadow_home);
+        }
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

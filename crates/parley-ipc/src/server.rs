@@ -11,9 +11,9 @@ use tracing::{debug, warn};
 
 use parley_core::{
     ConsultRequest, CreateRoomRequest, DelegateRequest, GlobalSettingsUpdate, JobFilter,
-    MergeRequest, ParleyEngine, ParleyError, RepoConfig, ReviewRequest, RoomMergeRequest,
-    RoomWaitRequest, SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest,
-    UpdateRoomRequest, Vendor, WaitRequest,
+    MergeRequest, ParleyEngine, ParleyError, RepoConfig, ReviewRequest, RoomGcRequest,
+    RoomMergeRequest, RoomWaitRequest, SendRoomMessageRequest, UnblockAction,
+    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitRequest,
 };
 
 #[cfg(not(windows))]
@@ -282,6 +282,14 @@ async fn dispatch_request(
             let req: GlobalSettingsUpdate = serde_json::from_value(params)?;
             Ok(serde_json::to_value(engine.update_settings(req)?)?)
         }
+        "system.gc" | "storage.gc" => {
+            let req: RoomGcRequest = if params.is_null() {
+                RoomGcRequest::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(engine.gc_storage(req).await?)?)
+        }
         "repos.list" => Ok(json!({ "repos": engine.list_repos()? })),
         "repos.register" => {
             let path = require_str(&params, "path")?;
@@ -475,7 +483,7 @@ async fn dispatch_request(
             let repo_path = params.get("repo_path").and_then(Value::as_str);
             Ok(json!({ "rooms": engine.list_rooms(include_archived, repo_path)? }))
         }
-        "rooms.get" => {
+        "rooms.get" | "rooms.detail" => {
             let room_id = require_str(&params, "room_id")?;
             let limit = params
                 .get("limit")
@@ -524,6 +532,19 @@ async fn dispatch_request(
             };
             Ok(serde_json::to_value(
                 engine.reset_room_sessions(room_id, vendor).await?,
+            )?)
+        }
+        "rooms.compact" => {
+            let room_id = require_str(&params, "room_id")?;
+            let vendor = Vendor::from_str(require_str(&params, "vendor")?)?;
+            let force_rollover = params
+                .get("force_rollover")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(serde_json::to_value(
+                engine
+                    .compact_room_member(room_id, vendor, force_rollover)
+                    .await?,
             )?)
         }
         "rooms.delete" => {

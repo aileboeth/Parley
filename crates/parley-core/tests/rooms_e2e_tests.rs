@@ -13,12 +13,12 @@ use parley_core::git_ops::{get_dirty_files, run_git};
 use parley_core::models::{CleanupResult, UnblockAction, Vendor, VendorDiagnostic};
 use parley_core::rooms::{
     parse_mentions, resolve_auto_chat_targets, resolve_user_targets, CreateRoomRequest,
-    RoomEditMode, RoomMergeRequest, RoomMessageStatus, RoomTurnMode, RoomWaitRequest,
+    RoomEditMode, RoomGcRequest, RoomMergeRequest, RoomMessageStatus, RoomTurnMode, RoomWaitRequest,
     SendRoomMessageRequest, UpdateRoomRequest,
 };
 use parley_core::runners::claude::ClaudeRunner;
 use parley_core::runners::codex::CodexRunner;
-use parley_core::runners::{TurnRequest, TurnResult, VendorRunner};
+use parley_core::runners::{CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner};
 
 fn init_repo(dir: &Path) {
     run_git(dir, &["init", "-b", "main"], true).unwrap();
@@ -41,6 +41,7 @@ struct RecordedTurn {
     stream_partial_text: bool,
     disable_all_tools: bool,
     has_schema: bool,
+    system_prompt: Option<String>,
 }
 
 type ScriptFn = Arc<dyn Fn(&TurnRequest, usize) -> parley_core::Result<TurnResult> + Send + Sync>;
@@ -51,6 +52,8 @@ struct ScriptedRunner {
     cleanups: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
     handler: ScriptFn,
+    cleaned_ids: Arc<Mutex<Vec<String>>>,
+    compactable: bool,
 }
 
 impl ScriptedRunner {
@@ -66,6 +69,8 @@ impl ScriptedRunner {
             cleanups,
             calls: Arc::new(AtomicUsize::new(0)),
             handler,
+            cleaned_ids: Arc::new(Mutex::new(Vec::new())),
+            compactable: false,
         }
     }
 }
@@ -104,12 +109,14 @@ impl VendorRunner for ScriptedRunner {
             stream_partial_text: req.stream_partial_text,
             disable_all_tools: req.disable_all_tools,
             has_schema: req.schema.is_some(),
+            system_prompt: req.system_prompt.clone(),
         });
         (self.handler)(req, idx)
     }
 
     fn cleanup_session(&self, session_id: &str, _worktree_path: Option<&Path>) -> CleanupResult {
         self.cleanups.fetch_add(1, Ordering::SeqCst);
+        self.cleaned_ids.lock().unwrap().push(session_id.to_string());
         CleanupResult {
             cleaned: true,
             reason: "mock room cleanup".to_string(),
@@ -119,6 +126,22 @@ impl VendorRunner for ScriptedRunner {
             exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
+        }
+    }
+
+    fn compact_session(&self, session_id: &str) -> CompactResult {
+        CompactResult {
+            supported: self.compactable,
+            compacted: self.compactable,
+            session_id: session_id.to_string(),
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            reason: if self.compactable {
+                "mock compacted".to_string()
+            } else {
+                "mock unsupported".to_string()
+            },
         }
     }
 }
@@ -136,6 +159,7 @@ fn ok_turn(_vendor: Vendor, sid: &str, text: &str) -> TurnResult {
         output_tokens: 40,
         duration_sec: 0.05,
         error: String::new(),
+        ..Default::default()
     }
 }
 
@@ -176,6 +200,103 @@ fn make_engine(
         )),
     );
     ParleyEngine::with_runners(ParleyConfig::new(home.to_path_buf()), runners).unwrap()
+}
+
+/// Extended harness: custom config tweaks, per-vendor compaction support, and cleaned-id log.
+struct Harness {
+    engine: ParleyEngine,
+    recorded: Arc<Mutex<Vec<RecordedTurn>>>,
+    cleanups: Arc<AtomicUsize>,
+    cleaned_ids: Arc<Mutex<Vec<String>>>,
+}
+
+fn make_harness(
+    home: &Path,
+    cfg_tweak: impl FnOnce(&mut ParleyConfig),
+    compactable: &[Vendor],
+    claude_fn: ScriptFn,
+    codex_fn: ScriptFn,
+    agy_fn: ScriptFn,
+) -> Harness {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let cleaned_ids = Arc::new(Mutex::new(Vec::new()));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for (vendor, handler) in [
+        (Vendor::Claude, claude_fn),
+        (Vendor::Codex, codex_fn),
+        (Vendor::Agy, agy_fn),
+    ] {
+        let mut r = ScriptedRunner::new(vendor, recorded.clone(), cleanups.clone(), handler);
+        r.cleaned_ids = cleaned_ids.clone();
+        r.compactable = compactable.contains(&vendor);
+        runners.insert(vendor, Arc::new(r));
+    }
+    let mut cfg = ParleyConfig::new(home.to_path_buf());
+    cfg_tweak(&mut cfg);
+    let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+    Harness {
+        engine,
+        recorded,
+        cleanups,
+        cleaned_ids,
+    }
+}
+
+fn err_turn(kind: SessionErrorKind, msg: &str) -> TurnResult {
+    TurnResult {
+        ok: false,
+        exit_code: 1,
+        session_id: String::new(),
+        error: msg.to_string(),
+        session_error_kind: Some(kind),
+        duration_sec: 0.01,
+        ..Default::default()
+    }
+}
+
+fn ok_turn_ctx(sid: &str, text: &str, ctx: u64) -> TurnResult {
+    TurnResult {
+        last_turn_context_tokens: Some(ctx),
+        ..ok_turn(Vendor::Agy, sid, text)
+    }
+}
+
+async fn send_and_wait(engine: &ParleyEngine, rid: &str, text: &str) {
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.to_string(),
+            text: text.to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let w = engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.to_string(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert!(w.settled, "room should settle");
+}
+
+fn member_of(engine: &ParleyEngine, rid: &str, vendor: Vendor) -> parley_core::rooms::RoomMemberRecord {
+    engine
+        .get_room_detail(rid, 10, None)
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.vendor == vendor)
+        .unwrap()
+}
+
+fn drain_events(rx: &mut tokio::sync::broadcast::Receiver<parley_core::models::ParleyEvent>) -> Vec<parley_core::models::ParleyEvent> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        out.push(ev);
+    }
+    out
 }
 
 #[test]
@@ -385,7 +506,10 @@ async fn pure_discussion_room_incremental_sync_and_streaming() {
         let codex_t2 = &recs[3];
         assert_eq!(codex_t2.vendor, Vendor::Codex);
         assert_eq!(codex_t2.session_id, "sid_codex_1");
-        assert!(codex_t2.prompt.contains("房间新增消息"));
+        assert!(
+            codex_t2.system_prompt.as_deref().unwrap_or_default().contains("Reply in the user's language."),
+            "L1 protocol must travel via the native system_prompt channel"
+        );
         assert!(codex_t2.prompt.contains("第二轮追问"));
         assert!(
             !codex_t2.prompt.contains("第一轮：聊聊 Parley"),
@@ -402,17 +526,17 @@ async fn pure_discussion_room_incremental_sync_and_streaming() {
         assert!(claude_t3.prompt.contains("第三轮"));
     }
 
-    // Verify Agy's violation card and Claude's persisted step.
+    // Verify the pure-chat violation card (parallel siblings share one sandbox folder, so the
+    // card lands on whichever turn first observes the stray file) and Claude's persisted step.
     let detail = engine.get_room_detail(&rid, 50, None).unwrap();
-    let agy_msg = detail
+    let violations = detail
         .messages
         .iter()
-        .find(|m| m.sender.as_vendor() == Some(Vendor::Agy))
-        .unwrap();
-    assert_eq!(
-        agy_msg.attachment.as_ref().map(|a| a.kind.as_str()),
-        Some("readonly_violation")
-    );
+        .filter(|m| {
+            m.attachment.as_ref().map(|a| a.kind.as_str()) == Some("readonly_violation")
+        })
+        .count();
+    assert_eq!(violations, 1);
     let claude_msg = detail
         .messages
         .iter()
@@ -941,6 +1065,7 @@ async fn switching_edit_mode_triggers_cold_reset_and_stop_preserves_partial() {
                             output_tokens: 0,
                             duration_sec: 0.1,
                             error: "Cancelled".to_string(),
+                            ..Default::default()
                         });
                     }
                 }
@@ -1022,7 +1147,8 @@ async fn switching_edit_mode_triggers_cold_reset_and_stop_preserves_partial() {
             recs[1].session_id.is_empty(),
             "cwd change must start fresh native session instead of failing resume"
         );
-        assert!(recs[1].prompt.contains("会话接续提示"));
+        assert!(recs[1].prompt.contains("<parley-history>"));
+        assert!(recs[1].prompt.contains("after workspace/mode switch"));
         assert!(recs[1].prompt.contains("reply 0"));
     }
 
@@ -1090,6 +1216,8 @@ fn claude_and_codex_room_argv_flags() {
             skip_git_repo_check: true,
             stream_partial_text: true,
             disable_all_tools: true,
+            system_prompt: None,
+            ephemeral_session: false,
             cancel: None,
             on_stdout_line: None,
         };
@@ -1124,6 +1252,8 @@ fn claude_and_codex_room_argv_flags() {
             skip_git_repo_check: true,
             stream_partial_text: true,
             disable_all_tools: true,
+            system_prompt: None,
+            ephemeral_session: false,
             cancel: None,
             on_stdout_line: None,
         };
@@ -1133,4 +1263,823 @@ fn claude_and_codex_room_argv_flags() {
         assert!(argv.iter().any(|a| a == "resume"));
         assert!(argv.iter().any(|a| a == "--skip-git-repo-check"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2a: session self-healing, Agy rollover, compaction, archive, GC, prompt v2
+// ---------------------------------------------------------------------------
+
+fn noop_fn() -> ScriptFn {
+    Arc::new(|req, _| Ok(ok_turn(req.vendor, &format!("sid_{}_noop", req.vendor), "ok")))
+}
+
+#[tokio::test]
+async fn external_session_deletion_recovers_once_without_poison_loop() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => Ok(ok_turn(Vendor::Claude, "sid_old", "first answer about lock ordering")),
+        1 => {
+            assert_eq!(req.session_id, "sid_old");
+            Ok(err_turn(SessionErrorKind::SessionMissing, "No conversation found with session ID sid_old"))
+        }
+        2 => {
+            assert!(req.session_id.is_empty(), "retry must start a fresh native session");
+            Ok(ok_turn(Vendor::Claude, "sid_new", "recovered answer"))
+        }
+        _ => Ok(ok_turn(Vendor::Claude, "sid_new", "steady answer")),
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let mut rx = h.engine.events().subscribe();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "recovery".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    send_and_wait(&h.engine, &rid, "first question").await;
+    send_and_wait(&h.engine, &rid, "second question").await;
+
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 3, "exactly one automatic retry");
+        assert_eq!(recs[1].session_id, "sid_old");
+        assert!(recs[2].session_id.is_empty());
+        assert!(recs[2].prompt.contains("<parley-history>"));
+        assert!(recs[2].prompt.contains("recovered after previous session became unavailable"));
+        assert!(recs[2].prompt.contains("first answer about lock ordering"));
+        assert!(recs[2].prompt.contains("second question"));
+    }
+    let m = member_of(&h.engine, &rid, Vendor::Claude);
+    assert_eq!(m.native_session_id, "sid_new");
+    assert_eq!(m.turn_count, 1);
+
+    let detail = h.engine.get_room_detail(&rid, 50, None).unwrap();
+    let last = detail.messages.last().unwrap();
+    assert_eq!(last.status, RoomMessageStatus::Done);
+    assert_eq!(last.content_md, "recovered answer");
+    assert!(last
+        .steps
+        .iter()
+        .any(|s| s.kind == "info" && s.detail.contains("recovered seamlessly")));
+
+    let evs = drain_events(&mut rx);
+    let rec_ev = evs
+        .iter()
+        .find(|e| e.event_type == "room.session.recovered")
+        .expect("room.session.recovered event");
+    assert_eq!(rec_ev.payload["previous_session_id"], "sid_old");
+    assert_eq!(rec_ev.payload["new_session_id"], "sid_new");
+
+    // No poison loop: the next turn resumes the NEW session.
+    send_and_wait(&h.engine, &rid, "third question").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 4);
+        assert_eq!(recs[3].session_id, "sid_new");
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_in_use_and_rate_limit_preserve_native_session() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| match idx {
+        0 => Ok(ok_turn(Vendor::Claude, "sid_lock", "hello")),
+        1 => Ok(err_turn(SessionErrorKind::SessionInUse, "session is locked by another process")),
+        2 => Ok(err_turn(
+            SessionErrorKind::RateLimited {
+                reset_hint: Some("2026-12-13T04:00:00Z".to_string()),
+            },
+            "429 rate limited",
+        )),
+        _ => Ok(ok_turn(Vendor::Claude, "sid_lock", "back")),
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    send_and_wait(&h.engine, &rid, "one").await;
+    send_and_wait(&h.engine, &rid, "two").await;
+    let detail = h.engine.get_room_detail(&rid, 50, None).unwrap();
+    let last = detail.messages.last().unwrap();
+    assert_eq!(last.status, RoomMessageStatus::Error);
+    assert!(last.error.contains("locked by another active writer"));
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Claude).native_session_id, "sid_lock");
+
+    send_and_wait(&h.engine, &rid, "three").await;
+    let detail = h.engine.get_room_detail(&rid, 50, None).unwrap();
+    let last = detail.messages.last().unwrap();
+    assert!(last.error.contains("rate limit reached (resets 2026-12-13T04:00:00Z)"));
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Claude).native_session_id, "sid_lock");
+
+    send_and_wait(&h.engine, &rid, "four").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 4, "SessionInUse / RateLimited never split or retry the session");
+        assert!(recs.iter().skip(1).all(|r| r.session_id == "sid_lock"));
+    }
+    assert_eq!(h.cleanups.load(Ordering::SeqCst), 0);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_threshold_rollover_leaves_claude_and_codex_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let agy_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => Ok(ok_turn_ctx("sid_agy_1", "agy first", 900)),
+        _ => {
+            assert!(req.session_id.is_empty(), "rolled-over Agy turn must start fresh");
+            Ok(ok_turn_ctx("sid_agy_2", "agy fresh", 120))
+        }
+    });
+    let claude_fn: ScriptFn = Arc::new(|_r, _| Ok(ok_turn(Vendor::Claude, "sid_c", "claude says hi")));
+    let codex_fn: ScriptFn = Arc::new(|_r, _| Ok(ok_turn(Vendor::Codex, "sid_x", "codex says hi")));
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.agy_context_window_tokens = 1_000;
+            cfg.agy_auto_rollover_ratio = 0.70;
+        },
+        &[],
+        claude_fn,
+        codex_fn,
+        agy_fn,
+    );
+    let mut rx = h.engine.events().subscribe();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest::default())
+        .unwrap()
+        .room
+        .room_id;
+
+    send_and_wait(&h.engine, &rid, "everyone, opening thoughts?").await;
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Agy).last_turn_context_tokens, 900);
+
+    send_and_wait(&h.engine, &rid, "@agy please continue").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        let agy_recs: Vec<_> = recs.iter().filter(|r| r.vendor == Vendor::Agy).collect();
+        assert_eq!(agy_recs.len(), 2);
+        assert!(agy_recs[1].session_id.is_empty());
+        assert!(agy_recs[1].prompt.contains("rolled over to keep context window healthy"));
+        assert!(agy_recs[1].prompt.contains("claude says hi"));
+    }
+    assert_eq!(h.cleaned_ids.lock().unwrap().clone(), vec!["sid_agy_1".to_string()]);
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Claude).native_session_id, "sid_c");
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Codex).native_session_id, "sid_x");
+    let agy = member_of(&h.engine, &rid, Vendor::Agy);
+    assert_eq!(agy.native_session_id, "sid_agy_2");
+    assert_eq!(agy.turn_count, 1);
+    assert_eq!(agy.last_turn_context_tokens, 120);
+
+    let evs = drain_events(&mut rx);
+    let ev = evs
+        .iter()
+        .find(|e| e.event_type == "room.session.rolled_over")
+        .expect("rolled_over event");
+    assert_eq!(ev.payload["reason"], "threshold");
+    assert_eq!(ev.payload["previous_session_id"], "sid_agy_1");
+    assert_eq!(ev.payload["previous_context_tokens"], 900);
+    assert_eq!(ev.payload["new_session_id"], "sid_agy_2");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_context_full_error_rolls_over_and_retries_once() {
+    let tmp = TempDir::new().unwrap();
+    let agy_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => Ok(ok_turn_ctx("sid_a1", "agy one", 100)),
+        1 => {
+            assert_eq!(req.session_id, "sid_a1");
+            Ok(err_turn(SessionErrorKind::ContextFull, "context window exceeded"))
+        }
+        _ => {
+            assert!(req.session_id.is_empty());
+            Ok(ok_turn_ctx("sid_a2", "agy recovered", 50))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), agy_fn);
+    let mut rx = h.engine.events().subscribe();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "start").await;
+    send_and_wait(&h.engine, &rid, "keep going").await;
+
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 3);
+        assert!(recs[2].prompt.contains("rolled over to keep context window healthy"));
+    }
+    assert_eq!(h.cleaned_ids.lock().unwrap().clone(), vec!["sid_a1".to_string()]);
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Agy).native_session_id, "sid_a2");
+    let detail = h.engine.get_room_detail(&rid, 50, None).unwrap();
+    assert_eq!(detail.messages.last().unwrap().status, RoomMessageStatus::Done);
+    let evs = drain_events(&mut rx);
+    assert!(evs
+        .iter()
+        .any(|e| e.event_type == "room.session.rolled_over" && e.payload["reason"] == "context_full"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn compact_room_member_native_and_forced_rollover() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_r, idx| {
+        Ok(ok_turn(Vendor::Claude, &format!("sid_c{}", if idx == 0 { 1 } else { 2 }), "claude"))
+    });
+    let agy_fn: ScriptFn = Arc::new(|_r, _| Ok(ok_turn_ctx("sid_a1", "agy", 5_000)));
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Agy], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude, Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "hello both").await;
+
+    // Native compaction keeps the same Agy session and resets context occupancy.
+    let r1 = h.engine.compact_room_member(&rid, Vendor::Agy, false).await.unwrap();
+    assert_eq!(r1.mode, "native_compact");
+    assert_eq!(r1.previous_session_id.as_deref(), Some("sid_a1"));
+    assert_eq!(r1.cleared_context_tokens, 5_000);
+    let agy = member_of(&h.engine, &rid, Vendor::Agy);
+    assert_eq!(agy.native_session_id, "sid_a1");
+    assert_eq!(agy.last_turn_context_tokens, 0);
+
+    // Claude has no CLI compaction -> falls back to rollover of ONLY Claude.
+    let r2 = h.engine.compact_room_member(&rid, Vendor::Claude, false).await.unwrap();
+    assert_eq!(r2.mode, "rollover");
+    assert!(member_of(&h.engine, &rid, Vendor::Claude).native_session_id.is_empty());
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Agy).native_session_id, "sid_a1");
+
+    // Forced rollover for Agy.
+    let r3 = h.engine.compact_room_member(&rid, Vendor::Agy, true).await.unwrap();
+    assert_eq!(r3.mode, "rollover");
+    assert_eq!(
+        h.cleaned_ids.lock().unwrap().clone(),
+        vec!["sid_c1".to_string(), "sid_a1".to_string()]
+    );
+
+    // Next Claude turn starts fresh with a ManualCompact handoff.
+    send_and_wait(&h.engine, &rid, "@Claude continue please").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        let last = recs.last().unwrap();
+        assert_eq!(last.vendor, Vendor::Claude);
+        assert!(last.session_id.is_empty());
+        assert!(last.prompt.contains("after manual room compaction"));
+        assert!(last.prompt.contains("hello both"));
+    }
+    assert_eq!(member_of(&h.engine, &rid, Vendor::Claude).native_session_id, "sid_c2");
+
+    // Members without a session are a no-op.
+    let r4 = h.engine.compact_room_member(&rid, Vendor::Codex, false).await.unwrap();
+    assert_eq!(r4.mode, "noop");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_cleans_all_native_sessions_and_unarchive_reseeds_history() {
+    let tmp = TempDir::new().unwrap();
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest::default())
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "we decided to use a write-ahead log").await;
+    for v in Vendor::ALL {
+        assert!(!member_of(&h.engine, &rid, v).native_session_id.is_empty());
+    }
+
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for v in Vendor::ALL {
+        assert!(member_of(&h.engine, &rid, v).native_session_id.is_empty());
+    }
+    for _ in 0..100 {
+        if h.cleanups.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.cleanups.load(Ordering::SeqCst), 3);
+
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    send_and_wait(&h.engine, &rid, "@Codex what did we decide?").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        let last = recs.last().unwrap();
+        assert_eq!(last.vendor, Vendor::Codex);
+        assert!(last.session_id.is_empty());
+        assert!(last.prompt.contains("<parley-history>"));
+        assert!(last.prompt.contains("we decided to use a write-ahead log"));
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_room_removes_room_branches_and_prunes_events() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("feature.txt"), "unmerged work\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_del", "wrote feature"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude add feature".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let claude_branch = format!("parley/{rid}-claude");
+    let extra_branch = format!("parley/{rid}-codex");
+    run_git(&repo_dir, &["branch", &extra_branch, "main"], true).unwrap();
+    assert!(parley_core::git_ops::branch_exists(&repo_dir, &claude_branch));
+    assert!(h.engine.storage().count_events_for_entity(&rid).unwrap() > 0);
+
+    let del = h.engine.delete_room(&rid).await.unwrap();
+    assert!(del.deleted);
+    assert!(del.deleted_branches.contains(&claude_branch));
+    assert!(del.deleted_branches.contains(&extra_branch));
+    assert!(!parley_core::git_ops::branch_exists(&repo_dir, &claude_branch));
+    assert!(!parley_core::git_ops::branch_exists(&repo_dir, &extra_branch));
+    assert!(del.pruned_events > 0);
+    // Only the durable `room.deleted` tombstone remains.
+    assert_eq!(h.engine.storage().count_events_for_entity(&rid).unwrap(), 1);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_initial_replies_are_all_visible_to_auto_chat_responder() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_r, _| {
+        Ok(ok_turn(Vendor::Claude, "sid_pc", "Please @Codex double-check the lock order."))
+    });
+    let codex_fn: ScriptFn = Arc::new(|_r, idx| {
+        Ok(ok_turn(Vendor::Codex, "sid_px", &format!("Codex view #{idx}")))
+    });
+    let agy_fn: ScriptFn = Arc::new(|_r, _| {
+        // Finish last so this reply has the highest msg_id of the batch.
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(ok_turn(Vendor::Agy, "sid_pa", "Agy sibling insight: prefer RwLock"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: Some(1),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "everyone: review the locking design").await;
+
+    let recs = h.recorded.lock().unwrap();
+    let codex_recs: Vec<_> = recs.iter().filter(|r| r.vendor == Vendor::Codex).collect();
+    assert_eq!(codex_recs.len(), 2, "initial + one auto-chat round");
+    let responder = codex_recs[1];
+    assert_eq!(responder.session_id, "sid_px");
+    assert!(responder.prompt.contains("Please @Codex double-check the lock order."));
+    assert!(
+        responder.prompt.contains("Agy sibling insight: prefer RwLock"),
+        "auto-chat responder must see ALL sibling replies of the parallel batch"
+    );
+    assert!(!responder.prompt.contains("Codex view #0"), "own reply is already in the native session");
+    drop(recs);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_fence_prevents_in_flight_replies_from_waking_auto_chat() {
+    let tmp = TempDir::new().unwrap();
+    let agy_started = Arc::new(AtomicBool::new(false));
+    let agy_started_c = agy_started.clone();
+    let claude_fn: ScriptFn = Arc::new(|_r, _| {
+        Ok(ok_turn(Vendor::Claude, "sid_sc", "Quick note, @Codex please follow up."))
+    });
+    let agy_fn: ScriptFn = Arc::new(move |req, _| {
+        agy_started_c.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if req.cancel.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Finishes "successfully" right after Stop and still pings a peer.
+        Ok(ok_turn(Vendor::Agy, "sid_sa", "Done anyway, @Codex take over."))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: Some(3),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude @Antigravity go".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agy_started.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.engine.stop_room(&rid).await.unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let recs = h.recorded.lock().unwrap();
+    assert!(
+        !recs.iter().any(|r| r.vendor == Vendor::Codex),
+        "replies finishing at/below the stop fence must never chain-wake auto-chat"
+    );
+    drop(recs);
+    h.engine.shutdown().await;
+}
+
+fn set_mtime_days_ago(path: &Path, days: u64) {
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 86_400))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gc_storage_dry_run_then_prunes_events_spills_and_orphan_branches() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let h = make_harness(
+        &tmp.path().join("home"),
+        |cfg| {
+            cfg.events_max_rows = 5;
+            cfg.spill_ttl_days = 14;
+        },
+        &[],
+        noop_fn(),
+        noop_fn(),
+        noop_fn(),
+    );
+    let engine = &h.engine;
+    engine
+        .register_repo(&repo_dir.to_string_lossy(), "repo")
+        .unwrap();
+    let live = engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let live_branch = format!("parley/{live}-claude");
+    let orphan_branch = "parley/rm_deadbeef-claude".to_string();
+    run_git(&repo_dir, &["branch", &live_branch, "main"], true).unwrap();
+    run_git(&repo_dir, &["branch", &orphan_branch, "main"], true).unwrap();
+    for i in 0..20 {
+        engine.events().emit("test.noise", json!({ "i": i }), "noise");
+    }
+
+    let spills = engine.config_snapshot().spills_dir();
+    let room_spills = spills.join("rm_deadbeef");
+    std::fs::create_dir_all(&room_spills).unwrap();
+    let old_room = room_spills.join("transcript_aaaaaaaaaaaa.md");
+    let old_root = spills.join("transcript_cccccccccccc.md");
+    let fresh = spills.join("transcript_bbbbbbbbbbbb.md");
+    for p in [&old_room, &old_root, &fresh] {
+        std::fs::write(p, "spill").unwrap();
+    }
+    set_mtime_days_ago(&old_room, 30);
+    set_mtime_days_ago(&old_root, 30);
+
+    let before = engine.storage().count_events().unwrap();
+    let dry = engine
+        .gc_storage(RoomGcRequest {
+            dry_run: true,
+            prune_orphan_sessions: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.pruned_events, before - 5);
+    assert_eq!(dry.pruned_spill_files, 2);
+    assert_eq!(dry.deleted_branches, vec![orphan_branch.clone()]);
+    assert!(old_room.exists() && old_root.exists());
+    assert!(parley_core::git_ops::branch_exists(&repo_dir, &orphan_branch));
+    assert!(engine.storage().count_events().unwrap() > before, "dry run deletes nothing");
+
+    let real = engine
+        .gc_storage(RoomGcRequest {
+            dry_run: false,
+            prune_orphan_sessions: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!real.dry_run);
+    assert!(real.pruned_events >= before - 5);
+    assert_eq!(real.pruned_spill_files, 2);
+    assert_eq!(real.deleted_branches, vec![orphan_branch.clone()]);
+    assert!(!old_room.exists() && !old_root.exists());
+    assert!(fresh.exists());
+    assert!(!room_spills.exists(), "empty room spill dir is removed");
+    assert!(!parley_core::git_ops::branch_exists(&repo_dir, &orphan_branch));
+    assert!(parley_core::git_ops::branch_exists(&repo_dir, &live_branch));
+    assert!(engine.storage().count_events().unwrap() <= 6);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn custom_system_prompt_l2_state_delta_and_vendor_stats_include_rooms() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_r, idx| {
+        Ok(ok_turn(Vendor::Claude, "sid_csp", &format!("reply {idx}")))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Haiku room".to_string(),
+            members: vec![Vendor::Claude],
+            custom_system_prompt: Some("  Always answer in haiku.  ".to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    assert_eq!(
+        h.engine.get_room_detail(&rid, 1, None).unwrap().room.custom_system_prompt,
+        "Always answer in haiku."
+    );
+
+    send_and_wait(&h.engine, &rid, "first").await;
+    send_and_wait(&h.engine, &rid, "second").await;
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                auto_chat_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    send_and_wait(&h.engine, &rid, "third").await;
+
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 3);
+        let sp0 = recs[0].system_prompt.clone().unwrap_or_default();
+        assert!(sp0.contains("<room-custom-instructions>"));
+        assert!(sp0.contains("Always answer in haiku."));
+        assert!(sp0.contains("Reply in the user's language."));
+        assert!(!recs[0].prompt.contains("Always answer in haiku."), "L1 never duplicated in user prompt");
+        assert_eq!(recs[1].session_id, "sid_csp");
+        assert!(!recs[1].prompt.contains("[Parley state update:"), "unchanged state => no L2 delta");
+        assert!(recs[2].prompt.contains("[Parley state update:"));
+        assert!(recs[2].prompt.contains("Auto-chat enabled"));
+    }
+    let m = member_of(&h.engine, &rid, Vendor::Claude);
+    assert_eq!(m.turn_count, 3);
+    assert!(!m.last_state_fingerprint.is_empty());
+    assert!(m.last_active_at.is_some());
+
+    let stats = h.engine.stats(None).unwrap();
+    let claude = &stats.vendors["claude"];
+    assert_eq!(claude.total_jobs, 3);
+    assert_eq!(claude.consult_jobs, 3);
+    assert_eq!(claude.total_input_tokens, 300);
+    assert!(stats.total_jobs >= 3);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_readonly_violation_reverts_only_turn_changes() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    std::fs::write(repo_dir.join("user_work.txt"), "base user file\nmine\n").unwrap();
+
+    let agy_fn: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("hello.txt"), "agy scribble\n")?;
+        std::fs::write(req.cwd.join("user_work.txt"), "base user file\nmine\nagy too\n")?;
+        std::fs::write(req.cwd.join("agy_new.txt"), "new\n")?;
+        Ok(ok_turn(Vendor::Agy, "sid_ro", "looked around"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "just read the code").await;
+
+    let detail = h.engine.get_room_detail(&rid, 10, None).unwrap();
+    let att = detail.messages.last().unwrap().attachment.clone().expect("violation card");
+    assert_eq!(att.kind, "readonly_violation");
+    assert!(att.reverted);
+    assert_eq!(std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(), "initial line\n");
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("user_work.txt")).unwrap(),
+        "base user file\nmine\n"
+    );
+    assert!(!repo_dir.join("agy_new.txt").exists());
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_and_unarchive_during_in_flight_turn_never_resurrects_session() {
+    let tmp = TempDir::new().unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let started_c = started.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, _| {
+        started_c.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if req.cancel.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The CLI already reported a session id (stream `init`) before being cancelled.
+        Ok(ok_turn(Vendor::Claude, "sid_inflight", "partial"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "long task".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if started.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for archived in [true, false] {
+        h.engine
+            .update_room(
+                &rid,
+                UpdateRoomRequest {
+                    archived: Some(archived),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if h.cleaned_ids.lock().unwrap().contains(&"sid_inflight".to_string()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        member_of(&h.engine, &rid, Vendor::Claude).native_session_id.is_empty(),
+        "stale-epoch turn must not write its session back after archive"
+    );
+    assert!(h.cleaned_ids.lock().unwrap().contains(&"sid_inflight".to_string()));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_readonly_revert_respects_user_deleted_tracked_file() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    // User deleted a tracked file before the AI turn (uncommitted deletion).
+    std::fs::remove_file(repo_dir.join("hello.txt")).unwrap();
+
+    let agy_fn: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("hello.txt"), "agy recreated\n")?;
+        Ok(ok_turn(Vendor::Agy, "sid_del_ro", "peeked"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "read only please").await;
+    assert!(
+        !repo_dir.join("hello.txt").exists(),
+        "user's pending deletion must be preserved, not restored from HEAD"
+    );
+    h.engine.shutdown().await;
 }

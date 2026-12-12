@@ -188,3 +188,304 @@ async fn named_pipe_ipc_rooms_lifecycle_roundtrip() {
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_phase_a_room_fields_update_and_compact() {
+    use parley_core::rooms::storage::RoomMemberUpdateFields;
+    use parley_core::Vendor;
+
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("room-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "IPC Test"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "ipc@parley.local"], true).unwrap();
+    std::fs::write(repo_dir.join("README.md"), "# Room Repo\n").unwrap();
+    run_git(&repo_dir, &["add", "-A"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "init"], true).unwrap();
+
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // 1. rooms.create serializes custom_system_prompt and all Phase A member metadata
+    let created = client
+        .call(
+            "rooms.create",
+            json!({
+                "title": "Phase A Room",
+                "repo_path": repo_dir.to_string_lossy(),
+                "custom_system_prompt": "Always cite file paths."
+            }),
+        )
+        .await
+        .unwrap();
+    let rid = created["room"]["room_id"].as_str().unwrap().to_string();
+    assert_eq!(created["room"]["custom_system_prompt"], "Always cite file paths.");
+    for m in created["members"].as_array().unwrap() {
+        assert_eq!(m["last_turn_context_tokens"], 0);
+        assert_eq!(m["turn_count"], 0);
+        assert_eq!(m["last_state_fingerprint"], "");
+        assert!(m.get("last_active_at").is_some());
+    }
+
+    // 2. Seed native sessions and verify rooms.list / rooms.detail / rooms.get round-trip fields
+    engine
+        .storage()
+        .update_room_member(
+            &rid,
+            Vendor::Codex,
+            &RoomMemberUpdateFields {
+                native_session_id: Some("codex-sess-001".to_string()),
+                last_turn_context_tokens: Some(42_000),
+                turn_count: Some(3),
+                last_state_fingerprint: Some("{\"v\":1}".to_string()),
+                last_active_at: Some("2026-12-12T10:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .storage()
+        .update_room_member(
+            &rid,
+            Vendor::Claude,
+            &RoomMemberUpdateFields {
+                native_session_id: Some("claude-sess-001".to_string()),
+                last_turn_context_tokens: Some(12_000),
+                turn_count: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let listed = client.call("rooms.list", Value::Null).await.unwrap();
+    assert_eq!(listed["rooms"][0]["custom_system_prompt"], "Always cite file paths.");
+
+    let detail = client
+        .call("rooms.detail", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    let codex_before = detail["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["vendor"] == "codex")
+        .unwrap();
+    assert_eq!(codex_before["last_turn_context_tokens"], 42_000);
+    assert_eq!(codex_before["turn_count"], 3);
+    assert_eq!(codex_before["last_state_fingerprint"], "{\"v\":1}");
+    assert_eq!(codex_before["last_active_at"], "2026-12-12T10:00:00Z");
+
+    // 3. rooms.compact: noop for member without session, rollover for seeded member
+    let agy_noop = client
+        .call("rooms.compact", json!({ "room_id": rid, "vendor": "agy" }))
+        .await
+        .unwrap();
+    assert_eq!(agy_noop["mode"], "noop");
+    assert_eq!(agy_noop["cleared_context_tokens"], 0);
+
+    let codex_rollover = client
+        .call(
+            "rooms.compact",
+            json!({ "room_id": rid, "vendor": "codex", "force_rollover": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(codex_rollover["room_id"], rid);
+    assert_eq!(codex_rollover["vendor"], "codex");
+    assert_eq!(codex_rollover["mode"], "rollover");
+    assert_eq!(codex_rollover["previous_session_id"], "codex-sess-001");
+    assert_eq!(codex_rollover["cleared_context_tokens"], 42_000);
+
+    let after_compact = client
+        .call("rooms.get", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    let codex_after = after_compact["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["vendor"] == "codex")
+        .unwrap();
+    let claude_after = after_compact["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["vendor"] == "claude")
+        .unwrap();
+    assert_eq!(codex_after["native_session_id"], "");
+    assert_eq!(codex_after["last_turn_context_tokens"], 0);
+    assert_eq!(codex_after["turn_count"], 0);
+    assert_eq!(claude_after["native_session_id"], "claude-sess-001");
+
+    // 4. rooms.update: update & clear custom_system_prompt, then archive (clears native sessions)
+    let updated_prompt = client
+        .call(
+            "rooms.update",
+            json!({ "room_id": rid, "custom_system_prompt": "Prefer Rust idioms." }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_prompt["custom_system_prompt"], "Prefer Rust idioms.");
+
+    let cleared_prompt = client
+        .call(
+            "rooms.update",
+            json!({ "room_id": rid, "custom_system_prompt": "" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared_prompt["custom_system_prompt"], "");
+
+    let archived = client
+        .call("rooms.update", json!({ "room_id": rid, "archived": true }))
+        .await
+        .unwrap();
+    assert_eq!(archived["archived"], true);
+
+    let after_archive = client
+        .call("rooms.get", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    let claude_archived = after_archive["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["vendor"] == "claude")
+        .unwrap();
+    assert_eq!(claude_archived["native_session_id"], "");
+
+    // 5. rooms.reset & rooms.delete with branch + event cleanup fields
+    let reset = client
+        .call("rooms.reset", json!({ "room_id": rid, "vendor": "claude" }))
+        .await
+        .unwrap();
+    assert_eq!(reset["room_id"], rid);
+
+    let branch = format!("parley/{rid}-claude");
+    run_git(&repo_dir, &["branch", &branch], true).unwrap();
+
+    let deleted = client
+        .call("rooms.delete", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert!(deleted["deleted_branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b == &branch));
+    assert!(deleted["pruned_events"].as_u64().unwrap() >= 1);
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_pipe_ipc_system_gc_dry_run_and_apply() {
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("gc-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "GC Test"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "gc@parley.local"], true).unwrap();
+    std::fs::write(repo_dir.join("README.md"), "# GC Repo\n").unwrap();
+    run_git(&repo_dir, &["add", "-A"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "init"], true).unwrap();
+
+    let mut cfg = ParleyConfig::new(parley_home.clone());
+    cfg.spill_ttl_days = 0;
+    let engine = ParleyEngine::open(cfg).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // Register repo and plant an orphan room branch + expired spill file.
+    client
+        .call(
+            "repos.register",
+            json!({ "path": repo_dir.to_string_lossy(), "name": "GcRepo" }),
+        )
+        .await
+        .unwrap();
+
+    let orphan_branch = "parley/rm_deadbeef-claude";
+    run_git(&repo_dir, &["branch", orphan_branch], true).unwrap();
+
+    let spill_dir = parley_home.join("data").join("spills").join("rm_deadbeef");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let spill_file = spill_dir.join("transcript_0123456789ab.md");
+    std::fs::write(&spill_file, "stale transcript\n").unwrap();
+
+    // 1. Dry-run reports candidates without mutating git or disk
+    let dry = client
+        .call(
+            "system.gc",
+            json!({
+                "dry_run": true,
+                "prune_orphan_sessions": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert!(dry["pruned_spill_files"].as_u64().unwrap() >= 1);
+    assert!(dry["deleted_branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b == orphan_branch));
+    assert!(spill_file.is_file(), "dry_run must keep spill file");
+    let br_check = run_git(&repo_dir, &["branch", "--list", orphan_branch], true).unwrap();
+    assert!(
+        br_check.stdout.contains(orphan_branch),
+        "dry_run must keep orphan branch"
+    );
+
+    // 2. Real GC deletes both spill file and orphan branch
+    let applied = client
+        .call(
+            "system.gc",
+            json!({
+                "dry_run": false,
+                "prune_orphan_sessions": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied["dry_run"], false);
+    assert!(applied["pruned_spill_files"].as_u64().unwrap() >= 1);
+    assert!(applied["deleted_branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b == orphan_branch));
+    assert!(!spill_file.exists(), "GC must remove expired spill file");
+    let br_after = run_git(&repo_dir, &["branch", "--list", orphan_branch], true).unwrap();
+    assert!(
+        !br_after.stdout.contains(orphan_branch),
+        "GC must delete orphan room branch"
+    );
+
+    // 3. Alias `storage.gc` works identically and reports clean state
+    let alias_res = client
+        .call(
+            "storage.gc",
+            json!({
+                "dry_run": true,
+                "prune_orphan_sessions": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias_res["dry_run"], true);
+    assert_eq!(alias_res["pruned_spill_files"], 0);
+    assert!(alias_res["deleted_branches"].as_array().unwrap().is_empty());
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

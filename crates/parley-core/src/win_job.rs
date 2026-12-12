@@ -13,6 +13,16 @@ use std::time::{Duration, Instant};
 
 use crate::error::Result;
 
+/// Maximum time (in ms) to let stdout/stderr readers drain after child exit
+/// before terminating remaining grandchildren in the Win32 Job Object.
+/// Prevents losing trailing NDJSON lines to exit-vs-EOF pipe races.
+pub const EXIT_STREAM_DRAIN_MS: u64 = 1_000;
+
+/// Creation flags used for headless subprocesses on Windows:
+/// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` (never `DETACHED_PROCESS`).
+#[cfg(windows)]
+pub const WIN_SUBPROCESS_CREATION_FLAGS: u32 = 0x0000_0200 | 0x0800_0000;
+
 #[derive(Debug, Clone)]
 pub struct ProcessResult {
     pub exit_code: i32,
@@ -67,6 +77,8 @@ mod win_impl {
                     return Self { handle: None };
                 }
                 let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                // Intentionally omit JOB_OBJECT_LIMIT_BREAKAWAY_OK so child tools
+                // (e.g., MSYS/Git Bash helpers) cannot escape the managed Job Object.
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 let ok = SetInformationJobObject(
                     h,
@@ -200,8 +212,8 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
+        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (never DETACHED_PROCESS).
+        cmd.creation_flags(WIN_SUBPROCESS_CREATION_FLAGS);
     }
 
     let log_file: Option<File> = if let Some(lp) = opts.log_path {
@@ -236,6 +248,8 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
 
     let child_stdout = child.stdout.take();
     let on_line = opts.on_stdout_line.clone();
+    let stdout_done = Arc::new(AtomicBool::new(false));
+    let stdout_done_flag = stdout_done.clone();
     let t_out = thread::spawn(move || {
         let mut lines = Vec::new();
         let mut log_fh = log_file;
@@ -266,10 +280,13 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
                 }
             }
         }
+        stdout_done_flag.store(true, Ordering::SeqCst);
         lines
     });
 
     let child_stderr = child.stderr.take();
+    let stderr_done = Arc::new(AtomicBool::new(false));
+    let stderr_done_flag = stderr_done.clone();
     let t_err = thread::spawn(move || {
         let mut chunks = Vec::new();
         if let Some(stderr) = child_stderr {
@@ -286,6 +303,7 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
                 }
             }
         }
+        stderr_done_flag.store(true, Ordering::SeqCst);
         chunks.concat()
     });
 
@@ -326,9 +344,19 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
             let _ = child.kill();
             exit_status = child.wait().ok();
         }
+    } else {
+        // Child exited cleanly: give stdout/stderr pipes up to EXIT_STREAM_DRAIN_MS (1000ms)
+        // to drain any trailing JSON lines before sweeping detached grandchildren.
+        let drain_deadline = Instant::now() + Duration::from_millis(EXIT_STREAM_DRAIN_MS);
+        while Instant::now() < drain_deadline
+            && (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
-    // Sweep any detached grandchild processes (dev servers, watchers, etc.).
+    // Sweep any detached grandchild processes (dev servers, watchers, etc.) and close any
+    // inherited write handles so reader threads never block indefinitely.
     let _ = job.terminate(0);
 
     let _ = t_in.join();

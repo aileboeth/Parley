@@ -4,7 +4,7 @@
 //! embedded directly inside the GPUI desktop app, served over Windows Named Pipe IPC, or run
 //! standalone from `parley-cli`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,8 +21,9 @@ use crate::config::{normalize_path, repo_slug, ParleyConfig, RepoConfig};
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_live_log_line, EventBus};
 use crate::git_ops::{
-    ensure_pre_push_hook, get_current_branch, inspect_repo_live, list_tracked_files, run_git,
-    validate_git_repo, ReadonlySnapshot, SnapshotBase, WorktreeManager,
+    ensure_pre_push_hook, get_current_branch, inspect_repo_live, list_parley_branches,
+    list_tracked_files, run_git, validate_git_repo, ReadonlySnapshot, SnapshotBase,
+    WorktreeManager,
 };
 use crate::models::{
     consult_result_schema, delegate_result_schema, review_result_schema, CleanupResult,
@@ -32,8 +33,10 @@ use crate::models::{
     RepoDetail, RepoFilesResult, ReviewRequest, SettingsSnapshot, StatsSnapshot, StructuredDiff,
     UnblockAction, UsageSnapshot, Vendor, WaitMode, WaitRequest, WaitResult, WorktreeSlot,
 };
-use crate::rooms::orchestrator::RoomControl;
-use crate::runners::agy::AgyRunner;
+use crate::rooms::context::prune_spill_dir;
+use crate::rooms::models::{RoomGcReport, RoomGcRequest};
+use crate::rooms::orchestrator::{delete_branches_detaching_slots, RoomControl};
+use crate::runners::agy::{cleanup_agy_leftover_files, resolve_agy_cli_home, AgyRunner};
 use crate::runners::claude::ClaudeRunner;
 use crate::runners::codex::CodexRunner;
 use crate::runners::{TurnRequest, VendorRunner};
@@ -1470,6 +1473,8 @@ impl ParleyEngine {
                 skip_git_repo_check: false,
                 stream_partial_text: false,
                 disable_all_tools: false,
+                system_prompt: None,
+                ephemeral_session: false,
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -1681,10 +1686,18 @@ impl ParleyEngine {
                 },
             )?;
 
-            let final_sid = if t_res.session_id.is_empty() {
-                session_id
-            } else {
-                t_res.session_id
+            // Never write a dead native session id back (prevents resume poison loops when the
+            // CLI session was deleted/archived externally); otherwise keep the last known id.
+            let final_sid = match t_res.session_error_kind {
+                Some(crate::runners::SessionErrorKind::SessionMissing)
+                | Some(crate::runners::SessionErrorKind::SessionArchived) => String::new(),
+                _ => {
+                    if t_res.session_id.is_empty() {
+                        session_id
+                    } else {
+                        t_res.session_id
+                    }
+                }
             };
 
             let updated = self.inner.storage.update_job(
@@ -1846,6 +1859,8 @@ impl ParleyEngine {
                 skip_git_repo_check: false,
                 stream_partial_text: false,
                 disable_all_tools: false,
+                system_prompt: None,
+                ephemeral_session: false,
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -2064,6 +2079,8 @@ impl ParleyEngine {
                 skip_git_repo_check: false,
                 stream_partial_text: false,
                 disable_all_tools: false,
+                system_prompt: None,
+                ephemeral_session: false,
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -2511,7 +2528,11 @@ impl ParleyEngine {
                     run_git(&wt, &["apply", "--binary", &patch_str], true)?;
                     run_git(&wt, &["add", "-A"], true)?;
                     let msg = format!("parley({jid}): human-approved blocked patch");
-                    run_git(&wt, &["commit", "-m", &msg], true)?;
+                    crate::git_ops::run_git_with_fallback_identity(
+                        &wt,
+                        &["commit", "-m", &msg],
+                        true,
+                    )?;
                     Ok(())
                 })
                 .await
@@ -2564,6 +2585,318 @@ impl ParleyEngine {
         self.notify_state_change();
         Ok(updated)
     }
+
+    /// Storage & orphan garbage collection: trims the durable `events` table, expired spill
+    /// transcripts, orphan `parley/rm_*` branches of deleted rooms, and (very conservatively)
+    /// leftover Antigravity CLI `brain/<uuid>` folders no longer backed by any conversation.
+    pub async fn gc_storage(&self, req: RoomGcRequest) -> Result<RoomGcReport> {
+        let cfg = self.config_snapshot();
+        let dry_run = req.dry_run;
+        let mut report = RoomGcReport {
+            dry_run,
+            ..Default::default()
+        };
+
+        if req.prune_events {
+            let total = self.inner.storage.count_events()?;
+            let excess = total.saturating_sub(cfg.events_max_rows);
+            report.pruned_events = if dry_run {
+                excess
+            } else {
+                self.inner.storage.prune_old_events(cfg.events_max_rows)?
+            };
+        }
+
+        if req.prune_spills {
+            let spills = cfg.spills_dir();
+            let jobs_dir = cfg.jobs_dir();
+            let rooms_data = cfg.data_dir().join("rooms");
+            let ttl = cfg.spill_ttl_days;
+            report.pruned_spill_files = tokio::task::spawn_blocking(move || {
+                gc_spill_tree(&spills, ttl, dry_run, 0)
+                    + gc_legacy_prompt_files(&jobs_dir, ttl, dry_run, 0)
+                    + gc_legacy_prompt_files(&rooms_data, ttl, dry_run, 0)
+            })
+            .await
+            .unwrap_or(0);
+        }
+
+        if req.prune_orphan_branches {
+            let live_rooms = self.inner.storage.list_all_room_ids()?;
+            let mut raw_repos: Vec<String> = Vec::new();
+            for r in self.inner.storage.list_repos()? {
+                raw_repos.push(r.path);
+            }
+            for s in self.inner.storage.list_slots(None)? {
+                raw_repos.push(s.repo_path);
+            }
+            raw_repos.extend(self.inner.storage.list_room_repo_paths()?);
+            // Deduplicate equivalent spellings of the same repository path.
+            let repos: BTreeSet<String> = raw_repos
+                .into_iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| normalize_path(Path::new(p.trim())).to_string_lossy().to_string())
+                .collect();
+            for repo in repos {
+                if repo.trim().is_empty() || !Path::new(&repo).is_dir() {
+                    continue;
+                }
+                let repo_p = PathBuf::from(&repo);
+                let orphans: Vec<String> = list_parley_branches(&repo_p)
+                    .into_iter()
+                    .filter(|b| is_orphan_room_branch(b, &live_rooms))
+                    .collect();
+                if orphans.is_empty() {
+                    continue;
+                }
+                if dry_run {
+                    report.deleted_branches.extend(orphans);
+                    continue;
+                }
+                let mut guards = Vec::new();
+                for v in Vendor::ALL {
+                    let lock = self.slot_resource_lock(&repo_p, v);
+                    guards.push(lock.lock_owned().await);
+                }
+                let cfg_c = cfg.clone();
+                let (deleted, warns) = tokio::task::spawn_blocking(move || {
+                    delete_branches_detaching_slots(&cfg_c, &repo_p, &orphans)
+                })
+                .await
+                .unwrap_or_default();
+                drop(guards);
+                report.deleted_branches.extend(deleted);
+                report.warnings.extend(warns);
+            }
+        }
+
+        if req.prune_orphan_sessions {
+            if let Some(agy_home) = resolve_agy_cli_home() {
+                let referenced = self.inner.storage.list_all_active_session_ids()?;
+                let (cleaned, warns) = tokio::task::spawn_blocking(move || {
+                    gc_orphan_agy_brain_dirs(&agy_home, &referenced, dry_run)
+                })
+                .await
+                .unwrap_or_default();
+                report.cleaned_orphan_dirs.extend(cleaned);
+                report.warnings.extend(warns);
+            }
+        }
+
+        self.inner
+            .events
+            .emit("storage.gc", json!({ "report": report }), "");
+        Ok(report)
+    }
+
+    fn slot_resource_lock(&self, repo: &Path, vendor: Vendor) -> Arc<AsyncMutex<()>> {
+        let key = format!("slot:{}:{}", repo_slug(repo), vendor.as_str());
+        let mut map = self
+            .inner
+            .resource_locks
+            .lock()
+            .expect("resource_locks lock");
+        map.entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+}
+
+/// `parley/rm_<id>-<vendor>` whose room id no longer exists.
+fn is_orphan_room_branch(branch: &str, live_rooms: &HashSet<String>) -> bool {
+    let Some(rest) = branch.strip_prefix("parley/") else {
+        return false;
+    };
+    if !rest.starts_with("rm_") {
+        return false;
+    }
+    let Some((room_id, vendor)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    use std::str::FromStr;
+    Vendor::from_str(vendor).is_ok() && !room_id.is_empty() && !live_rooms.contains(room_id)
+}
+
+fn file_older_than(meta: &std::fs::Metadata, age: Duration) -> bool {
+    match (meta.modified().ok(), std::time::SystemTime::now().checked_sub(age)) {
+        (Some(mtime), Some(limit)) => mtime < limit,
+        _ => false,
+    }
+}
+
+/// Count expired spill files in `dir` with the same rules as `prune_spill_dir` (dry-run).
+fn count_expired_spills(dir: &Path, ttl_days: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let md_age = Duration::from_secs(ttl_days.saturating_mul(86_400));
+    let tmp_age = Duration::from_secs(60);
+    let mut n = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("transcript_") {
+            continue;
+        }
+        let expired = if name.ends_with(".md") {
+            ttl_days == 0 || file_older_than(&meta, md_age)
+        } else if name.ends_with(".tmp") {
+            ttl_days == 0 || file_older_than(&meta, tmp_age)
+        } else {
+            false
+        };
+        if expired {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `true` for symlinks AND Windows reparse points (NTFS directory junctions / mount points),
+/// which `FileType::is_symlink()` does not report.
+fn is_link_like(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recursively prune expired spill transcripts under `dir` (per-room subfolders included),
+/// never following symlinks; removes room spill folders left empty.
+fn gc_spill_tree(dir: &Path, ttl_days: u64, dry_run: bool, depth: usize) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if !meta.is_dir() || is_link_like(&meta) {
+        return 0;
+    }
+    let mut n = if dry_run {
+        count_expired_spills(dir, ttl_days)
+    } else {
+        prune_spill_dir(dir, ttl_days)
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.is_dir() && !is_link_like(&m) {
+                n += gc_spill_tree(&p, ttl_days, dry_run, depth + 1);
+                if !dry_run && depth == 0 {
+                    let _ = std::fs::remove_dir(&p);
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Legacy per-turn prompt dumps (`turn_*_prompt.md`) older than the spill TTL.
+fn gc_legacy_prompt_files(dir: &Path, ttl_days: u64, dry_run: bool, depth: usize) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let age = Duration::from_secs(ttl_days.max(1).saturating_mul(86_400));
+    let mut n = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_link_like(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            n += gc_legacy_prompt_files(&p, ttl_days, dry_run, depth + 1);
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("turn_") && name.ends_with("_prompt.md") && file_older_than(&meta, age) {
+            if dry_run || std::fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn is_uuid_like(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// Remove `brain/<uuid>` leftovers only when: the name is a UUID, no Parley room member or job
+/// references it, Antigravity CLI no longer has a `conversations/<uuid>.db`/`.meta` for it, it is
+/// not a symlink/junction, and it has not been modified within the last 10 minutes.
+fn gc_orphan_agy_brain_dirs(
+    agy_home: &Path,
+    referenced: &HashSet<String>,
+    dry_run: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut cleaned = Vec::new();
+    let mut warnings = Vec::new();
+    let brain = agy_home.join("brain");
+    let Ok(entries) = std::fs::read_dir(&brain) else {
+        return (cleaned, warnings);
+    };
+    let convs = agy_home.join("conversations");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_uuid_like(&name) || referenced.contains(&name) {
+            continue;
+        }
+        if convs.join(format!("{name}.db")).exists() || convs.join(format!("{name}.meta")).exists() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || is_link_like(&meta) {
+            continue;
+        }
+        if !file_older_than(&meta, Duration::from_secs(600)) {
+            continue;
+        }
+        if dry_run {
+            cleaned.push(format!("brain/{name}"));
+            continue;
+        }
+        let (removed, errors) = cleanup_agy_leftover_files(agy_home, &name);
+        if !removed.is_empty() {
+            cleaned.push(format!("brain/{name}"));
+        }
+        warnings.extend(errors);
+    }
+    (cleaned, warnings)
 }
 
 fn tail_chars(s: &str, max_chars: usize) -> String {

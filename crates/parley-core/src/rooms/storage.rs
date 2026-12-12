@@ -1,6 +1,6 @@
 //! SQLite WAL persistence methods for group chat rooms, members, messages, and tool steps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use rusqlite::{params, OptionalExtension, Row};
@@ -23,6 +23,7 @@ pub struct NewRoomRecord {
     pub auto_chat_enabled: bool,
     pub auto_chat_max_rounds: u8,
     pub write_lock_sticky: bool,
+    pub custom_system_prompt: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -35,6 +36,7 @@ pub struct RoomUpdateFields {
     pub auto_chat_max_rounds: Option<u8>,
     pub write_lock_sticky: Option<bool>,
     pub archived: Option<bool>,
+    pub custom_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -49,6 +51,12 @@ pub struct RoomMemberUpdateFields {
     pub add_input_tokens: i64,
     pub add_cache_read_tokens: i64,
     pub add_output_tokens: i64,
+    pub last_turn_context_tokens: Option<u64>,
+    /// Absolute turn count override (applied before `increment_turn_count`).
+    pub turn_count: Option<u64>,
+    pub increment_turn_count: bool,
+    pub last_state_fingerprint: Option<String>,
+    pub last_active_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +135,11 @@ fn row_to_room(r: &Row<'_>) -> rusqlite::Result<RoomRecord> {
         last_message_preview: truncate_preview(&preview_raw, 100),
         active_run_count: 0,
         auto_chat_round: 0,
+        custom_system_prompt: r
+            .get::<_, Option<String>>("custom_system_prompt")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     })
 }
 
@@ -147,6 +160,28 @@ fn row_to_member(r: &Row<'_>) -> rusqlite::Result<RoomMemberRecord> {
         total_cache_read_tokens: r.get("total_cache_read_tokens")?,
         total_output_tokens: r.get("total_output_tokens")?,
         updated_at: r.get("updated_at")?,
+        last_turn_context_tokens: r
+            .get::<_, Option<i64>>("last_turn_context_tokens")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            .max(0) as u64,
+        turn_count: r
+            .get::<_, Option<i64>>("turn_count")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            .max(0) as u64,
+        last_state_fingerprint: r
+            .get::<_, Option<String>>("last_state_fingerprint")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        last_active_at: r
+            .get::<_, Option<String>>("last_active_at")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -214,8 +249,8 @@ impl Storage {
                 INSERT INTO rooms (
                     room_id, title, repo_path, base_branch, edit_mode,
                     auto_chat_enabled, auto_chat_max_rounds, write_lock_sticky,
-                    archived, created_at, updated_at, last_message_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '')
+                    archived, created_at, updated_at, last_message_at, custom_system_prompt
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '', ?10)
                 "#,
                 params![
                     rec.room_id,
@@ -227,6 +262,7 @@ impl Storage {
                     rec.auto_chat_max_rounds.clamp(1, 6) as i64,
                     if rec.write_lock_sticky { 1 } else { 0 },
                     now,
+                    rec.custom_system_prompt,
                 ],
             )?;
 
@@ -330,6 +366,9 @@ impl Storage {
         if let Some(ar) = patch.archived {
             cur.archived = ar;
         }
+        if let Some(csp) = &patch.custom_system_prompt {
+            cur.custom_system_prompt = csp.clone();
+        }
         let now = utc_now_iso();
         {
             let conn = self.conn_lock();
@@ -338,7 +377,8 @@ impl Storage {
                 UPDATE rooms
                 SET title = ?1, repo_path = ?2, base_branch = ?3, edit_mode = ?4,
                     auto_chat_enabled = ?5, auto_chat_max_rounds = ?6,
-                    write_lock_sticky = ?7, archived = ?8, updated_at = ?9
+                    write_lock_sticky = ?7, archived = ?8, updated_at = ?9,
+                    custom_system_prompt = ?11
                 WHERE room_id = ?10
                 "#,
                 params![
@@ -352,6 +392,7 @@ impl Storage {
                     if cur.archived { 1 } else { 0 },
                     now,
                     room_id,
+                    cur.custom_system_prompt,
                 ],
             )?;
         }
@@ -432,6 +473,21 @@ impl Storage {
         cur.total_input_tokens += patch.add_input_tokens;
         cur.total_cache_read_tokens += patch.add_cache_read_tokens;
         cur.total_output_tokens += patch.add_output_tokens;
+        if let Some(ctx) = patch.last_turn_context_tokens {
+            cur.last_turn_context_tokens = ctx;
+        }
+        if let Some(tc) = patch.turn_count {
+            cur.turn_count = tc;
+        }
+        if patch.increment_turn_count {
+            cur.turn_count = cur.turn_count.saturating_add(1);
+        }
+        if let Some(fp) = &patch.last_state_fingerprint {
+            cur.last_state_fingerprint = fp.clone();
+        }
+        if let Some(ts) = &patch.last_active_at {
+            cur.last_active_at = if ts.is_empty() { None } else { Some(ts.clone()) };
+        }
         let now = utc_now_iso();
         {
             let conn = self.conn_lock();
@@ -441,7 +497,9 @@ impl Storage {
                 SET enabled = ?1, native_session_id = ?2, session_cwd = ?3,
                     branch_name = ?4, last_seen_msg_id = ?5, model = ?6, effort = ?7,
                     total_input_tokens = ?8, total_cache_read_tokens = ?9,
-                    total_output_tokens = ?10, updated_at = ?11
+                    total_output_tokens = ?10, updated_at = ?11,
+                    last_turn_context_tokens = ?14, turn_count = ?15,
+                    last_state_fingerprint = ?16, last_active_at = ?17
                 WHERE room_id = ?12 AND vendor = ?13
                 "#,
                 params![
@@ -458,6 +516,10 @@ impl Storage {
                     now,
                     room_id,
                     vendor.as_str(),
+                    cur.last_turn_context_tokens.min(i64::MAX as u64) as i64,
+                    cur.turn_count.min(i64::MAX as u64) as i64,
+                    cur.last_state_fingerprint,
+                    cur.last_active_at,
                 ],
             )?;
         }
@@ -472,13 +534,63 @@ impl Storage {
             conn.execute(
                 r#"
                 UPDATE room_members
-                SET native_session_id = '', session_cwd = '', last_seen_msg_id = 0, updated_at = ?1
+                SET native_session_id = '', session_cwd = '', last_seen_msg_id = 0,
+                    total_input_tokens = 0, total_cache_read_tokens = 0, total_output_tokens = 0,
+                    last_turn_context_tokens = 0, turn_count = 0, last_state_fingerprint = '',
+                    last_active_at = NULL, updated_at = ?1
                 WHERE room_id = ?2 AND vendor = ?3
                 "#,
                 params![now, room_id, v.as_str()],
             )?;
         }
         Ok(())
+    }
+
+    /// Drop a single member's native session binding (dead / rolled-over / compacted session)
+    /// while keeping cumulative token stats and the incremental cursor.
+    pub fn clear_room_member_session(&self, room_id: &str, vendor: Vendor) -> Result<()> {
+        let now = utc_now_iso();
+        let conn = self.conn_lock();
+        conn.execute(
+            r#"
+            UPDATE room_members
+            SET native_session_id = '', session_cwd = '', last_turn_context_tokens = 0,
+                turn_count = 0, last_state_fingerprint = '', updated_at = ?1
+            WHERE room_id = ?2 AND vendor = ?3
+            "#,
+            params![now, room_id, vendor.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_room_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare("SELECT room_id FROM rooms")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<HashSet<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Distinct non-empty repository paths bound to any room.
+    pub fn list_room_repo_paths(&self) -> Result<Vec<String>> {
+        let conn = self.conn_lock();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT repo_path FROM rooms WHERE COALESCE(repo_path, '') != ''")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn max_room_msg_id(&self, room_id: &str) -> Result<i64> {
+        let conn = self.conn_lock();
+        let max_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(msg_id), 0) FROM room_messages WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        Ok(max_id)
     }
 
     // --- Room Messages & Steps ---

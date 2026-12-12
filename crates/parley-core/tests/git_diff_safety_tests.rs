@@ -7,11 +7,17 @@ use tempfile::TempDir;
 
 use parley_core::config::{ParleyConfig, RepoConfig};
 use parley_core::diff_parser::parse_unified_diff;
-use parley_core::git_ops::{build_seat_env, run_git, WorktreeManager};
+use parley_core::git_ops::{
+    build_local_git_env, build_seat_env, delete_branch_if_exists, detach_worktree_from_branch,
+    get_dirty_files, is_ignorable_agy_empty_dir, run_git, run_git_with_fallback_identity,
+    wait_for_index_lock_with_budget, IndexLockWaitOutcome, WorktreeManager,
+};
 use parley_core::models::DiffLineKind;
 use parley_core::safety::stage_scan_and_commit;
 use parley_core::storage::Storage;
-use parley_core::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
+use parley_core::win_job::{
+    run_process_in_job, ProcessCommand, RunProcessOptions, EXIT_STREAM_DRAIN_MS,
+};
 
 fn init_test_repo(dir: &Path) {
     run_git(dir, &["init", "-b", "main"], true).unwrap();
@@ -340,4 +346,298 @@ fn shell_commands_keep_their_quotes() {
         "hello \"quoted arg\""
     );
     assert!(res.stdout_lines.iter().any(|l| l.contains("hello \"quoted arg\"")));
+}
+
+#[test]
+fn git_merge_non_conflict_error_does_not_misreport_merge_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    // Create a clean non-conflicting branch.
+    run_git(&repo, &["switch", "-c", "parley/clean-feat"], true).unwrap();
+    std::fs::write(repo.join("feature.txt"), "clean feature\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add feature"], true).unwrap();
+    run_git(&repo, &["switch", "main"], true).unwrap();
+
+    // Force a NON-conflict git merge failure via broken gpg signing config.
+    run_git(&repo, &["config", "--local", "commit.gpgsign", "true"], true).unwrap();
+    run_git(
+        &repo,
+        &["config", "--local", "gpg.program", "nonexistent-parley-gpg-bin"],
+        true,
+    )
+    .unwrap();
+
+    let err = wm
+        .merge_branch_into_main(&repo, "parley/clean-feat", "main", true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("Merge conflict"),
+        "Non-conflict merge failure must NOT be misreported as Merge conflict; got: {err}"
+    );
+    assert!(
+        err.contains("git merge parley/clean-feat into main failed"),
+        "Expected real git merge failure error; got: {err}"
+    );
+    assert!(
+        get_dirty_files(&repo).unwrap().is_empty(),
+        "Main repo must stay clean after failed non-conflict merge"
+    );
+}
+
+#[test]
+fn git_merge_real_conflict_reports_conflict_and_aborts_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    run_git(&repo, &["switch", "-c", "parley/conflict-branch"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-branch\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "branch edit"], true).unwrap();
+
+    run_git(&repo, &["switch", "main"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-main\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "main edit"], true).unwrap();
+
+    let err = wm
+        .merge_branch_into_main(&repo, "parley/conflict-branch", "main", true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Merge conflict") && err.contains("app.txt"),
+        "Real conflict must report Merge conflict with unmerged file; got: {err}"
+    );
+    assert!(get_dirty_files(&repo).unwrap().is_empty());
+}
+
+#[test]
+fn internal_commit_and_merge_supply_fallback_identity_without_mutating_git_config() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    // Mask global git identity locally with empty values so raw `git commit` would fail.
+    run_git(&repo, &["config", "--local", "user.name", ""], true).unwrap();
+    run_git(&repo, &["config", "--local", "user.email", ""], true).unwrap();
+    let config_before = std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+
+    // stage_scan_and_commit must succeed using fallback identity without mutating .git/config.
+    run_git(&repo, &["switch", "-c", "parley/no-ident"], true).unwrap();
+    std::fs::write(repo.join("hello.txt"), "hello world\n").unwrap();
+    let verdict = stage_scan_and_commit(
+        &repo,
+        "j_noident",
+        1,
+        "codex",
+        false,
+        &RepoConfig::default(),
+        &[],
+        &tmp.path().join("job"),
+    )
+    .unwrap();
+    assert!(verdict.passed);
+    assert!(!verdict.commit_sha.is_empty());
+
+    let author = run_git(&repo, &["log", "-1", "--format=%an <%ae>"], true)
+        .unwrap()
+        .stdout;
+    assert_eq!(author.trim(), "Parley <parley@local>");
+
+    // Merging back into main with empty identity must also succeed via fallback identity.
+    run_git(&repo, &["switch", "main"], true).unwrap();
+    let merge_res = wm
+        .merge_branch_into_main(&repo, "parley/no-ident", "main", true)
+        .unwrap();
+    assert!(merge_res.merged);
+
+    let config_after = std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+    assert!(
+        !config_after.contains("parley@local"),
+        "Fallback identity must NEVER be written to user's .git/config"
+    );
+    assert!(config_before.contains("name = "));
+
+    // Direct helper smoke check.
+    std::fs::write(repo.join("hello2.txt"), "second\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git_with_fallback_identity(&repo, &["commit", "-m", "fallback direct"], true).unwrap();
+}
+
+#[test]
+fn local_git_env_hardening_and_bounded_index_lock_wait() {
+    let ro_env = build_local_git_env(true);
+    assert_eq!(ro_env.get("GIT_OPTIONAL_LOCKS").map(String::as_str), Some("0"));
+    assert_eq!(ro_env.get("GIT_NO_LAZY_FETCH").map(String::as_str), Some("1"));
+    assert_eq!(ro_env.get("GIT_ALLOW_PROTOCOL").map(String::as_str), Some(""));
+    assert_eq!(ro_env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+    assert_eq!(ro_env.get("LC_ALL").map(String::as_str), Some("C"));
+    assert_eq!(ro_env.get("LANG").map(String::as_str), Some("C"));
+    assert!(!ro_env.keys().any(|k| k.eq_ignore_ascii_case("GIT_ASK_YESNO")));
+    for ps in [
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        assert!(!ro_env.keys().any(|k| k.eq_ignore_ascii_case(ps)));
+    }
+
+    let rw_env = build_local_git_env(false);
+    assert_eq!(rw_env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+    assert_eq!(rw_env.get("LC_ALL").map(String::as_str), Some("C"));
+
+    // Bounded index.lock wait + stale lock fingerprinting.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+    assert_eq!(
+        wait_for_index_lock_with_budget(&repo, 200, 20),
+        IndexLockWaitOutcome::NoLock
+    );
+
+    let lock = repo.join(".git").join("index.lock");
+    std::fs::write(&lock, b"live-lock").unwrap();
+    let lock_clone = lock.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let _ = std::fs::remove_file(lock_clone);
+    });
+    assert_eq!(
+        wait_for_index_lock_with_budget(&repo, 500, 20),
+        IndexLockWaitOutcome::Cleared
+    );
+
+    // Stale lock: first call waits and fingerprints it; second call short-circuits immediately.
+    std::fs::write(&lock, b"stale-lock").unwrap();
+    assert_eq!(
+        wait_for_index_lock_with_budget(&repo, 80, 20),
+        IndexLockWaitOutcome::TimedOutStale
+    );
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        wait_for_index_lock_with_budget(&repo, 1_000, 50),
+        IndexLockWaitOutcome::StaleKnown
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "Known stale lock must not stall subsequent polls"
+    );
+    let _ = std::fs::remove_file(&lock);
+}
+
+#[test]
+fn dirty_and_readonly_helpers_ignore_empty_agy_skill_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    std::fs::create_dir_all(repo.join(".gemini").join("skills")).unwrap();
+    std::fs::create_dir_all(repo.join(".agents").join("skills")).unwrap();
+    assert!(is_ignorable_agy_empty_dir(&repo, ".gemini/skills"));
+    assert!(is_ignorable_agy_empty_dir(&repo, ".gemini/"));
+    assert!(is_ignorable_agy_empty_dir(&repo, ".agents/skills"));
+    assert!(is_ignorable_agy_empty_dir(&repo, ".agents"));
+    assert!(get_dirty_files(&repo).unwrap().is_empty());
+
+    // Once a real file exists inside `.gemini/skills`, it MUST NOT be ignored!
+    std::fs::write(repo.join(".gemini").join("skills").join("custom.md"), "# skill\n").unwrap();
+    assert!(!is_ignorable_agy_empty_dir(&repo, ".gemini/skills"));
+    assert!(!is_ignorable_agy_empty_dir(&repo, ".gemini"));
+    assert!(!get_dirty_files(&repo).unwrap().is_empty());
+}
+
+#[test]
+fn detach_worktree_and_delete_unmerged_branch_helpers() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    let prep = wm
+        .prepare_branch_for_turn(
+            &cfg,
+            &repo,
+            "claude",
+            "parley/rm_clean-claude",
+            "main",
+            true,
+            &RepoConfig::default(),
+        )
+        .unwrap();
+    std::fs::write(prep.worktree_path.join("unmerged.txt"), "wip\n").unwrap();
+    run_git(&prep.worktree_path, &["add", "-A"], true).unwrap();
+    run_git(&prep.worktree_path, &["commit", "-m", "unmerged wip"], true).unwrap();
+
+    assert!(detach_worktree_from_branch(&prep.worktree_path, "parley/rm_clean-claude").unwrap());
+    assert!(!detach_worktree_from_branch(&prep.worktree_path, "parley/rm_clean-claude").unwrap());
+
+    assert!(delete_branch_if_exists(&repo, "parley/rm_clean-claude").unwrap());
+    assert!(!delete_branch_if_exists(&repo, "parley/rm_clean-claude").unwrap());
+
+    // Must refuse deleting the repo's currently checked-out branch.
+    assert!(delete_branch_if_exists(&repo, "main").is_err());
+}
+
+#[test]
+fn win_job_flags_and_trailing_stdout_drain() {
+    assert_eq!(EXIT_STREAM_DRAIN_MS, 1_000);
+    #[cfg(windows)]
+    {
+        use parley_core::win_job::WIN_SUBPROCESS_CREATION_FLAGS;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_ne!(WIN_SUBPROCESS_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_eq!(WIN_SUBPROCESS_CREATION_FLAGS & DETACHED_PROCESS, 0);
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let env: HashMap<String, String> = std::env::vars().collect();
+    #[cfg(windows)]
+    let script = "echo {\"seq\":1} & echo {\"seq\":2} & echo {\"seq\":3}".to_string();
+    #[cfg(not(windows))]
+    let script = "printf '{\"seq\":1}\\n{\"seq\":2}\\n{\"seq\":3}\\n'".to_string();
+
+    let res = run_process_in_job(RunProcessOptions {
+        cmd: ProcessCommand::Shell(script),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_text: None,
+        timeout_sec: 15.0,
+        log_path: None,
+        cancel: None,
+        on_stdout_line: None,
+    })
+    .unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert!(res.stdout_lines.iter().any(|l| l.contains("\"seq\":3")));
 }

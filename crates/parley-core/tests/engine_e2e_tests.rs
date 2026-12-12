@@ -14,7 +14,7 @@ use parley_core::models::{
     CleanupResult, ConsultRequest, DelegateRequest, JobKind, JobStatus, MergeRequest,
     ReviewRequest, UnblockAction, Vendor, VendorDiagnostic, WaitMode, WaitRequest,
 };
-use parley_core::runners::{TurnRequest, TurnResult, VendorRunner};
+use parley_core::runners::{SessionErrorKind, TurnRequest, TurnResult, VendorRunner};
 
 fn init_repo(dir: &Path) {
     run_git(dir, &["init", "-b", "main"], true).unwrap();
@@ -34,6 +34,9 @@ enum MockBehavior {
     /// read-only mode).
     ConsultWriter,
     ReviewApprove,
+    /// Fresh turns succeed with `sid_fresh`; resumed turns report the native session as missing
+    /// (e.g. externally deleted by a cleanup tool).
+    SessionMissingOnResume,
 }
 
 struct MockRunner {
@@ -97,6 +100,7 @@ impl VendorRunner for MockRunner {
                     output_tokens: 45,
                     duration_sec: 0.1,
                     error: String::new(),
+                    ..Default::default()
                 })
             }
             MockBehavior::WriteSecretEnv => {
@@ -119,6 +123,7 @@ impl VendorRunner for MockRunner {
                     output_tokens: 10,
                     duration_sec: 0.1,
                     error: String::new(),
+                    ..Default::default()
                 })
             }
             MockBehavior::SlowCancelable {
@@ -153,6 +158,7 @@ impl VendorRunner for MockRunner {
                     } else {
                         String::new()
                     },
+                    ..Default::default()
                 })
             }
             MockBehavior::ConsultOpinion { stance } => Ok(TurnResult {
@@ -172,6 +178,7 @@ impl VendorRunner for MockRunner {
                 output_tokens: 40,
                 duration_sec: 0.05,
                 error: String::new(),
+                ..Default::default()
             }),
             MockBehavior::ConsultWriter => {
                 let wip = std::fs::read_to_string(req.cwd.join("wip.txt")).unwrap_or_default();
@@ -196,6 +203,38 @@ impl VendorRunner for MockRunner {
                     output_tokens: 1,
                     duration_sec: 0.01,
                     error: String::new(),
+                    ..Default::default()
+                })
+            }
+            MockBehavior::SessionMissingOnResume => {
+                if !req.session_id.is_empty() {
+                    return Ok(TurnResult {
+                        ok: false,
+                        exit_code: 1,
+                        session_id: String::new(),
+                        error: format!("No conversation found with session ID {}", req.session_id),
+                        session_error_kind: Some(SessionErrorKind::SessionMissing),
+                        duration_sec: 0.01,
+                        ..Default::default()
+                    });
+                }
+                std::fs::write(req.cwd.join("fresh.txt"), format!("turn {}\n", req.turn_no))?;
+                Ok(TurnResult {
+                    ok: true,
+                    exit_code: 0,
+                    session_id: "sid_fresh".to_string(),
+                    raw_text: "fresh turn".to_string(),
+                    structured: Some(json!({
+                        "status": "done",
+                        "summary": "fresh turn",
+                        "changed_files": ["fresh.txt"],
+                        "questions": [],
+                        "notes": ""
+                    })),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    duration_sec: 0.01,
+                    ..Default::default()
                 })
             }
             MockBehavior::ReviewApprove => Ok(TurnResult {
@@ -217,6 +256,7 @@ impl VendorRunner for MockRunner {
                 output_tokens: 25,
                 duration_sec: 0.05,
                 error: String::new(),
+                ..Default::default()
             }),
         }
     }
@@ -869,5 +909,74 @@ async fn cancel_skips_tests_and_cancels_queued_job_before_start() {
         "Cancelled queued job must NEVER start runner"
     );
 
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegate_follow_up_never_writes_back_a_dead_session_id() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::SessionMissingOnResume,
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: runs.clone(),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+    let delegate = |job_id: Option<String>| DelegateRequest {
+        vendor: Vendor::Claude,
+        repo_path: repo.to_string_lossy().to_string(),
+        task: "Touch fresh.txt".to_string(),
+        user_verbatim: String::new(),
+        job_id,
+        base_branch: None,
+        allowed_paths: Vec::new(),
+        model: None,
+        effort: None,
+        timeout_sec: Some(30),
+    };
+    let wait_one = |id: String| WaitRequest {
+        job_ids: vec![id],
+        mode: WaitMode::All,
+        timeout_sec: 15.0,
+    };
+
+    let a = engine.submit_delegate(delegate(None)).await.unwrap();
+    let a1 = engine.wait_for_jobs(wait_one(a.job_id.clone())).await.unwrap();
+    assert_eq!(a1.jobs[0].native_session_id, "sid_fresh");
+
+    // Follow-up resumes `sid_fresh`, which was deleted externally -> SessionMissing.
+    engine
+        .submit_delegate(delegate(Some(a.job_id.clone())))
+        .await
+        .unwrap();
+    let a2 = engine.wait_for_jobs(wait_one(a.job_id.clone())).await.unwrap();
+    assert_eq!(a2.jobs[0].status, JobStatus::Failed);
+    assert!(
+        a2.jobs[0].native_session_id.is_empty(),
+        "dead session id must be cleared instead of written back"
+    );
+
+    // Next follow-up starts fresh instead of looping on the dead session.
+    engine
+        .submit_delegate(delegate(Some(a.job_id.clone())))
+        .await
+        .unwrap();
+    let a3 = engine.wait_for_jobs(wait_one(a.job_id.clone())).await.unwrap();
+    assert_eq!(a3.jobs[0].status, JobStatus::AwaitingReview, "error: {}", a3.jobs[0].error);
+    assert_eq!(a3.jobs[0].native_session_id, "sid_fresh");
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
     engine.shutdown().await;
 }

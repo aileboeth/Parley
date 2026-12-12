@@ -2,7 +2,7 @@
 //!
 //! Schema is 100% compatible with existing `D:\agent\parley\data\parley.db` databases.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -271,6 +271,8 @@ impl Storage {
             "#,
         )?;
 
+        migrate_room_columns(&conn)?;
+
         Ok(Self {
             db_path,
             jobs_dir,
@@ -435,6 +437,76 @@ impl Storage {
             |r| r.get(0),
         )?;
         Ok(max_seq)
+    }
+
+    pub fn count_events(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn count_events_for_entity(&self, entity_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE job_id = ?1",
+            params![entity_id],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Delete every durable event recorded for `room_id` (room events use the room id as entity id).
+    pub fn prune_events_for_room(&self, room_id: &str) -> Result<usize> {
+        if room_id.trim().is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let n = conn.execute("DELETE FROM events WHERE job_id = ?1", params![room_id])?;
+        Ok(n)
+    }
+
+    /// Keep only the newest `max_rows` durable events. Returns the number of rows deleted.
+    pub fn prune_old_events(&self, max_rows: usize) -> Result<usize> {
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        if total <= max_rows as i64 {
+            return Ok(0);
+        }
+        if max_rows == 0 {
+            return Ok(conn.execute("DELETE FROM events", [])?);
+        }
+        let cutoff: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                params![(max_rows - 1) as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cutoff) = cutoff else {
+            return Ok(0);
+        };
+        Ok(conn.execute("DELETE FROM events WHERE seq < ?1", params![cutoff])?)
+    }
+
+    /// Every native CLI session id still referenced by a room member or a legacy job.
+    pub fn list_all_active_session_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let mut out = HashSet::new();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT native_session_id FROM room_members WHERE COALESCE(native_session_id, '') != ''
+            UNION
+            SELECT native_session_id FROM jobs WHERE COALESCE(native_session_id, '') != ''
+            "#,
+        )?;
+        for sid in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let sid = sid?;
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_string());
+            }
+        }
+        Ok(out)
     }
 
     // --- Jobs ---
@@ -1002,6 +1074,7 @@ impl Storage {
             limit: Some(1000),
             ..Default::default()
         })?;
+        let room_runs = self.list_room_run_stats(repo_path)?;
         let mut by_vendor: BTreeMap<String, VendorStats> = BTreeMap::new();
         for v in Vendor::ALL {
             let k = v.as_str().to_string();
@@ -1051,6 +1124,34 @@ impl Storage {
             }
         }
 
+        // Group-chat room runs (one AI reply == one run) count alongside legacy jobs.
+        for run in &room_runs {
+            if let Some(s) = by_vendor.get_mut(run.vendor.as_str()) {
+                s.total_jobs += 1;
+                if run.write_mode {
+                    s.delegate_jobs += 1;
+                } else {
+                    s.consult_jobs += 1;
+                }
+                if run.status == "error" {
+                    s.failed_jobs += 1;
+                }
+                match run.attachment_kind.as_str() {
+                    "safety_blocked" => s.blocked_jobs += 1,
+                    "code_change" if run.merged => s.merged_jobs += 1,
+                    _ => {}
+                }
+                match run.test_exit_code {
+                    Some(0) => s.tests_passed += 1,
+                    Some(_) => s.tests_failed += 1,
+                    None => {}
+                }
+                s.total_input_tokens += run.input_tokens;
+                s.total_cache_read_tokens += run.cache_read_tokens;
+                s.total_output_tokens += run.output_tokens;
+            }
+        }
+
         for s in by_vendor.values_mut() {
             let denom = s.total_input_tokens + s.total_cache_read_tokens;
             s.cache_hit_ratio = if denom > 0 {
@@ -1061,10 +1162,137 @@ impl Storage {
         }
 
         Ok(StatsSnapshot {
-            total_jobs: jobs.len(),
+            total_jobs: jobs.len() + room_runs.len(),
             vendors: by_vendor,
         })
     }
+
+    fn list_room_run_stats(&self, repo_path: Option<&str>) -> Result<Vec<RoomRunStat>> {
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let base_sql = r#"
+            SELECT m.sender_type, m.mode, m.status, m.input_tokens, m.cache_read_tokens,
+                   m.output_tokens, COALESCE(m.attachment_json, '')
+            FROM room_messages m
+            INNER JOIN rooms r ON r.room_id = m.room_id
+            WHERE m.sender_type IN ('claude', 'codex', 'agy')
+              AND m.status IN ('done', 'error', 'cancelled')
+        "#;
+        let map_row = |r: &Row<'_>| -> rusqlite::Result<(String, String, String, i64, i64, i64, String)> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                r.get(6)?,
+            ))
+        };
+        let raw_rows: Vec<(String, String, String, i64, i64, i64, String)> = match repo_path {
+            Some(rp) => {
+                let sql = format!("{base_sql} AND r.repo_path = ?1");
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params![rp], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+            None => {
+                let mut stmt = conn.prepare(base_sql)?;
+                let rows = stmt
+                    .query_map([], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+        };
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (sender, mode, status, inp, cache, outp, att_raw) in raw_rows {
+            let Ok(vendor) = Vendor::from_str(&sender) else {
+                continue;
+            };
+            let att: Option<Value> = if att_raw.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str(&att_raw).ok()
+            };
+            let attachment_kind = att
+                .as_ref()
+                .and_then(|a| a.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let merged = att
+                .as_ref()
+                .and_then(|a| a.get("merged"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let test_exit_code = att
+                .as_ref()
+                .and_then(|a| a.get("test_exit_code"))
+                .and_then(Value::as_i64)
+                .map(|c| c as i32);
+            out.push(RoomRunStat {
+                vendor,
+                write_mode: mode == "write",
+                status,
+                input_tokens: inp,
+                cache_read_tokens: cache,
+                output_tokens: outp,
+                attachment_kind,
+                merged,
+                test_exit_code,
+            });
+        }
+        Ok(out)
+    }
+}
+
+struct RoomRunStat {
+    vendor: Vendor,
+    write_mode: bool,
+    status: String,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    output_tokens: i64,
+    attachment_kind: String,
+    merged: bool,
+    test_exit_code: Option<i32>,
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(names.iter().any(|n| n.eq_ignore_ascii_case(column)))
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    if !table_has_column(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+    }
+    Ok(())
+}
+
+/// Idempotent additive column migrations so existing `parley.db` files upgrade in place.
+fn migrate_room_columns(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "rooms", "custom_system_prompt", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "room_members",
+        "last_turn_context_tokens",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "room_members", "turn_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        conn,
+        "room_members",
+        "last_state_fingerprint",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(conn, "room_members", "last_active_at", "TEXT")?;
+    Ok(())
 }
 
 const JOB_COLUMNS: &str = "job_id, group_id, kind, vendor, repo_path, base_branch, branch_name, \

@@ -8,7 +8,7 @@ use regex::Regex;
 
 use crate::config::RepoConfig;
 use crate::error::Result;
-use crate::git_ops::run_git;
+use crate::git_ops::{run_git, run_git_with_fallback_identity};
 
 const ALLOWED_ENV_NAMES: &[&str] = &[
     ".env.example",
@@ -336,7 +336,7 @@ pub fn stage_scan_and_commit(
     // Timed-out or cancelled turn: the agent stopped mid-way.
     let wip_tag = if is_wip { " [wip]" } else { "" };
     let msg = format!("parley({job_id}): {vendor} turn {turn_no}{wip_tag}");
-    run_git(worktree_path, &["commit", "-m", &msg], true)?;
+    run_git_with_fallback_identity(worktree_path, &["commit", "-m", &msg], true)?;
     let sha = run_git(worktree_path, &["rev-parse", "HEAD"], true)?
         .stdout
         .trim()

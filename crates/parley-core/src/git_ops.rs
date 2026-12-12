@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -70,9 +71,10 @@ pub fn build_seat_env(
 ) -> Result<HashMap<String, String>> {
     ensure_pre_push_hook(hooks_dir)?;
     let mut env: HashMap<String, String> = std::env::vars().collect();
+    remove_env_key_ci(&mut env, "GIT_ASK_YESNO");
     env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
     env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
-    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    set_env_key_canonical(&mut env, "GIT_TERMINAL_PROMPT", "0".to_string());
     env.insert("PYTHONUTF8".to_string(), "1".to_string());
     env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
     env.insert("PARLEY_SEAT".to_string(), vendor.to_string());
@@ -97,14 +99,220 @@ pub fn build_seat_env(
     Ok(env)
 }
 
-/// Execute `git -c core.quotepath=false <args>` in orchestrator environment.
-pub fn run_git(cwd: &Path, args: &[&str], check: bool) -> Result<GitOutput> {
+pub const INDEX_LOCK_MAX_WAIT_MS: u64 = 1_000;
+pub const INDEX_LOCK_POLL_MS: u64 = 50;
+
+const PATHSPEC_ENV_VARS: &[&str] = &[
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexLockWaitOutcome {
+    NoLock,
+    Cleared,
+    StaleKnown,
+    TimedOutStale,
+}
+
+fn stale_index_locks() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static STALE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    STALE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remove_env_key_ci(env: &mut HashMap<String, String>, key: &str) {
+    env.retain(|k, _| !k.eq_ignore_ascii_case(key));
+}
+
+fn set_env_key_canonical(env: &mut HashMap<String, String>, key: &str, val: String) {
+    remove_env_key_ci(env, key);
+    env.insert(key.to_string(), val);
+}
+
+fn has_nonempty_env_ci(key: &str) -> bool {
+    std::env::vars().any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+}
+
+/// Build a hardened environment map for local orchestrator `git` commands.
+///
+/// - Forces English/C output (`LC_ALL=C`, `LANG=C`) and non-interactive prompts (`GIT_TERMINAL_PROMPT=0`).
+/// - Strips `GIT_ASK_YESNO` (case-insensitively on Windows) and `GIT_*_PATHSPECS`.
+/// - On read-only commands, sets `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, and `GIT_ALLOW_PROTOCOL=""`.
+pub fn build_local_git_env(readonly: bool) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    remove_env_key_ci(&mut env, "GIT_ASK_YESNO");
+    for ps in PATHSPEC_ENV_VARS {
+        remove_env_key_ci(&mut env, ps);
+    }
+    set_env_key_canonical(&mut env, "GIT_TERMINAL_PROMPT", "0".to_string());
+    set_env_key_canonical(&mut env, "LC_ALL", "C".to_string());
+    set_env_key_canonical(&mut env, "LANG", "C".to_string());
+    if readonly {
+        set_env_key_canonical(&mut env, "GIT_OPTIONAL_LOCKS", "0".to_string());
+        set_env_key_canonical(&mut env, "GIT_NO_LAZY_FETCH", "1".to_string());
+        set_env_key_canonical(&mut env, "GIT_ALLOW_PROTOCOL", String::new());
+    }
+    env
+}
+
+fn is_readonly_git_args(args: &[&str]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx];
+        if tok == "-c" || tok == "-C" || tok == "--git-dir" || tok == "--work-tree" {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return match tok {
+            "status" | "diff" | "rev-parse" | "show-ref" | "for-each-ref" | "ls-files"
+            | "symbolic-ref" | "merge-tree" | "log" | "show" => true,
+            "config" => args[idx + 1..]
+                .iter()
+                .any(|a| matches!(*a, "--get" | "--get-all" | "-l" | "--list")),
+            "worktree" => args.get(idx + 1).copied() == Some("list"),
+            _ => false,
+        };
+    }
+    false
+}
+
+fn resolve_git_index_lock_path(cwd: &Path) -> Option<PathBuf> {
+    let dot_git = cwd.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("index.lock"));
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let line = raw.lines().find(|l| l.trim_start().starts_with("gitdir:"))?;
+        let dir_str = line.trim_start().strip_prefix("gitdir:")?.trim();
+        if dir_str.is_empty() {
+            return None;
+        }
+        let git_dir = PathBuf::from(dir_str);
+        let resolved = if git_dir.is_absolute() {
+            git_dir
+        } else {
+            cwd.join(git_dir)
+        };
+        return Some(resolved.join("index.lock"));
+    }
+    None
+}
+
+fn index_lock_fingerprint(lock_path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(lock_path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+    #[cfg(unix)]
+    let extra = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino() as u128
+    };
+    #[cfg(not(unix))]
+    let extra = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("{mtime_ns}:{len}:{extra}"))
+}
+
+/// Wait briefly for an active `.git/index.lock` to clear, fingerprinting unchanged locks as stale
+/// so crashed locks do not stall subsequent operations repeatedly.
+pub fn wait_for_index_lock_with_budget(
+    cwd: &Path,
+    max_wait_ms: u64,
+    poll_ms: u64,
+) -> IndexLockWaitOutcome {
+    let Some(lock_path) = resolve_git_index_lock_path(cwd) else {
+        return IndexLockWaitOutcome::NoLock;
+    };
+    if !lock_path.exists() {
+        if let Ok(mut map) = stale_index_locks().lock() {
+            map.remove(&lock_path);
+        }
+        return IndexLockWaitOutcome::NoLock;
+    }
+
+    let mut current_fp = index_lock_fingerprint(&lock_path);
+    if let (Some(fp), Ok(map)) = (&current_fp, stale_index_locks().lock()) {
+        if map.get(&lock_path) == Some(fp) {
+            return IndexLockWaitOutcome::StaleKnown;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    let poll = Duration::from_millis(poll_ms.max(1));
+    while Instant::now() < deadline {
+        if !lock_path.exists() {
+            if let Ok(mut map) = stale_index_locks().lock() {
+                map.remove(&lock_path);
+            }
+            return IndexLockWaitOutcome::Cleared;
+        }
+        std::thread::sleep(poll);
+        if let Some(next_fp) = index_lock_fingerprint(&lock_path) {
+            current_fp = Some(next_fp);
+        }
+    }
+
+    if !lock_path.exists() {
+        if let Ok(mut map) = stale_index_locks().lock() {
+            map.remove(&lock_path);
+        }
+        return IndexLockWaitOutcome::Cleared;
+    }
+
+    if let (Some(fp), Ok(mut map)) = (current_fp, stale_index_locks().lock()) {
+        map.insert(lock_path, fp);
+    }
+    IndexLockWaitOutcome::TimedOutStale
+}
+
+fn wait_for_index_lock(cwd: &Path) -> IndexLockWaitOutcome {
+    wait_for_index_lock_with_budget(cwd, INDEX_LOCK_MAX_WAIT_MS, INDEX_LOCK_POLL_MS)
+}
+
+fn run_git_inner(
+    cwd: &Path,
+    args: &[&str],
+    check: bool,
+    readonly: bool,
+    extra_env: Option<&[(&str, &str)]>,
+) -> Result<GitOutput> {
+    if !readonly {
+        let _ = wait_for_index_lock(cwd);
+    }
+
+    let mut env = build_local_git_env(readonly);
+    if let Some(pairs) = extra_env {
+        for (k, v) in pairs {
+            set_env_key_canonical(&mut env, k, (*v).to_string());
+        }
+    }
+
     let mut cmd = Command::new("git");
-    cmd.arg("-c")
-        .arg("core.quotepath=false")
-        .args(args)
+    cmd.arg("-c").arg("core.quotepath=false");
+    #[cfg(windows)]
+    {
+        cmd.arg("-c").arg("core.longpaths=true");
+    }
+    cmd.args(args)
         .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_clear()
+        .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -144,6 +352,60 @@ pub fn run_git(cwd: &Path, args: &[&str], check: bool) -> Result<GitOutput> {
     })
 }
 
+/// Execute `git -c core.quotepath=false <args>` in hardened orchestrator environment.
+pub fn run_git(cwd: &Path, args: &[&str], check: bool) -> Result<GitOutput> {
+    let readonly = is_readonly_git_args(args);
+    run_git_inner(cwd, args, check, readonly, None)
+}
+
+fn git_config_value_present(cwd: &Path, key: &str) -> bool {
+    run_git_inner(cwd, &["config", "--get", key], false, true, None)
+        .map(|r| r.exit_code == 0 && !r.stdout.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Run a mutating git command (such as Parley internal `commit` or `merge`) with fallback
+/// `GIT_AUTHOR_*` / `GIT_COMMITTER_*` environment variables when the user's git identity
+/// is unset — without ever mutating the user's git config.
+pub fn run_git_with_fallback_identity(
+    cwd: &Path,
+    args: &[&str],
+    check: bool,
+) -> Result<GitOutput> {
+    let has_name = git_config_value_present(cwd, "user.name");
+    let has_email = git_config_value_present(cwd, "user.email");
+
+    let mut extras: Vec<(&str, &str)> = Vec::new();
+    if !has_name {
+        if !has_nonempty_env_ci("GIT_AUTHOR_NAME") {
+            extras.push(("GIT_AUTHOR_NAME", "Parley"));
+        }
+        if !has_nonempty_env_ci("GIT_COMMITTER_NAME") {
+            extras.push(("GIT_COMMITTER_NAME", "Parley"));
+        }
+    }
+    if !has_email {
+        if !has_nonempty_env_ci("GIT_AUTHOR_EMAIL") {
+            extras.push(("GIT_AUTHOR_EMAIL", "parley@local"));
+        }
+        if !has_nonempty_env_ci("GIT_COMMITTER_EMAIL") {
+            extras.push(("GIT_COMMITTER_EMAIL", "parley@local"));
+        }
+    }
+
+    run_git_inner(
+        cwd,
+        args,
+        check,
+        false,
+        if extras.is_empty() {
+            None
+        } else {
+            Some(&extras)
+        },
+    )
+}
+
 pub fn validate_git_repo(repo_path: &Path) -> Result<PathBuf> {
     let resolved = normalize_path(repo_path);
     if !resolved.is_dir() {
@@ -180,14 +442,103 @@ pub fn get_head_sha(repo_path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Returns `true` when `rel_path` refers to an empty `.gemini/skills` or `.agents/skills`
+/// directory (or parent `.gemini` / `.agents` containing ONLY an empty `skills` subdir)
+/// created automatically by `agy`. Never ignores directories that contain actual files.
+pub fn is_ignorable_agy_empty_dir(repo_path: &Path, rel_path: &str) -> bool {
+    let norm = rel_path
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    match trimmed {
+        ".gemini/skills" | ".agents/skills" => is_empty_dir_strict(&repo_path.join(trimmed)),
+        ".gemini" | ".agents" => {
+            let dir = repo_path.join(trimmed);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy() != "skills" {
+                    return false;
+                }
+                if !is_empty_dir_strict(&entry.path()) {
+                    return false;
+                }
+            }
+            dir.is_dir()
+        }
+        _ => false,
+    }
+}
+
+fn is_empty_dir_strict(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.next().is_none()
+}
+
 pub fn get_dirty_files(repo_path: &Path) -> Result<Vec<String>> {
     let res = run_git(repo_path, &["status", "--porcelain"], true)?;
     Ok(res
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
+        .filter(|l| {
+            if let Some(rest) = l.strip_prefix("?? ") {
+                !is_ignorable_agy_empty_dir(repo_path, rest)
+            } else {
+                true
+            }
+        })
         .map(str::to_string)
         .collect())
+}
+
+/// Detach `worktree_path` from `branch_name` if that branch is currently checked out there.
+/// Returns `Ok(true)` if the worktree was detached, `Ok(false)` if not on `branch_name` or missing.
+pub fn detach_worktree_from_branch(worktree_path: &Path, branch_name: &str) -> Result<bool> {
+    if !worktree_path.join(".git").exists() {
+        return Ok(false);
+    }
+    let on_branch = run_git(
+        worktree_path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        false,
+    )
+    .map(|r| r.exit_code == 0 && r.stdout.trim() == branch_name)
+    .unwrap_or(false);
+    if !on_branch {
+        return Ok(false);
+    }
+    run_git(worktree_path, &["switch", "--detach", "--quiet"], true)?;
+    Ok(true)
+}
+
+/// Force-delete `branch_name` if it exists in `repo_path` (used when cleaning up unmerged
+/// `parley/<room>-*` branches on room deletion). Refuses to delete `repo_path`'s own checked-out branch.
+/// Returns `Ok(true)` if the branch was deleted, `Ok(false)` if it did not exist.
+pub fn delete_branch_if_exists(repo_path: &Path, branch_name: &str) -> Result<bool> {
+    if !branch_exists(repo_path, branch_name) {
+        return Ok(false);
+    }
+    let current = get_current_branch(repo_path)?;
+    if current == branch_name {
+        return Err(ParleyError::Git(format!(
+            "Refusing to delete currently checked-out branch `{branch_name}` in {}",
+            repo_path.display()
+        )));
+    }
+    run_git(repo_path, &["branch", "-D", branch_name], true)?;
+    Ok(true)
 }
 
 pub fn branch_exists(repo_path: &Path, branch_name: &str) -> bool {
@@ -348,6 +699,9 @@ pub(crate) fn worktree_fingerprint(path: &Path) -> BTreeMap<String, String> {
         if code.starts_with('R') || code.starts_with('C') {
             // `-z` puts the rename source in the next field.
             let _ = entries.next();
+        }
+        if code == "??" && is_ignorable_agy_empty_dir(path, rel) {
+            continue;
         }
         let hash = match std::fs::read(path.join(rel)) {
             Ok(bytes) => sha256_hex(&bytes),
@@ -918,17 +1272,55 @@ impl WorktreeManager {
             vec!["merge", branch_name]
         };
 
-        let res = run_git(repo_path, &args, false)?;
+        let res = run_git_with_fallback_identity(repo_path, &args, false)?;
         if res.exit_code != 0 {
-            let _ = run_git(repo_path, &["merge", "--abort"], false);
+            let unmerged_files: Vec<String> =
+                run_git(repo_path, &["diff", "--name-only", "--diff-filter=U"], false)
+                    .ok()
+                    .filter(|r| r.exit_code == 0)
+                    .map(|r| {
+                        r.stdout
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let merge_in_progress =
+                run_git(repo_path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"], false)
+                    .map(|r| r.exit_code == 0)
+                    .unwrap_or(false);
+            let combined_conflict = !unmerged_files.is_empty()
+                || res.stdout.contains("CONFLICT (")
+                || res.stderr.contains("CONFLICT (")
+                || res.stdout.contains("Automatic merge failed");
+
+            if merge_in_progress {
+                let _ = run_git(repo_path, &["merge", "--abort"], false);
+            }
+
             let cur = get_current_branch(repo_path).unwrap_or_else(|_| "HEAD".to_string());
             let detail = if !res.stderr.trim().is_empty() {
                 res.stderr.trim()
             } else {
                 res.stdout.trim()
             };
+
+            if combined_conflict {
+                let files_note = if unmerged_files.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", unmerged_files.join(", "))
+                };
+                return Err(ParleyError::Git(format!(
+                    "Merge conflict merging {branch_name} into {cur}{files_note}; aborted cleanly:\n{detail}"
+                )));
+            }
+
             return Err(ParleyError::Git(format!(
-                "Merge conflict merging {branch_name} into {cur}; aborted cleanly:\n{detail}"
+                "git merge {branch_name} into {cur} failed (rc={}):\n{detail}",
+                res.exit_code
             )));
         }
 
@@ -956,13 +1348,8 @@ impl WorktreeManager {
         branch_name: &str,
         slot_worktree: Option<&Path>,
     ) -> std::result::Result<(), String> {
-        if let Some(wt) = slot_worktree.filter(|wt| wt.join(".git").exists()) {
-            let on_branch = run_git(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"], false)
-                .map(|r| r.exit_code == 0 && r.stdout.trim() == branch_name)
-                .unwrap_or(false);
-            if on_branch {
-                run_git(wt, &["switch", "--detach", "--quiet"], true).map_err(|e| e.to_string())?;
-            }
+        if let Some(wt) = slot_worktree {
+            detach_worktree_from_branch(wt, branch_name).map_err(|e| e.to_string())?;
         }
         run_git(repo_path, &["branch", "-d", branch_name], true)
             .map(|_| ())

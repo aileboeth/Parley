@@ -830,7 +830,7 @@ impl Workbench {
         if rec.duration_sec > 0. {
             parts.push(format::took(rec.duration_sec, l));
         }
-        if rec.output_tokens > 0 || rec.input_tokens > 0 {
+        if rec.output_tokens > 0 || rec.input_tokens > 0 || rec.cache_read_tokens > 0 {
             parts.push(format!("{} {}", l.t("输入", "in"), format::tokens(rec.input_tokens + rec.cache_read_tokens)));
             if let Some(r) = format::cache_ratio(rec.input_tokens, rec.cache_read_tokens) {
                 parts.push(format!("{} {r}%", l.t("缓存", "cache")));

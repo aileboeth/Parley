@@ -233,6 +233,9 @@ pub struct RoomRecord {
     pub active_run_count: usize,
     #[serde(default)]
     pub auto_chat_round: u8,
+    /// Optional per-room custom instructions appended to the L1 system protocol.
+    #[serde(default)]
+    pub custom_system_prompt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +253,17 @@ pub struct RoomMemberRecord {
     pub total_cache_read_tokens: i64,
     pub total_output_tokens: i64,
     pub updated_at: String,
+    /// Context-window occupancy of the last LLM request of the latest completed turn.
+    #[serde(default)]
+    pub last_turn_context_tokens: u64,
+    /// Number of completed turns in the current native session.
+    #[serde(default)]
+    pub turn_count: u64,
+    /// Compact JSON `RoomStateFingerprint` last delivered to this member's native session.
+    #[serde(default)]
+    pub last_state_fingerprint: String,
+    #[serde(default)]
+    pub last_active_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +378,8 @@ pub struct CreateRoomRequest {
     pub auto_chat_max_rounds: Option<u8>,
     #[serde(default)]
     pub write_lock_sticky: bool,
+    #[serde(default)]
+    pub custom_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -377,6 +393,9 @@ pub struct UpdateRoomRequest {
     pub auto_chat_max_rounds: Option<u8>,
     pub write_lock_sticky: Option<bool>,
     pub archived: Option<bool>,
+    /// `Some("")` clears the room's custom system prompt.
+    #[serde(default)]
+    pub custom_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -463,4 +482,56 @@ pub struct RoomDeleteResult {
     pub room_id: String,
     pub deleted: bool,
     pub cleanups: Vec<CleanupResult>,
+    #[serde(default)]
+    pub deleted_branches: Vec<String>,
+    #[serde(default)]
+    pub pruned_events: usize,
+}
+
+/// Result of compacting (or rolling over) a single room member's native session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactMemberResult {
+    pub room_id: String,
+    pub vendor: Vendor,
+    /// `"native_compact"` | `"rollover"` | `"noop"`
+    pub mode: String,
+    pub previous_session_id: Option<String>,
+    pub cleared_context_tokens: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomGcRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_true")]
+    pub prune_events: bool,
+    #[serde(default = "default_true")]
+    pub prune_spills: bool,
+    #[serde(default = "default_true")]
+    pub prune_orphan_branches: bool,
+    #[serde(default = "default_true")]
+    pub prune_orphan_sessions: bool,
+}
+
+impl Default for RoomGcRequest {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            prune_events: true,
+            prune_spills: true,
+            prune_orphan_branches: true,
+            prune_orphan_sessions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomGcReport {
+    pub dry_run: bool,
+    pub pruned_events: usize,
+    pub pruned_spill_files: usize,
+    pub deleted_branches: Vec<String>,
+    pub cleaned_orphan_dirs: Vec<String>,
+    pub warnings: Vec<String>,
 }

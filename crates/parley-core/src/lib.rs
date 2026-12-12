@@ -5,6 +5,7 @@
 //! `agy usage` quota telemetry, structured unified diffs, and ConPTY pseudo-terminals.
 
 pub mod claude_sync;
+pub mod codex_sync;
 pub mod config;
 pub mod diff_parser;
 pub mod engine;
@@ -26,7 +27,10 @@ pub use error::{ParleyError, Result};
 pub use events::{parse_live_log_line, parse_room_stream_line, EventBus, RoomStreamChunk};
 pub use models::*;
 pub use rooms::*;
-pub use runners::{TurnRequest, TurnResult, VendorRunner};
+pub use runners::{
+    CompactResult, RunnerTurnRequest, RunnerTurnResult, SessionErrorKind, TurnRequest, TurnResult,
+    VendorRunner,
+};
 pub use terminal::{
     TermColor, TerminalEvent, TerminalManager, TerminalRow, TerminalScreenSnapshot,
     TerminalSessionInfo, TerminalSpan, TerminalSpawnRequest,

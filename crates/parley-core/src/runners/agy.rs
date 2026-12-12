@@ -1,17 +1,25 @@
-//! Antigravity CLI headless runner (`agy.exe -p=...` / `--conversation` / `conversations clean`).
+//! Antigravity CLI headless runner (`agy.exe --input-format stream-json --output-format stream-json`,
+//! `--mode plan`, `conversations compact`, and hardened leftover-file cleanup).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::{normalize_path, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
-use crate::runners::{extract_json_fallback, TurnRequest, TurnResult, VendorRunner};
+use crate::runners::claude::sanitize_claude_env;
+use crate::runners::{
+    extract_json_fallback, extract_rate_limit_reset_hint, CompactResult, SessionErrorKind,
+    TurnRequest, TurnResult, VendorRunner,
+};
 use crate::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProcessOptions};
 
+/// Historical inline prompt threshold (kept exported for compatibility; stream-json stdin
+/// eliminates command-line length spills during normal headless runs).
 pub const MAX_INLINE_PROMPT_CHARS: usize = 16_000;
 
 pub fn find_agy_binary() -> Option<String> {
@@ -30,6 +38,231 @@ pub fn find_agy_binary() -> Option<String> {
         }
     }
     None
+}
+
+/// Scrub case-variants of `AGY_CLI_DISABLE_AUTO_UPDATE` and enforce `=true` so background
+/// auto-updaters never steal window focus or replace `agy.exe` mid-flight on Windows.
+pub fn sanitize_agy_env(env: &mut HashMap<String, String>) {
+    sanitize_claude_env(env);
+    env.retain(|k, _| !k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE"));
+    env.insert(
+        "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+        "true".to_string(),
+    );
+}
+
+/// Build an NDJSON user message line for `agy --input-format stream-json --output-format stream-json`.
+/// On Turn 1 (non-resume), prepends `system_prompt` if provided.
+pub fn build_stream_json_stdin(
+    prompt: &str,
+    system_prompt: Option<&str>,
+    is_resume: bool,
+) -> String {
+    let content = if !is_resume {
+        if let Some(sp) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("{sp}\n\n{prompt}")
+        } else {
+            prompt.to_string()
+        }
+    } else {
+        prompt.to_string()
+    };
+    let payload = json!({
+        "event": "user",
+        "message": {
+            "content": content
+        }
+    });
+    format!("{payload}\n")
+}
+
+/// Dynamically resolve the Antigravity CLI data directory (`GEMINI_HOME/antigravity-cli`
+/// if `GEMINI_HOME` is set, else `~/.gemini/antigravity-cli`).
+pub fn resolve_agy_cli_home() -> Option<PathBuf> {
+    for (k, v) in std::env::vars() {
+        if k.eq_ignore_ascii_case("GEMINI_HOME") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let is_already_cli_dir = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("antigravity-cli"))
+                    .unwrap_or(false);
+                return Some(if is_already_cli_dir {
+                    p
+                } else {
+                    p.join("antigravity-cli")
+                });
+            }
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-cli"))
+}
+
+fn is_safe_agy_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 128
+        && sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_dir_no_symlinks(dir: &Path) -> std::io::Result<()> {
+    if is_symlink_or_reparse(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to follow symlink or reparse point",
+        ));
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if is_symlink_or_reparse(&p) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to traverse symlink inside {}", p.display()),
+            ));
+        }
+        if p.is_dir() {
+            remove_dir_no_symlinks(&p)?;
+        } else {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Compute the deterministic list of leftover files/directories under `agy_cli_home`
+/// associated with `session_id` (`.db`, `.db-wal`, `.db-shm`, `.db-journal`, `.meta`,
+/// `brain/<id>`, `annotations/<id>.pbtxt`).
+pub fn agy_leftover_paths(agy_cli_home: &Path, session_id: &str) -> Vec<PathBuf> {
+    let convs = agy_cli_home.join("conversations");
+    vec![
+        convs.join(format!("{session_id}.db")),
+        convs.join(format!("{session_id}.db-wal")),
+        convs.join(format!("{session_id}.db-shm")),
+        convs.join(format!("{session_id}.db-journal")),
+        convs.join(format!("{session_id}.meta")),
+        agy_cli_home.join("brain").join(session_id),
+        agy_cli_home
+            .join("annotations")
+            .join(format!("{session_id}.pbtxt")),
+    ]
+}
+
+/// Safely remove leftover Antigravity CLI files for `session_id` under `agy_cli_home`
+/// without ever following symlinks or Windows junctions/reparse points.
+pub fn cleanup_agy_leftover_files(
+    agy_cli_home: &Path,
+    session_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+
+    if !is_safe_agy_session_id(session_id) {
+        errors.push(format!("Refused: unsafe agy session id {session_id:?}"));
+        return (removed, errors);
+    }
+    if !agy_cli_home.is_dir() || is_symlink_or_reparse(agy_cli_home) {
+        return (removed, errors);
+    }
+
+    let root = normalize_path(agy_cli_home);
+    for target in agy_leftover_paths(&root, session_id) {
+        let Ok(meta) = std::fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&target) {
+            errors.push(format!(
+                "Refused to follow symlink/reparse point: {}",
+                target.display()
+            ));
+            continue;
+        }
+        // Double-check parent containment after normalizing parent dir.
+        let Some(parent) = target.parent() else {
+            continue;
+        };
+        if !normalize_path(parent).starts_with(&root) {
+            errors.push(format!("outside agy-cli-home: {}", target.display()));
+            continue;
+        }
+        let res = if meta.is_dir() {
+            remove_dir_no_symlinks(&target)
+        } else {
+            std::fs::remove_file(&target)
+        };
+        match res {
+            Ok(()) => {
+                if let Ok(rel) = target.strip_prefix(&root) {
+                    removed.push(to_posix_string(rel));
+                }
+            }
+            Err(e) => {
+                errors.push(format!("{}: {}", target.display(), e));
+            }
+        }
+    }
+
+    (removed, errors)
+}
+
+/// Classify a failed Antigravity (`agy`) turn into a typed `SessionErrorKind`.
+pub fn classify_agy_error(error_msg: &str, stderr_text: &str) -> SessionErrorKind {
+    let combined = format!("{error_msg}\n{stderr_text}");
+    let lower = combined.to_ascii_lowercase();
+
+    if (lower.contains("conversation") && lower.contains("not found"))
+        || lower.contains("trajectory not found")
+        || lower.contains("session not found")
+        || lower.contains("no conversation found")
+    {
+        return SessionErrorKind::SessionMissing;
+    }
+    if lower.contains("already running") || lower.contains("conversation is in use") {
+        return SessionErrorKind::SessionInUse;
+    }
+    if lower.contains("context_length")
+        || lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("prompt is too long")
+        || lower.contains("token limit")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("request too large")
+    {
+        return SessionErrorKind::ContextFull;
+    }
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+        || lower.contains("resource_exhausted")
+    {
+        let hint = extract_rate_limit_reset_hint(&combined);
+        return SessionErrorKind::RateLimited { reset_hint: hint };
+    }
+
+    SessionErrorKind::Other
 }
 
 pub struct AgyRunner {
@@ -56,6 +289,70 @@ impl AgyRunner {
         Ok(path)
     }
 
+    /// Build `agy` CLI argv using stdin `--input-format stream-json` + `--output-format stream-json`.
+    /// Eliminates Windows command-line length limits (`-p=` spill files) and passes `--mode plan`
+    /// on read-only turns.
+    pub fn build_stream_argv(
+        &self,
+        req: &TurnRequest,
+        schema_file: Option<&Path>,
+    ) -> Result<Vec<String>> {
+        let exe = find_agy_binary().ok_or_else(|| {
+            ParleyError::Runner("Antigravity CLI (`agy.exe`) not found.".to_string())
+        })?;
+        Ok(self.build_stream_argv_for_binary(exe, req, schema_file))
+    }
+
+    /// Build `agy` stream-json argv for a specific binary path (testable even if `agy` is absent).
+    pub fn build_stream_argv_for_binary(
+        &self,
+        exe: String,
+        req: &TurnRequest,
+        schema_file: Option<&Path>,
+    ) -> Vec<String> {
+        let timeout_i = (req.timeout_sec as i64).max(30);
+        let mut argv = vec![
+            exe,
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--print-timeout".to_string(),
+            format!("{timeout_i}s"),
+        ];
+
+        if !req.session_id.is_empty() && !req.is_ephemeral() {
+            argv.push("--conversation".to_string());
+            argv.push(req.session_id.clone());
+        }
+
+        if req.readonly {
+            argv.push("--mode".to_string());
+            argv.push("plan".to_string());
+            argv.push("--sandbox".to_string());
+        } else {
+            argv.push("--sandbox".to_string());
+            argv.push("--dangerously-skip-permissions".to_string());
+        }
+
+        if !req.model.is_empty() {
+            argv.push("--model".to_string());
+            argv.push(req.model.clone());
+        }
+        if !req.effort.is_empty() {
+            argv.push("--effort".to_string());
+            argv.push(req.effort.clone());
+        }
+        if let Some(sf) = schema_file {
+            argv.push("--json-schema".to_string());
+            argv.push(sf.to_string_lossy().to_string());
+        }
+
+        argv
+    }
+
+    /// Legacy `-p=<prompt>` argv builder retained for fallback compatibility.
     pub fn build_argv(
         &self,
         req: &TurnRequest,
@@ -76,12 +373,14 @@ impl AgyRunner {
             format!("{timeout_i}s"),
         ];
 
-        if !req.session_id.is_empty() && !req.ephemeral {
+        if !req.session_id.is_empty() && !req.is_ephemeral() {
             argv.push("--conversation".to_string());
             argv.push(req.session_id.clone());
         }
 
         if req.readonly {
+            argv.push("--mode".to_string());
+            argv.push("plan".to_string());
             argv.push("--sandbox".to_string());
         } else {
             argv.push("--sandbox".to_string());
@@ -101,18 +400,18 @@ impl AgyRunner {
             argv.push(sf.to_string_lossy().to_string());
         }
 
-        // `-p=<prompt>` attached form avoids `-p -` being parsed as literal "-".
         argv.push(format!("-p={prompt_arg}"));
         Ok(argv)
     }
 
     pub fn parse_stream_json(proc_res: &ProcessResult, fallback_session_id: &str) -> TurnResult {
-        let mut conv_id = fallback_session_id.to_string();
+        let mut observed_conv_id: Option<String> = None;
         let mut response_text = String::new();
         let mut deltas: Vec<String> = Vec::new();
         let mut input_tokens: i64 = 0;
         let mut cache_read_tokens: i64 = 0;
         let mut output_tokens: i64 = 0;
+        let mut last_turn_context_tokens: Option<u64> = None;
         let mut status_str = String::new();
         let mut error_msg = String::new();
 
@@ -130,7 +429,7 @@ impl AgyRunner {
 
             if let Some(cid) = obj.get("conversation_id").and_then(Value::as_str) {
                 if !cid.is_empty() {
-                    conv_id = cid.to_string();
+                    observed_conv_id = Some(cid.to_string());
                 }
             }
 
@@ -139,7 +438,7 @@ impl AgyRunner {
                     if let Some(su) = obj.get("step_update").and_then(Value::as_object) {
                         if let Some(cid) = su.get("conversation_id").and_then(Value::as_str) {
                             if !cid.is_empty() {
-                                conv_id = cid.to_string();
+                                observed_conv_id = Some(cid.to_string());
                             }
                         }
                         if su.get("step_type").and_then(Value::as_str) == Some("agent_response") {
@@ -155,7 +454,7 @@ impl AgyRunner {
                     if let Some(res) = obj.get("result").and_then(Value::as_object) {
                         if let Some(cid) = res.get("conversation_id").and_then(Value::as_str) {
                             if !cid.is_empty() {
-                                conv_id = cid.to_string();
+                                observed_conv_id = Some(cid.to_string());
                             }
                         }
                         if let Some(st) = res.get("status").and_then(Value::as_str) {
@@ -172,14 +471,43 @@ impl AgyRunner {
                             }
                         }
                         if let Some(usage) = res.get("usage").and_then(Value::as_object) {
-                            input_tokens =
-                                usage.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                            cache_read_tokens = usage
+                            let inp = usage
+                                .get("input_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            let cr = usage
                                 .get("cache_read_tokens")
                                 .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            output_tokens =
-                                usage.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                                .unwrap_or(0)
+                                .max(0);
+                            let out = usage
+                                .get("output_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            // When `input_tokens >= cache_read_tokens`, `cache_read_tokens`
+                            // is a subset of `input_tokens` (matching Gemini/OpenAI accounting).
+                            // Store uncached input in `input_tokens` so downstream
+                            // `input_tokens + cache_read_tokens` equals `ctx_total` without
+                            // double-counting.
+                            let (uncached_inp, ctx_total) = if inp > 0 {
+                                if inp >= cr {
+                                    (inp - cr, inp as u64)
+                                } else {
+                                    (inp, (inp + cr) as u64)
+                                }
+                            } else if cr > 0 {
+                                (0, cr as u64)
+                            } else {
+                                (0, 0)
+                            };
+                            input_tokens = uncached_inp;
+                            cache_read_tokens = cr;
+                            output_tokens = out;
+                            if ctx_total > 0 {
+                                last_turn_context_tokens = Some(ctx_total);
+                            }
                         }
                     }
                 }
@@ -218,11 +546,30 @@ impl AgyRunner {
         }
 
         let ok = proc_res.exit_code == 0 && !proc_res.timed_out && !proc_res.cancelled && status_ok;
+
+        let session_error_kind = if ok {
+            None
+        } else {
+            Some(classify_agy_error(&error_msg, &proc_res.stderr_text))
+        };
+
+        // CRITICAL: Never return a dead fallback_session_id when resume fails with SessionMissing
+        // or before `agy` reports a real conversation_id.
+        let session_id = if matches!(session_error_kind, Some(SessionErrorKind::SessionMissing)) {
+            String::new()
+        } else if let Some(cid) = observed_conv_id {
+            cid
+        } else if ok {
+            fallback_session_id.to_string()
+        } else {
+            String::new()
+        };
+
         TurnResult {
             ok,
             exit_code: proc_res.exit_code,
             timed_out: proc_res.timed_out,
-            session_id: conv_id,
+            session_id,
             raw_text,
             structured,
             input_tokens,
@@ -230,8 +577,32 @@ impl AgyRunner {
             output_tokens,
             duration_sec: proc_res.duration_sec,
             error: error_msg,
+            session_error_kind,
+            last_turn_context_tokens,
+            cache_creation_tokens: None,
         }
     }
+}
+
+fn configure_agy_helper_cmd(exe: &str, args: &[&str]) -> Command {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    sanitize_agy_env(&mut env);
+    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+    env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
 }
 
 impl VendorRunner for AgyRunner {
@@ -263,43 +634,28 @@ impl VendorRunner for AgyRunner {
     }
 
     fn run_turn(&self, req: &TurnRequest) -> Result<TurnResult> {
-        let prompt_arg = if req.prompt.chars().count() > MAX_INLINE_PROMPT_CHARS
-            || req.prompt.contains('\0')
-        {
-            let prompt_file = req
-                .log_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!("turn_{}_prompt.md", req.turn_no));
-            if let Some(parent) = prompt_file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&prompt_file, &req.prompt)?;
-            format!(
-                "Read and execute the complete task instructions in {}. Follow all constraints inside that file.",
-                to_posix_string(&normalize_path(&prompt_file))
-            )
-        } else {
-            req.prompt.clone()
-        };
-
         let schema_file = match &req.schema {
             Some(s) => Some(self.write_schema_file(req.kind.as_str(), s)?),
             None => None,
         };
-        let argv = self.build_argv(req, &prompt_arg, schema_file.as_deref())?;
-        let env = build_seat_env(
+        let is_resume = !req.session_id.is_empty() && !req.is_ephemeral();
+        let argv = self.build_stream_argv(req, schema_file.as_deref())?;
+        let stdin_payload =
+            build_stream_json_stdin(&req.prompt, req.system_prompt.as_deref(), is_resume);
+
+        let mut env = build_seat_env(
             &self.config.hooks_dir(),
             self.vendor().as_str(),
             req.port,
             None,
         )?;
+        sanitize_agy_env(&mut env);
 
         let proc_res = run_process_in_job(RunProcessOptions {
             cmd: ProcessCommand::Argv(argv),
             cwd: &req.cwd,
             env: &env,
-            stdin_text: None,
+            stdin_text: Some(&stdin_payload),
             timeout_sec: req.timeout_sec + 15.0,
             log_path: Some(&req.log_path),
             cancel: req.cancel.clone(),
@@ -307,60 +663,57 @@ impl VendorRunner for AgyRunner {
         })?;
 
         let result = Self::parse_stream_json(&proc_res, &req.session_id);
-        if req.ephemeral && !result.session_id.is_empty() {
+        if req.is_ephemeral() && !result.session_id.is_empty() {
             let _ = self.cleanup_session(&result.session_id, None);
         }
         Ok(result)
     }
 
-    fn cleanup_session(&self, session_id: &str, _worktree_path: Option<&Path>) -> CleanupResult {
-        let Some(exe) = find_agy_binary() else {
-            return CleanupResult {
-                cleaned: false,
-                reason: "agy binary not found".to_string(),
-                session_id: session_id.to_string(),
-                removed: Vec::new(),
-                errors: Vec::new(),
+    fn compact_session(&self, session_id: &str) -> CompactResult {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return CompactResult {
+                supported: true,
+                compacted: false,
+                session_id: String::new(),
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                reason: "no conversation_id to compact".to_string(),
+            };
+        }
+        if !is_safe_agy_session_id(sid) {
+            return CompactResult {
+                supported: true,
+                compacted: false,
+                session_id: sid.to_string(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                reason: format!("Refused: unexpected agy conversation id {sid:?}"),
+            };
+        }
+        let Some(exe) = find_agy_binary() else {
+            return CompactResult {
+                supported: true,
+                compacted: false,
+                session_id: sid.to_string(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                reason: "agy binary not found".to_string(),
             };
         };
-        if session_id.trim().is_empty() {
-            return CleanupResult {
-                cleaned: true,
-                reason: "no conversation_id to delete".to_string(),
-                session_id: String::new(),
-                removed: Vec::new(),
-                errors: Vec::new(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-            };
-        }
 
-        let mut cmd = Command::new(&exe);
-        cmd.args(["conversations", "clean", "-y", session_id])
-            .env("NO_PROXY", "127.0.0.1,localhost,::1")
-            .env("no_proxy", "127.0.0.1,localhost,::1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-
+        // Call `agy conversations compact -y <id>` with NO trailing instruction text.
+        let mut cmd = configure_agy_helper_cmd(&exe, &["conversations", "compact", "-y", sid]);
         match cmd.output() {
             Ok(out) => {
                 let code = out.status.code().unwrap_or(-1);
-                CleanupResult {
-                    cleaned: code == 0,
-                    reason: String::new(),
-                    session_id: session_id.to_string(),
-                    removed: Vec::new(),
-                    errors: Vec::new(),
+                CompactResult {
+                    supported: true,
+                    compacted: code == 0,
+                    session_id: sid.to_string(),
                     exit_code: Some(code),
                     stdout: String::from_utf8_lossy(&out.stdout)
                         .trim()
@@ -372,18 +725,100 @@ impl VendorRunner for AgyRunner {
                         .chars()
                         .take(300)
                         .collect(),
+                    reason: String::new(),
                 }
             }
-            Err(e) => CleanupResult {
-                cleaned: false,
-                reason: e.to_string(),
-                session_id: session_id.to_string(),
-                removed: Vec::new(),
-                errors: vec![e.to_string()],
+            Err(e) => CompactResult {
+                supported: true,
+                compacted: false,
+                session_id: sid.to_string(),
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                reason: e.to_string(),
             },
+        }
+    }
+
+    fn cleanup_session(&self, session_id: &str, _worktree_path: Option<&Path>) -> CleanupResult {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return CleanupResult {
+                cleaned: true,
+                reason: "no conversation_id to delete".to_string(),
+                session_id: String::new(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+        }
+        if !is_safe_agy_session_id(sid) {
+            return CleanupResult {
+                cleaned: false,
+                reason: format!("Refused: unexpected agy conversation id {sid:?}"),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+        }
+
+        let mut exit_code = None;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut reason = String::new();
+        let mut cli_ok = false;
+
+        if let Some(exe) = find_agy_binary() {
+            let mut cmd = configure_agy_helper_cmd(&exe, &["conversations", "clean", "-y", sid]);
+            match cmd.output() {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    exit_code = Some(code);
+                    cli_ok = code == 0;
+                    stdout = String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .chars()
+                        .take(300)
+                        .collect();
+                    stderr = String::from_utf8_lossy(&out.stderr)
+                        .trim()
+                        .chars()
+                        .take(300)
+                        .collect();
+                }
+                Err(e) => {
+                    reason = e.to_string();
+                }
+            }
+        } else {
+            reason = "agy binary not found".to_string();
+        }
+
+        // Sweep any leftover `.db*` / `.meta` / `brain/<id>` / `annotations/<id>.pbtxt`
+        // under `~/.gemini/antigravity-cli` (or `$GEMINI_HOME/antigravity-cli`) without
+        // following symlinks or junctions.
+        let (removed, mut errors) = match resolve_agy_cli_home() {
+            Some(cli_home) => cleanup_agy_leftover_files(&cli_home, sid),
+            None => (Vec::new(), Vec::new()),
+        };
+        if !reason.is_empty() && exit_code.is_none() && removed.is_empty() {
+            errors.push(reason.clone());
+        }
+
+        CleanupResult {
+            cleaned: (cli_ok || !removed.is_empty()) && errors.is_empty(),
+            reason,
+            session_id: sid.to_string(),
+            removed,
+            errors,
+            exit_code,
+            stdout,
+            stderr,
         }
     }
 }
