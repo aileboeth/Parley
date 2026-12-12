@@ -322,11 +322,15 @@ impl ParleyEngine {
             let mut map = self.inner.bg_tasks.lock().expect("bg_tasks lock");
             map.drain().map(|(_, h)| h).collect()
         };
-        for h in &handles {
-            h.abort();
-        }
-        for h in handles {
-            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        // Let cancelled turns kill their process trees and record `cancelled` (runners poll
+        // the flag every 80 ms; a tree kill waits up to 5 s). Aborting first left those jobs
+        // `running` in the database, to be reported as "App restarted" on the next start.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        for mut h in handles {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if tokio::time::timeout(remaining, &mut h).await.is_err() {
+                h.abort();
+            }
         }
         self.inner.terminals.kill_all();
     }

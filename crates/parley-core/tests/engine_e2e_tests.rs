@@ -626,6 +626,62 @@ async fn job_whose_first_turn_failed_before_branching_can_be_resumed() {
 }
 
 #[tokio::test]
+async fn shutdown_records_running_jobs_as_cancelled() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let started = Arc::new(AtomicBool::new(false));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::SlowCancelable {
+                    delay_ms: 8000,
+                    started_flag: started.clone(),
+                },
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+    let job = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Long task".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let wait_start = std::time::Instant::now();
+    while !started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    engine.shutdown().await;
+    let after = engine
+        .list_jobs(&parley_core::models::JobFilter {
+            ids: Some(vec![job.job_id.clone()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after[0].status, JobStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn second_engine_on_same_home_is_refused_and_leaves_running_jobs_alone() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
