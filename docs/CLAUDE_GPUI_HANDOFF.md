@@ -209,3 +209,32 @@ User-approved fixes after Claude's review of `v0.2.0-native-core`. Each is its o
 | Hotkey | `desktop::apply_global_hotkey(cx, spec) -> Result<(), String>` registers synchronously; persist with `update_settings` only on `Ok`. `host.set_global_hotkey` stays fire-and-forget. | New helper; `DesktopIntegration` is a GPUI global |
 
 Not changed (design questions left for the user): merging `failed` / `cancelled` jobs is allowed; vendor locks are global across repos (a long Claude delegate in repo A queues a Claude consult in repo B).
+
+---
+
+## 9. GPUI Frontend (Claude Code, 2026-12-12)
+
+**Look**: "A · 清爽工具" — the Linear / Raycast register (white surfaces, cool grey hairlines, 6/8 px radii, circular status glyphs, ink primary buttons, colour only for state). The user picked it from rendered comparisons after rejecting a first "express waybill" build (black rail, 2 px black rules, courier yellow) as ugly. Direction contract: `.impeccable/surfaces/crates-parley-app-src-ui.md`; product context: `PRODUCT.md`. Do not return to heavy rules, black slabs or cream paper.
+
+**Module map** (`crates/parley-app/src/ui/`):
+
+| File | What it holds |
+| :--- | :--- |
+| `mod.rs` | `Workbench` root view: state, event loop on `subscribe_events()` (live log coalescing, durable events reload lists/detail), async helpers `run_async` / `run_blocking`, key bindings |
+| `rail.rs` | 232 px sidebar: Parley mark, search (Ctrl+K), nav with counts, repos with swatches, vendor status lines (running job, agy quota, sign-in state) |
+| `jobs.rs` | Job list (filters, search) and detail: breadcrumb, chips, 7-step stepper (progress line springs per job id), review note, state callouts, merge preview card, tabs (log / changes / tests / turns / findings), footer actions, new-job / follow-up / review forms |
+| `diff_view.rs` | Structured diff (file list + hunks); a safety-blocked job shows `blocked.patch` parsed with `diff_parser::parse_unified_diff` |
+| `consult.rs` | Consult list, form and the verbatim side-by-side answer columns (fields or full text; never summarised) |
+| `terminal.rs` | ConPTY view (cell grid, CJK double width, selection/copy/paste, IME via `EntityInputHandler`) and the tabbed panel |
+| `settings.rs` | Language, global hotkey (registered first, saved only on success), tray, vendor diagnostics, isolated Claude login |
+| `text_input.rs` | Own single/multi-line input with soft wrap, IME, selection, clipboard (`Ctrl+Enter` submits, `Esc` cancels) |
+| `components.rs` / `theme.rs` / `format.rs` | Buttons, chips, segmented controls, callouts; colour and type tokens; status words, sort codes, times |
+| `i18n.rs` / `prefs.rs` | 中文 / English (`l.t(zh, en)`), persisted with the last repo in `<PARLEY_HOME>/ui-prefs.json` |
+
+Assets (`crates/parley-app/assets/`, embedded): lobe-icons brand marks (MIT), Lucide icons (ISC), status glyphs and the Parley mark. Fonts are the Windows system faces (Segoe UI, Cascadia Mono; CJK falls back to Microsoft YaHei UI).
+
+**Keys**: Ctrl+N new job · Ctrl+K search · Ctrl+1/2/3 jobs/consult/terminal · Ctrl+, settings.
+
+**Testing the UI on the user's machine**: run against a sandbox `PARLEY_HOME` with synthetic jobs. Never send keystrokes (SendKeys and the like type into whatever window has focus: once that was the user's own Claude Code terminal). Capture with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which reads only the app's window; when a click is needed, post `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` to the app's own HWND (verified by process id), never global input.
+
+**Not built yet**: `.parley.toml` editor, `@files` picker, model / effort choice in the forms, usage and stats page (only the agy quota line), slot quarantine reset, removing a repository, tray notifications.
