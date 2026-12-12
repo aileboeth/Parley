@@ -172,8 +172,13 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         ProcessCommand::Shell(script) => {
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
+                // Hand the script to cmd.exe verbatim. `args` would quote it MSVC-style and
+                // turn inner quotes into \" , which cmd does not understand
+                // (`pytest -k "a or b"` broke). /S strips exactly the outer pair added here;
+                // /D skips AutoRun so user cmd hooks cannot change the command's behaviour.
                 let mut c = Command::new("cmd");
-                c.args(["/C", script]);
+                c.raw_arg(format!("/D /S /C \"{script}\""));
                 c
             }
             #[cfg(not(windows))]
@@ -297,7 +302,6 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         if let Some(cancel) = &opts.cancel {
             if cancel.load(Ordering::SeqCst) {
                 cancelled = true;
-                timed_out = true;
                 break;
             }
         }

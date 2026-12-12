@@ -285,7 +285,9 @@ impl CodexRunner {
             extract_json_fallback(&raw_text)
         };
 
-        if proc_res.timed_out && error_msg.is_empty() {
+        if proc_res.cancelled && error_msg.is_empty() {
+            error_msg = "Cancelled".to_string();
+        } else if proc_res.timed_out && error_msg.is_empty() {
             error_msg = format!("Codex turn timed out after {}s", proc_res.duration_sec);
         } else if proc_res.exit_code != 0 && error_msg.is_empty() {
             let trimmed: String = proc_res.stderr_text.trim().chars().take(500).collect();
@@ -296,7 +298,10 @@ impl CodexRunner {
             };
         }
 
-        let ok = proc_res.exit_code == 0 && !proc_res.timed_out && !turn_failed;
+        let ok = proc_res.exit_code == 0
+            && !proc_res.timed_out
+            && !proc_res.cancelled
+            && !turn_failed;
         TurnResult {
             ok,
             exit_code: proc_res.exit_code,

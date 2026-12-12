@@ -202,7 +202,9 @@ impl AgyRunner {
         let status_upper = status_str.to_ascii_uppercase();
         let status_ok = status_str.is_empty() || status_upper == "SUCCESS" || status_upper == "OK";
 
-        if proc_res.timed_out && error_msg.is_empty() {
+        if proc_res.cancelled && error_msg.is_empty() {
+            error_msg = "Cancelled".to_string();
+        } else if proc_res.timed_out && error_msg.is_empty() {
             error_msg = format!("Antigravity turn timed out after {}s", proc_res.duration_sec);
         } else if proc_res.exit_code != 0 && error_msg.is_empty() {
             let trimmed: String = proc_res.stderr_text.trim().chars().take(500).collect();
@@ -215,7 +217,7 @@ impl AgyRunner {
             error_msg = format!("agy returned status={status_str}");
         }
 
-        let ok = proc_res.exit_code == 0 && !proc_res.timed_out && status_ok;
+        let ok = proc_res.exit_code == 0 && !proc_res.timed_out && !proc_res.cancelled && status_ok;
         TurnResult {
             ok,
             exit_code: proc_res.exit_code,

@@ -276,7 +276,9 @@ impl ClaudeRunner {
             structured = extract_json_fallback(&raw_text);
         }
 
-        if proc_res.timed_out && error_msg.is_empty() {
+        if proc_res.cancelled && error_msg.is_empty() {
+            error_msg = "Cancelled".to_string();
+        } else if proc_res.timed_out && error_msg.is_empty() {
             error_msg = format!("Claude turn timed out after {}s", proc_res.duration_sec);
         } else if proc_res.exit_code != 0 && error_msg.is_empty() {
             let trimmed: String = proc_res.stderr_text.trim().chars().take(500).collect();
@@ -287,7 +289,10 @@ impl ClaudeRunner {
             };
         }
 
-        let ok = proc_res.exit_code == 0 && !proc_res.timed_out && !is_error_event;
+        let ok = proc_res.exit_code == 0
+            && !proc_res.timed_out
+            && !proc_res.cancelled
+            && !is_error_event;
         TurnResult {
             ok,
             exit_code: proc_res.exit_code,

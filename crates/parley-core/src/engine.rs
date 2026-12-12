@@ -1462,6 +1462,8 @@ impl ParleyEngine {
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("runner join error: {e}")))??;
+            // The agent stopped mid-way (timeout or cancel): its partial edits are WIP.
+            let interrupted = t_res.timed_out || cancel_flag.load(Ordering::SeqCst);
 
             let verdict = {
                 let wt = prep.worktree_path.clone();
@@ -1469,14 +1471,13 @@ impl ParleyEngine {
                 let rcfg = repo_cfg.clone();
                 let ap = job.allowed_paths.clone();
                 let jdir = job_dir.clone();
-                let timed_out = t_res.timed_out;
                 tokio::task::spawn_blocking(move || {
                     stage_scan_and_commit(
                         &wt,
                         &jid,
                         turn_no,
                         vendor.as_str(),
-                        timed_out,
+                        interrupted,
                         &rcfg,
                         &ap,
                         &jdir,
@@ -1649,7 +1650,7 @@ impl ParleyEngine {
                     status: final_status.as_str().to_string(),
                     exit_code: Some(t_res.exit_code),
                     commit_sha: verdict.commit_sha,
-                    is_wip: t_res.timed_out,
+                    is_wip: interrupted,
                     duration_sec: t_res.duration_sec,
                     input_tokens: t_res.input_tokens,
                     cache_read_tokens: t_res.cache_read_tokens,

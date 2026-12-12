@@ -305,6 +305,39 @@ fn win_job_cancels_process_tree_cleanly() {
     .unwrap();
 
     assert!(res.cancelled);
-    assert!(res.timed_out);
+    assert!(!res.timed_out, "a cancel is not a timeout");
     assert!(res.duration_sec < 5.0, "Process tree should terminate rapidly on cancel");
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_commands_keep_their_quotes() {
+    // test_cmd / install_cmds go through cmd.exe; inner quotes must survive (`pytest -k "a or b"`,
+    // paths with spaces).
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("dir with space");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.txt");
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let res = run_process_in_job(RunProcessOptions {
+        cmd: ProcessCommand::Shell(format!(
+            "echo hello \"quoted arg\"> \"{}\" && type \"{}\"",
+            out.display(),
+            out.display()
+        )),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_text: None,
+        timeout_sec: 20.0,
+        log_path: None,
+        cancel: None,
+        on_stdout_line: None,
+    })
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap().trim(),
+        "hello \"quoted arg\""
+    );
+    assert!(res.stdout_lines.iter().any(|l| l.contains("hello \"quoted arg\"")));
 }

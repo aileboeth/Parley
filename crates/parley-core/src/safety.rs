@@ -270,7 +270,8 @@ pub fn stage_scan_and_commit(
         });
     }
 
-    let wip_tag = if is_wip { " [wip-timeout]" } else { "" };
+    // Timed-out or cancelled turn: the agent stopped mid-way.
+    let wip_tag = if is_wip { " [wip]" } else { "" };
     let msg = format!("parley({job_id}): {vendor} turn {turn_no}{wip_tag}");
     run_git(worktree_path, &["commit", "-m", &msg], true)?;
     let sha = run_git(worktree_path, &["rev-parse", "HEAD"], true)?
