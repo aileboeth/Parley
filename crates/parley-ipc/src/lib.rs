@@ -9,4 +9,6 @@ pub use protocol::{
     normalize_pipe_name, pipe_name_for_home, IpcError, IpcEventFrame, IpcRequest, IpcResponse,
     IpcResult,
 };
-pub use server::{start_named_pipe_server, IpcServerHandle};
+pub use server::{
+    start_named_pipe_server, start_named_pipe_server_with_hook, AppCommandHook, IpcServerHandle,
+};

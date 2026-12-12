@@ -77,3 +77,43 @@ async fn named_pipe_ipc_roundtrip_health_settings_and_repos() {
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn app_show_reaches_the_desktop_hook() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use parley_ipc::{start_named_pipe_server_with_hook, AppCommandHook};
+
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+
+    let shows = Arc::new(AtomicUsize::new(0));
+    let counter = shows.clone();
+    let hook: AppCommandHook = Arc::new(move |cmd: &str| {
+        if cmd == "show" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    });
+    let server = start_named_pipe_server_with_hook(engine.clone(), pipe.clone(), Some(hook)).unwrap();
+    let client = IpcClient::new(pipe.clone());
+    let res = client.call("app.show", Value::Null).await.unwrap();
+    assert_eq!(res["shown"], true);
+    assert_eq!(shows.load(Ordering::SeqCst), 1);
+    server.shutdown().await;
+
+    // A headless server (no hook) answers with an error instead of pretending.
+    let headless_pipe = format!("{pipe}-headless");
+    let server = start_named_pipe_server(engine.clone(), headless_pipe.clone()).unwrap();
+    assert!(IpcClient::new(headless_pipe)
+        .call("app.show", Value::Null)
+        .await
+        .is_err());
+    server.shutdown().await;
+    engine.shutdown().await;
+}

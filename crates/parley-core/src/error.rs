@@ -11,6 +11,10 @@ pub enum ParleyError {
     #[error("Conflict / state error: {0}")]
     Conflict(String),
 
+    /// Another engine (desktop app or `parley --standalone`) already owns this `PARLEY_HOME`.
+    #[error("Parley is already running: {0}")]
+    AlreadyRunning(String),
+
     #[error("Git error: {0}")]
     Git(String),
 

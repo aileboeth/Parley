@@ -1,6 +1,7 @@
 //! Async Windows Named Pipe IPC server bound to an in-process `ParleyEngine`.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +18,10 @@ use parley_core::{
 use crate::protocol::IpcError;
 use crate::protocol::{IpcEventFrame, IpcRequest, IpcResponse, IpcResult};
 
+/// Desktop-only commands (`app.show`) that the engine itself cannot serve.
+/// Receives the command name (`"show"`); returns `true` when it was handled.
+pub type AppCommandHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct IpcServerHandle {
     pub pipe_name: String,
     shutdown_tx: watch::Sender<bool>,
@@ -31,10 +36,18 @@ impl IpcServerHandle {
     }
 }
 
-#[cfg(windows)]
 pub fn start_named_pipe_server(
     engine: ParleyEngine,
     pipe_name: String,
+) -> IpcResult<IpcServerHandle> {
+    start_named_pipe_server_with_hook(engine, pipe_name, None)
+}
+
+#[cfg(windows)]
+pub fn start_named_pipe_server_with_hook(
+    engine: ParleyEngine,
+    pipe_name: String,
+    app_hook: Option<AppCommandHook>,
 ) -> IpcResult<IpcServerHandle> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -66,8 +79,9 @@ pub fn start_named_pipe_server(
                                 }
                             }
                             let eng = engine.clone();
+                            let hook = app_hook.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = handle_connection(connected, eng).await {
+                                if let Err(e) = handle_connection(connected, eng, hook).await {
                                     debug!("IPC client disconnected: {}", e);
                                 }
                             });
@@ -90,16 +104,21 @@ pub fn start_named_pipe_server(
 }
 
 #[cfg(not(windows))]
-pub fn start_named_pipe_server(
+pub fn start_named_pipe_server_with_hook(
     _engine: ParleyEngine,
     _pipe_name: String,
+    _app_hook: Option<AppCommandHook>,
 ) -> IpcResult<IpcServerHandle> {
     Err(IpcError::Protocol(
         "Windows Named Pipe IPC server is only available on Windows".to_string(),
     ))
 }
 
-async fn handle_connection<S>(stream: S, engine: ParleyEngine) -> IpcResult<()>
+async fn handle_connection<S>(
+    stream: S,
+    engine: ParleyEngine,
+    app_hook: Option<AppCommandHook>,
+) -> IpcResult<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -178,6 +197,18 @@ where
                 }
             }
             break;
+        }
+
+        if req.method == "app.show" {
+            let resp = match &app_hook {
+                Some(hook) if hook("show") => IpcResponse::ok(req.id, json!({ "shown": true })),
+                _ => IpcResponse::err(
+                    req.id,
+                    "This Parley instance has no desktop window to show.".to_string(),
+                ),
+            };
+            write_json_line(&mut write_half, &resp).await?;
+            continue;
         }
 
         let resp = match dispatch_request(&engine, &req.method, req.params).await {

@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use parley_core::{
     default_parley_home, normalize_path, ConsultRequest, DelegateRequest, JobFilter, JobKind,
-    JobRecord, MergeRequest, ParleyConfig, ParleyEngine, ReviewRequest, UnblockAction, Vendor,
+    JobRecord, MergeRequest, ParleyConfig, ParleyEngine, ParleyError, ReviewRequest,
+    UnblockAction, Vendor,
     WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
@@ -528,6 +529,12 @@ async fn main() {
         let cfg = ParleyConfig::new(parley_home);
         match ParleyEngine::open(cfg) {
             Ok(eng) => Backend::Standalone(eng),
+            Err(ParleyError::AlreadyRunning(detail)) => {
+                eprintln!(
+                    "[parley error] {detail}.\nDrop --standalone to send this command to the running desktop app."
+                );
+                std::process::exit(1);
+            }
             Err(e) => {
                 eprintln!("[parley error] Failed to initialize standalone engine: {e}");
                 std::process::exit(1);

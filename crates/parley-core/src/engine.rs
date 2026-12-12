@@ -211,7 +211,30 @@ fn build_review_prompt(
     sections.join("\n\n")
 }
 
+/// Take the per-`PARLEY_HOME` engine lock. Only one engine may own a home at a time: the
+/// startup recovery marks every queued/running job as interrupted, and the per-vendor locks
+/// that keep two agents out of one worktree slot only exist inside a single process.
+fn acquire_instance_lock(config: &ParleyConfig) -> Result<std::fs::File> {
+    let path = config.data_dir().join("engine.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ParleyError::AlreadyRunning(format!(
+            "another Parley engine (desktop app or `parley --standalone`) owns {}",
+            config.parley_home.display()
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 struct EngineInner {
+    /// Held for the engine's lifetime; released by the OS when the process exits.
+    _instance_lock: std::fs::File,
     config: RwLock<ParleyConfig>,
     storage: Arc<Storage>,
     events: Arc<EventBus>,
@@ -245,6 +268,7 @@ impl ParleyEngine {
         runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
     ) -> Result<Self> {
         config.ensure_dirs()?;
+        let instance_lock = acquire_instance_lock(&config)?;
         config.load_global_overrides();
         ensure_pre_push_hook(&config.hooks_dir())?;
 
@@ -261,6 +285,7 @@ impl ParleyEngine {
 
         let engine = Self {
             inner: Arc::new(EngineInner {
+                _instance_lock: instance_lock,
                 config: RwLock::new(config),
                 storage,
                 events,

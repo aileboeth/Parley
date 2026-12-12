@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
-use tracing::{info, warn};
+use serde_json::Value;
+use tracing::{error, info, warn};
 
-use parley_core::{ParleyConfig, ParleyEngine};
-use parley_ipc::{pipe_name_for_home, start_named_pipe_server};
+use parley_core::{ParleyConfig, ParleyEngine, ParleyError};
+use parley_ipc::{pipe_name_for_home, start_named_pipe_server_with_hook, AppCommandHook, IpcClient};
 
 use crate::desktop::{create_desktop_channel, DesktopCommand, DesktopIntegration};
 use crate::host::ParleyHost;
@@ -23,6 +24,19 @@ fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+/// Report a startup failure. Release builds have no console, so also show a native dialog.
+fn fatal(message: &str, headless: bool) -> ! {
+    error!("{message}");
+    if !headless {
+        let _ = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Parley")
+            .set_description(message)
+            .show();
+    }
+    std::process::exit(1);
 }
 
 fn open_main_window(cx: &mut App, ipc_online: bool) {
@@ -55,13 +69,47 @@ fn main() {
     let pipe_name = pipe_name_for_home(&config.parley_home);
     let initial_hotkey = config.global_hotkey.clone();
 
-    let engine = ParleyEngine::open(config).expect("Failed to initialize ParleyEngine");
+    // The engine takes the per-home instance lock before touching any job state, so a second
+    // launch never marks the running instance's jobs as interrupted.
+    let engine = match ParleyEngine::open(config) {
+        Ok(engine) => engine,
+        Err(ParleyError::AlreadyRunning(detail)) => {
+            info!("{detail}; asking the running instance to show its window");
+            let shown = runtime
+                .block_on(IpcClient::new(pipe_name.clone()).call("app.show", Value::Null));
+            match shown {
+                Ok(_) => return,
+                Err(e) => fatal(
+                    &format!(
+                        "Parley is already running for this data folder, but its window could not be shown \
+                         (a `parley --standalone` command may be using it).\n\n{e}"
+                    ),
+                    headless_ipc_only,
+                ),
+            }
+        }
+        Err(e) => fatal(
+            &format!("Parley could not start its engine.\n\n{e}"),
+            headless_ipc_only,
+        ),
+    };
+
+    let desktop_cmd_tx = create_desktop_channel();
+    let app_hook: Option<AppCommandHook> = if headless_ipc_only {
+        None
+    } else {
+        let tx = desktop_cmd_tx.clone();
+        Some(Arc::new(move |cmd: &str| match cmd {
+            "show" => tx.send(DesktopCommand::ShowOrFocus).is_ok(),
+            _ => false,
+        }))
+    };
 
     let ipc_handle = {
         let eng = engine.clone();
         let pipe = pipe_name.clone();
         runtime.block_on(async move {
-            match start_named_pipe_server(eng, pipe.clone()) {
+            match start_named_pipe_server_with_hook(eng, pipe.clone(), app_hook) {
                 Ok(h) => {
                     info!("Parley Named Pipe IPC listening on {pipe}");
                     Some(h)
@@ -87,7 +135,6 @@ fn main() {
     }
 
     let ipc_online = ipc_handle.is_some();
-    let desktop_cmd_tx = create_desktop_channel();
     let host = ParleyHost::new(
         runtime.clone(),
         engine.clone(),

@@ -440,6 +440,94 @@ async fn safety_block_and_unblock_discard_resets_worktree_cleanly() {
 }
 
 #[tokio::test]
+async fn second_engine_on_same_home_is_refused_and_leaves_running_jobs_alone() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let started = Arc::new(AtomicBool::new(false));
+    let slow_runners = || {
+        let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+        for v in Vendor::ALL {
+            runners.insert(
+                v,
+                Arc::new(MockRunner {
+                    vendor: v,
+                    behavior: MockBehavior::SlowCancelable {
+                        delay_ms: 8000,
+                        started_flag: started.clone(),
+                    },
+                    cleanups: Arc::new(AtomicUsize::new(0)),
+                    runs: Arc::new(AtomicUsize::new(0)),
+                }),
+            );
+        }
+        runners
+    };
+
+    let home = tmp.path().join("parley-home");
+    let engine = ParleyEngine::with_runners(ParleyConfig::new(home.clone()), slow_runners()).unwrap();
+    let job = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Long task".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let wait_start = std::time::Instant::now();
+    while !started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started.load(Ordering::SeqCst));
+
+    // A second engine (second desktop launch / `parley --standalone`) must be refused before
+    // its startup recovery can mark the live job as interrupted.
+    let second = ParleyEngine::with_runners(ParleyConfig::new(home.clone()), slow_runners());
+    assert!(matches!(second, Err(parley_core::ParleyError::AlreadyRunning(_))));
+    let live = engine
+        .list_jobs(&parley_core::models::JobFilter {
+            ids: Some(vec![job.job_id.clone()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(live[0].status, JobStatus::Running);
+
+    engine.cancel_job(&job.job_id).await.unwrap();
+    engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![job.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    engine.shutdown().await;
+    drop(engine);
+
+    // Once the first engine is gone the home can be opened again.
+    let mut reopened = None;
+    for _ in 0..30 {
+        match ParleyEngine::with_runners(ParleyConfig::new(home.clone()), slow_runners()) {
+            Ok(e) => {
+                reopened = Some(e);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(reopened.is_some(), "engine lock must be released when the engine is dropped");
+}
+
+#[tokio::test]
 async fn cancel_skips_tests_and_cancels_queued_job_before_start() {
     // Regression test for 5c1d425
     let tmp = TempDir::new().unwrap();
