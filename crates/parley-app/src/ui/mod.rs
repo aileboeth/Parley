@@ -239,6 +239,11 @@ pub struct Workbench {
     pub(crate) auto: HashMap<String, AutoState>,
     /// In-flight replies in every room: msg_id → (room_id, vendor).
     pub(crate) active: HashMap<i64, (String, Vendor)>,
+    /// Live streaming buffers across all rooms: msg_id → (room_id, streamed_text), so switching
+    /// away from a room mid-stream and returning never loses the already-streamed prefix.
+    pub(crate) live_buffers: HashMap<i64, (String, String)>,
+    /// Rooms currently processing a Stop request.
+    pub(crate) stopping_rooms: HashSet<String>,
     /// Legacy CLI jobs running right now (they share the vendors).
     pub(crate) active_jobs: Vec<JobRecord>,
 
@@ -317,6 +322,8 @@ impl Workbench {
             room: None,
             auto: HashMap::new(),
             active: HashMap::new(),
+            live_buffers: HashMap::new(),
+            stopping_rooms: HashSet::new(),
             active_jobs: Vec::new(),
             composer,
             allow_write: false,
@@ -512,11 +519,20 @@ impl Workbench {
     /// Replies already running when the window opens (started from the CLI over the pipe).
     fn seed_active(&mut self, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
-        for r in self.rooms.iter().filter(|r| r.active_run_count > 0) {
-            if let Ok(d) = engine.get_room_detail(&r.room_id, 30, None) {
-                for m in d.messages.iter().filter(|m| m.status.is_active()) {
-                    if let Some(v) = m.sender.as_vendor() {
-                        self.active.insert(m.msg_id, (r.room_id.clone(), v));
+        for r in &self.rooms {
+            if r.auto_chat_round > 0 {
+                self.auto.entry(r.room_id.clone()).or_insert(AutoState {
+                    round: r.auto_chat_round,
+                    max_rounds: r.auto_chat_max_rounds,
+                    next_vendor: None,
+                });
+            }
+            if r.active_run_count > 0 {
+                if let Ok(d) = engine.get_room_detail(&r.room_id, 30, None) {
+                    for m in d.messages.iter().filter(|m| m.status.is_active()) {
+                        if let Some(v) = m.sender.as_vendor() {
+                            self.active.insert(m.msg_id, (r.room_id.clone(), v));
+                        }
                     }
                 }
             }
@@ -571,10 +587,29 @@ impl Workbench {
                 let list = ListState::new(n + 1, ListAlignment::Bottom, px(1600.));
                 list.set_follow_mode(FollowMode::Tail);
                 let sticky = d.room.write_lock_sticky && !d.room.repo_path.is_empty();
+                let msgs: Vec<ChatMsg> = d
+                    .messages
+                    .into_iter()
+                    .map(|rec| {
+                        let id = rec.msg_id;
+                        let active = rec.status.is_active();
+                        let mut m = ChatMsg::new(rec);
+                        if active {
+                            if let Some((_, buf)) = self.live_buffers.get(&id) {
+                                if !buf.is_empty() {
+                                    m.live = buf.clone();
+                                    m.rec.status = RoomMessageStatus::Streaming;
+                                    m.touch();
+                                }
+                            }
+                        }
+                        m
+                    })
+                    .collect();
                 self.room = Some(RoomView {
                     room: d.room,
                     members: d.members,
-                    msgs: d.messages.into_iter().map(ChatMsg::new).collect(),
+                    msgs,
                     has_more: n >= PAGE,
                     loading_more: false,
                     list,
@@ -703,16 +738,30 @@ impl Workbench {
         let msg_id = p.get("msg_id").and_then(Value::as_i64);
         match kind {
             "room.message.delta" => {
-                let (Some(id), true) = (msg_id, here) else { return };
+                let Some(id) = msg_id else { return };
                 let delta = p.get("text_delta").and_then(Value::as_str).unwrap_or("");
-                if let Some(rv) = self.room.as_mut() {
-                    if let Some(ix) = rv.index_of(id) {
-                        let m = &mut rv.msgs[ix];
-                        if m.rec.status.is_active() {
-                            m.live.push_str(delta);
-                            m.rec.status = RoomMessageStatus::Streaming;
-                            m.touch();
-                            rv.remeasure(ix);
+                if delta.is_empty() {
+                    return;
+                }
+                if !room_id.is_empty() {
+                    let entry = self
+                        .live_buffers
+                        .entry(id)
+                        .or_insert_with(|| (room_id.clone(), String::new()));
+                    if entry.1.len() < 2 * 1024 * 1024 {
+                        entry.1.push_str(delta);
+                    }
+                }
+                if here {
+                    if let Some(rv) = self.room.as_mut() {
+                        if let Some(ix) = rv.index_of(id) {
+                            let m = &mut rv.msgs[ix];
+                            if m.rec.status.is_active() {
+                                m.live.push_str(delta);
+                                m.rec.status = RoomMessageStatus::Streaming;
+                                m.touch();
+                                rv.remeasure(ix);
+                            }
                         }
                     }
                 }
@@ -742,11 +791,17 @@ impl Workbench {
                     }
                     _ => {
                         self.active.remove(&id);
+                        self.live_buffers.remove(&id);
                     }
                 }
                 if kind != "room.message.created" {
                     self.previews.remove(&id);
                     self.busy.retain(|(m, _)| *m != id);
+                    if let Some(att) = &rec.attachment {
+                        if !att.repo_path.is_empty() {
+                            self.repo_files.remove(&att.repo_path);
+                        }
+                    }
                     if self.drawer.as_ref().map(|d| d.msg_id) == Some(id) {
                         self.open_diff(id, cx);
                     }
@@ -805,6 +860,8 @@ impl Workbench {
             "room.created" => self.reload_rooms(cx),
             "room.deleted" => {
                 self.active.retain(|_, (r, _)| *r != room_id);
+                self.live_buffers.retain(|_, (r, _)| *r != room_id);
+                self.stopping_rooms.remove(&room_id);
                 self.auto.remove(&room_id);
                 self.drafts.remove(&room_id);
                 self.reload_rooms(cx);
@@ -932,12 +989,24 @@ impl Workbench {
             cx,
             move |_| Ok(parley_core::git_ops::list_tracked_files(std::path::Path::new(&path), "", 50_000)),
             move |wb, res: Result<Vec<String>, String>, cx| {
+                let loaded_repo = repo.clone();
                 wb.repo_files.insert(repo, match res {
                     Ok(f) => Load::Ready(Rc::new(f)),
                     Err(e) => Load::Failed(e),
                 });
-                if wb.mention.is_some() {
-                    wb.update_mention(cx);
+                let still_in_repo = wb
+                    .room
+                    .as_ref()
+                    .map(|rv| rv.room.repo_path == loaded_repo)
+                    .unwrap_or(false);
+                if still_in_repo {
+                    let (text, caret) = {
+                        let t = wb.composer.read(cx);
+                        (t.text().to_string(), t.cursor())
+                    };
+                    if mention_token(&text, caret).is_some() {
+                        wb.update_mention(cx);
+                    }
                 }
             },
         );
@@ -1081,10 +1150,11 @@ impl Workbench {
 
     pub(crate) fn stop_room(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.current_room_id().map(str::to_string) else { return };
+        let id_done = id.clone();
         let engine = Self::engine(cx);
-        self.busy.insert((0, "stop"));
-        self.run_async(cx, async move { engine.stop_room(&id).await }, |wb, res, _| {
-            wb.busy.remove(&(0, "stop"));
+        self.stopping_rooms.insert(id.clone());
+        self.run_async(cx, async move { engine.stop_room(&id).await }, move |wb, res, _| {
+            wb.stopping_rooms.remove(&id_done);
             if let Err(e) = res {
                 wb.notify_user(Tone::Danger, e);
             }

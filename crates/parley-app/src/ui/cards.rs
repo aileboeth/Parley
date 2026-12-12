@@ -419,9 +419,13 @@ impl Workbench {
 
     pub(crate) fn preview_merge(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        let room_check = room.clone();
         self.previews.insert(id, Load::Loading);
         self.remeasure_msg(id);
         self.run_async(cx, async move { engine.preview_room_merge(&room, id).await }, move |wb, res, _| {
+            if wb.current_room_id() != Some(room_check.as_str()) {
+                return;
+            }
             wb.previews.insert(id, match res {
                 Ok(p) => Load::Ready(p),
                 Err(e) => Load::Failed(e),
@@ -437,6 +441,7 @@ impl Workbench {
             return;
         }
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        let room_check = room.clone();
         self.busy.insert((id, "merge"));
         let req = RoomMergeRequest { no_ff: true, delete_branch: true };
         self.run_async(cx, async move { engine.merge_room_message(&room, id, req).await }, move |wb, res, _| {
@@ -455,8 +460,10 @@ impl Workbench {
                 }
                 Err(e) => wb.notify_user(Tone::Danger, e),
             }
-            wb.previews.remove(&id);
-            wb.remeasure_msg(id);
+            if wb.current_room_id() == Some(room_check.as_str()) {
+                wb.previews.remove(&id);
+                wb.remeasure_msg(id);
+            }
         });
         cx.notify();
     }
@@ -464,6 +471,7 @@ impl Workbench {
     fn revert_turn(&mut self, id: i64, cx: &mut Context<Self>) {
         let l = self.lang;
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        let room_check = room.clone();
         self.busy.insert((id, "revert"));
         self.run_async(cx, async move { engine.revert_room_message(&room, id).await }, move |wb, res, _| {
             wb.busy.remove(&(id, "revert"));
@@ -475,7 +483,9 @@ impl Workbench {
                 Ok(r) => wb.notify_user(Tone::Warn, r.warnings.join(" ")),
                 Err(e) => wb.notify_user(Tone::Danger, e),
             }
-            wb.remeasure_msg(id);
+            if wb.current_room_id() == Some(room_check.as_str()) {
+                wb.remeasure_msg(id);
+            }
         });
     }
 
@@ -489,7 +499,7 @@ impl Workbench {
             wb.busy.remove(&(id, "unblock"));
             match res {
                 Ok(rec) => {
-                    if let Some(rv) = wb.room.as_mut() {
+                    if let Some(rv) = wb.room.as_mut().filter(|rv| rv.room.room_id == rec.room_id) {
                         rv.upsert(rec);
                     }
                 }

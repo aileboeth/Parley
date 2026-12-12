@@ -194,8 +194,10 @@ impl Workbench {
                         Ok(_) => {
                             wb.modal = None;
                             wb.reload_rooms(cx);
-                            wb.load_room(room_id, false, cx);
-                            wb.pending_focus = true;
+                            if wb.current_room_id() == Some(room_id.as_str()) {
+                                wb.load_room(room_id, false, cx);
+                                wb.pending_focus = true;
+                            }
                         }
                         Err(e) => {
                             if let Some(f) = wb.form_mut() {
@@ -244,7 +246,9 @@ impl Workbench {
                 if archived {
                     wb.show_archived = true;
                 }
-                wb.load_room(room.room_id, false, cx);
+                if wb.current_room_id() == Some(room.room_id.as_str()) {
+                    wb.load_room(room.room_id, false, cx);
+                }
             }
             Err(e) => wb.notify_user(Tone::Danger, e),
         });

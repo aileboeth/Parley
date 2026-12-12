@@ -181,8 +181,8 @@ impl TextInput {
 
     /// Replace a byte range (e.g. a half-typed `@co`) and put the caret after the new text.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let start = range.start.min(self.content.len());
-        let end = range.end.clamp(start, self.content.len());
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
         self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]);
         let caret = start + text.len();
         self.selected_range = caret..caret;
@@ -967,5 +967,29 @@ impl Render for TextInput {
             })
             .when(self.mono, |d| d.font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)))
             .child(InputElement { input: cx.entity() })
+    }
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_char_boundary;
+
+    #[test]
+    fn clamp_char_boundary_never_splits_multibyte_utf8() {
+        let s = "你好@co";
+        assert_eq!(clamp_char_boundary(s, 0), 0);
+        assert_eq!(clamp_char_boundary(s, 1), 0);
+        assert_eq!(clamp_char_boundary(s, 2), 0);
+        assert_eq!(clamp_char_boundary(s, 3), 3);
+        assert_eq!(clamp_char_boundary(s, 4), 3);
+        assert_eq!(clamp_char_boundary(s, 99), s.len());
     }
 }

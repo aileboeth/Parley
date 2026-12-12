@@ -90,26 +90,43 @@ impl Inline {
     }
 }
 
-const MENTIONS: [&str; 4] = ["antigravity", "claude", "codex", "agy"];
+const MENTIONS: [&str; 5] = ["antigravity", "claude-code", "claude", "codex", "agy"];
 
-/// Byte range of the first `@name` mention in `s` (not inside a word or an e-mail address).
+/// Byte range of the first `@name` mention in `s` (not inside a word, e-mail, or bare domain).
 pub fn find_mention(s: &str) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let mut from = 0;
-    while let Some(off) = s[from..].find('@') {
+    while let Some((off, at_len)) = s[from..].char_indices().find_map(|(i, ch)| {
+        if ch == '@' || ch == '＠' {
+            Some((i, ch.len_utf8()))
+        } else {
+            None
+        }
+    }) {
         let at = from + off;
-        let prev_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'.');
-        if prev_ok {
-            let word_end = s[at + 1..]
+        let prev_ok = at == 0
+            || !(bytes[at - 1].is_ascii_alphanumeric()
+                || bytes[at - 1] == b'_'
+                || bytes[at - 1] == b'.');
+        let word_start = at + at_len;
+        if prev_ok && word_start < s.len() {
+            let word_end = s[word_start..]
                 .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
-                .map(|i| at + 1 + i)
+                .map(|i| word_start + i)
                 .unwrap_or(s.len());
-            let word = s[at + 1..word_end].to_ascii_lowercase();
-            if MENTIONS.contains(&word.as_str()) {
-                return Some((at, word_end));
+            let followed_by_domain = s[word_end..]
+                .strip_prefix('.')
+                .and_then(|rest| rest.chars().next())
+                .map(|ch| ch.is_ascii_alphabetic())
+                .unwrap_or(false);
+            if !followed_by_domain && word_end > word_start {
+                let word = s[word_start..word_end].to_ascii_lowercase();
+                if MENTIONS.contains(&word.as_str()) {
+                    return Some((at, word_end));
+                }
             }
         }
-        from = at + 1;
+        from = word_start;
     }
     None
 }
@@ -373,6 +390,18 @@ pub fn parse(md: &str) -> Vec<Block> {
     b.flush_inline();
     if let Some((lang, text)) = b.code.take() {
         b.push_block(Block::Code { lang, text: text.trim_end_matches('\n').to_string() });
+    }
+    if let Some(mut t) = b.table.take() {
+        if !t.row.is_empty() {
+            if t.head.is_empty() {
+                t.head = std::mem::take(&mut t.row);
+            } else {
+                t.rows.push(std::mem::take(&mut t.row));
+            }
+        }
+        if !t.head.is_empty() || !t.rows.is_empty() {
+            b.push_block(Block::Table { head: t.head, rows: t.rows });
+        }
     }
     // Close anything a truncated (still streaming) document left open.
     while b.stack.len() > 1 {
@@ -700,5 +729,26 @@ mod tests {
     #[test]
     fn plain_text_flattens() {
         assert_eq!(plain_text("**你好**\n\n- a\n- b"), "你好\na\nb");
+    }
+
+    #[test]
+    fn streaming_unterminated_table_renders_live() {
+        let blocks = parse("| 文件 | 改动 |\n|---|---|\n| engine.rs | +12");
+        match &blocks[0] {
+            Block::Table { head, rows } => {
+                assert_eq!(head.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["文件", "改动"]);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].text, "engine.rs");
+            }
+            other => panic!("expected live table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mentions_ignore_bare_domains_and_match_fullwidth_and_claude_code() {
+        let blocks = parse("访问 @claude.ai 没事，叫 ＠Claude 和 @claude-code 干活");
+        let Block::Para(i) = &blocks[0] else { panic!() };
+        let mentions: Vec<&str> = i.spans.iter().filter(|(_, s)| s.mention).map(|(r, _)| &i.text[r.clone()]).collect();
+        assert_eq!(mentions, vec!["＠Claude", "@claude-code"]);
     }
 }

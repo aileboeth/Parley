@@ -427,7 +427,7 @@ impl Workbench {
         }
 
         if running {
-            let stopping = self.busy.contains(&(0, "stop"));
+            let stopping = self.stopping_rooms.contains(&room.room_id);
             bar = bar.child(vr()).child(
                 super::components::button_base("stop-room", BtnKind::Secondary)
                     .pl(px(8.))
@@ -481,12 +481,18 @@ impl Workbench {
             m.enabled = !enabled;
         }
         let id = rv.room.room_id.clone();
+        let id_check = id.clone();
         self.run_blocking(
             cx,
             move |eng| eng.update_room_member(&id, v, UpdateRoomMemberRequest { enabled: Some(!enabled), ..Default::default() }),
             move |wb, res, _| {
                 if let Err(e) = res {
-                    if let Some(m) = wb.room.as_mut().and_then(|rv| rv.members.iter_mut().find(|m| m.vendor == v)) {
+                    if let Some(m) = wb
+                        .room
+                        .as_mut()
+                        .filter(|rv| rv.room.room_id == id_check)
+                        .and_then(|rv| rv.members.iter_mut().find(|m| m.vendor == v))
+                    {
                         m.enabled = enabled;
                     }
                     wb.notify_user(Tone::Danger, e);
@@ -1183,20 +1189,24 @@ impl Workbench {
 
     // --- drawers ---
 
-    fn render_diff_drawer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_diff_drawer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
-        let (msg_id, file, ready) = {
-            let d = self.drawer.as_ref().expect("drawer open");
-            (d.msg_id, d.file, d.diff.ready().cloned())
+        let Some((msg_id, file, ready)) = self.drawer.as_ref().map(|d| (d.msg_id, d.file, d.diff.ready().cloned())) else {
+            return div().into_any_element();
         };
+        if self.room.is_none() {
+            return div().into_any_element();
+        }
         let body = match &ready {
             Some(diff) => self.render_diff_body(diff, file, cx).into_any_element(),
-            None => match &self.drawer.as_ref().expect("drawer open").diff {
-                Load::Failed(e) => div().p(px(20.)).text_color(c(theme::p().RED_INK)).child(e.clone()).into_any_element(),
+            None => match self.drawer.as_ref().map(|d| &d.diff) {
+                Some(Load::Failed(e)) => div().p(px(20.)).text_color(c(theme::p().RED_INK)).child(e.clone()).into_any_element(),
                 _ => div().p(px(20.)).text_color(c(theme::p().MUTED)).child(l.t("正在读取改动…", "Reading the change…")).into_any_element(),
             },
         };
-        let rv = self.room.as_ref().expect("room open");
+        let Some(rv) = self.room.as_ref() else {
+            return div().into_any_element();
+        };
         let m = rv.index_of(msg_id).map(|i| &rv.msgs[i]);
         let vendor = m.and_then(|m| m.vendor());
         let att = m.and_then(|m| m.rec.attachment.clone()).unwrap_or_default();
@@ -1275,6 +1285,7 @@ impl Workbench {
                 SpringAnimation::new(SpringConfig::new(420.0, 38.0, 1.0)).to(0.0f32).from(48.0f32),
                 |el, v: f32| el.mr(px(-v)),
             )
+            .into_any_element()
     }
 
     fn render_terminal_drawer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
