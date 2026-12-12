@@ -288,7 +288,7 @@ def test_cancel_skips_tests_and_cancelled_queued_job_never_runs(tmp_path: Path) 
         assert [c.job_id for c in runners["claude"].calls] == [j1]
 
 
-def _pending_unblock_test(tmp_path: Path) -> None:
+def test_unblock_discard_resets_a_quarantined_worktree(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     cfg = ServerConfig(parley_home=tmp_path / "parley")
     runners = {

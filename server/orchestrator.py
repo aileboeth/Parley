@@ -1097,6 +1097,15 @@ class Orchestrator:
 
         async with self._vendor_locks[vendor]:
             wt = Path(wt_str) if wt_str else None
+            if wt is not None and (wt / ".git").exists():
+                # A hard block whose reset failed leaves the blocked content (possibly secrets)
+                # in the worktree and quarantines the slot. Its full content is in
+                # blocked.patch, so put the worktree back to its last commit for either action.
+                try:
+                    await asyncio.to_thread(run_git, wt, ["reset", "--hard", "HEAD"])
+                    await asyncio.to_thread(run_git, wt, ["clean", "-fd"])
+                except GitError as exc:
+                    raise ValueError(f"Could not reset worktree {wt}: {exc}") from exc
             if action == "apply_patch":
                 assert wt is not None
                 await asyncio.to_thread(run_git, wt, ["switch", job["branch_name"]])
