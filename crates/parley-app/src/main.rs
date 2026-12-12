@@ -4,11 +4,11 @@
 
 mod desktop;
 mod host;
-mod shell_placeholder;
+mod ui;
 
 use std::sync::Arc;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 use serde_json::Value;
 use tracing::{error, info, warn};
@@ -18,7 +18,6 @@ use parley_ipc::{pipe_name_for_home, start_named_pipe_server_with_hook, AppComma
 
 use crate::desktop::{create_desktop_channel, DesktopCommand, DesktopIntegration};
 use crate::host::ParleyHost;
-use crate::shell_placeholder::WorkbenchShell;
 
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -40,16 +39,39 @@ fn fatal(message: &str, headless: bool) -> ! {
 }
 
 fn open_main_window(cx: &mut App, ipc_online: bool) {
-    let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+    // A large workbench window, but never larger than the work area of the primary display.
+    let (mut w, mut h) = (px(1440.0), px(900.0));
+    if let Some(display) = cx.primary_display() {
+        let area = display.visible_bounds().size;
+        w = w.min(area.width * 0.94);
+        h = h.min(area.height * 0.92);
+    }
+    let bounds = Bounds::centered(None, size(w, h), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Parley".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(1100.0), px(640.0))),
             ..Default::default()
         },
-        move |_, cx| cx.new(|cx| WorkbenchShell::new(cx, ipc_online)),
+        move |window, cx| cx.new(|cx| ui::Workbench::new(window, cx, ipc_online)),
     )
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+/// Bring the existing workbench window to the foreground (tray click, hotkey, second launch).
+fn show_main_window(cx: &mut App, ipc_online: bool) {
+    match cx.windows().first().copied() {
+        Some(handle) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            cx.activate(true);
+        }
+        None => open_main_window(cx, ipc_online),
+    }
 }
 
 fn main() {
@@ -143,8 +165,9 @@ fn main() {
         desktop_cmd_tx.clone(),
     );
 
-    application().run(move |cx: &mut App| {
+    application().with_assets(ui::assets::Assets).run(move |cx: &mut App| {
         cx.set_global(host);
+        ui::init(cx);
 
         cx.on_app_quit(|cx| {
             if let Some(h) = cx.try_global::<ParleyHost>() {
@@ -177,13 +200,7 @@ fn main() {
             loop {
                 match desktop_rx.recv().await {
                     Ok(DesktopCommand::ShowOrFocus | DesktopCommand::ToggleWindow) => {
-                        let _ = cx.update(|cx| {
-                            if cx.windows().is_empty() {
-                                open_main_window(cx, ipc_online);
-                            } else {
-                                cx.activate(true);
-                            }
-                        });
+                        let _ = cx.update(|cx| show_main_window(cx, ipc_online));
                     }
                     Ok(DesktopCommand::UpdateHotkey(spec)) => {
                         let _ = cx.update(|cx| {

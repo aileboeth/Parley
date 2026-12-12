@@ -9,6 +9,10 @@ name = "parley-desktop"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
+chrono.workspace = true
+serde.workspace = true
+unicode-segmentation = "1"
 gpui.workspace = true
 gpui_platform.workspace = true
 parley-core.workspace = true

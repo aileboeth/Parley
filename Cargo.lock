@@ -4073,17 +4073,21 @@ dependencies = [
 name = "parley-app"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
+ "chrono",
  "global-hotkey",
  "gpui",
  "gpui_platform",
  "parley-core",
  "parley-ipc",
  "rfd",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "unicode-segmentation",
 ]
 
 [[package]]

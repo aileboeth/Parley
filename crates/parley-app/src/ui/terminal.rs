@@ -1,0 +1,922 @@
+//! Embedded ConPTY terminal. The engine keeps the screen (`vt100`); this view paints its
+//! snapshots on a cell grid and sends keystrokes back. Printable text arrives through the
+//! platform input handler (so Chinese IMEs work); keys with control meaning are encoded here.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use gpui::{
+    canvas, div, fill, font, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context,
+    CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font,
+    FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, ShapedLine,
+    SharedString, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+};
+use parley_core::{TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest, Vendor};
+
+use super::components::{brand, button, button_base, button_icon, icon, BtnKind};
+use super::format;
+use super::i18n::Lang;
+use super::jobs::header_bar;
+use super::theme::{self, c};
+use super::Workbench;
+use crate::host::ParleyHost;
+
+const FONT_SIZE: f32 = 13.0;
+const LINE_HEIGHT: f32 = 18.0;
+const PAD: f32 = 10.0;
+
+// Light-ground ANSI palette: every foreground stays readable on the white panel.
+const ANSI_FG: [u32; 16] = [
+    0x141515, 0xC8261B, 0x1A7546, 0x8A6100, 0x1F4FB5, 0x8E3AA3, 0x0F7480, 0x666A68,
+    0x4A4E4C, 0xD93A26, 0x23904F, 0xA06E00, 0x2F6BF0, 0xA94DC1, 0x1593A0, 0x3D403F,
+];
+const ANSI_BG: [u32; 16] = [
+    0x141515, 0xFBD9D5, 0xD5EEDD, 0xFFEDB3, 0xD6E3FA, 0xF0DCF5, 0xD3EEF0, 0xE9EBE7,
+    0x5A5E5C, 0xF7C4BD, 0xBFE5CC, 0xFFE07A, 0xBDD1FB, 0xE4C6EE, 0xBCE5E8, 0xF5F6F3,
+];
+
+type Cell = (u16, u16);
+
+#[derive(Clone, Copy, Default)]
+struct Grid {
+    origin: Point<Pixels>,
+    cell_w: Pixels,
+    line_h: Pixels,
+    cols: u16,
+    rows: u16,
+}
+
+pub struct TerminalView {
+    session_id: String,
+    label: SharedString,
+    request: TerminalSpawnRequest,
+    focus_handle: FocusHandle,
+    scrollback: usize,
+    scrollback_len: usize,
+    exited: Option<Option<i32>>,
+    grid: Grid,
+    applied: (u16, u16),
+    anchor: Option<Cell>,
+    head: Option<Cell>,
+    selecting: bool,
+    marked: String,
+    cursor_bounds: Option<Bounds<Pixels>>,
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl TerminalView {
+    fn new(cx: &mut Context<Self>, session_id: String, label: SharedString, request: TerminalSpawnRequest) -> Self {
+        Self {
+            session_id,
+            label,
+            request,
+            focus_handle: cx.focus_handle(),
+            scrollback: 0,
+            scrollback_len: 0,
+            exited: None,
+            grid: Grid::default(),
+            applied: (0, 0),
+            anchor: None,
+            head: None,
+            selecting: false,
+            marked: String::new(),
+            cursor_bounds: None,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.exited.is_some() {
+            return;
+        }
+        let terms = cx.global::<ParleyHost>().terminals().clone();
+        let _ = terms.write(&self.session_id, bytes);
+        self.scrollback = 0;
+        self.anchor = None;
+        self.head = None;
+        cx.notify();
+    }
+
+    fn selection(&self) -> Option<(Cell, Cell)> {
+        let (a, h) = (self.anchor?, self.head?);
+        if a == h {
+            return None;
+        }
+        Some(if a <= h { (a, h) } else { (h, a) })
+    }
+
+    fn cell_at(&self, pos: Point<Pixels>) -> Cell {
+        let g = self.grid;
+        if g.cell_w <= px(0.) || g.line_h <= px(0.) {
+            return (0, 0);
+        }
+        let col = ((pos.x - g.origin.x) / g.cell_w).floor().clamp(0.0, g.cols as f32) as u16;
+        let row = ((pos.y - g.origin.y) / g.line_h).floor().clamp(0.0, g.rows.saturating_sub(1) as f32) as u16;
+        (row, col)
+    }
+
+    fn selection_text(&self, cx: &App) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.selection()?;
+        let snap = cx
+            .global::<ParleyHost>()
+            .terminals()
+            .screen_snapshot(&self.session_id, self.scrollback)
+            .ok()?;
+        let mut out = Vec::new();
+        for r in r1..=r2 {
+            let Some(row) = snap.lines.get(r as usize) else { break };
+            let mut col: u16 = 0;
+            let mut line = String::new();
+            for span in &row.spans {
+                for ch in span.text.chars() {
+                    let inside = (r > r1 || col >= c1) && (r < r2 || col < c2);
+                    if inside {
+                        line.push(ch);
+                    }
+                    col += char_cols(ch) as u16;
+                }
+            }
+            out.push(line.trim_end().to_string());
+        }
+        Some(out.join("\r\n"))
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection_text(cx) else { return false };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.anchor = None;
+        self.head = None;
+        cx.notify();
+        true
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let text = text.replace("\r\n", "\r").replace('\n', "\r");
+            self.write(text.as_bytes(), cx);
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        let key = ks.key.to_ascii_lowercase();
+        if m.control && m.shift && key == "c" {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if (m.control && m.shift && key == "v") || (m.shift && key == "insert") {
+            self.paste(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+C with a selection copies (like Windows Terminal) instead of interrupting.
+        if m.control && !m.shift && !m.alt && key == "c" && self.selection().is_some() {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(seq) = key_sequence(ks) {
+            self.write(&seq, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let cell = self.cell_at(ev.position);
+        self.anchor = Some(cell);
+        self.head = Some(cell);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.head = Some(self.cell_at(ev.position));
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.selecting = false;
+        cx.notify();
+    }
+
+    /// Right click: copy the selection, or paste when there is none (Windows console habit).
+    fn on_right_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        if !self.copy_selection(cx) {
+            self.paste(cx);
+        }
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let dy = ev.delta.pixel_delta(px(LINE_HEIGHT)).y;
+        let lines = (dy / px(LINE_HEIGHT)).round() as i64;
+        if lines > 0 {
+            self.scrollback = (self.scrollback + lines as usize).min(self.scrollback_len);
+        } else if lines < 0 {
+            self.scrollback = self.scrollback.saturating_sub((-lines) as usize);
+        }
+        cx.notify();
+    }
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn set_selected_text_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(0)
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.marked.is_empty()).then(|| 0..self.marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked.clear();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked.clear();
+        if !text.is_empty() {
+            self.write(text.as_bytes(), cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = new_text.to_string();
+        cx.notify();
+    }
+
+    fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        self.cursor_bounds
+    }
+
+    fn selection_bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+        self.cursor_bounds.into_iter().collect()
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+struct Frame {
+    grid: Grid,
+    applied: (u16, u16),
+    scrollback_len: usize,
+    quads: Vec<PaintQuad>,
+    lines: Vec<(Point<Pixels>, ShapedLine)>,
+    cursor: Option<Bounds<Pixels>>,
+    marked: Option<(Point<Pixels>, ShapedLine)>,
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        let entity = cx.entity();
+        let focus = self.focus_handle.clone();
+        let session = self.session_id.clone();
+        let scrollback = self.scrollback;
+        let applied = self.applied;
+        let selection = self.selection();
+        let marked = self.marked.clone();
+        let exited = self.exited.is_some();
+        div()
+            .key_context("Terminal")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .cursor(CursorStyle::IBeam)
+            .size_full()
+            .bg(c(theme::BG))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        prepaint_terminal(bounds, &session, scrollback, applied, selection, focused && !exited, &marked, window, cx)
+                    },
+                    move |bounds, frame, window, cx| paint_terminal(bounds, frame, &entity, &focus, window, cx),
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepaint_terminal(
+    bounds: Bounds<Pixels>,
+    session: &str,
+    scrollback: usize,
+    applied: (u16, u16),
+    selection: Option<(Cell, Cell)>,
+    show_cursor: bool,
+    marked: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Frame {
+    let terms = cx.global::<ParleyHost>().terminals().clone();
+    let base = font(theme::FONT_MONO);
+    let font_size = px(FONT_SIZE);
+    let line_h = px(LINE_HEIGHT);
+    let ink: Hsla = c(theme::TEXT).into();
+    let probe = window.text_system().shape_line(
+        "MMMMMMMMMM".into(),
+        font_size,
+        &[TextRun { len: 10, font: base.clone(), color: ink, background_color: None, underline: None, strikethrough: None }],
+        None,
+    );
+    let cell_w = (probe.width / 10.0).max(px(4.));
+    let origin = bounds.origin + point(px(PAD), px(PAD));
+    let cols = (((bounds.size.width - px(PAD * 2.)) / cell_w).floor() as i64).clamp(20, 1000) as u16;
+    let rows = (((bounds.size.height - px(PAD * 2.)) / line_h).floor() as i64).clamp(5, 500) as u16;
+    let mut applied = applied;
+    if (cols, rows) != applied && terms.resize(session, cols, rows).is_ok() {
+        applied = (cols, rows);
+    }
+    let grid = Grid { origin, cell_w, line_h, cols, rows };
+    let mut frame = Frame { grid, applied, scrollback_len: 0, quads: Vec::new(), lines: Vec::new(), cursor: None, marked: None };
+    let Ok(snap) = terms.screen_snapshot(session, scrollback) else { return frame };
+    frame.scrollback_len = snap.scrollback_len;
+
+    // Selection highlight under the text.
+    if let Some(((r1, c1), (r2, c2))) = selection {
+        let sel: Hsla = Hsla::from(c(theme::BLUE)).opacity(0.2);
+        for r in r1..=r2.min(rows.saturating_sub(1)) {
+            let start = if r == r1 { c1 } else { 0 };
+            let end = if r == r2 { c2 } else { cols };
+            if end > start {
+                frame.quads.push(fill(
+                    Bounds::new(
+                        point(origin.x + cell_w * start as f32, origin.y + line_h * r as f32),
+                        size(cell_w * (end - start) as f32, line_h),
+                    ),
+                    sel,
+                ));
+            }
+        }
+    }
+
+    paint_rows(&snap, &base, font_size, grid, window, &mut frame);
+
+    if show_cursor && scrollback == 0 && snap.cursor_visible {
+        let at = point(origin.x + cell_w * snap.cursor_col as f32, origin.y + line_h * snap.cursor_row as f32);
+        frame.cursor = Some(Bounds::new(at, size(px(2.), line_h)));
+        if !marked.is_empty() {
+            let run = TextRun {
+                len: marked.len(),
+                font: base.clone(),
+                color: ink,
+                background_color: Some(c(theme::BLUE_TINT).into()),
+                underline: Some(UnderlineStyle { color: Some(ink), thickness: px(1.), wavy: false }),
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(marked.to_string().into(), font_size, &[run], None);
+            frame.marked = Some((at, line));
+        }
+    }
+    frame
+}
+
+fn paint_rows(snap: &TerminalScreenSnapshot, base: &Font, font_size: Pixels, grid: Grid, window: &mut Window, frame: &mut Frame) {
+    for (r, row) in snap.lines.iter().enumerate() {
+        let y = grid.origin.y + grid.line_h * r as f32;
+        let mut col: usize = 0;
+        for span in &row.spans {
+            let (mut fg, mut bg) = (term_fg(span.fg), term_bg(span.bg));
+            if span.inverse {
+                let fg_as_bg = fg;
+                fg = bg.unwrap_or(theme::BG);
+                bg = Some(fg_as_bg);
+            }
+            let fg = readable_on(fg, bg.unwrap_or(theme::BG));
+            let span_cols: usize = span.text.chars().map(char_cols).sum();
+            if let Some(bg) = bg {
+                frame.quads.push(fill(
+                    Bounds::new(point(grid.origin.x + grid.cell_w * col as f32, y), size(grid.cell_w * span_cols as f32, grid.line_h)),
+                    c(bg),
+                ));
+            }
+            let span_font = Font {
+                weight: if span.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+                style: if span.italic { FontStyle::Italic } else { FontStyle::Normal },
+                ..base.clone()
+            };
+            let color: Hsla = c(fg).into();
+            // Shape narrow and wide runs separately, each glyph forced to its cell width, so
+            // CJK text stays on the vt100 column grid.
+            let mut seg = String::new();
+            let mut seg_wide = false;
+            let mut seg_col = col;
+            let mut cursor_col = col;
+            let flush = |seg: &mut String, wide: bool, at_col: usize, frame: &mut Frame, window: &mut Window| {
+                if seg.trim().is_empty() {
+                    seg.clear();
+                    return;
+                }
+                let run = TextRun {
+                    len: seg.len(),
+                    font: span_font.clone(),
+                    color,
+                    background_color: None,
+                    underline: span.underline.then_some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false }),
+                    strikethrough: None,
+                };
+                let width = if wide { grid.cell_w * 2.0 } else { grid.cell_w };
+                let line = window.text_system().shape_line(std::mem::take(seg).into(), font_size, &[run], Some(width));
+                frame.lines.push((point(grid.origin.x + grid.cell_w * at_col as f32, y), line));
+            };
+            for ch in span.text.chars() {
+                let w = char_cols(ch);
+                let wide = w == 2;
+                if !seg.is_empty() && wide != seg_wide {
+                    flush(&mut seg, seg_wide, seg_col, frame, window);
+                }
+                if seg.is_empty() {
+                    seg_wide = wide;
+                    seg_col = cursor_col;
+                }
+                seg.push(ch);
+                cursor_col += w;
+            }
+            flush(&mut seg, seg_wide, seg_col, frame, window);
+            col += span_cols;
+        }
+    }
+}
+
+fn paint_terminal(
+    bounds: Bounds<Pixels>,
+    mut frame: Frame,
+    entity: &Entity<TerminalView>,
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        for quad in frame.quads.drain(..) {
+            window.paint_quad(quad);
+        }
+        for (origin, line) in &frame.lines {
+            let _ = line.paint(*origin, frame.grid.line_h, TextAlign::Left, None, window, cx);
+        }
+        if let Some(cur) = frame.cursor {
+            window.paint_quad(fill(cur, c(theme::TEXT)));
+        }
+        if let Some((origin, line)) = &frame.marked {
+            let _ = line.paint(*origin, frame.grid.line_h, TextAlign::Left, None, window, cx);
+        }
+    });
+    window.handle_input(focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+    let cursor_bounds = frame.cursor;
+    entity.update(cx, |view, _| {
+        view.grid = frame.grid;
+        view.applied = frame.applied;
+        view.scrollback_len = frame.scrollback_len;
+        if cursor_bounds.is_some() {
+            view.cursor_bounds = cursor_bounds;
+        }
+    });
+}
+
+/// Encode a keystroke that has a control meaning for the shell. Printable text is not
+/// handled here: it reaches the terminal through the platform input handler.
+fn key_sequence(ks: &Keystroke) -> Option<Vec<u8>> {
+    let m = ks.modifiers;
+    let code = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
+    let csi = |f: char| if code > 1 { format!("\x1b[1;{code}{f}") } else { format!("\x1b[{f}") };
+    let tilde = |n: u8| if code > 1 { format!("\x1b[{n};{code}~") } else { format!("\x1b[{n}~") };
+    let key = ks.key.to_ascii_lowercase();
+    let s: String = match key.as_str() {
+        "enter" => if m.alt { "\x1b\r".into() } else { "\r".into() },
+        "backspace" => if m.control { "\x17".into() } else if m.alt { "\x1b\x7f".into() } else { "\x7f".into() },
+        "tab" => if m.shift { "\x1b[Z".into() } else { "\t".into() },
+        "escape" => "\x1b".into(),
+        "up" => csi('A'),
+        "down" => csi('B'),
+        "right" => csi('C'),
+        "left" => csi('D'),
+        "home" => csi('H'),
+        "end" => csi('F'),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "delete" => tilde(3),
+        "insert" => tilde(2),
+        "f1" => "\x1bOP".into(),
+        "f2" => "\x1bOQ".into(),
+        "f3" => "\x1bOR".into(),
+        "f4" => "\x1bOS".into(),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        k if m.control && !m.alt && !m.shift && k.chars().count() == 1 => {
+            let ch = k.chars().next()?;
+            match ch {
+                'a'..='z' => ((ch as u8 - b'a' + 1) as char).to_string(),
+                '[' => "\x1b".into(),
+                '\\' => "\x1c".into(),
+                ']' => "\x1d".into(),
+                _ => return None,
+            }
+        }
+        k if m.alt && !m.control && k.chars().count() == 1 => {
+            format!("\x1b{}", ks.key_char.clone().unwrap_or_else(|| k.to_string()))
+        }
+        _ => return None,
+    };
+    Some(s.into_bytes())
+}
+
+/// Display columns a character takes on the vt100 grid (CJK, full-width forms, emoji: 2).
+fn char_cols(ch: char) -> usize {
+    let c = ch as u32;
+    let wide = matches!(c,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD);
+    if wide { 2 } else { 1 }
+}
+
+fn index_color(i: u8, table: &[u32; 16]) -> u32 {
+    match i {
+        0..=15 => table[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            let lv = |v: u8| -> u32 { if v == 0 { 0 } else { 55 + 40 * v as u32 } };
+            (lv(i / 36) << 16) | (lv((i / 6) % 6) << 8) | lv(i % 6)
+        }
+        _ => {
+            let g = 8 + 10 * (i - 232) as u32;
+            (g << 16) | (g << 8) | g
+        }
+    }
+}
+
+fn term_fg(color: TermColor) -> u32 {
+    match color {
+        TermColor::Default => theme::TEXT,
+        TermColor::Indexed { index } => index_color(index, &ANSI_FG),
+        TermColor::Rgb { r, g, b } => ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
+    }
+}
+
+fn term_bg(color: TermColor) -> Option<u32> {
+    match color {
+        TermColor::Default => None,
+        TermColor::Indexed { index } => Some(index_color(index, &ANSI_BG)),
+        TermColor::Rgb { r, g, b } => Some(((r as u32) << 16) | ((g as u32) << 8) | b as u32),
+    }
+}
+
+fn luminance(hex: u32) -> f32 {
+    let ch = |s: u32| ((hex >> s) & 0xFF) as f32 / 255.0;
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
+/// Programs written for dark terminals sometimes put dark text on dark backgrounds.
+fn readable_on(fg: u32, bg: u32) -> u32 {
+    let (lf, lb) = (luminance(fg), luminance(bg));
+    if lb < 0.35 && lf < 0.5 {
+        0xFFFFFF
+    } else if lb > 0.65 && lf > 0.75 {
+        theme::TEXT
+    } else {
+        fg
+    }
+}
+
+// --- panel with tabs ---
+
+pub struct TerminalPanel {
+    lang: Lang,
+    tabs: Vec<Entity<TerminalView>>,
+    active: usize,
+    error: Option<SharedString>,
+    _events: Task<()>,
+}
+
+impl TerminalPanel {
+    pub fn new(cx: &mut Context<Self>, lang: Lang) -> Self {
+        let mut rx = cx.global::<ParleyHost>().subscribe_terminal_events();
+        let events = cx.spawn(async move |this, cx| loop {
+            match rx.recv().await {
+                Ok(TerminalEvent::ScreenUpdated { session_id }) => {
+                    if this.update(cx, |p, cx| p.on_screen(&session_id, cx)).is_err() {
+                        break;
+                    }
+                }
+                Ok(TerminalEvent::Exited { session_id, exit_code }) => {
+                    if this.update(cx, |p, cx| p.on_exit(&session_id, exit_code, cx)).is_err() {
+                        break;
+                    }
+                }
+                Ok(TerminalEvent::Output { .. }) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if this.update(cx, |p, cx| p.repaint_all(cx)).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        });
+        Self { lang, tabs: Vec::new(), active: 0, error: None, _events: events }
+    }
+
+    pub fn count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lang = lang;
+        cx.notify();
+    }
+
+    pub fn open_shell(&mut self, cwd: PathBuf, label: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn(TerminalSpawnRequest::shell(cwd, label), window, cx);
+    }
+
+    pub fn open_claude_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = cx.global::<ParleyHost>().engine.config_snapshot();
+        let bin = parley_core::runners::claude::find_claude_binary();
+        let req = TerminalSpawnRequest::claude_isolated_login(&cfg.claude_home(), bin.as_deref());
+        self.spawn(req, window, cx);
+    }
+
+    fn spawn(&mut self, req: TerminalSpawnRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let terms = cx.global::<ParleyHost>().terminals().clone();
+        match terms.spawn(req.clone()) {
+            Ok(info) => {
+                let view = cx.new(|cx| TerminalView::new(cx, info.session_id.clone(), info.label.clone().into(), req));
+                window.focus(&view.focus_handle(cx), cx);
+                self.tabs.push(view);
+                self.active = self.tabs.len() - 1;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    fn close(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        let view = self.tabs.remove(ix);
+        let id = view.read(cx).session_id.clone();
+        let _ = cx.global::<ParleyHost>().terminals().kill(&id);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+        cx.notify();
+    }
+
+    fn reopen(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.tabs.get(ix) else { return };
+        let req = view.read(cx).request.clone();
+        self.close(ix, cx);
+        self.spawn(req, window, cx);
+    }
+
+    fn on_screen(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active) {
+            if view.read(cx).session_id == session_id {
+                view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    fn on_exit(&mut self, session_id: &str, code: Option<i32>, cx: &mut Context<Self>) {
+        for view in &self.tabs {
+            if view.read(cx).session_id == session_id {
+                view.update(cx, |v, cx| {
+                    v.exited = Some(code);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn repaint_all(&mut self, cx: &mut Context<Self>) {
+        for view in &self.tabs {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+impl Render for TerminalPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.lang;
+        let mut tabs = div().flex().flex_none().items_end().gap(px(18.)).px(px(2.)).border_b_1().border_color(c(theme::BORDER));
+        for (ix, view) in self.tabs.iter().enumerate() {
+            let v = view.read(cx);
+            let on = ix == self.active;
+            let exited = v.exited.is_some();
+            tabs = tabs.child(
+                div()
+                    .id(("term-tab", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pb(px(8.))
+                    .cursor_pointer()
+                    .when(on, |d| d.border_b_2().border_color(c(theme::INK)).text_color(c(theme::TEXT)).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.text_color(c(theme::MUTED)).hover(|s| s.text_color(c(theme::TEXT))))
+                    .on_click(cx.listener(move |p, _, window, cx| {
+                        p.active = ix;
+                        if let Some(view) = p.tabs.get(ix) {
+                            window.focus(&view.focus_handle(cx), cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon("terminal", 13., if on { theme::TEXT } else { theme::ICON }))
+                    .child(v.label.clone())
+                    .when(exited, |d| d.child(div().text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).font_weight(FontWeight::NORMAL).child(l.t("已退出", "exited"))))
+                    .child(
+                        div()
+                            .id(("term-close", ix))
+                            .ml(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(theme::HOVER)))
+                            .on_click(cx.listener(move |p, _, _, cx| {
+                                cx.stop_propagation();
+                                p.close(ix, cx);
+                            }))
+                            .child(icon("x", 12., theme::ICON)),
+                    ),
+            );
+        }
+
+        let body = match self.tabs.get(self.active).cloned() {
+            Some(view) => {
+                let exited = view.read(cx).exited;
+                let active = self.active;
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .mt(px(12.))
+                    .rounded(px(theme::R_CARD))
+                    .border_1()
+                    .border_color(c(theme::BORDER))
+                    .overflow_hidden()
+                    .child(view)
+                    .when_some(exited, |d, code| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(12.))
+                                .right(px(14.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .pl(px(12.))
+                                .pr(px(6.))
+                                .py(px(6.))
+                                .rounded(px(theme::R_CARD))
+                                .bg(c(theme::BG))
+                                .border_1()
+                                .border_color(c(theme::BORDER_CONTROL))
+                                .shadow_md()
+                                .text_color(c(theme::TEXT_2))
+                                .child(format!(
+                                    "{} {}",
+                                    l.t("进程已退出，退出码", "The process exited with code"),
+                                    code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+                                ))
+                                .child(button("term-reopen", l.t("重新打开", "Reopen"), BtnKind::Secondary).on_click(cx.listener(move |p, _, window, cx| p.reopen(active, window, cx)))),
+                        )
+                    })
+                    .into_any_element()
+            }
+            None => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .rounded(px(theme::R_CARD))
+                .bg(c(theme::SUBTLE))
+                .border_1()
+                .border_color(c(theme::BORDER))
+                .child(icon("terminal", 20., theme::ICON))
+                .child(div().font_weight(FontWeight::MEDIUM).child(l.t("还没有打开终端", "No terminal open")))
+                .child(div().max_w(px(460.)).text_center().text_color(c(theme::MUTED)).child(l.t(
+                    "用上面的按钮在主仓库或某家的工作区里开一个 PowerShell，或者登录 Claude 的独立账号目录。",
+                    "Use the buttons above to open PowerShell in the main repository or a vendor slot, or sign in to Claude's isolated home.",
+                )))
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .when(!self.tabs.is_empty(), |d| d.child(tabs))
+            .when_some(self.error.clone(), |d, e| d.child(div().py(px(6.)).text_color(c(theme::RED_TEXT)).child(e)))
+            .child(body)
+    }
+}
+
+impl Workbench {
+    pub(crate) fn render_terminal(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.lang;
+        let repo = self.repo_detail().cloned();
+        let mut launch = div().flex().flex_1().min_w(px(0.)).items_center().gap(px(8.));
+        if let Some(r) = &repo {
+            let path = r.path.clone();
+            let label = format!("{} · {}", l.t("主仓库", "main"), r.name);
+            launch = launch.child(
+                button_icon("term-main", "terminal", label.clone(), BtnKind::Secondary).on_click(cx.listener(move |wb, _, window, cx| {
+                    let (p, lb) = (path.clone(), label.clone());
+                    wb.terminals.update(cx, |t, cx| t.open_shell(p.into(), lb, window, cx));
+                })),
+            );
+            let slots = r.live.as_ref().map(|s| s.slots.clone()).unwrap_or_default();
+            for (ix, slot) in slots.into_iter().enumerate() {
+                let Ok(vendor) = slot.vendor.parse::<Vendor>() else { continue };
+                let path = slot.worktree_path.clone();
+                let label = format!("{} {}", format::vendor_name(vendor), l.t("工作区", "slot"));
+                launch = launch.child(
+                    button_base(("term-slot", ix), BtnKind::Secondary)
+                        .pl(px(8.))
+                        .child(brand(vendor, 14.))
+                        .child(label.clone())
+                        .on_click(cx.listener(move |wb, _, window, cx| {
+                            let (p, lb) = (path.clone(), label.clone());
+                            wb.terminals.update(cx, |t, cx| t.open_shell(p.into(), lb, window, cx));
+                        })),
+                );
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                header_bar()
+                    .px(px(24.))
+                    .gap(px(10.))
+                    .child(div().flex_none().text_size(px(theme::TEXT_LG)).font_weight(FontWeight::SEMIBOLD).child(l.t("终端", "Terminal")))
+                    .child(div().flex_none().pl(px(6.)).text_size(px(theme::TEXT_SM)).text_color(c(theme::FAINT)).child(l.t("新开", "Open")))
+                    .child(launch)
+                    .child(
+                        button_icon("term-login", "log-in", l.t("登录 Claude（独立账号目录）", "Sign in to Claude (isolated home)"), BtnKind::Secondary).on_click(cx.listener(|wb, _, window, cx| {
+                            wb.terminals.update(cx, |t, cx| t.open_claude_login(window, cx));
+                        })),
+                    ),
+            )
+            .when_some(self.render_notice(cx), |d, n| d.child(n))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(24.))
+                    .pt(px(14.))
+                    .pb(px(12.))
+                    .flex()
+                    .flex_col()
+                    .child(self.terminals.clone())
+                    .child(div().pt(px(8.)).text_size(px(theme::TEXT_XS)).text_color(c(theme::FAINT)).child(l.t(
+                        "拖动选择 · 有选区时 Ctrl+C 复制 · Ctrl+Shift+V 或右键粘贴 · 滚轮回看",
+                        "Drag to select · Ctrl+C copies a selection · Ctrl+Shift+V or right click pastes · wheel scrolls back",
+                    ))),
+            )
+    }
+}
