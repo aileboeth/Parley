@@ -208,6 +208,90 @@ impl Backend {
             Backend::Standalone(engine) => dispatch_standalone(engine, method, params).await,
         }
     }
+
+    fn standalone_engine(&self) -> Option<&ParleyEngine> {
+        match self {
+            Backend::Standalone(engine) => Some(engine),
+            Backend::Ipc(_) => None,
+        }
+    }
+
+    /// Print a submit result. Over IPC the desktop runs the jobs, so the CLI can exit at once.
+    /// With `--standalone` the jobs run inside this process: exiting would kill them, so block
+    /// until they settle (Ctrl+C cancels them) and print the outcome.
+    async fn finish_submit(
+        &self,
+        submitted: Value,
+        job_ids: Vec<String>,
+        as_json: bool,
+        print_brief: impl FnOnce(&Value),
+    ) -> Result<i32, String> {
+        let Some(engine) = self.standalone_engine() else {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&submitted).unwrap());
+            } else {
+                print_brief(&submitted);
+            }
+            return Ok(0);
+        };
+        if !as_json {
+            print_brief(&submitted);
+            eprintln!(
+                "[parley] --standalone: the job runs inside this process; waiting for it to finish (Ctrl+C cancels)..."
+            );
+        }
+
+        let wait_all = async {
+            loop {
+                let res = engine
+                    .wait_for_jobs(WaitRequest {
+                        job_ids: job_ids.clone(),
+                        mode: WaitMode::All,
+                        timeout_sec: 25.0,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if res.done {
+                    return Ok::<Vec<JobRecord>, String>(res.jobs);
+                }
+            }
+        };
+
+        tokio::select! {
+            settled = wait_all => {
+                let jobs = settled?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "submitted": submitted, "jobs": jobs })).unwrap()
+                    );
+                } else {
+                    for j in &jobs {
+                        println!("{}\n", format_job_brief(j, true));
+                    }
+                }
+                engine.shutdown().await;
+                let failed = jobs.iter().any(|j| j.status == parley_core::JobStatus::Failed);
+                Ok(if failed { 1 } else { 0 })
+            }
+            _ = tokio::signal::ctrl_c() => {
+                for id in &job_ids {
+                    let _ = engine.cancel_job(id).await;
+                }
+                // Give the cancelled turns time to kill their process trees and record status.
+                let _ = engine
+                    .wait_for_jobs(WaitRequest {
+                        job_ids: job_ids.clone(),
+                        mode: WaitMode::All,
+                        timeout_sec: 10.0,
+                    })
+                    .await;
+                engine.shutdown().await;
+                eprintln!("[parley] cancelled");
+                Ok(130)
+            }
+        }
+    }
 }
 
 async fn dispatch_standalone(
@@ -623,16 +707,16 @@ async fn run(cmd: Commands, backend: &Backend) -> Result<i32, String> {
             let res = backend
                 .call("delegate", serde_json::to_value(&req).unwrap())
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                let jid = res.get("job_id").and_then(Value::as_str).unwrap_or("");
-                let st = res.get("status").and_then(Value::as_str).unwrap_or("");
-                let vstr = res.get("vendor").and_then(Value::as_str).unwrap_or("");
-                let br = res.get("branch_name").and_then(Value::as_str).unwrap_or("");
-                println!("job_id={jid} status={st} vendor={vstr} branch={br}");
-            }
-            Ok(0)
+            let jid = res.get("job_id").and_then(Value::as_str).unwrap_or("").to_string();
+            backend
+                .finish_submit(res, vec![jid], as_json, |res| {
+                    let jid = res.get("job_id").and_then(Value::as_str).unwrap_or("");
+                    let st = res.get("status").and_then(Value::as_str).unwrap_or("");
+                    let vstr = res.get("vendor").and_then(Value::as_str).unwrap_or("");
+                    let br = res.get("branch_name").and_then(Value::as_str).unwrap_or("");
+                    println!("job_id={jid} status={st} vendor={vstr} branch={br}");
+                })
+                .await
         }
         Commands::Consult {
             vendors,
@@ -676,18 +760,22 @@ async fn run(cmd: Commands, backend: &Backend) -> Result<i32, String> {
             let res = backend
                 .call("consult", serde_json::to_value(&req).unwrap())
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                let gid = res.get("group_id").and_then(Value::as_str).unwrap_or("");
-                let ids: Vec<&str> = res
-                    .get("job_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                println!("group_id={gid} job_ids={}", ids.join(" "));
-            }
-            Ok(0)
+            let ids: Vec<String> = res
+                .get("job_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            backend
+                .finish_submit(res, ids, as_json, |res| {
+                    let gid = res.get("group_id").and_then(Value::as_str).unwrap_or("");
+                    let ids: Vec<&str> = res
+                        .get("job_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    println!("group_id={gid} job_ids={}", ids.join(" "));
+                })
+                .await
         }
         Commands::Review {
             job_id,
@@ -714,14 +802,14 @@ async fn run(cmd: Commands, backend: &Backend) -> Result<i32, String> {
             let res = backend
                 .call("review", serde_json::to_value(&req).unwrap())
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                let rjid = res.get("job_id").and_then(Value::as_str).unwrap_or("");
-                let vstr = res.get("vendor").and_then(Value::as_str).unwrap_or("");
-                println!("review_job_id={rjid} reviewer={vstr} target={job_id}");
-            }
-            Ok(0)
+            let rjid = res.get("job_id").and_then(Value::as_str).unwrap_or("").to_string();
+            backend
+                .finish_submit(res, vec![rjid], as_json, |res| {
+                    let rjid = res.get("job_id").and_then(Value::as_str).unwrap_or("");
+                    let vstr = res.get("vendor").and_then(Value::as_str).unwrap_or("");
+                    println!("review_job_id={rjid} reviewer={vstr} target={job_id}");
+                })
+                .await
         }
         Commands::Status {
             job_ids,
