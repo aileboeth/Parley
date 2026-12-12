@@ -553,6 +553,79 @@ async fn readonly_consult_sees_uncommitted_work_but_cannot_write_to_the_repo() {
 }
 
 #[tokio::test]
+async fn job_whose_first_turn_failed_before_branching_can_be_resumed() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::WriteCleanFile {
+                    filename: "feature.txt".to_string(),
+                    content: "built\n".to_string(),
+                },
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+    let delegate = |job_id: Option<String>| DelegateRequest {
+        vendor: Vendor::Codex,
+        repo_path: repo.to_string_lossy().to_string(),
+        task: "Add feature.txt".to_string(),
+        user_verbatim: String::new(),
+        job_id,
+        base_branch: None,
+        allowed_paths: Vec::new(),
+        model: None,
+        effort: None,
+        timeout_sec: Some(30),
+    };
+    let wait_one = |id: String| WaitRequest {
+        job_ids: vec![id],
+        mode: WaitMode::All,
+        timeout_sec: 15.0,
+    };
+
+    // Job A creates the codex slot.
+    let a = engine.submit_delegate(delegate(None)).await.unwrap();
+    let a_done = engine.wait_for_jobs(wait_one(a.job_id.clone())).await.unwrap();
+    let slot = std::path::PathBuf::from(&a_done.jobs[0].worktree_path);
+
+    // Job B's first turn fails on a dirty slot, before its branch exists.
+    std::fs::write(slot.join("stray.txt"), "dirty\n").unwrap();
+    let b = engine.submit_delegate(delegate(None)).await.unwrap();
+    let b_failed = engine.wait_for_jobs(wait_one(b.job_id.clone())).await.unwrap();
+    assert_eq!(b_failed.jobs[0].status, JobStatus::Failed);
+    assert!(!parley_core::git_ops::branch_exists(&repo, &b.branch_name));
+
+    // After the slot is cleaned, resuming B (turn 2) must create the branch.
+    std::fs::remove_file(slot.join("stray.txt")).unwrap();
+    engine
+        .submit_delegate(delegate(Some(b.job_id.clone())))
+        .await
+        .unwrap();
+    let b_done = engine.wait_for_jobs(wait_one(b.job_id.clone())).await.unwrap();
+    assert_eq!(
+        b_done.jobs[0].status,
+        JobStatus::AwaitingReview,
+        "error: {}",
+        b_done.jobs[0].error
+    );
+    assert!(parley_core::git_ops::branch_exists(&repo, &b.branch_name));
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn second_engine_on_same_home_is_refused_and_leaves_running_jobs_alone() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");

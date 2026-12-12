@@ -633,14 +633,14 @@ impl WorktreeManager {
             )));
         }
 
-        if is_new_job {
-            if branch_exists(repo_path, branch_name) {
-                run_git(&wt_path, &["switch", branch_name], true)?;
-            } else {
-                run_git(&wt_path, &["switch", "-c", branch_name, base_branch], true)?;
-            }
-        } else {
+        // Decide by the branch, not by the turn number: a job whose first turn failed before
+        // the branch was created (quarantined or dirty slot, bad base) is resumed as turn 2+
+        // and still needs the branch created.
+        let _ = is_new_job;
+        if branch_exists(repo_path, branch_name) {
             run_git(&wt_path, &["switch", branch_name], true)?;
+        } else {
+            run_git(&wt_path, &["switch", "-c", branch_name, base_branch], true)?;
         }
 
         let installed = self.sync_lockfiles_if_changed(
