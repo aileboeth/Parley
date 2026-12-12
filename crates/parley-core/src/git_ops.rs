@@ -1,0 +1,705 @@
+//! Git worktree manager, branch-based task state, dry-run `merge-tree` conflict preview,
+//! lockfile hash sync, and non-invasive `GIT_CONFIG_COUNT=2` push blocking.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use crate::config::{normalize_path, repo_slug, to_posix_string, ParleyConfig, RepoConfig};
+use crate::diff_parser::parse_unified_diff;
+use crate::error::{ParleyError, Result};
+use crate::models::{MergePreview, MergeResult, RepoLiveState, StructuredDiff, WorktreeSlot};
+use crate::storage::Storage;
+use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
+
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn default_lockfile_install_cmd(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "package-lock.json" => Some(&["npm", "ci"]),
+        "pnpm-lock.yaml" => Some(&["pnpm", "install", "--frozen-lockfile"]),
+        "yarn.lock" => Some(&["yarn", "install", "--frozen-lockfile"]),
+        "uv.lock" => Some(&["uv", "sync"]),
+        _ => None,
+    }
+}
+
+/// Create the global seat-only pre-push rejection hook (never modifies any target repo).
+pub fn ensure_pre_push_hook(hooks_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(hooks_dir)?;
+    let hook_file = hooks_dir.join("pre-push");
+    let content = concat!(
+        "#!/bin/sh\n",
+        "# Managed by Parley: unconditionally blocks git push from headless agent seats.\n",
+        "echo \"[Parley] git push is blocked for agent seat (${PARLEY_SEAT:-unknown}).\" >&2\n",
+        "exit 1\n"
+    );
+    let needs_write = match std::fs::read_to_string(&hook_file) {
+        Ok(existing) => existing != content,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::write(&hook_file, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&hook_file, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(hook_file)
+}
+
+/// Build subprocess environment for a headless agent seat.
+///
+/// - Preserves upstream `HTTP_PROXY`/`HTTPS_PROXY` so official APIs stay reachable.
+/// - Forces `NO_PROXY` for loopback.
+/// - Non-invasively injects `core.hooksPath` + empty `credential.helper` to block `git push`.
+pub fn build_seat_env(
+    hooks_dir: &Path,
+    vendor: &str,
+    port: u16,
+    extra: Option<&[(&str, String)]>,
+) -> Result<HashMap<String, String>> {
+    ensure_pre_push_hook(hooks_dir)?;
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+    env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.insert("PYTHONUTF8".to_string(), "1".to_string());
+    env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
+    env.insert("PARLEY_SEAT".to_string(), vendor.to_string());
+    env.insert("PORT".to_string(), port.to_string());
+    env.insert("GIT_CONFIG_COUNT".to_string(), "2".to_string());
+    env.insert("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string());
+    env.insert(
+        "GIT_CONFIG_VALUE_0".to_string(),
+        to_posix_string(&normalize_path(hooks_dir)),
+    );
+    env.insert(
+        "GIT_CONFIG_KEY_1".to_string(),
+        "credential.helper".to_string(),
+    );
+    env.insert("GIT_CONFIG_VALUE_1".to_string(), String::new());
+
+    if let Some(pairs) = extra {
+        for (k, v) in pairs {
+            env.insert((*k).to_string(), v.clone());
+        }
+    }
+    Ok(env)
+}
+
+/// Execute `git -c core.quotepath=false <args>` in orchestrator environment.
+pub fn run_git(cwd: &Path, args: &[&str], check: bool) -> Result<GitOutput> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let output = cmd.output().map_err(|e| {
+        ParleyError::Git(format!("Failed to execute git {}: {}", args.join(" "), e))
+    })?;
+
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if check && exit_code != 0 {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(ParleyError::Git(format!(
+            "git {} failed (rc={}): {}",
+            args.join(" "),
+            exit_code,
+            detail
+        )));
+    }
+
+    Ok(GitOutput {
+        exit_code,
+        stdout,
+        stderr,
+    })
+}
+
+pub fn validate_git_repo(repo_path: &Path) -> Result<PathBuf> {
+    let resolved = normalize_path(repo_path);
+    if !resolved.is_dir() {
+        return Err(ParleyError::Git(format!(
+            "Repository path does not exist: {}",
+            resolved.display()
+        )));
+    }
+    let res = run_git(&resolved, &["rev-parse", "--show-toplevel"], false)?;
+    if res.exit_code != 0 {
+        return Err(ParleyError::Git(format!(
+            "Not a git repository: {}",
+            resolved.display()
+        )));
+    }
+    Ok(normalize_path(Path::new(res.stdout.trim())))
+}
+
+pub fn get_current_branch(repo_path: &Path) -> Result<String> {
+    let res = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"], true)?;
+    let branch = res.stdout.trim().to_string();
+    if branch == "HEAD" {
+        let sha = run_git(repo_path, &["rev-parse", "HEAD"], true)?;
+        return Ok(sha.stdout.trim().to_string());
+    }
+    Ok(branch)
+}
+
+pub fn get_head_sha(repo_path: &Path) -> String {
+    run_git(repo_path, &["rev-parse", "--short", "HEAD"], false)
+        .ok()
+        .filter(|r| r.exit_code == 0)
+        .map(|r| r.stdout.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn get_dirty_files(repo_path: &Path) -> Result<Vec<String>> {
+    let res = run_git(repo_path, &["status", "--porcelain"], true)?;
+    Ok(res
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+pub fn branch_exists(repo_path: &Path, branch_name: &str) -> bool {
+    let ref_name = format!("refs/heads/{branch_name}");
+    run_git(repo_path, &["show-ref", "--verify", &ref_name], false)
+        .map(|r| r.exit_code == 0)
+        .unwrap_or(false)
+}
+
+pub fn list_parley_branches(repo_path: &Path) -> Vec<String> {
+    run_git(
+        repo_path,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/parley/",
+        ],
+        false,
+    )
+    .ok()
+    .filter(|r| r.exit_code == 0)
+    .map(|r| {
+        r.stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn list_tracked_files(repo_path: &Path, query: &str, limit: usize) -> Vec<String> {
+    let Ok(res) = run_git(repo_path, &["ls-files"], false) else {
+        return Vec::new();
+    };
+    if res.exit_code != 0 {
+        return Vec::new();
+    }
+    let q = query.trim().to_lowercase();
+    res.stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| q.is_empty() || l.to_lowercase().contains(&q))
+        .take(limit)
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn inspect_repo_live(repo_path: &Path, storage: &Storage) -> Result<RepoLiveState> {
+    let resolved = validate_git_repo(repo_path)?;
+    let dirty = get_dirty_files(&resolved)?;
+    let resolved_str = resolved.to_string_lossy().to_string();
+    Ok(RepoLiveState {
+        path: resolved_str.clone(),
+        current_branch: get_current_branch(&resolved)?,
+        head_sha: get_head_sha(&resolved),
+        is_dirty: !dirty.is_empty(),
+        dirty_count: dirty.len(),
+        dirty_files: dirty.into_iter().take(50).collect(),
+        parley_branches: list_parley_branches(&resolved),
+        has_parley_toml: resolved.join(".parley.toml").is_file(),
+        slots: storage.list_slots(Some(&resolved_str))?,
+    })
+}
+
+/// Compute SHA-256 hashes for lockfiles at root or one level deep (e.g., `web/`).
+pub fn compute_lockfile_hashes(
+    worktree_path: &Path,
+    lockfiles: &[String],
+) -> BTreeMap<String, String> {
+    let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+    for name in lockfiles {
+        let root_f = worktree_path.join(name);
+        if root_f.is_file() {
+            candidates.insert(root_f);
+        }
+        if let Ok(entries) = std::fs::read_dir(worktree_path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let fname = entry.file_name();
+                    let s = fname.to_string_lossy();
+                    if s.starts_with('.') || matches!(s.as_ref(), "node_modules" | ".venv" | "target")
+                    {
+                        continue;
+                    }
+                    let sub_f = path.join(name);
+                    if sub_f.is_file() {
+                        candidates.insert(sub_f);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hashes = BTreeMap::new();
+    for f in candidates {
+        if let Ok(bytes) = std::fs::read(&f) {
+            if let Ok(rel) = f.strip_prefix(worktree_path) {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                hashes.insert(to_posix_string(rel), format!("{:x}", hasher.finalize()));
+            }
+        }
+    }
+    hashes
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedWorktree {
+    pub worktree_path: PathBuf,
+    pub port: u16,
+    pub branch_name: String,
+    pub base_branch: String,
+    pub installed_lockfiles: Vec<String>,
+}
+
+pub struct WorktreeManager {
+    pub storage: Arc<Storage>,
+}
+
+impl WorktreeManager {
+    pub fn new(storage: Arc<Storage>) -> Self {
+        Self { storage }
+    }
+
+    pub fn worktree_path_for(config: &ParleyConfig, repo_path: &Path, vendor: &str) -> PathBuf {
+        config.worktrees_dir().join(repo_slug(repo_path)).join(vendor)
+    }
+
+    pub fn ensure_slot(
+        &self,
+        config: &ParleyConfig,
+        repo_path: &Path,
+        vendor: &str,
+        base_branch: &str,
+        repo_cfg: &RepoConfig,
+    ) -> Result<WorktreeSlot> {
+        let resolved_repo = normalize_path(repo_path);
+        let repo_str = resolved_repo.to_string_lossy().to_string();
+
+        let existing = self.storage.get_slot(&repo_str, vendor)?;
+        if let Some(slot) = &existing {
+            if slot.quarantined {
+                let repo_name = resolved_repo
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("repo");
+                return Err(ParleyError::SlotQuarantined(format!(
+                    "Worktree slot for ({}, {}) is quarantined by job {}: {}",
+                    repo_name, vendor, slot.quarantine_job_id, slot.quarantine_reason
+                )));
+            }
+        }
+
+        let wt_path = Self::worktree_path_for(config, &resolved_repo, vendor);
+        let port = config.port_for_vendor(vendor);
+
+        if !wt_path.join(".git").exists() {
+            if let Some(parent) = wt_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let _ = run_git(&resolved_repo, &["worktree", "prune"], false);
+            if wt_path.exists() {
+                let _ = std::fs::remove_dir_all(&wt_path);
+            }
+            let wt_str = wt_path.to_string_lossy().to_string();
+            run_git(
+                &resolved_repo,
+                &["worktree", "add", "--detach", &wt_str, base_branch],
+                true,
+            )?;
+            self.copy_bootstrap_files(&resolved_repo, &wt_path, &repo_cfg.bootstrap_files);
+            let initial_hashes = compute_lockfile_hashes(&wt_path, &repo_cfg.lockfiles);
+            return self.storage.upsert_slot(
+                &repo_str,
+                vendor,
+                &wt_str,
+                port,
+                Some(initial_hashes),
+                Some(false),
+                None,
+                None,
+            );
+        }
+
+        if let Some(slot) = existing {
+            return Ok(slot);
+        }
+
+        let initial_hashes = compute_lockfile_hashes(&wt_path, &repo_cfg.lockfiles);
+        let wt_str = wt_path.to_string_lossy().to_string();
+        self.storage.upsert_slot(
+            &repo_str,
+            vendor,
+            &wt_str,
+            port,
+            Some(initial_hashes),
+            Some(false),
+            None,
+            None,
+        )
+    }
+
+    fn copy_bootstrap_files(&self, repo_path: &Path, wt_path: &Path, rel_paths: &[String]) {
+        let canonical_root = normalize_path(repo_path);
+        for rel in rel_paths {
+            let src = normalize_path(&canonical_root.join(rel));
+            if !src.starts_with(&canonical_root) || !src.is_file() {
+                continue;
+            }
+            let dst = wt_path.join(rel);
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_branch_for_turn(
+        &self,
+        config: &ParleyConfig,
+        repo_path: &Path,
+        vendor: &str,
+        branch_name: &str,
+        base_branch: &str,
+        is_new_job: bool,
+        repo_cfg: &RepoConfig,
+    ) -> Result<PreparedWorktree> {
+        let slot = self.ensure_slot(config, repo_path, vendor, base_branch, repo_cfg)?;
+        let wt_path = PathBuf::from(&slot.worktree_path);
+        let port = slot.port;
+
+        let dirty = get_dirty_files(&wt_path)?;
+        if !dirty.is_empty() {
+            return Err(ParleyError::Git(format!(
+                "Worktree {} has unexpected uncommitted changes ({} entries). Inspect or clear before starting a new turn.",
+                wt_path.display(),
+                dirty.len()
+            )));
+        }
+
+        if is_new_job {
+            if branch_exists(repo_path, branch_name) {
+                run_git(&wt_path, &["switch", branch_name], true)?;
+            } else {
+                run_git(&wt_path, &["switch", "-c", branch_name, base_branch], true)?;
+            }
+        } else {
+            run_git(&wt_path, &["switch", branch_name], true)?;
+        }
+
+        let installed = self.sync_lockfiles_if_changed(
+            repo_path,
+            vendor,
+            &wt_path,
+            &slot.lockfile_hashes,
+            repo_cfg,
+            port,
+        )?;
+
+        Ok(PreparedWorktree {
+            worktree_path: wt_path,
+            port,
+            branch_name: branch_name.to_string(),
+            base_branch: base_branch.to_string(),
+            installed_lockfiles: installed,
+        })
+    }
+
+    fn sync_lockfiles_if_changed(
+        &self,
+        repo_path: &Path,
+        vendor: &str,
+        wt_path: &Path,
+        old_hashes: &BTreeMap<String, String>,
+        repo_cfg: &RepoConfig,
+        port: u16,
+    ) -> Result<Vec<String>> {
+        let new_hashes = compute_lockfile_hashes(wt_path, &repo_cfg.lockfiles);
+        let changed: Vec<String> = new_hashes
+            .iter()
+            .filter(|(rel, h)| old_hashes.get(*rel) != Some(*h))
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+        env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+
+        let mut installed = Vec::new();
+        for rel in &changed {
+            let lf_path = wt_path.join(rel);
+            let lf_dir = lf_path.parent().unwrap_or(wt_path);
+            let lf_name = lf_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+
+            let custom_cmd = repo_cfg
+                .install_cmds
+                .get(rel)
+                .or_else(|| repo_cfg.install_cmds.get(lf_name));
+
+            let proc_cmd = if let Some(cmd_str) = custom_cmd {
+                ProcessCommand::Shell(cmd_str.clone())
+            } else if let Some(default_argv) = default_lockfile_install_cmd(lf_name) {
+                if which::which(default_argv[0]).is_err() {
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    let mut argv = vec!["cmd".to_string(), "/c".to_string()];
+                    argv.extend(default_argv.iter().map(|s| (*s).to_string()));
+                    ProcessCommand::Argv(argv)
+                }
+                #[cfg(not(windows))]
+                {
+                    ProcessCommand::Argv(default_argv.iter().map(|s| (*s).to_string()).collect())
+                }
+            } else {
+                continue;
+            };
+
+            if let Ok(res) = run_process_in_job(RunProcessOptions {
+                cmd: proc_cmd,
+                cwd: lf_dir,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 300.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            }) {
+                if res.exit_code == 0 {
+                    installed.push(rel.clone());
+                }
+            }
+        }
+
+        let repo_str = normalize_path(repo_path).to_string_lossy().to_string();
+        let wt_str = wt_path.to_string_lossy().to_string();
+        self.storage.upsert_slot(
+            &repo_str,
+            vendor,
+            &wt_str,
+            port,
+            Some(new_hashes),
+            None,
+            None,
+            None,
+        )?;
+
+        Ok(installed)
+    }
+
+    pub fn get_diff_stat(
+        &self,
+        repo_or_wt: &Path,
+        base_branch: &str,
+        target_ref: &str,
+    ) -> String {
+        let range = format!("{base_branch}...{target_ref}");
+        run_git(repo_or_wt, &["diff", "--stat", &range], false)
+            .map(|r| r.stdout.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn get_diff_text(
+        &self,
+        repo_or_wt: &Path,
+        base_branch: &str,
+        target_ref: &str,
+        max_chars: usize,
+    ) -> (String, bool) {
+        let range = format!("{base_branch}...{target_ref}");
+        let text = run_git(repo_or_wt, &["diff", &range], false)
+            .map(|r| r.stdout)
+            .unwrap_or_default();
+        if text.chars().count() > max_chars {
+            let truncated: String = text.chars().take(max_chars).collect();
+            (truncated, true)
+        } else {
+            (text, false)
+        }
+    }
+
+    pub fn get_structured_diff(
+        &self,
+        repo_or_wt: &Path,
+        base_branch: &str,
+        target_ref: &str,
+        max_chars: usize,
+    ) -> StructuredDiff {
+        let (text, truncated) = self.get_diff_text(repo_or_wt, base_branch, target_ref, max_chars);
+        let mut parsed = parse_unified_diff(&text, 2000);
+        parsed.base_branch = base_branch.to_string();
+        parsed.target_ref = target_ref.to_string();
+        parsed.truncated = truncated;
+        parsed
+    }
+
+    /// Non-destructive dry-run merge conflict check using `git merge-tree --write-tree`.
+    pub fn preview_merge(&self, repo_path: &Path, branch_name: &str) -> Result<MergePreview> {
+        let dirty = get_dirty_files(repo_path)?;
+        let current_branch = get_current_branch(repo_path)?;
+        if !branch_exists(repo_path, branch_name) {
+            return Err(ParleyError::Git(format!(
+                "Branch {branch_name} does not exist."
+            )));
+        }
+
+        let res = run_git(
+            repo_path,
+            &["merge-tree", "--write-tree", "--name-only", "HEAD", branch_name],
+            false,
+        )?;
+        let has_conflicts = res.exit_code != 0;
+        let mut conflict_files: Vec<String> = Vec::new();
+        if has_conflicts {
+            let lines: Vec<&str> = res
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            for ln in lines.iter().skip(1) {
+                if ln.starts_with("CONFLICT ") || ln.starts_with("Auto-merging ") {
+                    continue;
+                }
+                let s = (*ln).to_string();
+                if !conflict_files.contains(&s) {
+                    conflict_files.push(s);
+                }
+            }
+        }
+
+        let main_is_clean = dirty.is_empty();
+        Ok(MergePreview {
+            target_branch: current_branch,
+            branch_name: branch_name.to_string(),
+            main_is_clean,
+            dirty_files: dirty.into_iter().take(30).collect(),
+            has_conflicts,
+            conflict_files,
+            can_merge: main_is_clean && !has_conflicts,
+        })
+    }
+
+    pub fn merge_branch_into_main(
+        &self,
+        repo_path: &Path,
+        branch_name: &str,
+        no_ff: bool,
+        delete_branch: bool,
+    ) -> Result<MergeResult> {
+        let dirty = get_dirty_files(repo_path)?;
+        if !dirty.is_empty() {
+            let sample: Vec<&str> = dirty.iter().take(15).map(String::as_str).collect();
+            return Err(ParleyError::Git(format!(
+                "Main repository {} is dirty ({} uncommitted items). Commit or stash changes before merging.\n{}",
+                repo_path.display(),
+                dirty.len(),
+                sample.join("\n")
+            )));
+        }
+        if !branch_exists(repo_path, branch_name) {
+            return Err(ParleyError::Git(format!(
+                "Branch {branch_name} does not exist."
+            )));
+        }
+
+        let msg = format!("Merge {branch_name} via Parley");
+        let args: Vec<&str> = if no_ff {
+            vec!["merge", "--no-ff", "-m", &msg, branch_name]
+        } else {
+            vec!["merge", branch_name]
+        };
+
+        let res = run_git(repo_path, &args, false)?;
+        if res.exit_code != 0 {
+            let _ = run_git(repo_path, &["merge", "--abort"], false);
+            let cur = get_current_branch(repo_path).unwrap_or_else(|_| "HEAD".to_string());
+            let detail = if !res.stderr.trim().is_empty() {
+                res.stderr.trim()
+            } else {
+                res.stdout.trim()
+            };
+            return Err(ParleyError::Git(format!(
+                "Merge conflict merging {branch_name} into {cur}; aborted cleanly:\n{detail}"
+            )));
+        }
+
+        let merge_sha = run_git(repo_path, &["rev-parse", "HEAD"], true)?
+            .stdout
+            .trim()
+            .to_string();
+        if delete_branch {
+            let _ = run_git(repo_path, &["branch", "-d", branch_name], false);
+        }
+
+        Ok(MergeResult {
+            merged: true,
+            merge_commit: merge_sha,
+            branch: branch_name.to_string(),
+            cleanup: None,
+        })
+    }
+}

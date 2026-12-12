@@ -1,0 +1,2417 @@
+//! In-process native Parley engine & async multi-vendor orchestrator.
+//!
+//! Designed as a zero-UI-dependency handle (`Clone` backed by `Arc<EngineInner>`) that can be
+//! embedded directly inside the GPUI desktop app, served over Windows Named Pipe IPC, or run
+//! standalone from `parley-cli`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::claude_sync::sync_claude_env_block;
+use crate::config::{normalize_path, repo_slug, ParleyConfig, RepoConfig};
+use crate::error::{ParleyError, Result};
+use crate::events::{parse_live_log_line, EventBus};
+use crate::git_ops::{
+    ensure_pre_push_hook, get_current_branch, inspect_repo_live, list_tracked_files, run_git,
+    validate_git_repo, WorktreeManager,
+};
+use crate::models::{
+    consult_result_schema, delegate_result_schema, review_result_schema, CleanupResult,
+    ConsultGroup, ConsultRequest, ConsultSubmitResult, DelegateRequest, DoctorReport,
+    GlobalSettingsUpdate, HealthSnapshot, JobDetail, JobFilter, JobKind, JobLogSnapshot, JobRecord,
+    JobStatus, MergePreview, MergeRequest, MergeResult, ParsedLogEntry, ProxyEnvSnapshot,
+    RepoDetail, RepoFilesResult, ReviewRequest, SettingsSnapshot, StatsSnapshot, StructuredDiff,
+    UnblockAction, UsageSnapshot, Vendor, WaitMode, WaitRequest, WaitResult, WorktreeSlot,
+};
+use crate::runners::agy::AgyRunner;
+use crate::runners::claude::ClaudeRunner;
+use crate::runners::codex::CodexRunner;
+use crate::runners::{TurnRequest, VendorRunner};
+use crate::safety::stage_scan_and_commit;
+use crate::storage::{utc_now_iso, JobUpdate, NewJobRecord, Storage, TurnFinish};
+use crate::terminal::TerminalManager;
+use crate::usage::UsageMonitor;
+use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
+
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn short_id(prefix: &str) -> String {
+    let hex = Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", &hex[..8])
+}
+
+fn parse_iso_utc(ts: &str) -> Option<DateTime<Utc>> {
+    if ts.trim().is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn build_delegate_prompt(
+    task: &str,
+    user_verbatim: &str,
+    allowed_paths: &[String],
+    branch_name: &str,
+    is_resume: bool,
+    cold_reset_diff: &str,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if is_resume && cold_reset_diff.is_empty() {
+        sections.push(format!("[Parley Follow-up on branch `{branch_name}`]"));
+    } else if !cold_reset_diff.is_empty() {
+        sections.push(format!(
+            "[Parley Fresh Session Continuation on branch `{branch_name}`]\n\
+             Your previous session went cold and was reset cleanly. Current branch diff is attached below."
+        ));
+    } else {
+        sections.push(format!(
+            "[Parley Task on isolated branch `{branch_name}`]\n\
+             Work directly in the current git worktree. Do NOT run `git push`. \
+             Leave edits in the working tree (Parley will safety-scan, commit, and run repo tests)."
+        ));
+    }
+
+    if !user_verbatim.trim().is_empty() {
+        sections.push(format!(
+            "=== Original User Request (verbatim) ===\n{}",
+            user_verbatim.trim()
+        ));
+    }
+
+    sections.push(format!("=== Task Instructions ===\n{}", task.trim()));
+
+    if !allowed_paths.is_empty() {
+        let list = allowed_paths
+            .iter()
+            .map(|p| format!("- {p}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "=== Expected Scope (soft boundary; touching files outside emits a warning) ===\n{list}"
+        ));
+    }
+
+    if !cold_reset_diff.is_empty() {
+        sections.push(format!(
+            "=== Current Branch Diff ===\n```diff\n{cold_reset_diff}\n```"
+        ));
+    }
+
+    sections.push(
+        "When finished (or if blocked needing clarification), return a concise summary with \
+         `status` (`done`/`blocked`/`needs_input`), `summary`, `changed_files`, `questions`, and `notes`."
+            .to_string(),
+    );
+    sections.join("\n\n")
+}
+
+fn build_consult_prompt(question: &str, user_verbatim: &str, files: &[String]) -> String {
+    let mut sections = vec![
+        "[Parley Parallel Read-Only Consultation]\n\
+         You are giving an independent architectural / engineering opinion BEFORE implementation.\n\
+         RULES: STRICTLY READ-ONLY. Do NOT modify, create, or delete any repository files. \
+         Inspect the relevant code directly and give an honest, direct assessment."
+            .to_string(),
+    ];
+    if !user_verbatim.trim().is_empty() && user_verbatim.trim() != question.trim() {
+        sections.push(format!(
+            "=== Original User Words (verbatim) ===\n{}",
+            user_verbatim.trim()
+        ));
+    }
+    sections.push(format!("=== Question ===\n{}", question.trim()));
+    if !files.is_empty() {
+        let list = files
+            .iter()
+            .map(|f| format!("- {f}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("=== Focus Files ===\n{list}"));
+    }
+    sections.push(
+        "Respond concisely with `stance`, `proposal`, `risks` (concrete technical risks), and `files_checked`."
+            .to_string(),
+    );
+    sections.join("\n\n")
+}
+
+fn build_review_prompt(
+    target_job: &JobRecord,
+    diff_stat: &str,
+    diff_text: &str,
+    instructions: &str,
+) -> String {
+    let mut sections = vec![format!(
+        "[Parley Cross-Vendor Code Review for job `{}` (author: `{}`, branch: `{}`)]\n\
+         RULES: STRICTLY READ-ONLY. Inspect the diff, test output, and surrounding codebase to catch \
+         real bugs, edge cases, contract mismatches, or security regressions.",
+        target_job.job_id, target_job.vendor, target_job.branch_name
+    )];
+    if !target_job.user_verbatim.is_empty() {
+        sections.push(format!(
+            "=== Original User Request ===\n{}",
+            target_job.user_verbatim
+        ));
+    }
+    sections.push(format!("=== Author Task ===\n{}", target_job.prompt));
+    if !instructions.trim().is_empty() {
+        sections.push(format!(
+            "=== Specific Review Focus ===\n{}",
+            instructions.trim()
+        ));
+    }
+    sections.push(format!(
+        "=== Diff Stat (`{}...{}`) ===\n{}",
+        target_job.base_branch,
+        target_job.branch_name,
+        if diff_stat.is_empty() {
+            "(empty)"
+        } else {
+            diff_stat
+        }
+    ));
+    if let Some(code) = target_job.test_exit_code {
+        let tail: String = target_job
+            .test_output
+            .chars()
+            .rev()
+            .take(4000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        sections.push(format!(
+            "=== Automated Test Result (exit_code={code}) ===\n{tail}"
+        ));
+    }
+    sections.push(format!(
+        "=== Diff ===\n```diff\n{}\n```",
+        if diff_text.is_empty() {
+            "(no diff)"
+        } else {
+            diff_text
+        }
+    ));
+    sections.push(
+        "Return `verdict` (`approve` or `request_changes`), `summary`, and `findings` \
+         (each with `severity`: `blocker`/`warning`/`nit`, `file`, `line`, `issue`, `suggestion`)."
+            .to_string(),
+    );
+    sections.join("\n\n")
+}
+
+struct EngineInner {
+    config: RwLock<ParleyConfig>,
+    storage: Arc<Storage>,
+    events: Arc<EventBus>,
+    worktrees: WorktreeManager,
+    usage: UsageMonitor,
+    terminals: Arc<TerminalManager>,
+    runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+    vendor_locks: HashMap<Vendor, Arc<AsyncMutex<()>>>,
+    cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    bg_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    state_notify: Notify,
+}
+
+/// Primary in-process handle to the native Parley backend engine.
+#[derive(Clone)]
+pub struct ParleyEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl ParleyEngine {
+    pub fn open(config: ParleyConfig) -> Result<Self> {
+        let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+        runners.insert(Vendor::Claude, Arc::new(ClaudeRunner::new(config.clone())));
+        runners.insert(Vendor::Codex, Arc::new(CodexRunner::new(config.clone())));
+        runners.insert(Vendor::Agy, Arc::new(AgyRunner::new(config.clone())));
+        Self::with_runners(config, runners)
+    }
+
+    pub fn with_runners(
+        mut config: ParleyConfig,
+        runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+    ) -> Result<Self> {
+        config.ensure_dirs()?;
+        config.load_global_overrides();
+        ensure_pre_push_hook(&config.hooks_dir())?;
+
+        let storage = Arc::new(Storage::open(config.db_path(), config.jobs_dir())?);
+        let events = Arc::new(EventBus::new(storage.clone(), 2000));
+        let worktrees = WorktreeManager::new(storage.clone());
+        let usage = UsageMonitor::new(storage.clone(), 60);
+        let terminals = Arc::new(TerminalManager::new());
+
+        let mut vendor_locks = HashMap::new();
+        for v in Vendor::ALL {
+            vendor_locks.insert(v, Arc::new(AsyncMutex::new(())));
+        }
+
+        let engine = Self {
+            inner: Arc::new(EngineInner {
+                config: RwLock::new(config),
+                storage,
+                events,
+                worktrees,
+                usage,
+                terminals,
+                runners,
+                vendor_locks,
+                cancel_flags: Mutex::new(HashMap::new()),
+                bg_tasks: Mutex::new(HashMap::new()),
+                state_notify: Notify::new(),
+            }),
+        };
+        engine.startup()?;
+        Ok(engine)
+    }
+
+    pub fn startup(&self) -> Result<()> {
+        let _ = self.inner.storage.mark_interrupted_jobs_on_startup()?;
+        let claude_home = self.config_snapshot().claude_home();
+        sync_claude_env_block(&claude_home, None);
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        {
+            let flags = self.inner.cancel_flags.lock().expect("cancel_flags lock");
+            for flag in flags.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let handles: Vec<JoinHandle<()>> = {
+            let mut map = self.inner.bg_tasks.lock().expect("bg_tasks lock");
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for h in &handles {
+            h.abort();
+        }
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
+        self.inner.terminals.kill_all();
+    }
+
+    pub fn config_snapshot(&self) -> ParleyConfig {
+        self.inner.config.read().expect("config read lock").clone()
+    }
+
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.inner.events
+    }
+
+    pub fn terminals(&self) -> &Arc<TerminalManager> {
+        &self.inner.terminals
+    }
+
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.inner.storage
+    }
+
+    fn notify_state_change(&self) {
+        self.inner.state_notify.notify_waiters();
+    }
+
+    fn resolve_model_effort(
+        &self,
+        vendor: Vendor,
+        repo_cfg: &RepoConfig,
+        req_model: Option<&str>,
+        req_effort: Option<&str>,
+    ) -> (String, String) {
+        let cfg = self.config_snapshot();
+        let vkey = vendor.as_str();
+        let g_opts = cfg.default_vendor_models.get(vkey);
+        let r_opts = repo_cfg.vendor_models.get(vkey);
+
+        let model = req_model
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| r_opts.and_then(|m| m.get("model")).map(String::as_str))
+            .or_else(|| g_opts.and_then(|m| m.get("model")).map(String::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let effort = req_effort
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| r_opts.and_then(|m| m.get("effort")).map(String::as_str))
+            .or_else(|| g_opts.and_then(|m| m.get("effort")).map(String::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        (model, effort)
+    }
+
+    fn auto_register_repo(&self, repo_path: &Path) -> Result<()> {
+        let resolved = validate_git_repo(repo_path)?;
+        let rid = repo_slug(&resolved);
+        let name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo");
+        let _ = self
+            .inner
+            .storage
+            .upsert_repo(&rid, name, &resolved.to_string_lossy())?;
+        Ok(())
+    }
+
+    // --- System, Health, Doctor, Usage, Settings ---
+
+    pub fn health(&self) -> Result<HealthSnapshot> {
+        let cfg = self.config_snapshot();
+        let (active_jobs, total_jobs) = self.inner.storage.count_jobs()?;
+        Ok(HealthSnapshot {
+            ok: true,
+            version: ENGINE_VERSION.to_string(),
+            pid: std::process::id(),
+            parley_home: cfg.parley_home.to_string_lossy().to_string(),
+            head_seq: self.inner.events.head_seq(),
+            active_jobs,
+            total_jobs,
+        })
+    }
+
+    pub fn doctor(&self) -> Result<DoctorReport> {
+        let cfg = self.config_snapshot();
+        let claude_sync = sync_claude_env_block(&cfg.claude_home(), None);
+        let mut vendors = BTreeMap::new();
+        for v in Vendor::ALL {
+            if let Some(runner) = self.inner.runners.get(&v) {
+                vendors.insert(v.as_str().to_string(), runner.detect());
+            }
+        }
+        Ok(DoctorReport {
+            parley_home: cfg.parley_home.to_string_lossy().to_string(),
+            hooks_pre_push: cfg.hooks_dir().join("pre-push").to_string_lossy().to_string(),
+            claude_env_sync: claude_sync,
+            proxy_env: ProxyEnvSnapshot {
+                http_proxy: std::env::var("HTTP_PROXY").unwrap_or_default(),
+                https_proxy: std::env::var("HTTPS_PROXY").unwrap_or_default(),
+                no_proxy: std::env::var("NO_PROXY").unwrap_or_default(),
+            },
+            vendors,
+            slots: self.inner.storage.list_slots(None)?,
+            routing_table: cfg.routing_table,
+        })
+    }
+
+    pub fn usage(&self, force_refresh: bool, repo_path: Option<&str>) -> Result<UsageSnapshot> {
+        let norm_repo = repo_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_path(Path::new(s)).to_string_lossy().to_string());
+        self.inner
+            .usage
+            .snapshot(force_refresh, norm_repo.as_deref())
+    }
+
+    pub fn stats(&self, repo_path: Option<&str>) -> Result<StatsSnapshot> {
+        let norm_repo = repo_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_path(Path::new(s)).to_string_lossy().to_string());
+        self.inner.storage.vendor_stats(norm_repo.as_deref())
+    }
+
+    pub fn settings(&self) -> SettingsSnapshot {
+        self.config_snapshot().settings_snapshot()
+    }
+
+    pub fn update_settings(&self, req: GlobalSettingsUpdate) -> Result<SettingsSnapshot> {
+        let snap = {
+            let mut cfg = self.inner.config.write().expect("config write lock");
+            if let Some(ports) = req.vendor_ports {
+                for (k, v) in ports {
+                    cfg.vendor_ports.insert(k, v);
+                }
+            }
+            if let Some(models) = req.vendor_models {
+                cfg.default_vendor_models = models
+                    .into_iter()
+                    .filter_map(|(vendor, opts)| {
+                        let clean: BTreeMap<String, String> = opts
+                            .into_iter()
+                            .filter_map(|(k, v)| {
+                                let v = v.trim().to_string();
+                                if v.is_empty() { None } else { Some((k, v)) }
+                            })
+                            .collect();
+                        if clean.is_empty() {
+                            None
+                        } else {
+                            Some((vendor, clean))
+                        }
+                    })
+                    .collect();
+            }
+            if let Some(rt) = req.routing_table {
+                if !rt.is_empty() {
+                    cfg.routing_table = rt;
+                }
+            }
+            if let Some(hk) = req.global_hotkey {
+                cfg.global_hotkey = hk.trim().to_string();
+            }
+            if let Some(min_tray) = req.minimize_to_tray {
+                cfg.minimize_to_tray = min_tray;
+            }
+            cfg.save_global_overrides()?;
+            cfg.settings_snapshot()
+        };
+        self.inner
+            .events
+            .emit("settings.updated", serde_json::to_value(&snap)?, "");
+        Ok(snap)
+    }
+
+    // --- Repository Management ---
+
+    pub fn register_repo(&self, path_str: &str, name: &str) -> Result<RepoDetail> {
+        let resolved = validate_git_repo(Path::new(path_str))?;
+        let rid = repo_slug(&resolved);
+        let fallback_name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo");
+        let display = if name.trim().is_empty() {
+            fallback_name
+        } else {
+            name.trim()
+        };
+        let row = self
+            .inner
+            .storage
+            .upsert_repo(&rid, display, &resolved.to_string_lossy())?;
+        let live = inspect_repo_live(&resolved, &self.inner.storage)?;
+        let config = RepoConfig::load(&resolved);
+        self.inner.events.emit(
+            "repo.updated",
+            json!({"action": "registered", "repo_id": row.repo_id, "path": row.path}),
+            "",
+        );
+        Ok(RepoDetail {
+            repo_id: row.repo_id,
+            name: row.name,
+            path: row.path,
+            created_at: row.created_at,
+            last_used_at: row.last_used_at,
+            exists: true,
+            live: Some(live),
+            config: Some(config),
+            error: None,
+        })
+    }
+
+    pub fn list_repos(&self) -> Result<Vec<RepoDetail>> {
+        let rows = self.inner.storage.list_repos()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let p = PathBuf::from(&row.path);
+            match inspect_repo_live(&p, &self.inner.storage) {
+                Ok(live) => {
+                    let config = RepoConfig::load(&p);
+                    out.push(RepoDetail {
+                        repo_id: row.repo_id,
+                        name: row.name,
+                        path: row.path,
+                        created_at: row.created_at,
+                        last_used_at: row.last_used_at,
+                        exists: true,
+                        live: Some(live),
+                        config: Some(config),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    out.push(RepoDetail {
+                        repo_id: row.repo_id,
+                        name: row.name,
+                        path: row.path,
+                        created_at: row.created_at,
+                        last_used_at: row.last_used_at,
+                        exists: p.is_dir(),
+                        live: None,
+                        config: None,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_repo(&self, repo_id: &str) -> Result<RepoDetail> {
+        let row = self
+            .inner
+            .storage
+            .get_repo(repo_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
+        let p = PathBuf::from(&row.path);
+        let live = inspect_repo_live(&p, &self.inner.storage)?;
+        let config = RepoConfig::load(&p);
+        Ok(RepoDetail {
+            repo_id: row.repo_id,
+            name: row.name,
+            path: row.path,
+            created_at: row.created_at,
+            last_used_at: row.last_used_at,
+            exists: true,
+            live: Some(live),
+            config: Some(config),
+            error: None,
+        })
+    }
+
+    pub fn update_repo_config(&self, repo_id: &str, cfg: RepoConfig) -> Result<(PathBuf, RepoConfig)> {
+        let row = self
+            .inner
+            .storage
+            .get_repo(repo_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
+        let p = validate_git_repo(Path::new(&row.path))?;
+        let clean = cfg.sanitized();
+        let saved = clean.save(&p)?;
+        self.inner.events.emit(
+            "repo.updated",
+            json!({"action": "config_updated", "repo_id": repo_id, "path": p.to_string_lossy()}),
+            "",
+        );
+        Ok((saved, clean))
+    }
+
+    pub fn list_repo_files(
+        &self,
+        repo_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<RepoFilesResult> {
+        let row = self
+            .inner
+            .storage
+            .get_repo(repo_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
+        let p = validate_git_repo(Path::new(&row.path))?;
+        let files = list_tracked_files(&p, query, limit);
+        let count = files.len();
+        Ok(RepoFilesResult {
+            repo_id: repo_id.to_string(),
+            path: p.to_string_lossy().to_string(),
+            files,
+            count,
+        })
+    }
+
+    pub fn delete_repo(&self, repo_id: &str) -> Result<bool> {
+        let ok = self.inner.storage.delete_repo(repo_id)?;
+        if ok {
+            self.inner.events.emit(
+                "repo.updated",
+                json!({"action": "removed", "repo_id": repo_id}),
+                "",
+            );
+        }
+        Ok(ok)
+    }
+
+    // --- Job Queries, Diff, Logs ---
+
+    pub fn list_jobs(&self, filter: &JobFilter) -> Result<Vec<JobRecord>> {
+        let mut f = filter.clone();
+        if let Some(rp) = f.repo_path.take() {
+            if !rp.trim().is_empty() {
+                f.repo_path = Some(normalize_path(Path::new(&rp)).to_string_lossy().to_string());
+            }
+        }
+        self.inner.storage.list_jobs(&f)
+    }
+
+    pub fn get_job_detail(&self, job_id: &str, log_tail: usize) -> Result<JobDetail> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        let turns = self.inner.storage.list_turns(job_id)?;
+        let reviews = self.inner.storage.list_jobs(&JobFilter {
+            target_job_id: Some(job_id.to_string()),
+            limit: Some(50),
+            ..Default::default()
+        })?;
+        let raw_lines = self.inner.storage.tail_job_log(job_id, log_tail, None)?;
+        let tail = raw_lines
+            .into_iter()
+            .map(|raw| {
+                let parsed = parse_live_log_line(job.vendor, &raw);
+                ParsedLogEntry { raw, parsed }
+            })
+            .collect();
+        Ok(JobDetail {
+            job,
+            turns,
+            reviews,
+            log_tail: tail,
+        })
+    }
+
+    pub fn delete_job(&self, job_id: &str) -> Result<bool> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.status.is_active() {
+            return Err(ParleyError::Conflict(format!(
+                "Cannot delete active job {job_id} (status={}); cancel first.",
+                job.status
+            )));
+        }
+        self.inner.storage.delete_job(job_id)
+    }
+
+    pub fn get_job_log(
+        &self,
+        job_id: &str,
+        tail: usize,
+        turn_no: Option<i64>,
+    ) -> Result<JobLogSnapshot> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        let lines = self.inner.storage.tail_job_log(job_id, tail, turn_no)?;
+        let parsed_lines = lines
+            .iter()
+            .map(|l| parse_live_log_line(job.vendor, l))
+            .collect();
+        Ok(JobLogSnapshot {
+            job_id: job.job_id,
+            vendor: job.vendor,
+            status: job.status,
+            lines,
+            parsed_lines,
+        })
+    }
+
+    pub fn get_job_structured_diff(&self, job_id: &str) -> Result<StructuredDiff> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.branch_name.is_empty() || job.base_branch.is_empty() {
+            return Err(ParleyError::InvalidInput(format!(
+                "Job {job_id} has no git diff branch."
+            )));
+        }
+        Ok(self.inner.worktrees.get_structured_diff(
+            Path::new(&job.repo_path),
+            &job.base_branch,
+            &job.branch_name,
+            240_000,
+        ))
+    }
+
+    pub fn get_job_raw_diff(&self, job_id: &str) -> Result<String> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.branch_name.is_empty() || job.base_branch.is_empty() {
+            return Err(ParleyError::InvalidInput(format!(
+                "Job {job_id} has no git diff branch."
+            )));
+        }
+        let (text, _) = self.inner.worktrees.get_diff_text(
+            Path::new(&job.repo_path),
+            &job.base_branch,
+            &job.branch_name,
+            240_000,
+        );
+        Ok(text)
+    }
+
+    pub fn get_job_blocked_patch(&self, job_id: &str) -> Result<String> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.blocked_patch_path.is_empty() {
+            return Err(ParleyError::NotFound(format!(
+                "No blocked.patch recorded for job {job_id}"
+            )));
+        }
+        let p = Path::new(&job.blocked_patch_path);
+        if !p.is_file() {
+            return Err(ParleyError::NotFound(format!(
+                "blocked.patch file missing: {}",
+                p.display()
+            )));
+        }
+        Ok(std::fs::read_to_string(p)?)
+    }
+
+    pub fn list_consults(
+        &self,
+        repo_path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ConsultGroup>> {
+        let norm_repo = repo_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_path(Path::new(s)).to_string_lossy().to_string());
+        self.inner
+            .storage
+            .list_consult_groups(norm_repo.as_deref(), limit)
+    }
+
+    pub fn get_consult(&self, group_id: &str) -> Result<ConsultGroup> {
+        let jobs = self.inner.storage.list_jobs(&JobFilter {
+            group_id: Some(group_id.to_string()),
+            limit: Some(20),
+            ..Default::default()
+        })?;
+        if jobs.is_empty() {
+            return Err(ParleyError::NotFound(format!(
+                "Consult group not found: {group_id}"
+            )));
+        }
+        let first = &jobs[0];
+        let created_at = jobs
+            .iter()
+            .map(|j| j.created_at.as_str())
+            .min()
+            .unwrap_or("")
+            .to_string();
+        let updated_at = jobs
+            .iter()
+            .map(|j| j.updated_at.as_str())
+            .max()
+            .unwrap_or("")
+            .to_string();
+        Ok(ConsultGroup {
+            group_id: group_id.to_string(),
+            created_at,
+            updated_at,
+            repo_path: first.repo_path.clone(),
+            prompt: first.prompt.clone(),
+            user_verbatim: first.user_verbatim.clone(),
+            vendor_count: jobs.len() as i64,
+            jobs,
+        })
+    }
+
+    pub fn list_slots(&self, repo_path: Option<&str>) -> Result<Vec<WorktreeSlot>> {
+        let norm_repo = repo_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_path(Path::new(s)).to_string_lossy().to_string());
+        self.inner.storage.list_slots(norm_repo.as_deref())
+    }
+
+    pub fn clear_slot_quarantine(
+        &self,
+        repo_path: &str,
+        vendor: Vendor,
+    ) -> Result<WorktreeSlot> {
+        let resolved = normalize_path(Path::new(repo_path))
+            .to_string_lossy()
+            .to_string();
+        let slot = self
+            .inner
+            .storage
+            .get_slot(&resolved, vendor.as_str())?
+            .ok_or_else(|| {
+                ParleyError::NotFound(format!("Slot not found for ({resolved}, {vendor})"))
+            })?;
+        let updated = self.inner.storage.upsert_slot(
+            &resolved,
+            vendor.as_str(),
+            &slot.worktree_path,
+            slot.port,
+            None,
+            Some(false),
+            Some(""),
+            Some(""),
+        )?;
+        self.inner.events.emit(
+            "slot.updated",
+            json!({"repo_path": resolved, "vendor": vendor.as_str(), "quarantined": false}),
+            "",
+        );
+        Ok(updated)
+    }
+
+    // --- Dispatch Submissions ---
+
+    pub async fn submit_delegate(&self, req: DelegateRequest) -> Result<JobRecord> {
+        if req.task.trim().is_empty() {
+            return Err(ParleyError::InvalidInput("task cannot be empty".to_string()));
+        }
+        let repo_path = validate_git_repo(Path::new(&req.repo_path))?;
+        self.auto_register_repo(&repo_path)?;
+        let repo_cfg = RepoConfig::load(&repo_path);
+
+        let is_resume = req.job_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let job = if is_resume {
+            let jid = req.job_id.as_deref().unwrap().trim();
+            let existing = self
+                .inner
+                .storage
+                .get_job(jid)?
+                .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {jid}")))?;
+            if existing.kind != JobKind::Delegate {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Only delegate jobs can be resumed (got kind={}).",
+                    existing.kind
+                )));
+            }
+            if existing.vendor != req.vendor {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Job {jid} belongs to vendor `{}`, not `{}`.",
+                    existing.vendor, req.vendor
+                )));
+            }
+            if existing.status.is_active() {
+                return Err(ParleyError::Conflict(format!(
+                    "Job {jid} is currently {}.",
+                    existing.status
+                )));
+            }
+            if existing.status == JobStatus::Merged {
+                return Err(ParleyError::Conflict(format!(
+                    "Job {jid} is already merged."
+                )));
+            }
+            let old_status = existing.status;
+            let updated = self
+                .inner
+                .storage
+                .update_job(
+                    jid,
+                    JobUpdate {
+                        status: Some(JobStatus::Queued),
+                        error: Some(String::new()),
+                        blocked_reason: Some(String::new()),
+                        ..Default::default()
+                    },
+                )?
+                .expect("resumed job must exist");
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": jid,
+                    "old_status": old_status.as_str(),
+                    "new_status": "queued",
+                    "vendor": req.vendor.as_str()
+                }),
+                jid,
+            );
+            updated
+        } else {
+            let job_id = short_id("j");
+            let base_branch = match req.base_branch.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(b) => b.trim().to_string(),
+                None => get_current_branch(&repo_path)?,
+            };
+            let branch_name = format!("parley/{job_id}");
+            let created = self.inner.storage.create_job(NewJobRecord {
+                job_id: job_id.clone(),
+                group_id: String::new(),
+                kind: JobKind::Delegate,
+                vendor: req.vendor,
+                repo_path: repo_path.to_string_lossy().to_string(),
+                base_branch,
+                branch_name,
+                worktree_path: String::new(),
+                target_job_id: String::new(),
+                status: JobStatus::Queued,
+                prompt: req.task.clone(),
+                user_verbatim: req.user_verbatim.clone(),
+                allowed_paths: req.allowed_paths.clone(),
+                files: Vec::new(),
+                native_session_id: String::new(),
+                turn_count: 0,
+            })?;
+            self.inner.events.emit(
+                "job.created",
+                json!({"job": serde_json::to_value(&created)?}),
+                &job_id,
+            );
+            created
+        };
+
+        let engine = self.clone();
+        let job_id = job.job_id.clone();
+        let task_job_id = job_id.clone();
+        let user_verbatim = if req.user_verbatim.trim().is_empty() {
+            job.user_verbatim.clone()
+        } else {
+            req.user_verbatim.clone()
+        };
+
+        let handle = tokio::spawn(async move {
+            engine
+                .run_delegate_task(
+                    task_job_id.clone(),
+                    repo_path,
+                    repo_cfg,
+                    req.task,
+                    user_verbatim,
+                    is_resume,
+                    req.model,
+                    req.effort,
+                    req.timeout_sec,
+                )
+                .await;
+            engine
+                .inner
+                .bg_tasks
+                .lock()
+                .expect("bg_tasks lock")
+                .remove(&task_job_id);
+        });
+        self.inner
+            .bg_tasks
+            .lock()
+            .expect("bg_tasks lock")
+            .insert(job_id, handle);
+        self.notify_state_change();
+        Ok(job)
+    }
+
+    pub async fn submit_consult(&self, req: ConsultRequest) -> Result<ConsultSubmitResult> {
+        if req.vendors.is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "At least one vendor is required for consult".to_string(),
+            ));
+        }
+        if req.question.trim().is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "question cannot be empty".to_string(),
+            ));
+        }
+
+        let repo_path = validate_git_repo(Path::new(&req.repo_path))?;
+        self.auto_register_repo(&repo_path)?;
+        let repo_cfg = RepoConfig::load(&repo_path);
+        let group_id = short_id("c");
+        let base_branch = get_current_branch(&repo_path)?;
+
+        let mut unique_vendors: Vec<Vendor> = Vec::new();
+        for v in &req.vendors {
+            if !unique_vendors.contains(v) {
+                unique_vendors.push(*v);
+            }
+        }
+
+        let verbatim = if req.user_verbatim.trim().is_empty() {
+            req.question.clone()
+        } else {
+            req.user_verbatim.clone()
+        };
+
+        let mut created_jobs = Vec::with_capacity(unique_vendors.len());
+        for vendor in unique_vendors {
+            let job_id = short_id("j");
+            let job = self.inner.storage.create_job(NewJobRecord {
+                job_id: job_id.clone(),
+                group_id: group_id.clone(),
+                kind: JobKind::Consult,
+                vendor,
+                repo_path: repo_path.to_string_lossy().to_string(),
+                base_branch: base_branch.clone(),
+                branch_name: String::new(),
+                worktree_path: String::new(),
+                target_job_id: String::new(),
+                status: JobStatus::Queued,
+                prompt: req.question.clone(),
+                user_verbatim: verbatim.clone(),
+                allowed_paths: Vec::new(),
+                files: req.files.clone(),
+                native_session_id: String::new(),
+                turn_count: 0,
+            })?;
+            self.inner.events.emit(
+                "job.created",
+                json!({"job": serde_json::to_value(&job)?}),
+                &job_id,
+            );
+            created_jobs.push(job);
+
+            let engine = self.clone();
+            let task_jid = job_id.clone();
+            let rp = repo_path.clone();
+            let rcfg = repo_cfg.clone();
+            let q = req.question.clone();
+            let uv = verbatim.clone();
+            let files = req.files.clone();
+            let req_model = req.model_overrides.get(vendor.as_str()).cloned();
+            let timeout_sec = req.timeout_sec;
+
+            let handle = tokio::spawn(async move {
+                engine
+                    .run_consult_task(
+                        task_jid.clone(),
+                        vendor,
+                        rp,
+                        rcfg,
+                        q,
+                        uv,
+                        files,
+                        req_model,
+                        timeout_sec,
+                    )
+                    .await;
+                engine
+                    .inner
+                    .bg_tasks
+                    .lock()
+                    .expect("bg_tasks lock")
+                    .remove(&task_jid);
+            });
+            self.inner
+                .bg_tasks
+                .lock()
+                .expect("bg_tasks lock")
+                .insert(job_id, handle);
+        }
+
+        self.notify_state_change();
+        let job_ids = created_jobs.iter().map(|j| j.job_id.clone()).collect();
+        Ok(ConsultSubmitResult {
+            group_id,
+            job_ids,
+            jobs: created_jobs,
+        })
+    }
+
+    pub async fn submit_review(&self, req: ReviewRequest) -> Result<JobRecord> {
+        let target = self
+            .inner
+            .storage
+            .get_job(&req.target_job_id)?
+            .ok_or_else(|| {
+                ParleyError::NotFound(format!("Target job not found: {}", req.target_job_id))
+            })?;
+        if target.kind != JobKind::Delegate {
+            return Err(ParleyError::InvalidInput(format!(
+                "Target job {} is not a delegate coding job.",
+                req.target_job_id
+            )));
+        }
+        if target.branch_name.is_empty() {
+            return Err(ParleyError::InvalidInput(format!(
+                "Target job {} has no branch.",
+                req.target_job_id
+            )));
+        }
+
+        let repo_path = validate_git_repo(Path::new(&target.repo_path))?;
+        let repo_cfg = RepoConfig::load(&repo_path);
+        let job_id = short_id("r");
+        let prompt = if req.instructions.trim().is_empty() {
+            format!("Review job {} ({})", target.job_id, target.branch_name)
+        } else {
+            req.instructions.clone()
+        };
+
+        let job = self.inner.storage.create_job(NewJobRecord {
+            job_id: job_id.clone(),
+            group_id: String::new(),
+            kind: JobKind::Review,
+            vendor: req.reviewer,
+            repo_path: repo_path.to_string_lossy().to_string(),
+            base_branch: target.base_branch.clone(),
+            branch_name: target.branch_name.clone(),
+            worktree_path: String::new(),
+            target_job_id: target.job_id.clone(),
+            status: JobStatus::Queued,
+            prompt,
+            user_verbatim: target.user_verbatim.clone(),
+            allowed_paths: Vec::new(),
+            files: Vec::new(),
+            native_session_id: String::new(),
+            turn_count: 0,
+        })?;
+        self.inner.events.emit(
+            "job.created",
+            json!({"job": serde_json::to_value(&job)?}),
+            &job_id,
+        );
+
+        let engine = self.clone();
+        let task_jid = job_id.clone();
+        let handle = tokio::spawn(async move {
+            engine
+                .run_review_task(
+                    task_jid.clone(),
+                    req.reviewer,
+                    target,
+                    repo_path,
+                    repo_cfg,
+                    req.instructions,
+                    req.model,
+                    req.timeout_sec,
+                )
+                .await;
+            engine
+                .inner
+                .bg_tasks
+                .lock()
+                .expect("bg_tasks lock")
+                .remove(&task_jid);
+        });
+        self.inner
+            .bg_tasks
+            .lock()
+            .expect("bg_tasks lock")
+            .insert(job_id, handle);
+        self.notify_state_change();
+        Ok(job)
+    }
+
+    // --- Worker Helpers & Execution ---
+
+    /// True when a queued job was cancelled (or deleted) before acquiring its vendor slot.
+    fn cancelled_before_start(
+        &self,
+        job_id: &str,
+        job: Option<&JobRecord>,
+        cancel_flag: &AtomicBool,
+    ) -> bool {
+        let Some(j) = job else {
+            return true;
+        };
+        if j.status != JobStatus::Cancelled && !cancel_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        if j.status != JobStatus::Cancelled {
+            let _ = self.inner.storage.update_job(
+                job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Cancelled),
+                    ..Default::default()
+                },
+            );
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({"job_id": job_id, "new_status": "cancelled"}),
+                job_id,
+            );
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_delegate_task(
+        &self,
+        job_id: String,
+        repo_path: PathBuf,
+        repo_cfg: RepoConfig,
+        turn_task: String,
+        user_verbatim: String,
+        is_resume: bool,
+        req_model: Option<String>,
+        req_effort: Option<String>,
+        timeout_sec: Option<u64>,
+    ) {
+        let Ok(Some(initial_job)) = self.inner.storage.get_job(&job_id) else {
+            return;
+        };
+        let vendor = initial_job.vendor;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .insert(job_id.clone(), cancel_flag.clone());
+
+        let result: Result<()> = async {
+            let vlock = self.inner.vendor_locks[&vendor].clone();
+            let _guard = vlock.lock().await;
+
+            let job_opt = self.inner.storage.get_job(&job_id)?;
+            if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
+                return Ok(());
+            }
+            let job = job_opt.expect("job checked above");
+
+            let turn_no = job.turn_count + 1;
+            let job_dir = self.inner.storage.job_dir(&job_id)?;
+            let log_path = job_dir.join(format!("turn_{turn_no}.jsonl"));
+
+            self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Running),
+                    turn_count: Some(turn_no),
+                    ..Default::default()
+                },
+            )?;
+            self.inner.events.emit(
+                "job.turn_started",
+                json!({
+                    "job_id": job_id,
+                    "turn_no": turn_no,
+                    "vendor": vendor.as_str(),
+                    "branch_name": job.branch_name
+                }),
+                &job_id,
+            );
+            self.notify_state_change();
+
+            let cfg = self.config_snapshot();
+            let prep = {
+                let eng = self.clone();
+                let rp = repo_path.clone();
+                let bn = job.branch_name.clone();
+                let bb = job.base_branch.clone();
+                let rcfg = repo_cfg.clone();
+                tokio::task::spawn_blocking(move || {
+                    eng.inner.worktrees.prepare_branch_for_turn(
+                        &cfg,
+                        &rp,
+                        vendor.as_str(),
+                        &bn,
+                        &bb,
+                        turn_no == 1,
+                        &rcfg,
+                    )
+                })
+                .await
+                .map_err(|e| ParleyError::Runner(format!("join error: {e}")))??
+            };
+
+            self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    worktree_path: Some(prep.worktree_path.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )?;
+
+            let mut session_id = if is_resume {
+                job.native_session_id.clone()
+            } else {
+                String::new()
+            };
+            let mut cold_reset_diff = String::new();
+            if is_resume && vendor == Vendor::Codex && !session_id.is_empty() {
+                if let Some(last_dt) = parse_iso_utc(&job.last_active_at) {
+                    let idle_min = (Utc::now() - last_dt).num_seconds() as f64 / 60.0;
+                    if idle_min >= repo_cfg.codex_cold_reset_minutes
+                        && job.total_input_tokens >= repo_cfg.codex_cold_reset_tokens
+                    {
+                        session_id.clear();
+                        let eng = self.clone();
+                        let wt = prep.worktree_path.clone();
+                        let bb = job.base_branch.clone();
+                        let (diff_txt, _) = tokio::task::spawn_blocking(move || {
+                            eng.inner.worktrees.get_diff_text(&wt, &bb, "HEAD", 20_000)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        cold_reset_diff = diff_txt;
+                    }
+                }
+            }
+
+            let full_prompt = build_delegate_prompt(
+                &turn_task,
+                &user_verbatim,
+                &job.allowed_paths,
+                &job.branch_name,
+                is_resume,
+                &cold_reset_diff,
+            );
+            let turn_id = self.inner.storage.create_turn(
+                &job_id,
+                turn_no,
+                &full_prompt,
+                &log_path.to_string_lossy(),
+            )?;
+
+            let (model, effort) = self.resolve_model_effort(
+                vendor,
+                &repo_cfg,
+                req_model.as_deref(),
+                req_effort.as_deref(),
+            );
+
+            let events_for_line = self.inner.events.clone();
+            let jid_for_line = job_id.clone();
+            let on_line: Arc<dyn Fn(usize, &str) + Send + Sync> =
+                Arc::new(move |line_no, raw_line| {
+                    events_for_line.emit_live_log(&jid_for_line, turn_no, vendor, line_no, raw_line);
+                });
+
+            let t_req = TurnRequest {
+                job_id: job_id.clone(),
+                turn_no,
+                kind: JobKind::Delegate,
+                vendor,
+                cwd: prep.worktree_path.clone(),
+                prompt: full_prompt,
+                log_path: log_path.clone(),
+                port: prep.port,
+                timeout_sec: timeout_sec.unwrap_or(repo_cfg.turn_timeout_sec) as f64,
+                session_id: session_id.clone(),
+                ephemeral: false,
+                readonly: false,
+                schema: Some(delegate_result_schema()),
+                model,
+                effort,
+                extra_allowed_cmds: Vec::new(),
+                cancel: Some(cancel_flag.clone()),
+                on_stdout_line: Some(on_line),
+            };
+
+            let runner = self.inner.runners[&vendor].clone();
+            let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
+                .await
+                .map_err(|e| ParleyError::Runner(format!("runner join error: {e}")))??;
+
+            let verdict = {
+                let wt = prep.worktree_path.clone();
+                let jid = job_id.clone();
+                let rcfg = repo_cfg.clone();
+                let ap = job.allowed_paths.clone();
+                let jdir = job_dir.clone();
+                let timed_out = t_res.timed_out;
+                tokio::task::spawn_blocking(move || {
+                    stage_scan_and_commit(
+                        &wt,
+                        &jid,
+                        turn_no,
+                        vendor.as_str(),
+                        timed_out,
+                        &rcfg,
+                        &ap,
+                        &jdir,
+                    )
+                })
+                .await
+                .map_err(|e| ParleyError::Runner(format!("safety scan join error: {e}")))??
+            };
+
+            if !verdict.warnings.is_empty() {
+                self.inner.events.emit(
+                    "job.safety_warning",
+                    json!({"job_id": job_id, "warnings": verdict.warnings}),
+                    &job_id,
+                );
+            }
+
+            if !verdict.passed {
+                self.inner.events.emit(
+                    "job.safety_blocked",
+                    json!({
+                        "job_id": job_id,
+                        "hard_blocks": verdict.hard_blocks,
+                        "blocked_patch_path": verdict.blocked_patch_path
+                    }),
+                    &job_id,
+                );
+                if !verdict.worktree_reset_ok {
+                    let repo_str = repo_path.to_string_lossy().to_string();
+                    let wt_str = prep.worktree_path.to_string_lossy().to_string();
+                    let reason = verdict.hard_blocks.join("; ");
+                    self.inner.storage.upsert_slot(
+                        &repo_str,
+                        vendor.as_str(),
+                        &wt_str,
+                        prep.port,
+                        None,
+                        Some(true),
+                        Some(&job_id),
+                        Some(&reason),
+                    )?;
+                    self.inner.events.emit(
+                        "slot.updated",
+                        json!({"repo_path": repo_str, "vendor": vendor.as_str(), "quarantined": true}),
+                        "",
+                    );
+                }
+            }
+
+            let mut test_exit_code: Option<i32> = None;
+            let mut test_output = String::new();
+            if verdict.passed
+                && !repo_cfg.test_cmd.is_empty()
+                && !cancel_flag.load(Ordering::SeqCst)
+            {
+                self.inner.events.emit(
+                    "job.test_started",
+                    json!({"job_id": job_id, "cmd": repo_cfg.test_cmd}),
+                    &job_id,
+                );
+                let mut t_env: HashMap<String, String> = std::env::vars().collect();
+                t_env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+                t_env.insert("PYTHONUTF8".to_string(), "1".to_string());
+                t_env.insert("PORT".to_string(), prep.port.to_string());
+
+                let cmd_str = repo_cfg.test_cmd.clone();
+                let wt = prep.worktree_path.clone();
+                let cf = cancel_flag.clone();
+                let test_res = tokio::task::spawn_blocking(move || {
+                    run_process_in_job(RunProcessOptions {
+                        cmd: ProcessCommand::Shell(cmd_str),
+                        cwd: &wt,
+                        env: &t_env,
+                        stdin_text: None,
+                        timeout_sec: 300.0,
+                        log_path: None,
+                        cancel: Some(cf),
+                        on_stdout_line: None,
+                    })
+                })
+                .await
+                .map_err(|e| ParleyError::Runner(format!("test join error: {e}")))??;
+
+                test_exit_code = Some(test_res.exit_code);
+                let mut combined = test_res.stdout_lines.join("\n");
+                if !test_res.stderr_text.trim().is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(test_res.stderr_text.trim());
+                }
+                test_output = tail_chars(&combined, 12_000);
+                self.inner.events.emit(
+                    "job.test_finished",
+                    json!({
+                        "job_id": job_id,
+                        "exit_code": test_exit_code,
+                        "output_tail": tail_chars(&test_output, 1500)
+                    }),
+                    &job_id,
+                );
+            }
+
+            let diff_stat = {
+                let eng = self.clone();
+                let wt = prep.worktree_path.clone();
+                let bb = job.base_branch.clone();
+                tokio::task::spawn_blocking(move || eng.inner.worktrees.get_diff_stat(&wt, &bb, "HEAD"))
+                    .await
+                    .unwrap_or_default()
+            };
+
+            let mut warnings = verdict.warnings.clone();
+            if t_res.structured.is_none() && !t_res.raw_text.is_empty() {
+                warnings.push(
+                    "Structured JSON output unavailable; degraded gracefully to plain text + git diff."
+                        .to_string(),
+                );
+            }
+
+            let summary = t_res
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("summary"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| t_res.raw_text.chars().take(800).collect());
+
+            let mut blocked_reason = String::new();
+            let final_status = if cancel_flag.load(Ordering::SeqCst) {
+                JobStatus::Cancelled
+            } else if !verdict.passed {
+                blocked_reason = format!("Safety hard block: {}", verdict.hard_blocks.join("; "));
+                JobStatus::Blocked
+            } else if !t_res.ok {
+                JobStatus::Failed
+            } else if let Some(st) = t_res
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("status"))
+                .and_then(Value::as_str)
+                .filter(|st| matches!(*st, "blocked" | "needs_input"))
+            {
+                let qs: Vec<String> = t_res
+                    .structured
+                    .as_ref()
+                    .and_then(|s| s.get("questions"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                blocked_reason = if !qs.is_empty() {
+                    qs.join("; ")
+                } else if !summary.is_empty() {
+                    summary.clone()
+                } else {
+                    format!("Agent reported status={st}")
+                };
+                JobStatus::Blocked
+            } else {
+                JobStatus::AwaitingReview
+            };
+
+            self.inner.storage.finish_turn(
+                turn_id,
+                TurnFinish {
+                    status: final_status.as_str().to_string(),
+                    exit_code: Some(t_res.exit_code),
+                    commit_sha: verdict.commit_sha,
+                    is_wip: t_res.timed_out,
+                    duration_sec: t_res.duration_sec,
+                    input_tokens: t_res.input_tokens,
+                    cache_read_tokens: t_res.cache_read_tokens,
+                    output_tokens: t_res.output_tokens,
+                    raw_text: t_res.raw_text.clone(),
+                    structured: t_res.structured.clone(),
+                    error: if t_res.error.is_empty() {
+                        blocked_reason.clone()
+                    } else {
+                        t_res.error.clone()
+                    },
+                },
+            )?;
+
+            let final_sid = if t_res.session_id.is_empty() {
+                session_id
+            } else {
+                t_res.session_id
+            };
+
+            let updated = self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(final_status),
+                    native_session_id: Some(final_sid),
+                    summary: Some(summary.clone()),
+                    raw_text: Some(t_res.raw_text),
+                    structured: Some(t_res.structured),
+                    diff_stat: Some(diff_stat),
+                    test_output: Some(test_output),
+                    test_exit_code: Some(test_exit_code),
+                    warnings: Some(warnings),
+                    blocked_reason: Some(blocked_reason),
+                    blocked_patch_path: Some(verdict.blocked_patch_path),
+                    error: Some(t_res.error),
+                    last_active_at: Some(utc_now_iso()),
+                    total_input_tokens: Some(job.total_input_tokens + t_res.input_tokens),
+                    total_cache_read_tokens: Some(
+                        job.total_cache_read_tokens + t_res.cache_read_tokens,
+                    ),
+                    total_output_tokens: Some(job.total_output_tokens + t_res.output_tokens),
+                    ..Default::default()
+                },
+            )?;
+
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": job_id,
+                    "old_status": "running",
+                    "new_status": final_status.as_str(),
+                    "vendor": vendor.as_str(),
+                    "summary": summary.chars().take(280).collect::<String>(),
+                    "test_exit_code": test_exit_code,
+                    "job": updated
+                }),
+                &job_id,
+            );
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            let msg = err.to_string();
+            let _ = self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Failed),
+                    error: Some(msg.clone()),
+                    ..Default::default()
+                },
+            );
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": job_id,
+                    "new_status": "failed",
+                    "vendor": vendor.as_str(),
+                    "error": msg
+                }),
+                &job_id,
+            );
+        }
+
+        self.inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .remove(&job_id);
+        self.notify_state_change();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_consult_task(
+        &self,
+        job_id: String,
+        vendor: Vendor,
+        repo_path: PathBuf,
+        repo_cfg: RepoConfig,
+        question: String,
+        user_verbatim: String,
+        files: Vec<String>,
+        req_model: Option<String>,
+        timeout_sec: Option<u64>,
+    ) {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .insert(job_id.clone(), cancel_flag.clone());
+
+        let result: Result<()> = async {
+            let vlock = self.inner.vendor_locks[&vendor].clone();
+            let _guard = vlock.lock().await;
+
+            let job_opt = self.inner.storage.get_job(&job_id)?;
+            if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
+                return Ok(());
+            }
+
+            let log_path = self.inner.storage.job_dir(&job_id)?.join("turn_1.jsonl");
+            self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Running),
+                    turn_count: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            self.inner.events.emit(
+                "job.turn_started",
+                json!({"job_id": job_id, "turn_no": 1, "vendor": vendor.as_str()}),
+                &job_id,
+            );
+            self.notify_state_change();
+
+            let prompt = build_consult_prompt(&question, &user_verbatim, &files);
+            let turn_id = self.inner.storage.create_turn(
+                &job_id,
+                1,
+                &prompt,
+                &log_path.to_string_lossy(),
+            )?;
+            let (model, effort) =
+                self.resolve_model_effort(vendor, &repo_cfg, req_model.as_deref(), None);
+
+            let events_for_line = self.inner.events.clone();
+            let jid_for_line = job_id.clone();
+            let on_line: Arc<dyn Fn(usize, &str) + Send + Sync> =
+                Arc::new(move |line_no, raw_line| {
+                    events_for_line.emit_live_log(&jid_for_line, 1, vendor, line_no, raw_line);
+                });
+
+            let port = self.config_snapshot().port_for_vendor(vendor.as_str());
+            let t_req = TurnRequest {
+                job_id: job_id.clone(),
+                turn_no: 1,
+                kind: JobKind::Consult,
+                vendor,
+                cwd: repo_path,
+                prompt,
+                log_path,
+                port,
+                timeout_sec: timeout_sec.unwrap_or(repo_cfg.readonly_timeout_sec) as f64,
+                session_id: String::new(),
+                ephemeral: true,
+                readonly: true,
+                schema: Some(consult_result_schema()),
+                model,
+                effort,
+                extra_allowed_cmds: Vec::new(),
+                cancel: Some(cancel_flag.clone()),
+                on_stdout_line: Some(on_line),
+            };
+
+            let runner = self.inner.runners[&vendor].clone();
+            let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
+                .await
+                .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))??;
+
+            let status = if cancel_flag.load(Ordering::SeqCst) {
+                JobStatus::Cancelled
+            } else if t_res.ok {
+                JobStatus::Completed
+            } else {
+                JobStatus::Failed
+            };
+
+            let summary = t_res
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("stance"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| t_res.raw_text.chars().take(800).collect());
+
+            self.inner.storage.finish_turn(
+                turn_id,
+                TurnFinish {
+                    status: status.as_str().to_string(),
+                    exit_code: Some(t_res.exit_code),
+                    commit_sha: String::new(),
+                    is_wip: false,
+                    duration_sec: t_res.duration_sec,
+                    input_tokens: t_res.input_tokens,
+                    cache_read_tokens: t_res.cache_read_tokens,
+                    output_tokens: t_res.output_tokens,
+                    raw_text: t_res.raw_text.clone(),
+                    structured: t_res.structured.clone(),
+                    error: t_res.error.clone(),
+                },
+            )?;
+
+            let updated = self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(status),
+                    summary: Some(summary),
+                    raw_text: Some(t_res.raw_text),
+                    structured: Some(t_res.structured),
+                    error: Some(t_res.error),
+                    last_active_at: Some(utc_now_iso()),
+                    total_input_tokens: Some(t_res.input_tokens),
+                    total_cache_read_tokens: Some(t_res.cache_read_tokens),
+                    total_output_tokens: Some(t_res.output_tokens),
+                    session_cleaned: Some(true),
+                    ..Default::default()
+                },
+            )?;
+
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": job_id,
+                    "old_status": "running",
+                    "new_status": status.as_str(),
+                    "vendor": vendor.as_str(),
+                    "job": updated
+                }),
+                &job_id,
+            );
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            let msg = err.to_string();
+            let _ = self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Failed),
+                    error: Some(msg.clone()),
+                    ..Default::default()
+                },
+            );
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": job_id,
+                    "new_status": "failed",
+                    "vendor": vendor.as_str(),
+                    "error": msg
+                }),
+                &job_id,
+            );
+        }
+
+        self.inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .remove(&job_id);
+        self.notify_state_change();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_review_task(
+        &self,
+        job_id: String,
+        reviewer: Vendor,
+        target_job: JobRecord,
+        repo_path: PathBuf,
+        repo_cfg: RepoConfig,
+        instructions: String,
+        req_model: Option<String>,
+        timeout_sec: Option<u64>,
+    ) {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .insert(job_id.clone(), cancel_flag.clone());
+
+        let result: Result<()> = async {
+            let vlock = self.inner.vendor_locks[&reviewer].clone();
+            let _guard = vlock.lock().await;
+
+            let job_opt = self.inner.storage.get_job(&job_id)?;
+            if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
+                return Ok(());
+            }
+
+            let log_path = self.inner.storage.job_dir(&job_id)?.join("turn_1.jsonl");
+            self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Running),
+                    turn_count: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            self.inner.events.emit(
+                "job.turn_started",
+                json!({"job_id": job_id, "turn_no": 1, "vendor": reviewer.as_str()}),
+                &job_id,
+            );
+            self.notify_state_change();
+
+            let (diff_stat, diff_text) = {
+                let eng = self.clone();
+                let rp = repo_path.clone();
+                let bb = target_job.base_branch.clone();
+                let bn = target_job.branch_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    let stat = eng.inner.worktrees.get_diff_stat(&rp, &bb, &bn);
+                    let (txt, _) = eng.inner.worktrees.get_diff_text(&rp, &bb, &bn, 36_000);
+                    (stat, txt)
+                })
+                .await
+                .unwrap_or_default()
+            };
+
+            let prompt = build_review_prompt(&target_job, &diff_stat, &diff_text, &instructions);
+            let turn_id = self.inner.storage.create_turn(
+                &job_id,
+                1,
+                &prompt,
+                &log_path.to_string_lossy(),
+            )?;
+            let (model, effort) =
+                self.resolve_model_effort(reviewer, &repo_cfg, req_model.as_deref(), None);
+
+            let mut extra_cmds = repo_cfg.review_extra_allowed_cmds.clone();
+            if let Some(first_tok) = repo_cfg.test_cmd.split_whitespace().next() {
+                if !first_tok.is_empty() && !extra_cmds.iter().any(|c| c == first_tok) {
+                    extra_cmds.push(first_tok.to_string());
+                }
+            }
+
+            let events_for_line = self.inner.events.clone();
+            let jid_for_line = job_id.clone();
+            let on_line: Arc<dyn Fn(usize, &str) + Send + Sync> =
+                Arc::new(move |line_no, raw_line| {
+                    events_for_line.emit_live_log(&jid_for_line, 1, reviewer, line_no, raw_line);
+                });
+
+            let port = self.config_snapshot().port_for_vendor(reviewer.as_str());
+            let t_req = TurnRequest {
+                job_id: job_id.clone(),
+                turn_no: 1,
+                kind: JobKind::Review,
+                vendor: reviewer,
+                cwd: repo_path,
+                prompt,
+                log_path,
+                port,
+                timeout_sec: timeout_sec.unwrap_or(repo_cfg.readonly_timeout_sec) as f64,
+                session_id: String::new(),
+                ephemeral: true,
+                readonly: true,
+                schema: Some(review_result_schema()),
+                model,
+                effort,
+                extra_allowed_cmds: extra_cmds,
+                cancel: Some(cancel_flag.clone()),
+                on_stdout_line: Some(on_line),
+            };
+
+            let runner = self.inner.runners[&reviewer].clone();
+            let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
+                .await
+                .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))??;
+
+            let status = if cancel_flag.load(Ordering::SeqCst) {
+                JobStatus::Cancelled
+            } else if t_res.ok {
+                JobStatus::Completed
+            } else {
+                JobStatus::Failed
+            };
+
+            let summary = if let Some(s) = t_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("summary"))
+                .and_then(Value::as_str)
+            {
+                let verdict_label = t_res
+                    .structured
+                    .as_ref()
+                    .and_then(|v| v.get("verdict"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if verdict_label.is_empty() {
+                    s.to_string()
+                } else {
+                    format!("[{verdict_label}] {s}")
+                }
+            } else {
+                t_res.raw_text.chars().take(800).collect()
+            };
+
+            self.inner.storage.finish_turn(
+                turn_id,
+                TurnFinish {
+                    status: status.as_str().to_string(),
+                    exit_code: Some(t_res.exit_code),
+                    commit_sha: String::new(),
+                    is_wip: false,
+                    duration_sec: t_res.duration_sec,
+                    input_tokens: t_res.input_tokens,
+                    cache_read_tokens: t_res.cache_read_tokens,
+                    output_tokens: t_res.output_tokens,
+                    raw_text: t_res.raw_text.clone(),
+                    structured: t_res.structured.clone(),
+                    error: t_res.error.clone(),
+                },
+            )?;
+
+            let updated = self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(status),
+                    summary: Some(summary),
+                    raw_text: Some(t_res.raw_text),
+                    structured: Some(t_res.structured),
+                    diff_stat: Some(diff_stat),
+                    error: Some(t_res.error),
+                    last_active_at: Some(utc_now_iso()),
+                    total_input_tokens: Some(t_res.input_tokens),
+                    total_cache_read_tokens: Some(t_res.cache_read_tokens),
+                    total_output_tokens: Some(t_res.output_tokens),
+                    session_cleaned: Some(true),
+                    ..Default::default()
+                },
+            )?;
+
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": job_id,
+                    "old_status": "running",
+                    "new_status": status.as_str(),
+                    "vendor": reviewer.as_str(),
+                    "job": updated
+                }),
+                &job_id,
+            );
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            let msg = err.to_string();
+            let _ = self.inner.storage.update_job(
+                &job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Failed),
+                    error: Some(msg.clone()),
+                    ..Default::default()
+                },
+            );
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({
+                    "job_id": job_id,
+                    "new_status": "failed",
+                    "vendor": reviewer.as_str(),
+                    "error": msg
+                }),
+                &job_id,
+            );
+        }
+
+        self.inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .remove(&job_id);
+        self.notify_state_change();
+    }
+
+    // --- Wait, Preview, Merge, Cleanup, Cancel, Unblock ---
+
+    pub async fn wait_for_jobs(&self, req: WaitRequest) -> Result<WaitResult> {
+        if req.job_ids.is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "job_ids cannot be empty".to_string(),
+            ));
+        }
+        let clamped_sec = req.timeout_sec.clamp(0.2, 60.0);
+        let deadline = Instant::now() + Duration::from_secs_f64(clamped_sec);
+
+        loop {
+            // Register waiter BEFORE reading storage to avoid missed notifications.
+            let notified = self.inner.state_notify.notified();
+
+            let jobs = self.inner.storage.list_jobs(&JobFilter {
+                ids: Some(req.job_ids.clone()),
+                ..Default::default()
+            })?;
+            let by_id: HashMap<&str, &JobRecord> =
+                jobs.iter().map(|j| (j.job_id.as_str(), j)).collect();
+
+            let missing: Vec<&str> = req
+                .job_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !by_id.contains_key(id))
+                .collect();
+            if !missing.is_empty() {
+                return Err(ParleyError::NotFound(format!(
+                    "Unknown job_id(s): {}",
+                    missing.join(", ")
+                )));
+            }
+
+            let ordered: Vec<JobRecord> = req
+                .job_ids
+                .iter()
+                .map(|id| by_id[id.as_str()].clone())
+                .collect();
+            let settled_count = ordered.iter().filter(|j| j.status.is_terminal()).count();
+            let done = match req.mode {
+                WaitMode::All => settled_count == ordered.len(),
+                WaitMode::Any => settled_count > 0,
+            };
+            if done {
+                return Ok(WaitResult {
+                    done: true,
+                    mode: req.mode,
+                    jobs: ordered,
+                });
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(WaitResult {
+                    done: false,
+                    mode: req.mode,
+                    jobs: ordered,
+                });
+            }
+
+            let remaining = deadline - now;
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    pub async fn preview_merge(&self, job_id: &str) -> Result<MergePreview> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.kind != JobKind::Delegate || job.branch_name.is_empty() {
+            return Err(ParleyError::InvalidInput(format!(
+                "Job {job_id} is not a mergeable delegate job."
+            )));
+        }
+        let eng = self.clone();
+        let rp = PathBuf::from(job.repo_path);
+        let bn = job.branch_name;
+        tokio::task::spawn_blocking(move || eng.inner.worktrees.preview_merge(&rp, &bn))
+            .await
+            .map_err(|e| ParleyError::Git(format!("merge preview join error: {e}")))?
+    }
+
+    pub async fn merge_job(&self, job_id: &str, req: MergeRequest) -> Result<MergeResult> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.kind != JobKind::Delegate || job.branch_name.is_empty() {
+            return Err(ParleyError::InvalidInput(format!(
+                "Job {job_id} is not a mergeable coding job."
+            )));
+        }
+        if job.status.is_active() {
+            return Err(ParleyError::Conflict(format!(
+                "Job {job_id} is still {}.",
+                job.status
+            )));
+        }
+        if job.status == JobStatus::Blocked {
+            return Err(ParleyError::Conflict(format!(
+                "Job {job_id} is blocked ({}); resolve before merging.",
+                job.blocked_reason
+            )));
+        }
+
+        let eng = self.clone();
+        let rp = PathBuf::from(job.repo_path);
+        let bn = job.branch_name;
+        let mut res = tokio::task::spawn_blocking(move || {
+            eng.inner
+                .worktrees
+                .merge_branch_into_main(&rp, &bn, req.no_ff, req.delete_branch)
+        })
+        .await
+        .map_err(|e| ParleyError::Git(format!("merge join error: {e}")))??;
+
+        let updated = self.inner.storage.update_job(
+            job_id,
+            JobUpdate {
+                status: Some(JobStatus::Merged),
+                ..Default::default()
+            },
+        )?;
+        self.inner.events.emit(
+            "job.merged",
+            json!({
+                "job_id": job_id,
+                "merged": res.merged,
+                "merge_commit": res.merge_commit,
+                "branch": res.branch,
+                "job": updated
+            }),
+            job_id,
+        );
+
+        if req.cleanup_session {
+            res.cleanup = Some(self.cleanup_job_session(job_id).await?);
+        }
+        self.notify_state_change();
+        Ok(res)
+    }
+
+    pub async fn cleanup_job_session(&self, job_id: &str) -> Result<CleanupResult> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.status.is_active() {
+            return Err(ParleyError::Conflict(format!(
+                "Cannot clean up session while job {job_id} is {}.",
+                job.status
+            )));
+        }
+
+        let vendor = job.vendor;
+        let sid = job.native_session_id.clone();
+        let wt = if job.worktree_path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(job.worktree_path))
+        };
+        let runner = self.inner.runners[&vendor].clone();
+        let res = tokio::task::spawn_blocking(move || runner.cleanup_session(&sid, wt.as_deref()))
+            .await
+            .map_err(|e| ParleyError::Runner(format!("cleanup join error: {e}")))?;
+
+        if res.cleaned {
+            self.inner.storage.update_job(
+                job_id,
+                JobUpdate {
+                    session_cleaned: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            self.inner.events.emit(
+                "job.cleaned",
+                json!({"job_id": job_id, "vendor": vendor.as_str()}),
+                job_id,
+            );
+        }
+        Ok(res)
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<bool> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if let Some(flag) = self
+            .inner
+            .cancel_flags
+            .lock()
+            .expect("cancel_flags lock")
+            .get(job_id)
+            .cloned()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if job.status == JobStatus::Queued {
+            self.inner.storage.update_job(
+                job_id,
+                JobUpdate {
+                    status: Some(JobStatus::Cancelled),
+                    ..Default::default()
+                },
+            )?;
+            self.inner.events.emit(
+                "job.status_changed",
+                json!({"job_id": job_id, "new_status": "cancelled"}),
+                job_id,
+            );
+            self.notify_state_change();
+        }
+        Ok(true)
+    }
+
+    pub async fn unblock_job(&self, job_id: &str, action: UnblockAction) -> Result<JobRecord> {
+        let job = self
+            .inner
+            .storage
+            .get_job(job_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+        if job.status != JobStatus::Blocked {
+            return Err(ParleyError::Conflict(format!(
+                "Job {job_id} is not blocked (status={}).",
+                job.status
+            )));
+        }
+
+        if action == UnblockAction::ApplyPatch {
+            if job.blocked_patch_path.is_empty() || !Path::new(&job.blocked_patch_path).is_file() {
+                return Err(ParleyError::InvalidInput(
+                    "No blocked.patch file found for this job.".to_string(),
+                ));
+            }
+            if job.worktree_path.is_empty() {
+                return Err(ParleyError::InvalidInput(
+                    "No worktree_path recorded for this job.".to_string(),
+                ));
+            }
+        }
+
+        let vendor = job.vendor;
+        let repo_str = job.repo_path.clone();
+        let wt_str = job.worktree_path.clone();
+        let branch_name = job.branch_name.clone();
+        let patch_str = job.blocked_patch_path.clone();
+
+        let updated = {
+            let vlock = self.inner.vendor_locks[&vendor].clone();
+            let _guard = vlock.lock().await;
+
+            let wt_opt = if wt_str.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&wt_str))
+            };
+
+            if let Some(wt) = wt_opt.clone() {
+                if wt.join(".git").exists() {
+                    // Always reset worktree to HEAD and clean non-ignored untracked files under
+                    // vendor lock for both actions; blocked content remains preserved in blocked.patch.
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        run_git(&wt, &["reset", "--hard", "HEAD"], true)?;
+                        run_git(&wt, &["clean", "-fd"], true)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| ParleyError::Git(format!("reset join error: {e}")))??;
+                }
+            }
+
+            if action == UnblockAction::ApplyPatch {
+                let wt = wt_opt.expect("checked non-empty");
+                let jid = job_id.to_string();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    run_git(&wt, &["switch", &branch_name], true)?;
+                    run_git(&wt, &["apply", "--binary", &patch_str], true)?;
+                    run_git(&wt, &["add", "-A"], true)?;
+                    let msg = format!("parley({jid}): human-approved blocked patch");
+                    run_git(&wt, &["commit", "-m", &msg], true)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| ParleyError::Git(format!("apply_patch join error: {e}")))??;
+            }
+
+            self.inner
+                .storage
+                .update_job(
+                    job_id,
+                    JobUpdate {
+                        status: Some(JobStatus::AwaitingReview),
+                        blocked_reason: Some(String::new()),
+                        ..Default::default()
+                    },
+                )?
+                .expect("unblocked job must exist")
+        };
+
+        if let Some(slot) = self.inner.storage.get_slot(&repo_str, vendor.as_str())? {
+            if slot.quarantined && slot.quarantine_job_id == job_id {
+                self.inner.storage.upsert_slot(
+                    &repo_str,
+                    vendor.as_str(),
+                    &slot.worktree_path,
+                    slot.port,
+                    None,
+                    Some(false),
+                    Some(""),
+                    Some(""),
+                )?;
+                self.inner.events.emit(
+                    "slot.updated",
+                    json!({"repo_path": repo_str, "vendor": vendor.as_str(), "quarantined": false}),
+                    "",
+                );
+            }
+        }
+
+        self.inner.events.emit(
+            "job.status_changed",
+            json!({
+                "job_id": job_id,
+                "old_status": "blocked",
+                "new_status": "awaiting_review",
+                "job": updated
+            }),
+            job_id,
+        );
+        self.notify_state_change();
+        Ok(updated)
+    }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(total - max_chars).collect()
+}

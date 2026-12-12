@@ -1,0 +1,428 @@
+//! Async Windows Named Pipe IPC server bound to an in-process `ParleyEngine`.
+
+use std::str::FromStr;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use parley_core::{
+    ConsultRequest, DelegateRequest, GlobalSettingsUpdate, JobFilter, MergeRequest, ParleyEngine,
+    ParleyError, RepoConfig, ReviewRequest, UnblockAction, Vendor, WaitRequest,
+};
+
+#[cfg(not(windows))]
+use crate::protocol::IpcError;
+use crate::protocol::{IpcEventFrame, IpcRequest, IpcResponse, IpcResult};
+
+pub struct IpcServerHandle {
+    pub pipe_name: String,
+    shutdown_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl IpcServerHandle {
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+#[cfg(windows)]
+pub fn start_named_pipe_server(
+    engine: ParleyEngine,
+    pipe_name: String,
+) -> IpcResult<IpcServerHandle> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let initial_server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let pipe_for_loop = pipe_name.clone();
+
+    let task = tokio::spawn(async move {
+        let mut server = initial_server;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = server.connect() => {
+                    match res {
+                        Ok(()) => {
+                            let connected = server;
+                            match ServerOptions::new().create(&pipe_for_loop) {
+                                Ok(next) => server = next,
+                                Err(err) => {
+                                    warn!("Failed to create next pipe instance for {}: {}", pipe_for_loop, err);
+                                    break;
+                                }
+                            }
+                            let eng = engine.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_connection(connected, eng).await {
+                                    debug!("IPC client disconnected: {}", e);
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!("Named pipe connect error on {}: {}", pipe_for_loop, err);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(IpcServerHandle {
+        pipe_name,
+        shutdown_tx,
+        task,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn start_named_pipe_server(
+    _engine: ParleyEngine,
+    _pipe_name: String,
+) -> IpcResult<IpcServerHandle> {
+    Err(IpcError::Protocol(
+        "Windows Named Pipe IPC server is only available on Windows".to_string(),
+    ))
+}
+
+async fn handle_connection<S>(stream: S, engine: ParleyEngine) -> IpcResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: IpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = IpcResponse::err(0, format!("Invalid JSON request: {e}"));
+                write_json_line(&mut write_half, &resp).await?;
+                continue;
+            }
+        };
+
+        if req.method == "events.subscribe" {
+            let since_seq = req.params.get("since_seq").and_then(Value::as_i64);
+            let job_id_filter = req
+                .params
+                .get("job_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            let mut rx = engine.events().subscribe();
+            let head_seq = engine.events().head_seq();
+            let ack = IpcResponse::ok(
+                req.id,
+                json!({
+                    "subscribed": true,
+                    "head_seq": head_seq,
+                    "job_id_filter": job_id_filter
+                }),
+            );
+            write_json_line(&mut write_half, &ack).await?;
+
+            if let Some(since) = since_seq {
+                if let Ok(replayed) = engine
+                    .events()
+                    .replay_since(since, job_id_filter.as_deref())
+                {
+                    for ev in replayed {
+                        write_json_line(&mut write_half, &IpcEventFrame { event: ev }).await?;
+                    }
+                }
+            }
+
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Some(ref f) = job_id_filter {
+                            if !ev.job_id.is_empty() && &ev.job_id != f {
+                                continue;
+                            }
+                        }
+                        if write_json_line(&mut write_half, &IpcEventFrame { event: ev })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            break;
+        }
+
+        let resp = match dispatch_request(&engine, &req.method, req.params).await {
+            Ok(val) => IpcResponse::ok(req.id, val),
+            Err(err) => IpcResponse::err(req.id, err.to_string()),
+        };
+        write_json_line(&mut write_half, &resp).await?;
+    }
+
+    Ok(())
+}
+
+async fn write_json_line<W, T>(writer: &mut W, msg: &T) -> IpcResult<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    let mut bytes = serde_json::to_vec(msg)?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn require_str<'a>(params: &'a Value, key: &str) -> parley_core::Result<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ParleyError::InvalidInput(format!("Missing required string `{key}`")))
+}
+
+async fn dispatch_request(
+    engine: &ParleyEngine,
+    method: &str,
+    params: Value,
+) -> parley_core::Result<Value> {
+    match method {
+        "health" => Ok(serde_json::to_value(engine.health()?)?),
+        "doctor" => {
+            let eng = engine.clone();
+            let report = tokio::task::spawn_blocking(move || eng.doctor())
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(report)?)
+        }
+        "usage" => {
+            let refresh = params
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let repo_path = params
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let eng = engine.clone();
+            let snap = tokio::task::spawn_blocking(move || eng.usage(refresh, repo_path.as_deref()))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(snap)?)
+        }
+        "stats" => {
+            let repo_path = params.get("repo_path").and_then(Value::as_str);
+            Ok(serde_json::to_value(engine.stats(repo_path)?)?)
+        }
+        "settings.get" => Ok(serde_json::to_value(engine.settings())?),
+        "settings.update" => {
+            let req: GlobalSettingsUpdate = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.update_settings(req)?)?)
+        }
+        "repos.list" => Ok(json!({ "repos": engine.list_repos()? })),
+        "repos.register" => {
+            let path = require_str(&params, "path")?;
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            Ok(serde_json::to_value(engine.register_repo(path, name)?)?)
+        }
+        "repos.get" => {
+            let repo_id = require_str(&params, "repo_id")?;
+            Ok(serde_json::to_value(engine.get_repo(repo_id)?)?)
+        }
+        "repos.delete" => {
+            let repo_id = require_str(&params, "repo_id")?;
+            let deleted = engine.delete_repo(repo_id)?;
+            Ok(json!({ "deleted": deleted, "repo_id": repo_id }))
+        }
+        "repos.config.update" => {
+            let repo_id = require_str(&params, "repo_id")?.to_string();
+            let cfg_val = params.get("config").cloned().unwrap_or(Value::Null);
+            let cfg: RepoConfig = serde_json::from_value(cfg_val)?;
+            let (path, saved) = engine.update_repo_config(&repo_id, cfg)?;
+            Ok(json!({
+                "repo_id": repo_id,
+                "config_path": path.to_string_lossy(),
+                "config": saved
+            }))
+        }
+        "repos.files" => {
+            let repo_id = require_str(&params, "repo_id")?;
+            let q = params.get("q").and_then(Value::as_str).unwrap_or("");
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(300) as usize;
+            Ok(serde_json::to_value(engine.list_repo_files(repo_id, q, limit)?)?)
+        }
+        "delegate" => {
+            let req: DelegateRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.submit_delegate(req).await?)?)
+        }
+        "consult" => {
+            let req: ConsultRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.submit_consult(req).await?)?)
+        }
+        "review" => {
+            let req: ReviewRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.submit_review(req).await?)?)
+        }
+        "wait" => {
+            let req: WaitRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.wait_for_jobs(req).await?)?)
+        }
+        "consults.list" => {
+            let repo_path = params.get("repo_path").and_then(Value::as_str);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(30) as usize;
+            Ok(json!({ "consults": engine.list_consults(repo_path, limit)? }))
+        }
+        "consults.get" => {
+            let group_id = require_str(&params, "group_id")?;
+            Ok(serde_json::to_value(engine.get_consult(group_id)?)?)
+        }
+        "jobs.list" => {
+            let filter: JobFilter = if params.is_null() {
+                JobFilter::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(json!({ "jobs": engine.list_jobs(&filter)? }))
+        }
+        "jobs.get" => {
+            let job_id = require_str(&params, "job_id")?;
+            let log_tail = params
+                .get("log_tail")
+                .and_then(Value::as_u64)
+                .unwrap_or(60) as usize;
+            Ok(serde_json::to_value(engine.get_job_detail(job_id, log_tail)?)?)
+        }
+        "jobs.delete" => {
+            let job_id = require_str(&params, "job_id")?;
+            let deleted = engine.delete_job(job_id)?;
+            Ok(json!({ "deleted": deleted, "job_id": job_id }))
+        }
+        "jobs.log" => {
+            let job_id = require_str(&params, "job_id")?;
+            let tail = params
+                .get("tail")
+                .and_then(Value::as_u64)
+                .unwrap_or(120) as usize;
+            let turn_no = params.get("turn_no").and_then(Value::as_i64);
+            Ok(serde_json::to_value(engine.get_job_log(job_id, tail, turn_no)?)?)
+        }
+        "jobs.diff" => {
+            let job_id = require_str(&params, "job_id")?.to_string();
+            let format = params
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("structured")
+                .to_string();
+            let eng = engine.clone();
+            if format == "raw" {
+                let raw = tokio::task::spawn_blocking(move || eng.get_job_raw_diff(&job_id))
+                    .await
+                    .map_err(|e| ParleyError::Git(e.to_string()))??;
+                Ok(json!({ "format": "raw", "diff": raw }))
+            } else {
+                let diff = tokio::task::spawn_blocking(move || eng.get_job_structured_diff(&job_id))
+                    .await
+                    .map_err(|e| ParleyError::Git(e.to_string()))??;
+                Ok(serde_json::to_value(diff)?)
+            }
+        }
+        "jobs.patch" => {
+            let job_id = require_str(&params, "job_id")?;
+            Ok(json!({ "patch": engine.get_job_blocked_patch(job_id)? }))
+        }
+        "jobs.merge_preview" => {
+            let job_id = require_str(&params, "job_id")?;
+            Ok(serde_json::to_value(engine.preview_merge(job_id).await?)?)
+        }
+        "jobs.merge" => {
+            let job_id = require_str(&params, "job_id")?;
+            let req = MergeRequest {
+                no_ff: params.get("no_ff").and_then(Value::as_bool).unwrap_or(true),
+                cleanup_session: params
+                    .get("cleanup_session")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                delete_branch: params
+                    .get("delete_branch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            Ok(serde_json::to_value(engine.merge_job(job_id, req).await?)?)
+        }
+        "jobs.cleanup" => {
+            let job_id = require_str(&params, "job_id")?;
+            Ok(serde_json::to_value(engine.cleanup_job_session(job_id).await?)?)
+        }
+        "jobs.cancel" => {
+            let job_id = require_str(&params, "job_id")?;
+            let ok = engine.cancel_job(job_id).await?;
+            Ok(json!({ "job_id": job_id, "cancel_requested": ok }))
+        }
+        "jobs.unblock" => {
+            let job_id = require_str(&params, "job_id")?;
+            let action_str = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("discard");
+            let action = UnblockAction::from_str(action_str)?;
+            Ok(serde_json::to_value(engine.unblock_job(job_id, action).await?)?)
+        }
+        "slots.list" => {
+            let repo_path = params.get("repo_path").and_then(Value::as_str);
+            Ok(json!({ "slots": engine.list_slots(repo_path)? }))
+        }
+        "slots.clear_quarantine" => {
+            let repo_path = require_str(&params, "repo_path")?;
+            let vendor = Vendor::from_str(require_str(&params, "vendor")?)?;
+            Ok(serde_json::to_value(
+                engine.clear_slot_quarantine(repo_path, vendor)?,
+            )?)
+        }
+        "events.replay" => {
+            let since_seq = params
+                .get("since_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let job_id = params.get("job_id").and_then(Value::as_str);
+            Ok(json!({ "events": engine.events().replay_since(since_seq, job_id)? }))
+        }
+        other => Err(ParleyError::InvalidInput(format!(
+            "Unknown IPC method: {other}"
+        ))),
+    }
+}

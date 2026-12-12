@@ -1,0 +1,191 @@
+# Parley Native GPUI Frontend Handoff (for Claude Code)
+
+> **Ownership Split (Confirmed by User 2026-12-12)**:
+> - **Antigravity** owns the native Rust backend engine (`crates/parley-core`), Windows Named Pipe IPC (`crates/parley-ipc`), native CLI (`crates/parley-cli`), and the host/desktop bridge in `crates/parley-app/src/{main,host,desktop}.rs`.
+> - **Claude Code** owns the entire **GPUI native desktop frontend** inside `crates/parley-app` (replacing `crates/parley-app/src/shell_placeholder.rs` with modular UI views, theming, physics motion, SVG brand marks, structured diff renderer, consult comparison pane, and interactive ConPTY terminal view).
+
+---
+
+## 1. User Design Rules & Aesthetic Guardrails (READ FIRST)
+
+1. **Follow `discuss-design-first`**: Before coding the visual UI, align the exact visual direction, color palette, layout density, and motion feel with the user.
+2. **NO TableZero ivory editorial theme**: The user explicitly noted aesthetic fatigue with the `#FAF9F5` ivory editorial style.
+3. **Avoid "AI-made" & gloomy tells**:
+   - No dark gloomy pitch-black slabs, no bright purple-indigo gradients, no rainbow/neon glows, no decorative glassmorphism blur, no emoji used as UI icons, no pills everywhere.
+   - Use **real brand SVGs** (lobe-icons, MIT — Claude, OpenAI/Codex, Antigravity) rendered via GPUI's built-in `svg()` (`resvg`/`usvg` is already compiled into `gpui 0.3.0`). Never use letter placeholders like `C / X / A`.
+   - Use crisp physics-based transitions where appropriate (`gpui 0.3.0` includes `gpui::spring`).
+4. **Core product invariants**:
+   - **Consult Verbatim Rule**: Never summarize or paraphrase `consult` responses — display each vendor's `structured` (or `raw_text`) verbatim side-by-side alongside `user_verbatim`.
+   - **Global Hotkey Unbound by Default**: `settings.global_hotkey` defaults to `""`; let the user bind/clear it from Settings via `host.set_global_hotkey(...)` + `engine.update_settings(...)`.
+   - **Privacy**: Tray/toast notifications must NOT leak prompt or code content.
+   - **Git Tags**: Commit cleanly and tag UI milestones (`v0.3.0-ui-mvp`, etc.) so future models can compare or rebuild UI layers against clean baselines.
+
+---
+
+## 2. How `parley-app` Wires GPUI to the In-Process Backend
+
+`parley-app` uses official **`gpui = "0.3.0"`** + **`gpui_platform = "0.3.0"`** (DirectX 11 renderer on Windows 11, `windows = "0.62"` shared with `parley-core`).
+
+> Note: If you want to add third-party GPUI UI helper crates later, check compatibility against `gpui 0.3.0` first (`gpui-component 0.13.x` currently depends on `gpui-pre =0.3.16`, which would conflict with official `gpui 0.3.0` unless switched intentionally). Building clean custom GPUI 0.3.0 primitives keeps zero version conflict and full design control.
+
+### Accessing Everything via `cx.global::<ParleyHost>()`
+
+In `crates/parley-app/src/host.rs`, `ParleyHost` implements `gpui::Global` and is installed in `main.rs` before the main window opens:
+
+```rust
+let host = cx.global::<ParleyHost>();
+let engine = host.engine.clone();        // Cloneable handle (Arc<EngineInner>)
+let runtime = host.runtime.clone();      // Arc<tokio::runtime::Runtime>
+let terminals = host.terminals().clone();// Arc<TerminalManager>
+```
+
+### Calling Async Engine Methods from GPUI Without Blocking Frames
+
+`ParleyEngine` async methods (`submit_delegate`, `submit_consult`, `submit_review`, `wait_for_jobs`, `preview_merge`, `merge_job`, `cleanup_job_session`, `cancel_job`, `unblock_job`) run on `host.runtime` (Tokio). Blocking/I/O methods (`doctor`, `usage`, `list_repos`, `get_job_structured_diff`) should also be dispatched onto `host.runtime.spawn_blocking(...)` so the GPUI UI thread stays locked at 120fps.
+
+Pattern for GPUI views:
+
+```rust
+let host = cx.global::<ParleyHost>();
+let engine = host.engine.clone();
+let handle = host.runtime.spawn(async move {
+    engine.submit_delegate(req).await
+});
+
+cx.spawn(async move |this, cx| {
+    if let Ok(Ok(job)) = handle.await {
+        let _ = this.update(cx, |view, cx| {
+            view.on_job_created(job);
+            cx.notify();
+        });
+    }
+}).detach();
+```
+
+*(Tokio `JoinHandle` and `tokio::sync::broadcast::Receiver::recv()` both implement standard `Future` and work cleanly inside GPUI's `cx.spawn`!)*
+
+---
+
+## 3. Complete `ParleyEngine` API Reference (`parley-core`)
+
+### System, Diagnostics, Quota & Settings
+| Method | Sync / Async | Returns / Purpose |
+| :--- | :--- | :--- |
+| `engine.health()` | sync | `HealthSnapshot { ok, version, pid, parley_home, head_seq, active_jobs, total_jobs }` |
+| `engine.doctor()` | blocking | `DoctorReport { parley_home, hooks_pre_push, claude_env_sync, proxy_env, vendors, slots, routing_table }` — checks `claude.exe` + isolated login state + `login_command`, Codex AppX `codex.exe` + sanitized `~/.codex/config.toml`, `agy.exe` |
+| `engine.usage(force_refresh, repo_path)` | blocking | `UsageSnapshot { agy: AgyUsageSnapshot (60s cached TSV), local_stats: StatsSnapshot, note }` |
+| `engine.stats(repo_path)` | sync | `StatsSnapshot { total_jobs, vendors: BTreeMap<String, VendorStats> }` (includes `cache_hit_ratio`) |
+| `engine.settings()` | sync | `SettingsSnapshot { parley_home, vendor_ports, vendor_models, routing_table, global_hotkey, minimize_to_tray }` |
+| `engine.update_settings(GlobalSettingsUpdate)` | sync | Persists `D:\agent\parley\config.toml` and emits `settings.updated` |
+
+### Repositories & `.parley.toml`
+| Method | Sync / Async | Purpose |
+| :--- | :--- | :--- |
+| `host.pick_repo_folder("Select Git Repository")` | Tokio `JoinHandle<Option<PathBuf>>` | Native Win32 folder picker (`rfd`) on blocking pool |
+| `engine.register_repo(path, name)` | blocking | Validates git root, inserts into SQLite, returns `RepoDetail` with live git status + `.parley.toml` |
+| `engine.list_repos()` / `engine.get_repo(repo_id)` | blocking | Live branch, HEAD sha, dirty files, `parley/*` branches, per-vendor slots, `RepoConfig` |
+| `engine.update_repo_config(repo_id, RepoConfig)` | sync | Writes validated `<repo>/.parley.toml` |
+| `engine.list_repo_files(repo_id, query, limit)` | blocking | `git ls-files` for `@files` autocomplete picker |
+| `engine.delete_repo(repo_id)` | sync | Unregisters repo from DB (never deletes files on disk) |
+
+### Multi-Agent Dispatch & Lifecycle
+| Method | Sync / Async | Purpose |
+| :--- | :--- | :--- |
+| `engine.submit_delegate(DelegateRequest)` | async | Starts new `parley/<job_id>` coding job or resumes same native session (`job_id: Some(...)`) |
+| `engine.submit_consult(ConsultRequest)` | async | Parallel read-only blind consultation across multiple vendors (`group_id` + `jobs`) |
+| `engine.submit_review(ReviewRequest)` | async | Cross-vendor read-only review linked via `target_job_id` |
+| `engine.wait_for_jobs(WaitRequest)` | async | Zero-polling `Notify` wait (`WaitMode::All` / `WaitMode::Any`) |
+| `engine.list_jobs(&JobFilter)` | sync | Filter by `ids`, `group_id`, `repo_path`, `kind`, `status`, `target_job_id`, `limit` |
+| `engine.get_job_detail(job_id, log_tail)` | sync | `JobDetail { job, turns, reviews, log_tail: Vec<ParsedLogEntry> }` |
+| `engine.delete_job(job_id)` | sync | Deletes non-active job from DB |
+| `engine.get_job_log(job_id, tail, turn_no)` | sync | Tail raw + parsed lines of latest or specific turn |
+| `engine.list_consults(repo_path, limit)` / `get_consult(group_id)` | sync | Side-by-side consult groups |
+| `engine.get_job_structured_diff(job_id)` | blocking | `StructuredDiff { base_branch, target_ref, truncated, total_files, total_additions, total_deletions, files: Vec<DiffFile> }` |
+| `engine.get_job_raw_diff(job_id)` | blocking | Raw unified diff text |
+| `engine.get_job_blocked_patch(job_id)` | sync | Raw text of `blocked.patch` when safety-blocked |
+| `engine.preview_merge(job_id)` | async | Zero-pollution `git merge-tree --write-tree` conflict & clean-main preflight |
+| `engine.merge_job(job_id, MergeRequest)` | async | Merges `parley/<job>` into clean main repo (`no_ff`, `cleanup_session`, `delete_branch`) |
+| `engine.cleanup_job_session(job_id)` | async | Surgical single-session cleanup (Claude UUID-only / Codex `delete --force` / Agy `conversations clean -y`) |
+| `engine.cancel_job(job_id)` | async | Cancels queued/running job & terminates Win32 Job Object tree (skips `test_cmd`) |
+| `engine.unblock_job(job_id, UnblockAction)` | async | `Discard` or `ApplyPatch` (resets worktree cleanly under vendor lock for both) |
+| `engine.list_slots(repo_path)` / `clear_slot_quarantine(repo_path, vendor)` | sync | Inspect/reset fixed per-vendor worktree slots |
+
+---
+
+## 4. Real-Time Event Subscription (`EventBus`)
+
+Subscribe once in your root UI state:
+
+```rust
+let mut rx = host.subscribe_events();
+```
+
+Each `ParleyEvent` has `{ seq: Option<i64>, stream_seq: Option<u64>, ts, event_type, job_id, payload }`:
+- **Durable milestones (`seq: Some(n)`)**:
+  - `job.created`, `job.turn_started`, `job.safety_warning`, `job.safety_blocked`, `job.test_started`, `job.test_finished`, `job.status_changed`, `job.merged`, `job.cleaned`
+  - `repo.updated`, `slot.updated`, `settings.updated`
+- **High-frequency live log stream (`seq: None`, `stream_seq: Some(n)`)**:
+  - `job.log_line`: `payload = { job_id, turn_no, vendor, line_no, parsed: { kind, text, tools?, usage?, ... }, raw }`
+- Replay missed durable events on reconnect/view mount via `engine.events().replay_since(last_seq, None)`.
+
+---
+
+## 5. Embedded ConPTY Terminal Engine (`TerminalManager`)
+
+Built on `portable-pty` (native Windows ConPTY) + `vt100` screen buffer, with automatic Windows 11 26H2 DSR (`ESC[6n` / `ESC[5n` / `ESC[c`) replies already handled inside `parley-core`.
+
+```rust
+let terminals = host.terminals();
+
+// 1. Open interactive PowerShell in main repo OR any vendor worktree:
+let info = terminals.spawn(TerminalSpawnRequest::shell(&repo_path, "main"))?;
+
+// 2. One-click isolated Claude login directly inside the app:
+let cfg = host.engine.config_snapshot();
+let claude_bin = parley_core::runners::claude::find_claude_binary();
+let login_term = terminals.spawn(TerminalSpawnRequest::claude_isolated_login(
+    &cfg.claude_home(),
+    claude_bin.as_deref(),
+))?;
+
+// 3. Keystrokes & Resize:
+terminals.write(&info.session_id, b"git status\r\n")?;
+terminals.resize(&info.session_id, cols, rows)?;
+
+// 4. Listen to updates & render merged styled spans:
+let mut term_rx = host.subscribe_terminal_events(); // Output | ScreenUpdated | Exited
+let snap: TerminalScreenSnapshot = terminals.screen_snapshot(&info.session_id, scrollback_offset)?;
+// snap.lines -> Vec<TerminalRow { spans: Vec<TerminalSpan { text, fg, bg, bold, italic, underline, inverse }> }>
+```
+
+---
+
+## 6. Native Desktop Integration (`desktop.rs` / `host.rs`)
+
+- **System Tray**: Initialized automatically on the UI thread in `main.rs` (`Show Parley` / `Quit Parley` + left-click toggle). When `settings.minimize_to_tray` is `true`, closing the window keeps the app resident in tray with Named Pipe IPC alive.
+- **Global Hotkey**: Unbound by default. When user edits it in Settings, call both:
+  1. `host.set_global_hotkey(&spec)` (updates OS registration immediately on UI thread; pass `""` to unbind)
+  2. `engine.update_settings(GlobalSettingsUpdate { global_hotkey: Some(spec), ..Default::default() })`
+- **External CLI Interop**: `parley.exe` talks to the running `parley-desktop.exe` over `\\.\pipe\parley-v2-<hash12>`. Any job submitted from `parley.exe` automatically emits `ParleyEvent`s into the desktop UI in real time!
+
+---
+
+## 7. Safe Dev Sandbox & Build Commands
+
+**Never pollute the user's real `D:\agent\parley` while iterating on UI.** Launch with an isolated `PARLEY_HOME`:
+
+```powershell
+$env:PARLEY_HOME = "$env:TEMP\parley-ui-dev"
+cargo run -p parley-app --bin parley-desktop `
+  --config "source.crates-io.replace-with='rsproxy'" `
+  --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
+```
+
+Run backend & IPC regression tests at any time:
+```powershell
+cargo test --workspace --offline `
+  --config "source.crates-io.replace-with='rsproxy'" `
+  --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
+```
+
+**Important Cargo hygiene**: Always pass `--config source.crates-io.replace-with='rsproxy'` on the CLI (or keep `.cargo/config.toml` untracked/gitignored). Never commit mirror config into git so `Cargo.lock` stays clean.

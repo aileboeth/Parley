@@ -1,0 +1,16 @@
+[package]
+name = "parley-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "parley"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+parley-core.workspace = true
+parley-ipc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

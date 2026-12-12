@@ -1,0 +1,31 @@
+//! `parley-core`: zero-UI-dependency in-process native engine for Parley.
+//!
+//! Owns SQLite WAL storage, per-vendor Git worktree slots, stage-then-scan safety guards,
+//! Win32 Job Object process trees, official Claude/Codex/Antigravity CLI runners,
+//! `agy usage` quota telemetry, structured unified diffs, and ConPTY pseudo-terminals.
+
+pub mod claude_sync;
+pub mod config;
+pub mod diff_parser;
+pub mod engine;
+pub mod error;
+pub mod events;
+pub mod git_ops;
+pub mod models;
+pub mod runners;
+pub mod safety;
+pub mod storage;
+pub mod terminal;
+pub mod usage;
+pub mod win_job;
+
+pub use config::{default_parley_home, normalize_path, repo_slug, ParleyConfig, RepoConfig};
+pub use engine::{ParleyEngine, ENGINE_VERSION};
+pub use error::{ParleyError, Result};
+pub use events::{parse_live_log_line, EventBus};
+pub use models::*;
+pub use runners::{TurnRequest, TurnResult, VendorRunner};
+pub use terminal::{
+    TermColor, TerminalEvent, TerminalManager, TerminalRow, TerminalScreenSnapshot,
+    TerminalSessionInfo, TerminalSpan, TerminalSpawnRequest,
+};

@@ -1,0 +1,543 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use tempfile::TempDir;
+
+use parley_core::config::{ParleyConfig, RepoConfig};
+use parley_core::engine::ParleyEngine;
+use parley_core::git_ops::{get_dirty_files, run_git};
+use parley_core::models::{
+    CleanupResult, ConsultRequest, DelegateRequest, JobKind, JobStatus, MergeRequest,
+    ReviewRequest, UnblockAction, Vendor, VendorDiagnostic, WaitMode, WaitRequest,
+};
+use parley_core::runners::{TurnRequest, TurnResult, VendorRunner};
+
+fn init_repo(dir: &Path) {
+    run_git(dir, &["init", "-b", "main"], true).unwrap();
+    run_git(dir, &["config", "user.name", "Parley E2E"], true).unwrap();
+    run_git(dir, &["config", "user.email", "e2e@parley.local"], true).unwrap();
+    std::fs::write(dir.join("hello.txt"), "initial\n").unwrap();
+    run_git(dir, &["add", "-A"], true).unwrap();
+    run_git(dir, &["commit", "-m", "init"], true).unwrap();
+}
+
+enum MockBehavior {
+    WriteCleanFile { filename: String, content: String },
+    WriteSecretEnv,
+    SlowCancelable { delay_ms: u64, started_flag: Arc<AtomicBool> },
+    ConsultOpinion { stance: String },
+    ReviewApprove,
+}
+
+struct MockRunner {
+    vendor: Vendor,
+    behavior: MockBehavior,
+    cleanups: Arc<AtomicUsize>,
+    runs: Arc<AtomicUsize>,
+}
+
+impl VendorRunner for MockRunner {
+    fn vendor(&self) -> Vendor {
+        self.vendor
+    }
+
+    fn detect(&self) -> VendorDiagnostic {
+        VendorDiagnostic {
+            vendor: self.vendor,
+            available: true,
+            binary: format!("mock-{}.exe", self.vendor),
+            hint: String::new(),
+            claude_home: None,
+            auth_initialized: Some(true),
+            login_command: None,
+            uses_user_config_toml: None,
+            configured_model: None,
+            model_provider: None,
+            model_reasoning_effort: None,
+            isolated_from_ide: Some(true),
+        }
+    }
+
+    fn run_turn(&self, req: &TurnRequest) -> parley_core::Result<TurnResult> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if let Some(parent) = req.log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let line = json!({"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}).to_string();
+        let _ = std::fs::write(&req.log_path, format!("{line}\n"));
+        if let Some(cb) = &req.on_stdout_line {
+            cb(1, &line);
+        }
+
+        match &self.behavior {
+            MockBehavior::WriteCleanFile { filename, content } => {
+                std::fs::write(req.cwd.join(filename), content)?;
+                Ok(TurnResult {
+                    ok: true,
+                    exit_code: 0,
+                    timed_out: false,
+                    session_id: format!("sid_{}", self.vendor),
+                    raw_text: format!("Edited {filename}"),
+                    structured: Some(json!({
+                        "status": "done",
+                        "summary": format!("Updated {filename}"),
+                        "changed_files": [filename],
+                        "questions": [],
+                        "notes": ""
+                    })),
+                    input_tokens: 120,
+                    cache_read_tokens: 600,
+                    output_tokens: 45,
+                    duration_sec: 0.1,
+                    error: String::new(),
+                })
+            }
+            MockBehavior::WriteSecretEnv => {
+                std::fs::write(req.cwd.join(".env"), "API_KEY=secret\n")?;
+                Ok(TurnResult {
+                    ok: true,
+                    exit_code: 0,
+                    timed_out: false,
+                    session_id: format!("sid_{}", self.vendor),
+                    raw_text: "wrote .env".to_string(),
+                    structured: Some(json!({
+                        "status": "done",
+                        "summary": "wrote .env",
+                        "changed_files": [".env"],
+                        "questions": [],
+                        "notes": ""
+                    })),
+                    input_tokens: 50,
+                    cache_read_tokens: 0,
+                    output_tokens: 10,
+                    duration_sec: 0.1,
+                    error: String::new(),
+                })
+            }
+            MockBehavior::SlowCancelable {
+                delay_ms,
+                started_flag,
+            } => {
+                started_flag.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_millis(*delay_ms);
+                let mut cancelled = false;
+                while std::time::Instant::now() < deadline {
+                    if let Some(c) = &req.cancel {
+                        if c.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(TurnResult {
+                    ok: !cancelled,
+                    exit_code: if cancelled { -1 } else { 0 },
+                    timed_out: cancelled,
+                    session_id: "sid_slow".to_string(),
+                    raw_text: String::new(),
+                    structured: None,
+                    input_tokens: 10,
+                    cache_read_tokens: 0,
+                    output_tokens: 0,
+                    duration_sec: 0.2,
+                    error: if cancelled {
+                        "cancelled".to_string()
+                    } else {
+                        String::new()
+                    },
+                })
+            }
+            MockBehavior::ConsultOpinion { stance } => Ok(TurnResult {
+                ok: true,
+                exit_code: 0,
+                timed_out: false,
+                session_id: String::new(),
+                raw_text: stance.clone(),
+                structured: Some(json!({
+                    "stance": stance,
+                    "proposal": format!("Detailed proposal from {}", self.vendor),
+                    "risks": ["none"],
+                    "files_checked": ["hello.txt"]
+                })),
+                input_tokens: 90,
+                cache_read_tokens: 30,
+                output_tokens: 40,
+                duration_sec: 0.05,
+                error: String::new(),
+            }),
+            MockBehavior::ReviewApprove => Ok(TurnResult {
+                ok: true,
+                exit_code: 0,
+                timed_out: false,
+                session_id: String::new(),
+                raw_text: "LGTM".to_string(),
+                structured: Some(json!({
+                    "verdict": "approve",
+                    "summary": "Looks clean and well-tested",
+                    "findings": []
+                })),
+                input_tokens: 80,
+                cache_read_tokens: 20,
+                output_tokens: 25,
+                duration_sec: 0.05,
+                error: String::new(),
+            }),
+        }
+    }
+
+    fn cleanup_session(&self, session_id: &str, _wt: Option<&Path>) -> CleanupResult {
+        self.cleanups.fetch_add(1, Ordering::SeqCst);
+        CleanupResult {
+            cleaned: true,
+            reason: String::new(),
+            session_id: session_id.to_string(),
+            removed: Vec::new(),
+            errors: Vec::new(),
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn delegate_review_diff_merge_and_cleanup_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    // Configure passing test command in .parley.toml
+    let mut rcfg = RepoConfig::default();
+    rcfg.test_cmd = "echo TESTS_OK".to_string();
+    rcfg.save(&repo).unwrap();
+    run_git(&repo, &["add", ".parley.toml"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add parley.toml"], true).unwrap();
+
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    runners.insert(
+        Vendor::Codex,
+        Arc::new(MockRunner {
+            vendor: Vendor::Codex,
+            behavior: MockBehavior::WriteCleanFile {
+                filename: "feature.txt".to_string(),
+                content: "built by codex\n".to_string(),
+            },
+            cleanups: cleanups.clone(),
+            runs: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    runners.insert(
+        Vendor::Claude,
+        Arc::new(MockRunner {
+            vendor: Vendor::Claude,
+            behavior: MockBehavior::ReviewApprove,
+            cleanups: cleanups.clone(),
+            runs: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    runners.insert(
+        Vendor::Agy,
+        Arc::new(MockRunner {
+            vendor: Vendor::Agy,
+            behavior: MockBehavior::ConsultOpinion {
+                stance: "use native gpui".to_string(),
+            },
+            cleanups: cleanups.clone(),
+            runs: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+
+    // 1. Delegate coding task to codex
+    let job = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Add feature.txt".to_string(),
+            user_verbatim: "Please add feature.txt".to_string(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+
+    let waited = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![job.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert!(waited.done);
+    let done_job = &waited.jobs[0];
+    assert_eq!(done_job.status, JobStatus::AwaitingReview);
+    assert_eq!(done_job.test_exit_code, Some(0));
+    assert!(done_job.test_output.contains("TESTS_OK"));
+    assert_eq!(done_job.total_cache_read_tokens, 600);
+
+    // 2. Structured diff
+    let diff = engine.get_job_structured_diff(&job.job_id).unwrap();
+    assert_eq!(diff.total_files, 1);
+    assert_eq!(diff.files[0].path, "feature.txt");
+    assert_eq!(diff.total_additions, 1);
+
+    // 3. Cross-vendor review by claude
+    let rev = engine
+        .submit_review(ReviewRequest {
+            target_job_id: job.job_id.clone(),
+            reviewer: Vendor::Claude,
+            instructions: "Check feature.txt".to_string(),
+            model: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let rev_waited = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![rev.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rev_waited.jobs[0].status, JobStatus::Completed);
+    assert!(rev_waited.jobs[0].summary.contains("[approve]"));
+
+    let detail = engine.get_job_detail(&job.job_id, 20).unwrap();
+    assert_eq!(detail.reviews.len(), 1);
+    assert_eq!(detail.turns.len(), 1);
+
+    // 4. Dry-run preview & merge with cleanup
+    let preview = engine.preview_merge(&job.job_id).await.unwrap();
+    assert!(preview.can_merge);
+
+    let merged = engine
+        .merge_job(
+            &job.job_id,
+            MergeRequest {
+                no_ff: true,
+                cleanup_session: true,
+                delete_branch: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(merged.merged);
+    assert!(merged.cleanup.unwrap().cleaned);
+    assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    assert!(repo.join("feature.txt").is_file());
+
+    // 5. Consult parallel blind group
+    let c_res = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Agy],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "Which UI framework?".to_string(),
+            user_verbatim: "Which UI framework?".to_string(),
+            files: vec!["hello.txt".to_string()],
+            model_overrides: Default::default(),
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let c_wait = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: c_res.job_ids.clone(),
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(c_wait.jobs[0].kind, JobKind::Consult);
+    assert_eq!(c_wait.jobs[0].status, JobStatus::Completed);
+    let grp = engine.get_consult(&c_res.group_id).unwrap();
+    assert_eq!(grp.jobs.len(), 1);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn safety_block_and_unblock_discard_resets_worktree_cleanly() {
+    // Regression test for f200d00
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::WriteSecretEnv,
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+    }
+
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+
+    let job = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Write config".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+
+    let waited = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![job.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let blocked = &waited.jobs[0];
+    assert_eq!(blocked.status, JobStatus::Blocked);
+    assert!(engine.get_job_blocked_patch(&job.job_id).unwrap().contains(".env"));
+
+    // Simulate a leftover dirty file in worktree (as if reset failed & quarantined)
+    let wt = Path::new(&blocked.worktree_path);
+    std::fs::write(wt.join("leftover.txt"), "dirty").unwrap();
+
+    let unblocked = engine
+        .unblock_job(&job.job_id, UnblockAction::Discard)
+        .await
+        .unwrap();
+    assert_eq!(unblocked.status, JobStatus::AwaitingReview);
+    assert!(
+        get_dirty_files(wt).unwrap().is_empty(),
+        "unblock(Discard) must reset worktree clean before lifting block"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_skips_tests_and_cancels_queued_job_before_start() {
+    // Regression test for 5c1d425
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    // Marker file created only if test_cmd runs
+    let marker = tmp.path().join("test_ran_marker.txt");
+    let mut rcfg = RepoConfig::default();
+    rcfg.test_cmd = format!("echo RAN > \"{}\"", marker.display());
+    rcfg.save(&repo).unwrap();
+    run_git(&repo, &["add", ".parley.toml"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add test cmd"], true).unwrap();
+
+    let started = Arc::new(AtomicBool::new(false));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::SlowCancelable {
+                    delay_ms: 8000,
+                    started_flag: started.clone(),
+                },
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: runs.clone(),
+            }),
+        );
+    }
+
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+
+    // Job 1 occupies codex slot
+    let j1 = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Long task 1".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+
+    // Wait until j1 actually holds vendor lock
+    let wait_start = std::time::Instant::now();
+    while !started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started.load(Ordering::SeqCst));
+
+    // Job 2 queues behind j1 on codex
+    let j2 = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Queued task 2".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+
+    // Cancel j2 while still queued, then cancel running j1
+    engine.cancel_job(&j2.job_id).await.unwrap();
+    engine.cancel_job(&j1.job_id).await.unwrap();
+
+    let waited = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![j1.job_id.clone(), j2.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert!(waited.done);
+    assert_eq!(waited.jobs[0].status, JobStatus::Cancelled);
+    assert_eq!(waited.jobs[1].status, JobStatus::Cancelled);
+    assert!(!marker.exists(), "Cancelled turn must NOT execute test_cmd");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "Cancelled queued job must NEVER start runner"
+    );
+
+    engine.shutdown().await;
+}

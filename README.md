@@ -1,65 +1,89 @@
-# Parley
+# Parley (Native Rust + GPUI)
 
-Local-first multi-native-agent coding collaboration platform (**Claude Code**, **Codex CLI**, **Antigravity `agy.exe`**).
+Local-first native Windows desktop workbench for multi-native-agent coding collaboration (**Claude Code**, **Codex CLI**, **Antigravity `agy.exe`**).
 
-- **Backend & CLI (`server/`, `cli/parley.py`)**: Single-process FastAPI + WebSocket (`127.0.0.1:8766`), SQLite WAL, fixed per-vendor Git Worktrees (`parley/<job>` branches), Win32 Job Object process trees, stage-then-scan safety hard blocks, non-invasive push prevention, `agy usage` quota reader, and zero-dependency stdlib CLI.
-- **Desktop Frontend (Tauri 2)**: Built separately on top of the REST + WebSocket contract in [`docs/FRONTEND_HANDOFF.md`](docs/FRONTEND_HANDOFF.md).
+> **Architecture Pivot (`v0.2.0`)**: Replaced the early Python FastAPI + Tauri/WebView2 prototype (archived on branch `archive/python-v0.1` / tag `v0.1.1-python-prototype`) with a **single-executable, zero-WebView2, in-process native Rust + GPUI workbench**.
 
 ---
 
-## Red Lines
+## Product Red Lines
 
-1. Zero reverse proxy, zero OAuth token extraction, zero custom model wrapper.
-2. Every official CLI runs in its own native harness, keeping its own subscription and prompt cache.
+1. **Zero reverse proxy, zero OAuth token extraction, zero custom model wrapper.**
+2. Every official CLI stays in its own native client harness, preserving subscriptions and prompt caches.
 3. All runtime data lives cleanly under `PARLEY_HOME` (default `D:\agent\parley`).
+4. Global hotkeys default to **unbound** (user-configurable in settings).
 
 ---
 
-## Quick Start (Backend + CLI)
+## Workspace Layout
 
-### 1. One-time isolated Claude seat login
-Isolates headless Claude seats from global `~/.claude/settings.json` hooks and global `CLAUDE.md`:
+```text
+crates/
+├── parley-core/   # Zero-UI in-process engine (SQLite WAL, Git worktrees, safety guard,
+│                  # Win32 Job Objects, Claude/Codex/agy runners, structured diff, ConPTY)
+├── parley-ipc/    # Windows Named Pipe NDJSON IPC server & client (immune to HTTP_PROXY)
+├── parley-cli/    # Native `parley.exe` CLI (talks to desktop via Named Pipe, or --standalone)
+└── parley-app/    # GPUI 0.3 desktop workbench (`parley-desktop.exe`) + tray/hotkey/folder picker
+docs/
+└── CLAUDE_GPUI_HANDOFF.md   # Complete Rust API & UI handoff contract for Claude Code
+```
+
+---
+
+## Build & Test (Windows)
+
+If direct `crates.io` TLS fails behind local proxy, pass the `rsproxy` mirror flags inline (do not commit `.cargo/config.toml`):
+
 ```powershell
+# Build desktop app + CLI
+cargo build --workspace `
+  --config "source.crates-io.replace-with='rsproxy'" `
+  --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
+
+# Run full automated test suite (isolated in TempDir, never touches D:\agent\parley)
+cargo test --workspace `
+  --config "source.crates-io.replace-with='rsproxy'" `
+  --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
+```
+
+---
+
+## Quick Start
+
+### 1. Launch desktop workbench (binds Named Pipe IPC automatically)
+```powershell
+.\target\debug\parley-desktop.exe
+```
+
+### 2. Inspect environment, official CLIs & isolated Claude login
+```powershell
+.\target\debug\parley.exe health
+.\target\debug\parley.exe doctor
+.\target\debug\parley.exe usage
+
+# One-time isolated Claude seat login (or trigger inside Parley's embedded ConPTY terminal):
 $env:CLAUDE_CONFIG_DIR = "D:\agent\parley\claude-home"
 claude /login
 ```
 
-### 2. Start the backend daemon
-Double-click `scripts\start-backend.bat` (or run `.\scripts\start-backend.ps1` in your own terminal). Stop via `scripts\stop-backend.bat`.
-
-### 3. Verify environment & quota
-```powershell
-.\scripts\parley.cmd doctor
-.\scripts\parley.cmd usage
-```
-
-### 4. Core CLI Commands (all prompts safe via stdin `-` or `--file`)
+### 3. CLI commands (via Named Pipe to desktop, or `--standalone` without desktop)
 ```powershell
 # Register a git repository
-.\scripts\parley.cmd repos --add D:\path\to\repo
+.\target\debug\parley.exe repos --add D:\path\to\repo
 
 # Parallel blind read-only consultation BEFORE big changes
-@"
-Should we split this service or keep it in-process?
-"@ | .\scripts\parley.cmd consult codex,agy --repo D:\path\to\repo -
+"Should we split this crate or keep it in-process?" | .\target\debug\parley.exe consult codex,agy --repo D:\path\to\repo -
 
 # Delegate coding task (or follow up on same native session with --job)
-@"
-Implement unit tests for parser edge cases.
-"@ | .\scripts\parley.cmd delegate codex --repo D:\path\to\repo -
+"Implement parser edge-case unit tests." | .\target\debug\parley.exe delegate codex --repo D:\path\to\repo -
 
-# Blocking wait (run in background inside Claude Code / Antigravity to auto-wake!)
-.\scripts\parley.cmd wait --all j_1234abcd
+# Blocking wait (run in background inside an agent for auto-wakeup)
+.\target\debug\parley.exe wait --all j_1234abcd
 
 # Cross-vendor read-only review
-.\scripts\parley.cmd review j_1234abcd claude
+.\target\debug\parley.exe review j_1234abcd claude
 
-# Preview merge conflicts (dry-run merge-tree), merge, and clean native session
-.\scripts\parley.cmd merge j_1234abcd --preview
-.\scripts\parley.cmd merge j_1234abcd --cleanup
-```
-
-### 5. Running Backend Tests
-```powershell
-.\.venv\Scripts\python.exe -m pytest -v
+# Dry-run conflict preview (zero pollution) and merge with session cleanup
+.\target\debug\parley.exe merge j_1234abcd --preview
+.\target\debug\parley.exe merge j_1234abcd --cleanup
 ```
