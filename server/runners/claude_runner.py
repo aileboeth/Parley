@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
+import re
 import shutil
-import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,8 @@ from server.config import ServerConfig
 from server.git_ops import build_seat_env
 from server.runners.base import BaseRunner, TurnRequest, TurnResult, extract_json_fallback
 from server.win_job import run_process_in_job
+
+_SESSION_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def find_claude_binary() -> str | None:
@@ -256,37 +257,50 @@ class ClaudeRunner(BaseRunner):
         )
 
     def cleanup_session(self, session_id: str, worktree_path: Path | None = None) -> dict[str, Any]:
-        exe = find_claude_binary()
-        if not exe:
-            return {"cleaned": False, "reason": "claude binary not found"}
-        if worktree_path is None:
-            return {"cleaned": False, "reason": "worktree_path required for safe claude purge"}
+        """Delete ONE session's data from the isolated claude-home.
 
-        wt_resolved = worktree_path.resolve()
-        wt_root = self.config.worktrees_dir.resolve()
-        try:
-            wt_resolved.relative_to(wt_root)
-        except ValueError:
-            return {
-                "cleaned": False,
-                "reason": f"Refused to purge path outside Parley worktrees root: {wt_resolved}",
-            }
+        `claude purge <worktree>` would delete every session of that project directory, and
+        all Claude delegate jobs of a repo share one fixed worktree, so purging after one job
+        would break follow-ups on the others. Only files named by this session id are removed,
+        and only inside Parley's own `CLAUDE_CONFIG_DIR` (never the user's ~/.claude).
+        """
+        sid = (session_id or "").strip()
+        if not sid:
+            return {"cleaned": True, "reason": "no session_id to delete"}
+        if not _SESSION_ID_RE.fullmatch(sid):
+            return {"cleaned": False, "reason": f"Refused: unexpected session id format: {sid!r}"}
 
-        env = os.environ.copy()
-        env["CLAUDE_CONFIG_DIR"] = str(self.config.claude_home)
-        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-        res = subprocess.run(
-            [exe, "purge", "-y", str(wt_resolved)],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-        )
+        home = self.config.claude_home.resolve()
+        targets: list[Path] = []
+        projects = home / "projects"
+        if projects.is_dir():
+            for proj in projects.iterdir():
+                if proj.is_dir():
+                    targets.extend(p for p in (proj / f"{sid}.jsonl", proj / sid) if p.exists())
+        for sub in ("file-history", "session-env"):
+            p = home / sub / sid
+            if p.exists():
+                targets.append(p)
+
+        removed: list[str] = []
+        errors: list[str] = []
+        for p in targets:
+            try:
+                p.resolve().relative_to(home)
+            except ValueError:
+                errors.append(f"outside claude-home: {p}")
+                continue
+            try:
+                if p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+                removed.append(p.relative_to(home).as_posix())
+            except OSError as exc:
+                errors.append(f"{p.name}: {exc}")
         return {
-            "cleaned": res.returncode == 0,
-            "exit_code": res.returncode,
-            "stdout": res.stdout.strip()[:300],
-            "stderr": res.stderr.strip()[:300],
+            "cleaned": not errors,
+            "session_id": sid,
+            "removed": removed,
+            "errors": errors,
         }

@@ -60,10 +60,26 @@ def test_claude_env_sync_and_runner(tmp_path: Path, monkeypatch) -> None:
     assert "--exclude-dynamic-system-prompt-sections" in argv1
     assert "--strict-mcp-config" in argv1
 
-    # Guard refuses purge outside Parley worktrees
-    res = runner.cleanup_session("sid-1", worktree_path=tmp_path / "outside")
-    assert res["cleaned"] is False
-    assert "outside Parley worktrees" in res["reason"]
+    # Cleanup removes ONE session's data from the isolated claude-home and keeps the
+    # other sessions of the same (shared) worktree project resumable.
+    sid_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    sid_b = "bbbbbbbb-1111-2222-3333-444444444444"
+    proj = cfg.claude_home / "projects" / "D--agent-parley-worktrees-demo-claude"
+    proj.mkdir(parents=True)
+    for sid in (sid_a, sid_b):
+        (proj / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
+        (proj / sid / "subagents").mkdir(parents=True)
+        (cfg.claude_home / "file-history" / sid).mkdir(parents=True)
+        (cfg.claude_home / "session-env" / sid).mkdir(parents=True)
+    res = runner.cleanup_session(sid_a, worktree_path=tmp_path / "anywhere")
+    assert res["cleaned"] is True and len(res["removed"]) == 4
+    assert not (proj / f"{sid_a}.jsonl").exists() and not (proj / sid_a).exists()
+    assert not (cfg.claude_home / "file-history" / sid_a).exists()
+    assert (proj / f"{sid_b}.jsonl").is_file() and (proj / sid_b).is_dir()
+    assert (cfg.claude_home / "session-env" / sid_b).is_dir()
+    # Anything that is not a session UUID (e.g. a path) is refused.
+    bad = runner.cleanup_session("..\\..\\x", worktree_path=None)
+    assert bad["cleaned"] is False and "Refused" in bad["reason"]
 
 
 def test_codex_config_sanitization_and_runner(tmp_path: Path, monkeypatch) -> None:
