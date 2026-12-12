@@ -198,7 +198,13 @@ def create_app(
 
         async def _exit_soon() -> None:
             await asyncio.sleep(0.15)
-            os.kill(os.getpid(), signal.SIGTERM)
+            server = getattr(app.state, "uvicorn_server", None)
+            if server is not None:
+                # Graceful: lifespan shutdown runs (cancel jobs, close SQLite).
+                server.should_exit = True
+            else:
+                # Not started via main(); on Windows this is a hard TerminateProcess.
+                os.kill(os.getpid(), signal.SIGTERM)
 
         asyncio.create_task(_exit_soon())
         return {"shutting_down": True, "pid": os.getpid()}
@@ -514,13 +520,22 @@ def create_app(
             reader_task = asyncio.create_task(_reader())
             try:
                 while True:
-                    try:
-                        ev = await asyncio.wait_for(sub.queue.get(), timeout=20.0)
-                        await websocket.send_json(ev)
-                    except asyncio.TimeoutError:
+                    get_task = asyncio.ensure_future(sub.queue.get())
+                    done, _ = await asyncio.wait(
+                        {get_task, reader_task}, timeout=20.0, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if reader_task in done:
+                        # Client went away (or sent a close): stop now, not at the next ping.
+                        get_task.cancel()
+                        break
+                    if get_task in done:
+                        await websocket.send_json(get_task.result())
+                    else:
+                        get_task.cancel()
                         await websocket.send_json({"type": "ping", "head_seq": event_bus.head_seq()})
             finally:
                 reader_task.cancel()
+                await asyncio.gather(reader_task, return_exceptions=True)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
@@ -548,7 +563,17 @@ def main() -> None:
         cfg.allow_shutdown = True
 
     app = create_app(cfg)
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=cfg.host,
+            port=cfg.port,
+            log_level="info",
+            timeout_graceful_shutdown=5,
+        )
+    )
+    app.state.uvicorn_server = server
+    server.run()
 
 
 if __name__ == "__main__":

@@ -260,6 +260,22 @@ def test_tauri_cors_repos_config_ws_streaming_and_full_flow(tmp_path: Path) -> N
         assert stats["vendors"]["codex"]["merged_jobs"] == 1
 
 
+def test_shutdown_endpoint_asks_uvicorn_to_exit_gracefully(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    cfg = ServerConfig(parley_home=tmp_path / "parley", allow_shutdown=True)
+    app = create_app(cfg, runners={v: MockRunner(v) for v in ("claude", "codex", "agy")})
+    fake_server = SimpleNamespace(should_exit=False)
+    app.state.uvicorn_server = fake_server
+    with TestClient(app) as client:
+        assert client.post("/api/v1/system/shutdown").json()["shutting_down"] is True
+        for _ in range(40):
+            if fake_server.should_exit:
+                break
+            time.sleep(0.05)
+    assert fake_server.should_exit is True
+
+
 def test_optional_api_token_and_cli_roundtrip(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     token = "parley-test-secret-token"
