@@ -13,10 +13,13 @@ use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
 use crate::runners::claude::sanitize_claude_env;
 use crate::runners::{
-    extract_json_fallback, extract_rate_limit_reset_hint, CompactResult, SessionErrorKind,
-    TurnRequest, TurnResult, VendorRunner,
+    extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
+    resolve_turn_timeouts, CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
 };
-use crate::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProcessOptions};
+use crate::win_job::{
+    run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
+    RunProcessOptions,
+};
 
 /// Historical inline prompt threshold (kept exported for compatibility; stream-json stdin
 /// eliminates command-line length spills during normal headless runs).
@@ -321,6 +324,18 @@ impl AgyRunner {
         Ok(self.build_stream_argv_for_binary(exe, req, schema_file))
     }
 
+    fn effective_print_timeout_sec(&self, req: &TurnRequest) -> u64 {
+        let cfg = self.cfg();
+        let timeouts = resolve_turn_timeouts(&cfg, req);
+        if timeouts.hard_timeout_sec > 0.0 {
+            (timeouts.hard_timeout_sec.ceil() as u64).max(30)
+        } else if cfg.idle_timeout_sec > 0 {
+            cfg.idle_timeout_sec.saturating_mul(10).clamp(3_600, 14_400)
+        } else {
+            14_400
+        }
+    }
+
     /// Build `agy` stream-json argv for a specific binary path (testable even if `agy` is absent).
     pub fn build_stream_argv_for_binary(
         &self,
@@ -328,7 +343,7 @@ impl AgyRunner {
         req: &TurnRequest,
         schema_file: Option<&Path>,
     ) -> Vec<String> {
-        let timeout_i = (req.timeout_sec as i64).max(30);
+        let timeout_i = self.effective_print_timeout_sec(req);
         let mut argv = vec![
             exe,
             "--input-format".to_string(),
@@ -381,7 +396,7 @@ impl AgyRunner {
             ParleyError::Runner("Antigravity CLI (`agy.exe`) not found.".to_string())
         })?;
 
-        let timeout_i = (req.timeout_sec as i64).max(30);
+        let timeout_i = self.effective_print_timeout_sec(req);
         let mut argv = vec![
             exe,
             "--output-format".to_string(),
@@ -561,7 +576,12 @@ impl AgyRunner {
         if proc_res.cancelled && error_msg.is_empty() {
             error_msg = "Cancelled".to_string();
         } else if proc_res.timed_out && error_msg.is_empty() {
-            error_msg = format!("Antigravity turn timed out after {}s", proc_res.duration_sec);
+            error_msg = format_turn_timeout_error(
+                "Antigravity",
+                proc_res.duration_sec,
+                proc_res.timed_out_idle,
+                None,
+            );
         } else if proc_res.exit_code != 0 && error_msg.is_empty() {
             let trimmed: String = proc_res.stderr_text.trim().chars().take(500).collect();
             error_msg = if !trimmed.is_empty() {
@@ -603,6 +623,7 @@ impl AgyRunner {
                 ok,
                 exit_code: proc_res.exit_code,
                 timed_out: proc_res.timed_out,
+                timed_out_idle: proc_res.timed_out_idle,
                 session_id,
                 raw_text,
                 structured,
@@ -691,19 +712,36 @@ impl VendorRunner for AgyRunner {
         )?;
         sanitize_agy_env(&mut env);
 
-        let proc_res = run_process_in_job(RunProcessOptions {
-            cmd: ProcessCommand::Argv(argv),
-            cwd: &req.cwd,
-            env: &env,
-            stdin_text: Some(&stdin_payload),
-            timeout_sec: req.timeout_sec + 15.0,
-            log_path: Some(&req.log_path),
-            cancel: req.cancel.clone(),
-            on_stdout_line: req.on_stdout_line.clone(),
-        })?;
+        let timeouts = resolve_turn_timeouts(&cfg, req);
+        let win_hard_timeout = if timeouts.hard_timeout_sec > 0.0 {
+            timeouts.hard_timeout_sec + 15.0
+        } else {
+            0.0
+        };
+        let proc_res = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Argv(argv),
+                cwd: &req.cwd,
+                env: &env,
+                stdin_text: Some(&stdin_payload),
+                timeout_sec: win_hard_timeout,
+                log_path: Some(&req.log_path),
+                cancel: req.cancel.clone(),
+                on_stdout_line: req.on_stdout_line.clone(),
+            },
+            timeouts.idle_timeout_sec,
+        )?;
 
         let (mut result, observed_conv_id) =
             Self::parse_stream_json_with_observed(&proc_res, &req.session_id);
+        if proc_res.timed_out && proc_res.timed_out_idle {
+            result.error = format_turn_timeout_error(
+                "Antigravity",
+                proc_res.duration_sec,
+                true,
+                timeouts.idle_timeout_sec,
+            );
+        }
         if req.is_ephemeral() {
             let cleanup_id = if !result.session_id.is_empty() {
                 Some(result.session_id.clone())

@@ -230,6 +230,39 @@ pub struct RoutingRule {
     pub vendor: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeWritePermission {
+    #[default]
+    SafeWrite,
+    EditsOnly,
+    FullAccess,
+}
+
+impl ClaudeWritePermission {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClaudeWritePermission::SafeWrite => "safe_write",
+            ClaudeWritePermission::EditsOnly => "edits_only",
+            ClaudeWritePermission::FullAccess => "full_access",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "edits_only" | "edits-only" | "edits" => ClaudeWritePermission::EditsOnly,
+            "full_access" | "full-access" | "full" => ClaudeWritePermission::FullAccess,
+            _ => ClaudeWritePermission::SafeWrite,
+        }
+    }
+}
+
+impl fmt::Display for ClaudeWritePermission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsSnapshot {
     pub parley_home: String,
@@ -256,6 +289,14 @@ pub struct SettingsSnapshot {
     pub spill_ttl_days: u64,
     #[serde(default = "default_true")]
     pub direct_auto_undo_commits: bool,
+    #[serde(default)]
+    pub claude_write_permission: ClaudeWritePermission,
+    #[serde(default = "default_true")]
+    pub claude_load_project_instructions: bool,
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u64,
+    #[serde(default)]
+    pub max_turn_timeout_sec: u64,
 }
 
 fn default_agy_window() -> u64 {
@@ -272,6 +313,10 @@ fn default_events_cap() -> usize {
 
 fn default_spill_days() -> u64 {
     14
+}
+
+fn default_idle_timeout_sec() -> u64 {
+    180
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -299,6 +344,14 @@ pub struct GlobalSettingsUpdate {
     pub spill_ttl_days: Option<u64>,
     #[serde(default)]
     pub direct_auto_undo_commits: Option<bool>,
+    #[serde(default)]
+    pub claude_write_permission: Option<ClaudeWritePermission>,
+    #[serde(default)]
+    pub claude_load_project_instructions: Option<bool>,
+    #[serde(default)]
+    pub idle_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub max_turn_timeout_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -843,4 +896,42 @@ pub struct UsageSnapshot {
     pub agy: AgyUsageSnapshot,
     pub local_stats: StatsSnapshot,
     pub note: String,
+}
+
+// --- Workspace Health & Recovery ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PausedGitOp {
+    /// "merge" | "rebase" | "cherry-pick" | "revert"
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokenSlotInfo {
+    pub vendor: Vendor,
+    pub worktree_path: String,
+    pub quarantined: bool,
+    pub dirty_files: Vec<String>,
+    pub paused_op: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomWorkspaceHealth {
+    pub room_id: String,
+    pub repo_path: String,
+    pub paused_git_op: Option<PausedGitOp>,
+    pub broken_slots: Vec<BrokenSlotInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlotRecoveryResult {
+    pub room_id: String,
+    pub vendor: Vendor,
+    pub worktree_path: String,
+    pub saved_patch_path: Option<String>,
+    pub cleared_quarantine: bool,
+    pub aborted_op: Option<String>,
+    pub message: String,
 }

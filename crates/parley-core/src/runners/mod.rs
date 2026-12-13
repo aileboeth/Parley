@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::ParleyConfig;
 use crate::error::Result;
 use crate::models::{CleanupResult, JobKind, Vendor, VendorDiagnostic};
 
@@ -157,11 +158,68 @@ impl TurnRequest {
 
 pub type RunnerTurnRequest = TurnRequest;
 
+/// Resolved effective timeouts for a vendor turn:
+/// - `hard_timeout_sec`: total wall-clock cap in seconds (`0.0` = unlimited while outputting).
+/// - `idle_timeout_sec`: `Some(secs)` when no-output idle timeout is active, `None` when disabled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveTurnTimeouts {
+    pub hard_timeout_sec: f64,
+    pub idle_timeout_sec: Option<f64>,
+}
+
+/// Resolve effective `(hard_timeout_sec, idle_timeout_sec)` from global `ParleyConfig`
+/// and per-turn `TurnRequest`.
+///
+/// - When `req.timeout_sec > 0.0`, it sets the explicit wall-clock cap.
+/// - When `req.timeout_sec <= 0.0` (or non-finite), falls back to `cfg.max_turn_timeout_sec`
+///   (`0` = unlimited total duration while outputting).
+/// - `idle_timeout_sec` is taken from `cfg.idle_timeout_sec` (`0` = disabled).
+pub fn resolve_turn_timeouts(cfg: &ParleyConfig, req: &TurnRequest) -> EffectiveTurnTimeouts {
+    let hard_timeout_sec = if req.timeout_sec.is_finite() && req.timeout_sec > 0.0 {
+        req.timeout_sec
+    } else {
+        cfg.max_turn_timeout_sec as f64
+    };
+    let idle_timeout_sec = if cfg.idle_timeout_sec > 0 {
+        Some(cfg.idle_timeout_sec as f64)
+    } else {
+        None
+    };
+    EffectiveTurnTimeouts {
+        hard_timeout_sec,
+        idle_timeout_sec,
+    }
+}
+
+/// Format a clear timeout error message distinguishing idle (no-output) vs total wall-clock timeout.
+pub(crate) fn format_turn_timeout_error(
+    vendor_label: &str,
+    duration_sec: f64,
+    timed_out_idle: bool,
+    configured_idle_sec: Option<f64>,
+) -> String {
+    if timed_out_idle {
+        if let Some(idle_s) = configured_idle_sec {
+            let idle_rounded = idle_s.round() as u64;
+            if duration_sec > idle_s + 2.0 {
+                return format!(
+                    "{vendor_label} turn timed out after {idle_rounded}s of no output (total {duration_sec}s)"
+                );
+            }
+        }
+        format!("{vendor_label} turn timed out after {duration_sec}s of no output")
+    } else {
+        format!("{vendor_label} turn timed out after {duration_sec}s")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TurnResult {
     pub ok: bool,
     pub exit_code: i32,
     pub timed_out: bool,
+    /// True when the timeout was caused by silence (`idle_timeout_sec`) rather than total duration.
+    pub timed_out_idle: bool,
     /// Native CLI session/thread/conversation ID. Empty when the session is absent or
     /// failed before the CLI reported a real session ID (prevents dead-session poison loops).
     pub session_id: String,

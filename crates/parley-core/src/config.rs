@@ -9,7 +9,7 @@ use sha1::{Digest, Sha1};
 
 use crate::claude_sync::atomic_write_file;
 use crate::error::{ParleyError, Result};
-use crate::models::{RoutingRule, SettingsSnapshot};
+use crate::models::{ClaudeWritePermission, RoutingRule, SettingsSnapshot};
 
 pub fn default_parley_home() -> PathBuf {
     if let Ok(val) = std::env::var("PARLEY_HOME") {
@@ -351,6 +351,52 @@ impl RepoConfig {
         Ok(cfg_file)
     }
 
+    /// Deterministic off-repo local override path: `<parley_home>/data/repos/<repo_slug>.toml`.
+    /// Uses `repo_slug` (which canonicalizes `repo_path`) so settings never dirty the repository.
+    pub fn local_override_path(parley_home: &Path, repo_path: &Path) -> PathBuf {
+        parley_home
+            .join("data")
+            .join("repos")
+            .join(format!("{}.toml", repo_slug(repo_path)))
+    }
+
+    /// Atomically persist a user-owned off-repo config override under `<parley_home>/data/repos/`.
+    /// Never creates or modifies `<repo>/.parley.toml`.
+    pub fn save_local_override(&self, parley_home: &Path, repo_path: &Path) -> Result<PathBuf> {
+        let target = Self::local_override_path(parley_home, repo_path);
+        let clean = self.clone().sanitized();
+        atomic_write_file(&target, clean.to_toml_string().as_bytes())?;
+        Ok(target)
+    }
+
+    /// Read and strictly parse the off-repo local override if present (`Ok(None)` when absent).
+    pub fn load_local_override(parley_home: &Path, repo_path: &Path) -> Result<Option<Self>> {
+        let path = Self::local_override_path(parley_home, repo_path);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let cfg = Self::parse_and_validate_bytes(&bytes).map_err(|e| {
+            ParleyError::InvalidInput(format!(
+                "Invalid local repo config override {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(cfg))
+    }
+
+    /// Remove the off-repo local override file if present. Returns `Ok(true)` if removed,
+    /// `Ok(false)` if no override existed.
+    pub fn clear_local_override(parley_home: &Path, repo_path: &Path) -> Result<bool> {
+        let path = Self::local_override_path(parley_home, repo_path);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The file asks Parley to run commands outside any agent sandbox (`test_cmd`,
     /// `install_cmds`) or to allow extra commands in read-only turns.
     pub fn has_commands(&self) -> bool {
@@ -373,12 +419,29 @@ impl RepoConfig {
         self
     }
 
-    /// The repository's config for running turns and jobs. Commands (and safety-sensitive fields)
-    /// from `.parley.toml` are kept only when the user trusted that exact file content; otherwise
-    /// they are dropped/reset to safe defaults and a warning says so when commands were requested.
+    /// The repository's config for running turns and jobs.
+    ///
+    /// Precedence:
+    /// 1. User-owned off-repo local override at `<parley_home>/data/repos/<repo_slug>.toml`
+    ///    (implicitly trusted; never dirties the repository).
+    /// 2. Checked-in `<repo>/.parley.toml`, gated by SHA-256 trust store (commands and
+    ///    safety-sensitive fields are stripped unless the user trusted that exact content).
     ///
     /// Reads `.parley.toml` once and both hashes and parses that exact buffer (TOCTOU-free).
     pub fn load_for_run(parley: &ParleyConfig, repo_path: &Path) -> (Self, Option<String>) {
+        match Self::load_local_override(&parley.parley_home, repo_path) {
+            Ok(Some(override_cfg)) => return (override_cfg, None),
+            Ok(None) => {}
+            Err(e) => {
+                return (
+                    Self::default().without_commands(),
+                    Some(format!(
+                        "本地仓库配置覆盖文件无效（{e}），已改用默认安全配置并跳过其中的命令。"
+                    )),
+                );
+            }
+        }
+
         let cfg_file = repo_path.join(".parley.toml");
         let bytes = match std::fs::read(&cfg_file) {
             Ok(b) => b,
@@ -447,6 +510,12 @@ pub struct RepoConfigTrust {
     /// Present when `.parley.toml` exists on disk but could not be read or parsed as valid TOML.
     #[serde(default)]
     pub parse_error: Option<String>,
+    /// True when an off-repo local override exists under `<parley_home>/data/repos/<repo_slug>.toml`.
+    #[serde(default)]
+    pub has_local_override: bool,
+    /// Deterministic path of the off-repo local override file.
+    #[serde(default)]
+    pub local_override_path: String,
 }
 
 fn trust_store_lock() -> &'static Mutex<()> {
@@ -507,12 +576,16 @@ pub fn repo_config_sha256(bytes: &[u8]) -> String {
 }
 
 fn build_trust_snapshot(
+    parley: &ParleyConfig,
     repo_path: &Path,
     cfg: RepoConfig,
     fingerprint: String,
     trusted: bool,
     parse_error: Option<String>,
 ) -> RepoConfigTrust {
+    let override_path = RepoConfig::local_override_path(&parley.parley_home, repo_path);
+    let has_local_override = override_path.is_file();
+    let local_override_path = override_path.to_string_lossy().to_string();
     RepoConfigTrust {
         repo_path: repo_path.to_string_lossy().to_string(),
         exists: true,
@@ -535,14 +608,20 @@ fn build_trust_snapshot(
             Vec::new()
         },
         parse_error,
+        has_local_override,
+        local_override_path,
     }
 }
 
 /// Whether the commands in `<repo>/.parley.toml` may run, and what they are.
 ///
 /// Reads `.parley.toml` once so the returned commands and `fingerprint` always describe the exact
-/// same bytes (TOCTOU-free).
+/// same bytes (TOCTOU-free). Also reports off-repo local override presence and path.
 pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigTrust {
+    let override_path = RepoConfig::local_override_path(&parley.parley_home, repo_path);
+    let has_local_override = override_path.is_file();
+    let local_override_path = override_path.to_string_lossy().to_string();
+
     let cfg_file = repo_path.join(".parley.toml");
     let bytes = match std::fs::read(&cfg_file) {
         Ok(b) => b,
@@ -550,6 +629,8 @@ pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigT
             return RepoConfigTrust {
                 repo_path: repo_path.to_string_lossy().to_string(),
                 exists: false,
+                has_local_override,
+                local_override_path,
                 ..Default::default()
             };
         }
@@ -558,6 +639,8 @@ pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigT
                 repo_path: repo_path.to_string_lossy().to_string(),
                 exists: cfg_file.exists(),
                 parse_error: Some(format!("Failed to read .parley.toml: {e}")),
+                has_local_override,
+                local_override_path,
                 ..Default::default()
             };
         }
@@ -569,7 +652,7 @@ pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigT
         Err(err) => (RepoConfig::default(), Some(err)),
     };
     let trusted = parse_error.is_none() && is_fingerprint_trusted(parley, repo_path, &fingerprint);
-    build_trust_snapshot(repo_path, cfg, fingerprint, trusted, parse_error)
+    build_trust_snapshot(parley, repo_path, cfg, fingerprint, trusted, parse_error)
 }
 
 /// Trust the exact validated bytes written for `<repo>/.parley.toml` (e.g. from `update_repo_config`),
@@ -592,7 +675,7 @@ pub fn trust_repo_config_bytes(
     let path = trust_store_path(parley);
     let serialized = serde_json::to_vec_pretty(&store)?;
     atomic_write_file(&path, &serialized)?;
-    Ok(build_trust_snapshot(repo_path, cfg, current, true, None))
+    Ok(build_trust_snapshot(parley, repo_path, cfg, current, true, None))
 }
 
 /// Trust the current content of `<repo>/.parley.toml`. With `expected_fingerprint`, refuse
@@ -636,7 +719,7 @@ pub fn trust_repo_config(
     let path = trust_store_path(parley);
     let serialized = serde_json::to_vec_pretty(&store)?;
     atomic_write_file(&path, &serialized)?;
-    Ok(build_trust_snapshot(repo_path, cfg, current, true, None))
+    Ok(build_trust_snapshot(parley, repo_path, cfg, current, true, None))
 }
 
 pub fn default_isolate_codex_home() -> bool {
@@ -702,10 +785,38 @@ pub struct ParleyConfig {
     /// report them, because they may be the user's own (false).
     #[serde(default = "default_direct_auto_undo_commits")]
     pub direct_auto_undo_commits: bool,
+    /// Write-turn permission policy for Claude Code (`safe_write`, `edits_only`, `full_access`).
+    #[serde(default = "default_claude_write_permission")]
+    pub claude_write_permission: ClaudeWritePermission,
+    /// Whether Claude turns load user/repo `CLAUDE.md` and `.claude/rules/*.md` into system prompt.
+    #[serde(default = "default_claude_load_project_instructions")]
+    pub claude_load_project_instructions: bool,
+    /// Idle (no-output) timeout in seconds (`0` = disabled, clamped `0..=3600`).
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u64,
+    /// Optional total wall-clock cap per turn in seconds (`0` = unlimited while outputting, clamped `0..=14400`).
+    #[serde(default = "default_max_turn_timeout_sec")]
+    pub max_turn_timeout_sec: u64,
 }
 
 pub fn default_direct_auto_undo_commits() -> bool {
     true
+}
+
+pub fn default_claude_write_permission() -> ClaudeWritePermission {
+    ClaudeWritePermission::SafeWrite
+}
+
+pub fn default_claude_load_project_instructions() -> bool {
+    true
+}
+
+pub fn default_idle_timeout_sec() -> u64 {
+    180
+}
+
+pub fn default_max_turn_timeout_sec() -> u64 {
+    0
 }
 
 impl Default for ParleyConfig {
@@ -726,6 +837,10 @@ impl Default for ParleyConfig {
             events_max_rows: default_events_max_rows(),
             spill_ttl_days: default_spill_ttl_days(),
             direct_auto_undo_commits: default_direct_auto_undo_commits(),
+            claude_write_permission: default_claude_write_permission(),
+            claude_load_project_instructions: default_claude_load_project_instructions(),
+            idle_timeout_sec: default_idle_timeout_sec(),
+            max_turn_timeout_sec: default_max_turn_timeout_sec(),
         }
     }
 }
@@ -749,6 +864,10 @@ struct GlobalConfigFile {
 #[derive(Debug, Default, Deserialize)]
 struct RoomsConfigSection {
     direct_auto_undo_commits: Option<bool>,
+    claude_write_permission: Option<String>,
+    claude_load_project_instructions: Option<bool>,
+    idle_timeout_sec: Option<u64>,
+    max_turn_timeout_sec: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -972,8 +1091,22 @@ impl ParleyConfig {
         {
             self.spill_ttl_days = v.clamp(1, 365);
         }
-        if let Some(v) = parsed.rooms.as_ref().and_then(|r| r.direct_auto_undo_commits) {
-            self.direct_auto_undo_commits = v;
+        if let Some(rooms) = parsed.rooms.as_ref() {
+            if let Some(v) = rooms.direct_auto_undo_commits {
+                self.direct_auto_undo_commits = v;
+            }
+            if let Some(ref s) = rooms.claude_write_permission {
+                self.claude_write_permission = ClaudeWritePermission::from_str_lossy(s);
+            }
+            if let Some(v) = rooms.claude_load_project_instructions {
+                self.claude_load_project_instructions = v;
+            }
+            if let Some(v) = rooms.idle_timeout_sec {
+                self.idle_timeout_sec = v.min(3_600);
+            }
+            if let Some(v) = rooms.max_turn_timeout_sec {
+                self.max_turn_timeout_sec = v.min(14_400);
+            }
         }
     }
 
@@ -1007,6 +1140,22 @@ impl ParleyConfig {
         lines.push(format!(
             "direct_auto_undo_commits = {}",
             self.direct_auto_undo_commits
+        ));
+        lines.push(format!(
+            "claude_write_permission = {}",
+            toml_str(self.claude_write_permission.as_str())
+        ));
+        lines.push(format!(
+            "claude_load_project_instructions = {}",
+            self.claude_load_project_instructions
+        ));
+        lines.push(format!(
+            "idle_timeout_sec = {}",
+            self.idle_timeout_sec.min(3_600)
+        ));
+        lines.push(format!(
+            "max_turn_timeout_sec = {}",
+            self.max_turn_timeout_sec.min(14_400)
         ));
         lines.push(String::new());
 
@@ -1058,6 +1207,10 @@ impl ParleyConfig {
             events_max_rows: self.events_max_rows,
             spill_ttl_days: self.spill_ttl_days,
             direct_auto_undo_commits: self.direct_auto_undo_commits,
+            claude_write_permission: self.claude_write_permission,
+            claude_load_project_instructions: self.claude_load_project_instructions,
+            idle_timeout_sec: self.idle_timeout_sec,
+            max_turn_timeout_sec: self.max_turn_timeout_sec,
         }
     }
 

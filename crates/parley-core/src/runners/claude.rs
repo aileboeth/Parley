@@ -2,7 +2,8 @@
 //! host-env scrubbing, prompt-cache-stable read-only `PreToolUse` hook enforcement,
 //! atomic worktree pre-trust, typed error classification, and surgical UUID cleanup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -12,18 +13,21 @@ use uuid::Uuid;
 
 use crate::claude_sync::{
     atomic_write_file, ensure_claude_folder_trusted, has_claude_env_auth,
-    is_claude_dir_authenticated, resolve_active_claude_dir, sync_claude_env_block,
-    write_claude_runtime_settings,
+    is_claude_dir_authenticated, resolve_active_claude_dir, resolve_source_claude_dir,
+    sync_claude_env_block, write_claude_runtime_settings_with_hook,
 };
-use crate::config::{normalize_path, to_posix_string, ParleyConfig};
+use crate::config::{normalize_path, strip_verbatim_prefix, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
-use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
+use crate::models::{ClaudeWritePermission, CleanupResult, Vendor, VendorDiagnostic};
 use crate::runners::{
-    extract_json_fallback, extract_rate_limit_reset_hint, SessionErrorKind, TurnRequest,
-    TurnResult, VendorRunner,
+    extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
+    resolve_turn_timeouts, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
 };
-use crate::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProcessOptions};
+use crate::win_job::{
+    run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
+    RunProcessOptions,
+};
 
 /// All host Claude Code session markers plus `CLAUDE_CODE_ENTRYPOINT` and `ELECTRON_RUN_AS_NODE`.
 /// Must be stripped case-insensitively before spawning headless `claude.exe`,
@@ -56,6 +60,20 @@ fn readonly_hook_lock() -> &'static Mutex<()> {
 const DEFAULT_MANAGED_MCP_CONFIG: &str = r"C:\Program Files\ClaudeCode\managed-mcp.json";
 #[cfg(not(windows))]
 const DEFAULT_MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
+
+/// Maximum total byte budget for `<parley-project-instructions>` (`CLAUDE.md` + `.claude/rules/*.md`).
+pub const MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES: usize = 32 * 1024;
+
+/// Maximum inline `--append-system-prompt` size before staging into `--append-system-prompt-file`.
+pub const MAX_INLINE_SYSTEM_PROMPT_BYTES: usize = 4_096;
+
+/// Which Parley-managed `PreToolUse` hook to attach inside `--settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeHookMode {
+    Off,
+    ReadOnly,
+    WriteSafeAllow,
+}
 
 const READONLY_GUARD_JS: &str = r#"// Managed by Parley: enforces read-only Claude turns without mutating the tool schema.
 'use strict';
@@ -99,9 +117,13 @@ process.stdin.on('end', () => {
       deny('Parley read-only turn: empty shell command blocked.');
       return;
     }
-    const forbidden = /(?:[<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\b|--config(?:-env)?\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
+    const forbidden = /(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
     if (forbidden.test(cmd)) {
       deny('Parley read-only turn: write-capable, piped, or chained shell command blocked.');
+      return;
+    }
+    if (/^\s*git\s+grep\b/i.test(cmd) && /(?:^|\s)-[a-zA-Z]*O/.test(cmd)) {
+      deny('Parley read-only turn: git grep -O pager execution blocked.');
       return;
     }
     const lower = cmd.toLowerCase();
@@ -175,11 +197,13 @@ if tool in {"Bash", "PowerShell"}:
     if not cmd:
         deny("Parley read-only turn: empty shell command blocked.")
     forbidden = re.compile(
-        r"(?:[<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\b|--config(?:-env)?\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
+        r"(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
         re.IGNORECASE,
     )
     if forbidden.search(cmd):
         deny("Parley read-only turn: write-capable, piped, or chained shell command blocked.")
+    if re.match(r"^\s*git\s+grep\b", cmd, re.IGNORECASE) and re.search(r"(?:^|\s)-[a-zA-Z]*O", cmd):
+        deny("Parley read-only turn: git grep -O pager execution blocked.")
     lower = cmd.lower()
     if lower == "git branch" or lower.startswith("git branch "):
         tokens = cmd.split()[2:]
@@ -231,8 +255,11 @@ if ($tool -in @("Bash", "PowerShell")) {
   if ([string]::IsNullOrEmpty($cmd)) {
     Deny "Parley read-only turn: empty shell command blocked."
   }
-  if ($cmd -match '(?i)(?:[<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\b|--config(?:-env)?\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
+  if ($cmd -match '(?i)(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
     Deny "Parley read-only turn: write-capable, piped, or chained shell command blocked."
+  }
+  if ($cmd -imatch '^\s*git\s+grep\b' -and $cmd -cmatch '(?:^|\s)-[a-zA-Z]*O') {
+    Deny "Parley read-only turn: git grep -O pager execution blocked."
   }
   $lower = $cmd.ToLowerInvariant()
   if ($lower -eq "git branch" -or $lower.StartsWith("git branch ")) {
@@ -240,7 +267,7 @@ if ($tool -in @("Bash", "PowerShell")) {
     $safeFlags = @("--show-current", "--list", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--no-color", "--color")
     $allSafe = $true
     foreach ($t in $tokens) {
-      if ($t -notin $safeFlags) { $allSafe = $false; break }
+      if ($t -cnotin $safeFlags) { $allSafe = $false; break }
     }
     if ($allSafe) {
       Allow "Parley read-only turn: read-only git branch inspection allowed."
@@ -267,12 +294,315 @@ if ($tool -in @("Bash", "PowerShell")) {
 exit 0
 "#;
 
+const WRITE_SAFE_GUARD_JS: &str = r#"// Managed by Parley: auto-allows safe build/test/inspect shell commands in SafeWrite mode
+// while denying destructive commands / metacharacters and letting Edit/Write pass through to acceptEdits.
+'use strict';
+
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { raw += chunk; });
+process.stdin.on('end', () => {
+  const respond = (decision, reason) => {
+    process.stdout.write(JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: decision,
+        permissionDecisionReason: reason,
+      },
+    }) + '\n');
+    process.exit(0);
+  };
+  const deny = (reason) => respond('deny', reason);
+  const allow = (reason) => respond('allow', reason);
+
+  let payload;
+  try {
+    payload = JSON.parse(raw || '{}');
+  } catch (_) {
+    deny('Parley safe-write guard: failed to parse hook payload.');
+    return;
+  }
+
+  const tool = String(payload.tool_name || '');
+  if (tool !== 'Bash' && tool !== 'PowerShell') {
+    // Let Edit/Write/MultiEdit/NotebookEdit/Read/Glob/Grep pass through to --permission-mode acceptEdits.
+    process.exit(0);
+    return;
+  }
+
+  const input = payload.tool_input || {};
+  const cmd = String(input.command || '').trim();
+  if (!cmd) {
+    deny('Parley safe-write turn: empty shell command blocked.');
+    return;
+  }
+
+  const forbidden = /(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager|exec|exec-batch|script-shell)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|push\b|clean\b|reset\b|checkout\b|switch\b|commit\b|add\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b|filter-branch\b)|^\s*(?:rm|del|erase|rmdir|rd|Remove-Item|Format-Volume|Clear-Disk)\b|^\s*fd\b.*\s-[a-zA-Z]*[xX])/i;
+  if (forbidden.test(cmd)) {
+    deny('Parley safe-write turn: destructive, piped, chained, or disallowed shell command blocked.');
+    return;
+  }
+  if (/^\s*git\s+grep\b/i.test(cmd) && /(?:^|\s)-[a-zA-Z]*O/.test(cmd)) {
+    deny('Parley safe-write turn: git grep -O pager execution blocked.');
+    return;
+  }
+
+  const normLower = cmd.replace(/[ \t]+/g, ' ').toLowerCase();
+  if (normLower === 'git branch' || normLower.startsWith('git branch ')) {
+    const tokens = cmd.split(/\s+/).slice(2);
+    const safeBranchFlags = new Set([
+      '--show-current', '--list', '-a', '--all', '-r', '--remotes',
+      '-v', '-vv', '--verbose', '--no-color', '--color',
+    ]);
+    if (tokens.every((t) => safeBranchFlags.has(t))) {
+      allow('Parley safe-write turn: read-only git branch inspection allowed.');
+    } else {
+      deny('Parley safe-write turn: mutating git branch command blocked.');
+    }
+    return;
+  }
+
+  const defaultPrefixes = [
+    'git status', 'git diff', 'git log', 'git show',
+    'git rev-parse', 'git ls-files', 'git grep',
+    'rg', 'fd', 'grep ', 'findstr ', 'ls', 'dir', 'get-childitem', 'pwd',
+    'cat ', 'head ', 'tail ', 'wc ', 'type ',
+    'cargo test', 'cargo check', 'cargo clippy', 'cargo build',
+    'cargo fmt', 'cargo doc', 'cargo metadata', 'cargo tree',
+    'cargo --version', 'cargo -v',
+    'npm test', 'npm run', 'npm lint', 'npm build', 'npm typecheck',
+    'pnpm test', 'pnpm run', 'pnpm lint', 'pnpm build', 'pnpm typecheck',
+    'yarn test', 'yarn run', 'yarn lint', 'yarn build', 'yarn typecheck',
+    'bun test', 'bun run', 'bun lint', 'bun build', 'bun typecheck',
+    'npx tsc', 'npx vitest', 'npx jest', 'npx eslint', 'npx prettier',
+    'pytest',
+    'python -m pytest', 'python -m unittest', 'python -m py_compile',
+    'python3 -m pytest', 'python3 -m unittest', 'python3 -m py_compile',
+    'go test', 'go vet', 'go build', 'go version',
+    'dotnet test', 'dotnet build', 'dotnet --version',
+    'rustc --version', 'rustc -v',
+  ];
+  const extraRaw = process.env.PARLEY_WRITE_EXTRA_ALLOWED_CMDS || '';
+  const extras = extraRaw.split('\x1f').map((s) => s.trim()).filter(Boolean);
+  const allowed = defaultPrefixes.concat(extras);
+  const ok = allowed.some((prefix) => {
+    const p = prefix.replace(/[ \t]+/g, ' ').toLowerCase();
+    return normLower === p || normLower.startsWith(p.endsWith(' ') ? p : p + ' ');
+  });
+  if (!ok) {
+    deny(`Parley safe-write turn: command "${cmd.slice(0, 80)}" is not in the safe-write allowlist.`);
+    return;
+  }
+  allow('Parley safe-write turn: command is in the safe-write allowlist.');
+});
+"#;
+
+const WRITE_SAFE_GUARD_PY: &str = r#"# Managed by Parley: auto-allows safe build/test/inspect shell commands in SafeWrite mode
+# while denying destructive commands / metacharacters and letting Edit/Write pass through to acceptEdits.
+import json, os, re, sys
+
+def respond(decision, reason):
+    sys.stdout.write(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }
+    }) + "\n")
+    sys.exit(0)
+
+def deny(reason):
+    respond("deny", reason)
+
+def allow(reason):
+    respond("allow", reason)
+
+try:
+    payload = json.loads(sys.stdin.read() or "{}")
+except Exception:
+    deny("Parley safe-write guard: failed to parse hook payload.")
+
+tool = str(payload.get("tool_name") or "")
+if tool not in {"Bash", "PowerShell"}:
+    sys.exit(0)
+
+cmd = str((payload.get("tool_input") or {}).get("command") or "").strip()
+if not cmd:
+    deny("Parley safe-write turn: empty shell command blocked.")
+
+forbidden = re.compile(
+    r"(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager|exec|exec-batch|script-shell)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|push\b|clean\b|reset\b|checkout\b|switch\b|commit\b|add\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b|filter-branch\b)|^\s*(?:rm|del|erase|rmdir|rd|Remove-Item|Format-Volume|Clear-Disk)\b|^\s*fd\b.*\s-[a-zA-Z]*[xX])",
+    re.IGNORECASE,
+)
+if forbidden.search(cmd):
+    deny("Parley safe-write turn: destructive, piped, chained, or disallowed shell command blocked.")
+if re.match(r"^\s*git\s+grep\b", cmd, re.IGNORECASE) and re.search(r"(?:^|\s)-[a-zA-Z]*O", cmd):
+    deny("Parley safe-write turn: git grep -O pager execution blocked.")
+
+norm_lower = re.sub(r"[ \t]+", " ", cmd).lower()
+if norm_lower == "git branch" or norm_lower.startswith("git branch "):
+    tokens = cmd.split()[2:]
+    safe_branch_flags = {
+        "--show-current", "--list", "-a", "--all", "-r", "--remotes",
+        "-v", "-vv", "--verbose", "--no-color", "--color",
+    }
+    if all(t in safe_branch_flags for t in tokens):
+        allow("Parley safe-write turn: read-only git branch inspection allowed.")
+    else:
+        deny("Parley safe-write turn: mutating git branch command blocked.")
+
+prefixes = [
+    "git status", "git diff", "git log", "git show",
+    "git rev-parse", "git ls-files", "git grep",
+    "rg", "fd", "grep ", "findstr ", "ls", "dir", "get-childitem", "pwd",
+    "cat ", "head ", "tail ", "wc ", "type ",
+    "cargo test", "cargo check", "cargo clippy", "cargo build",
+    "cargo fmt", "cargo doc", "cargo metadata", "cargo tree",
+    "cargo --version", "cargo -v",
+    "npm test", "npm run", "npm lint", "npm build", "npm typecheck",
+    "pnpm test", "pnpm run", "pnpm lint", "pnpm build", "pnpm typecheck",
+    "yarn test", "yarn run", "yarn lint", "yarn build", "yarn typecheck",
+    "bun test", "bun run", "bun lint", "bun build", "bun typecheck",
+    "npx tsc", "npx vitest", "npx jest", "npx eslint", "npx prettier",
+    "pytest",
+    "python -m pytest", "python -m unittest", "python -m py_compile",
+    "python3 -m pytest", "python3 -m unittest", "python3 -m py_compile",
+    "go test", "go vet", "go build", "go version",
+    "dotnet test", "dotnet build", "dotnet --version",
+    "rustc --version", "rustc -v",
+]
+extra = [s.strip() for s in os.environ.get("PARLEY_WRITE_EXTRA_ALLOWED_CMDS", "").split("\x1f") if s.strip()]
+def match_prefix(p):
+    pl = re.sub(r"[ \t]+", " ", p).lower()
+    return norm_lower == pl or norm_lower.startswith(pl if pl.endswith(" ") else pl + " ")
+if not any(match_prefix(p) for p in prefixes + extra):
+    deny(f'Parley safe-write turn: command "{cmd[:80]}" is not in the safe-write allowlist.')
+allow("Parley safe-write turn: command is in the safe-write allowlist.")
+"#;
+
+const WRITE_SAFE_GUARD_PS1: &str = r#"# Managed by Parley: auto-allows safe build/test/inspect shell commands in SafeWrite mode
+# while denying destructive commands / metacharacters and letting Edit/Write pass through to acceptEdits.
+$raw = [Console]::In.ReadToEnd()
+function Respond([string]$decision, [string]$reason) {
+  $obj = @{
+    hookSpecificOutput = @{
+      hookEventName = "PreToolUse"
+      permissionDecision = $decision
+      permissionDecisionReason = $reason
+    }
+  }
+  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
+  exit 0
+}
+function Deny([string]$reason) { Respond "deny" $reason }
+function Allow([string]$reason) { Respond "allow" $reason }
+try {
+  $payload = if ([string]::IsNullOrWhiteSpace($raw)) { @{} } else { $raw | ConvertFrom-Json }
+} catch {
+  Deny "Parley safe-write guard: failed to parse hook payload."
+}
+$tool = [string]$payload.tool_name
+if ($tool -notin @("Bash", "PowerShell")) {
+  exit 0
+}
+$cmd = ([string]$payload.tool_input.command).Trim()
+if ([string]::IsNullOrEmpty($cmd)) {
+  Deny "Parley safe-write turn: empty shell command blocked."
+}
+if ($cmd -match '(?i)(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager|exec|exec-batch|script-shell)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|push\b|clean\b|reset\b|checkout\b|switch\b|commit\b|add\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b|filter-branch\b)|^\s*(?:rm|del|erase|rmdir|rd|Remove-Item|Format-Volume|Clear-Disk)\b|^\s*fd\b.*\s-[a-zA-Z]*[xX])') {
+  Deny "Parley safe-write turn: destructive, piped, chained, or disallowed shell command blocked."
+}
+if ($cmd -imatch '^\s*git\s+grep\b' -and $cmd -cmatch '(?:^|\s)-[a-zA-Z]*O') {
+  Deny "Parley safe-write turn: git grep -O pager execution blocked."
+}
+$normLower = ($cmd -replace '[ \t]+', ' ').ToLowerInvariant()
+if ($normLower -eq "git branch" -or $normLower.StartsWith("git branch ")) {
+  $tokens = @($cmd -split '\s+' | Select-Object -Skip 2)
+  $safeFlags = @("--show-current", "--list", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--no-color", "--color")
+  $allSafe = $true
+  foreach ($t in $tokens) {
+    if ($t -cnotin $safeFlags) { $allSafe = $false; break }
+  }
+  if ($allSafe) {
+    Allow "Parley safe-write turn: read-only git branch inspection allowed."
+  } else {
+    Deny "Parley safe-write turn: mutating git branch command blocked."
+  }
+}
+$prefixes = @(
+  "git status", "git diff", "git log", "git show", "git rev-parse", "git ls-files", "git grep",
+  "rg", "fd", "grep ", "findstr ", "ls", "dir", "get-childitem", "pwd",
+  "cat ", "head ", "tail ", "wc ", "type ",
+  "cargo test", "cargo check", "cargo clippy", "cargo build",
+  "cargo fmt", "cargo doc", "cargo metadata", "cargo tree", "cargo --version", "cargo -v",
+  "npm test", "npm run", "npm lint", "npm build", "npm typecheck",
+  "pnpm test", "pnpm run", "pnpm lint", "pnpm build", "pnpm typecheck",
+  "yarn test", "yarn run", "yarn lint", "yarn build", "yarn typecheck",
+  "bun test", "bun run", "bun lint", "bun build", "bun typecheck",
+  "npx tsc", "npx vitest", "npx jest", "npx eslint", "npx prettier",
+  "pytest",
+  "python -m pytest", "python -m unittest", "python -m py_compile",
+  "python3 -m pytest", "python3 -m unittest", "python3 -m py_compile",
+  "go test", "go vet", "go build", "go version",
+  "dotnet test", "dotnet build", "dotnet --version",
+  "rustc --version", "rustc -v"
+)
+$extraRaw = [string]$env:PARLEY_WRITE_EXTRA_ALLOWED_CMDS
+if (-not [string]::IsNullOrEmpty($extraRaw)) {
+  $prefixes += ($extraRaw.Split([char]0x1F) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+}
+$ok = $false
+foreach ($p in $prefixes) {
+  $pl = ($p -replace '[ \t]+', ' ').ToLowerInvariant()
+  $withSpace = if ($pl.EndsWith(" ")) { $pl } else { "$pl " }
+  if ($normLower -eq $pl -or $normLower.StartsWith($withSpace)) { $ok = $true; break }
+}
+if (-not $ok) {
+  Deny "Parley safe-write turn: command is not in the safe-write allowlist."
+}
+Allow "Parley safe-write turn: command is in the safe-write allowlist."
+"#;
+
 fn session_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
             .unwrap()
     })
+}
+
+/// Scrub `PARLEY_READONLY_EXTRA_ALLOWED_CMDS` and `PARLEY_WRITE_EXTRA_ALLOWED_CMDS`
+/// case-insensitively and conditionally populate only the env var matching the active turn mode.
+pub fn apply_claude_extra_allowed_cmds_env(
+    env: &mut HashMap<String, String>,
+    req: &TurnRequest,
+    write_perm: ClaudeWritePermission,
+) {
+    env.retain(|k, _| {
+        !k.eq_ignore_ascii_case("PARLEY_READONLY_EXTRA_ALLOWED_CMDS")
+            && !k.eq_ignore_ascii_case("PARLEY_WRITE_EXTRA_ALLOWED_CMDS")
+    });
+    if req.extra_allowed_cmds.is_empty() {
+        return;
+    }
+    let joined = req
+        .extra_allowed_cmds
+        .iter()
+        .map(|s| s.trim_matches(|c| c == ' ' || c == '\t'))
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .collect::<Vec<_>>()
+        .join("\x1f");
+    if joined.is_empty() {
+        return;
+    }
+    if req.readonly && !req.disable_all_tools {
+        env.insert("PARLEY_READONLY_EXTRA_ALLOWED_CMDS".to_string(), joined);
+    } else if !req.readonly
+        && !req.disable_all_tools
+        && write_perm == ClaudeWritePermission::SafeWrite
+    {
+        env.insert("PARLEY_WRITE_EXTRA_ALLOWED_CMDS".to_string(), joined);
+    }
 }
 
 /// Remove all 12 inherited Claude Code host-session env vars + `ELECTRON_RUN_AS_NODE`
@@ -781,6 +1111,187 @@ fn remove_dir_no_symlinks(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Safely read a regular, non-symlink UTF-8 instruction file strictly contained within `root`,
+/// rejecting symlinks/reparse points on every path segment, path escapes, and binary/NUL files.
+fn read_safe_instruction_file(root: &Path, rel_parts: &[&str]) -> Option<(PathBuf, String)> {
+    if !root.is_dir() || is_symlink_or_reparse(root) {
+        return None;
+    }
+    let canon_root = strip_verbatim_prefix(std::fs::canonicalize(root).ok()?);
+    let mut cur = root.to_path_buf();
+    for (idx, part) in rel_parts.iter().enumerate() {
+        if part.is_empty()
+            || *part == "."
+            || *part == ".."
+            || part.contains(['/', '\\', '\0'])
+        {
+            return None;
+        }
+        cur = cur.join(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if is_symlink_or_reparse(&cur) {
+            return None;
+        }
+        let is_last = idx + 1 == rel_parts.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return None;
+            }
+        } else if !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    let canon_file = strip_verbatim_prefix(std::fs::canonicalize(&cur).ok()?);
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+
+    let file = std::fs::File::open(&canon_file).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.contains(&0u8) {
+        return None;
+    }
+    let text = match std::str::from_utf8(&buf) {
+        Ok(s) => s.to_string(),
+        Err(e)
+            if buf.len() > MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES && e.error_len().is_none() =>
+        {
+            std::str::from_utf8(&buf[..e.valid_up_to()])
+                .ok()?
+                .to_string()
+        }
+        Err(_) => return None,
+    };
+    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(&text).trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some((canon_file, cleaned.to_string()))
+    }
+}
+
+/// Discover and safely read user-global (`~/.claude/CLAUDE.md`) and repo-level
+/// (`CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, sorted 1-level `.claude/rules/*.md`)
+/// instruction files, returning a bounded (`<= 32 KiB`) `<parley-project-instructions>` section.
+///
+/// Rejects symlinks/reparse points, path escapes outside root, and binary/NUL-containing files.
+pub fn load_claude_project_instructions(
+    cwd: &Path,
+    user_claude_dir: Option<&Path>,
+) -> Option<String> {
+    const HEADER: &str = "<parley-project-instructions>\n";
+    const FOOTER: &str = "\n</parley-project-instructions>";
+    const TRUNC_NOTICE: &str =
+        "\n\n[Truncated by Parley: project instructions exceeded 32 KiB limit]";
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut sections: Vec<String> = Vec::new();
+
+    let mut push_file = |root: &Path, parts: &[&str], label: &str| {
+        if let Some((canon, content)) = read_safe_instruction_file(root, parts) {
+            if seen.insert(canon) {
+                sections.push(format!("## {label}\n{content}"));
+            }
+        }
+    };
+
+    if let Some(u_dir) = user_claude_dir {
+        push_file(u_dir, &["CLAUDE.md"], "~/.claude/CLAUDE.md");
+    }
+
+    if cwd.is_dir() && !is_symlink_or_reparse(cwd) {
+        push_file(cwd, &["CLAUDE.md"], "CLAUDE.md");
+        push_file(cwd, &["CLAUDE.local.md"], "CLAUDE.local.md");
+        push_file(cwd, &[".claude", "CLAUDE.md"], ".claude/CLAUDE.md");
+
+        let dot_claude = cwd.join(".claude");
+        let rules_dir = dot_claude.join("rules");
+        if dot_claude.is_dir()
+            && !is_symlink_or_reparse(&dot_claude)
+            && rules_dir.is_dir()
+            && !is_symlink_or_reparse(&rules_dir)
+        {
+            if let (Ok(canon_cwd), Ok(canon_rules)) = (
+                std::fs::canonicalize(cwd).map(strip_verbatim_prefix),
+                std::fs::canonicalize(&rules_dir).map(strip_verbatim_prefix),
+            ) {
+                if canon_rules.starts_with(&canon_cwd) {
+                    if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+                        let mut rule_names: Vec<String> = Vec::new();
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if is_symlink_or_reparse(&path) {
+                                continue;
+                            }
+                            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if !meta.file_type().is_file() {
+                                continue;
+                            }
+                            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                                continue;
+                            };
+                            if name.to_ascii_lowercase().ends_with(".md") {
+                                rule_names.push(name);
+                            }
+                        }
+                        rule_names.sort();
+                        for name in rule_names {
+                            let label = format!(".claude/rules/{name}");
+                            push_file(cwd, &[".claude", "rules", &name], &label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    let joined = sections.join("\n\n");
+    let max_body = MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES - HEADER.len() - FOOTER.len();
+    if joined.len() <= max_body {
+        Some(format!("{HEADER}{joined}{FOOTER}"))
+    } else {
+        let max_trunc_body = max_body.saturating_sub(TRUNC_NOTICE.len());
+        let prefix = truncate_utf8_bytes(&joined, max_trunc_body).trim_end();
+        Some(format!("{HEADER}{prefix}{TRUNC_NOTICE}{FOOTER}"))
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 pub struct ClaudeRunner {
     config: Arc<RwLock<ParleyConfig>>,
 }
@@ -806,31 +1317,49 @@ impl ClaudeRunner {
         Ok(p)
     }
 
-    fn ensure_readonly_guard_cmd(&self) -> Result<String> {
+    fn ensure_guard_cmd(&self, base_name: &str, js: &str, py: &str, ps1: &str) -> Result<String> {
         let hooks_dir = self.cfg().hooks_dir();
         std::fs::create_dir_all(&hooks_dir)?;
 
         let guard_cmd = if which::which("node").is_ok() {
-            let script = hooks_dir.join("claude-readonly-guard.js");
-            write_if_changed(&script, READONLY_GUARD_JS)?;
+            let script = hooks_dir.join(format!("{base_name}.js"));
+            write_if_changed(&script, js)?;
             format!("node \"{}\"", to_posix_string(&normalize_path(&script)))
-        } else if let Some(py) = find_non_stub_python() {
-            let script = hooks_dir.join("claude-readonly-guard.py");
-            write_if_changed(&script, READONLY_GUARD_PY)?;
+        } else if let Some(py_bin) = find_non_stub_python() {
+            let script = hooks_dir.join(format!("{base_name}.py"));
+            write_if_changed(&script, py)?;
             format!(
                 "\"{}\" \"{}\"",
-                to_posix_string(&normalize_path(&py)),
+                to_posix_string(&normalize_path(&py_bin)),
                 to_posix_string(&normalize_path(&script))
             )
         } else {
-            let script = hooks_dir.join("claude-readonly-guard.ps1");
-            write_if_changed(&script, READONLY_GUARD_PS1)?;
+            let script = hooks_dir.join(format!("{base_name}.ps1"));
+            write_if_changed(&script, ps1)?;
             format!(
                 "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
                 to_posix_string(&normalize_path(&script))
             )
         };
         Ok(guard_cmd)
+    }
+
+    fn ensure_readonly_guard_cmd(&self) -> Result<String> {
+        self.ensure_guard_cmd(
+            "claude-readonly-guard",
+            READONLY_GUARD_JS,
+            READONLY_GUARD_PY,
+            READONLY_GUARD_PS1,
+        )
+    }
+
+    fn ensure_write_safe_guard_cmd(&self) -> Result<String> {
+        self.ensure_guard_cmd(
+            "claude-write-safe-guard",
+            WRITE_SAFE_GUARD_JS,
+            WRITE_SAFE_GUARD_PY,
+            WRITE_SAFE_GUARD_PS1,
+        )
     }
 
     /// Materialize Parley's read-only `PreToolUse` hook script and `--settings` JSON file
@@ -866,31 +1395,41 @@ impl ClaudeRunner {
         Ok(settings_path)
     }
 
+    fn resolve_hook_spec(&self, mode: ClaudeHookMode) -> Result<Option<(&'static str, String)>> {
+        match mode {
+            ClaudeHookMode::Off => Ok(None),
+            ClaudeHookMode::ReadOnly => Ok(Some((
+                "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+                self.ensure_readonly_guard_cmd()?,
+            ))),
+            ClaudeHookMode::WriteSafeAllow => Ok(Some((
+                "Bash|PowerShell",
+                self.ensure_write_safe_guard_cmd()?,
+            ))),
+        }
+    }
+
     /// Materialize Parley's managed runtime `--settings` file for System Default turns
     /// (used together with `--setting-sources ""`), carrying safe user `env`/provider keys
     /// while stripping user hooks/plugins and optionally attaching Parley's `PreToolUse` guard.
-    pub fn ensure_runtime_settings(&self, attach_readonly_guard: bool) -> Result<PathBuf> {
+    pub fn ensure_runtime_settings(&self, mode: ClaudeHookMode) -> Result<PathBuf> {
         let _guard = readonly_hook_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cfg = self.cfg();
         let hooks_dir = cfg.hooks_dir();
-        let guard_cmd = if attach_readonly_guard {
-            Some(self.ensure_readonly_guard_cmd()?)
-        } else {
-            None
-        };
-        let filename = if attach_readonly_guard {
-            "claude-runtime-settings-ro.json"
-        } else {
-            "claude-runtime-settings.json"
+        let hook_spec = self.resolve_hook_spec(mode)?;
+        let filename = match mode {
+            ClaudeHookMode::Off => "claude-runtime-settings.json",
+            ClaudeHookMode::ReadOnly => "claude-runtime-settings-ro.json",
+            ClaudeHookMode::WriteSafeAllow => "claude-runtime-settings-ws.json",
         };
         let dest = hooks_dir.join(filename);
-        let _ = write_claude_runtime_settings(
+        let _ = write_claude_runtime_settings_with_hook(
             &dest,
             &cfg.claude_home(),
             None,
-            guard_cmd.as_deref(),
+            hook_spec.as_ref().map(|(m, c)| (*m, c.as_str())),
         )?;
         Ok(dest)
     }
@@ -898,30 +1437,26 @@ impl ClaudeRunner {
     /// Materialize Parley's managed runtime `--settings` file for isolated Claude home turns
     /// (paired with `--setting-sources ""`), carrying the synced `env`/provider settings from
     /// `<claude_home>/settings.json` while preventing untrusted repository `.claude/settings.json`
-    /// hooks from executing, and optionally attaching Parley's `PreToolUse` read-only guard.
-    pub fn ensure_isolated_runtime_settings(&self, attach_readonly_guard: bool) -> Result<PathBuf> {
+    /// hooks from executing, and optionally attaching Parley's `PreToolUse` guard.
+    pub fn ensure_isolated_runtime_settings(&self, mode: ClaudeHookMode) -> Result<PathBuf> {
         let _guard = readonly_hook_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cfg = self.cfg();
         let hooks_dir = cfg.hooks_dir();
-        let guard_cmd = if attach_readonly_guard {
-            Some(self.ensure_readonly_guard_cmd()?)
-        } else {
-            None
-        };
-        let filename = if attach_readonly_guard {
-            "claude-isolated-settings-ro.json"
-        } else {
-            "claude-isolated-settings.json"
+        let hook_spec = self.resolve_hook_spec(mode)?;
+        let filename = match mode {
+            ClaudeHookMode::Off => "claude-isolated-settings.json",
+            ClaudeHookMode::ReadOnly => "claude-isolated-settings-ro.json",
+            ClaudeHookMode::WriteSafeAllow => "claude-isolated-settings-ws.json",
         };
         let dest = hooks_dir.join(filename);
         let isolated_src = cfg.claude_home().join("settings.json");
-        let _ = write_claude_runtime_settings(
+        let _ = write_claude_runtime_settings_with_hook(
             &dest,
             &cfg.claude_home(),
             Some(&isolated_src),
-            guard_cmd.as_deref(),
+            hook_spec.as_ref().map(|(m, c)| (*m, c.as_str())),
         )?;
         Ok(dest)
     }
@@ -957,7 +1492,34 @@ impl ClaudeRunner {
         assigned_session_id: &str,
         managed_mcp_path: &Path,
     ) -> Result<Vec<String>> {
+        let cfg = self.cfg();
+        let user_claude_dir = if !cfg.isolate_claude_home {
+            resolve_source_claude_dir(&cfg.claude_home())
+        } else {
+            None
+        };
+        self.build_argv_for_binary_with_user_claude_dir(
+            exe,
+            req,
+            assigned_session_id,
+            managed_mcp_path,
+            user_claude_dir.as_deref(),
+        )
+    }
+
+    /// Testable variant of [`Self::build_argv_for_binary`] with an injectable `user_claude_dir`
+    /// so tests can deterministically exercise `~/.claude/CLAUDE.md` loading without depending on
+    /// the host machine's real home directory.
+    pub fn build_argv_for_binary_with_user_claude_dir(
+        &self,
+        exe: String,
+        req: &TurnRequest,
+        assigned_session_id: &str,
+        managed_mcp_path: &Path,
+        user_claude_dir: Option<&Path>,
+    ) -> Result<Vec<String>> {
         let empty_mcp = self.ensure_empty_mcp()?;
+        let cfg = self.cfg();
 
         let mut argv = vec![
             exe,
@@ -982,26 +1544,47 @@ impl ClaudeRunner {
             argv.push("--include-partial-messages".to_string());
         }
 
-        if let Some(sp) = req
+        let base_sp = req
             .system_prompt
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let project_instructions = if cfg.claude_load_project_instructions && !req.disable_all_tools
         {
-            if is_cmd_shim(Path::new(&argv[0])) && sp.contains(['\n', '\r']) {
-                // Rust on Windows rejects newline characters in `.cmd`/`.bat` arguments
-                // (CVE-2024-24576). Stage multiline prompts in a file and pass
-                // `--append-system-prompt-file` instead.
-                let spills_dir = self.cfg().spills_dir();
+            let effective_user_dir = if !cfg.isolate_claude_home {
+                user_claude_dir
+            } else {
+                None
+            };
+            load_claude_project_instructions(&req.cwd, effective_user_dir)
+        } else {
+            None
+        };
+        let combined_sp: Option<String> = match (base_sp, project_instructions) {
+            (Some(sp), Some(pi)) => Some(format!("{sp}\n\n{pi}")),
+            (Some(sp), None) => Some(sp.to_string()),
+            (None, Some(pi)) => Some(pi),
+            (None, None) => None,
+        };
+
+        let mut staged_guard = TempFileGuard(None);
+        if let Some(sp) = combined_sp {
+            let needs_file = (is_cmd_shim(Path::new(&argv[0])) && sp.contains(['\n', '\r']))
+                || sp.len() > MAX_INLINE_SYSTEM_PROMPT_BYTES;
+            if needs_file {
+                // Stage multiline prompts on `.cmd`/`.bat` shims (CVE-2024-24576) and long
+                // prompts (> 4 KiB) in a spill file via `--append-system-prompt-file`.
+                let spills_dir = cfg.spills_dir();
                 std::fs::create_dir_all(&spills_dir)?;
                 let sp_file = spills_dir
                     .join(format!("claude_sysprompt_{}.txt", Uuid::new_v4().simple()));
                 atomic_write_file(&sp_file, sp.as_bytes())?;
+                staged_guard.0 = Some(sp_file.clone());
                 argv.push("--append-system-prompt-file".to_string());
                 argv.push(sp_file.to_string_lossy().to_string());
             } else {
                 argv.push("--append-system-prompt".to_string());
-                argv.push(sp.to_string());
+                argv.push(sp);
             }
         }
 
@@ -1015,20 +1598,30 @@ impl ClaudeRunner {
             argv.push(assigned_session_id.to_string());
         }
 
-        let cfg = self.cfg();
         let isolate = cfg.isolate_claude_home;
-        let need_ro_hook = !req.disable_all_tools && req.readonly;
+        let hook_mode = if req.disable_all_tools {
+            ClaudeHookMode::Off
+        } else if req.readonly {
+            ClaudeHookMode::ReadOnly
+        } else {
+            match cfg.claude_write_permission {
+                ClaudeWritePermission::SafeWrite => ClaudeHookMode::WriteSafeAllow,
+                ClaudeWritePermission::EditsOnly | ClaudeWritePermission::FullAccess => {
+                    ClaudeHookMode::Off
+                }
+            }
+        };
 
         // ALWAYS pass `--setting-sources ""` in BOTH System Default and Isolated modes so
         // untrusted repositories can never execute `.claude/settings.json` / `.claude/settings.local.json`
         // hooks (even when `ensure_claude_folder_trusted` is enabled). Safe runtime settings
-        // (`env`, provider config, and Parley's PreToolUse read-only guard) arrive solely via `--settings`.
+        // (`env`, provider config, and Parley's PreToolUse guards) arrive solely via `--settings`.
         argv.push("--setting-sources".to_string());
         argv.push(String::new());
         let runtime_settings = if isolate {
-            self.ensure_isolated_runtime_settings(need_ro_hook)?
+            self.ensure_isolated_runtime_settings(hook_mode)?
         } else {
-            self.ensure_runtime_settings(need_ro_hook)?
+            self.ensure_runtime_settings(hook_mode)?
         };
         argv.push("--settings".to_string());
         argv.push(runtime_settings.to_string_lossy().to_string());
@@ -1041,9 +1634,9 @@ impl ClaudeRunner {
                 "--permission-prompts".to_string(),
                 "none".to_string(),
             ]);
-        } else {
-            // Repo-bound room: keep tool definitions IDENTICAL across read-only and write
-            // turns to preserve Anthropic prompt cache! Enforce read-only via PreToolUse hook.
+        } else if req.readonly {
+            // Repo-bound read-only turn: keep tool definitions IDENTICAL across read-only and
+            // write turns to preserve Anthropic prompt cache! Enforce read-only via PreToolUse hook.
             argv.extend([
                 "--permission-mode".to_string(),
                 "acceptEdits".to_string(),
@@ -1052,6 +1645,26 @@ impl ClaudeRunner {
                 "--permission-prompts".to_string(),
                 "none".to_string(),
             ]);
+        } else {
+            match cfg.claude_write_permission {
+                ClaudeWritePermission::SafeWrite | ClaudeWritePermission::EditsOnly => {
+                    argv.extend([
+                        "--permission-mode".to_string(),
+                        "acceptEdits".to_string(),
+                        "--disallowedTools".to_string(),
+                        "Bash(git push:*)".to_string(),
+                        "--permission-prompts".to_string(),
+                        "none".to_string(),
+                    ]);
+                }
+                ClaudeWritePermission::FullAccess => {
+                    argv.extend([
+                        "--dangerously-skip-permissions".to_string(),
+                        "--disallowedTools".to_string(),
+                        "Bash(git push:*)".to_string(),
+                    ]);
+                }
+            }
         }
 
         if !req.model.is_empty() {
@@ -1067,6 +1680,7 @@ impl ClaudeRunner {
             argv.push(serde_json::to_string(schema)?);
         }
 
+        staged_guard.disarm();
         Ok(argv)
     }
 
@@ -1268,7 +1882,12 @@ impl ClaudeRunner {
         if proc_res.cancelled && error_msg.is_empty() {
             error_msg = "Cancelled".to_string();
         } else if proc_res.timed_out && error_msg.is_empty() {
-            error_msg = format!("Claude turn timed out after {}s", proc_res.duration_sec);
+            error_msg = format_turn_timeout_error(
+                "Claude",
+                proc_res.duration_sec,
+                proc_res.timed_out_idle,
+                None,
+            );
         } else if proc_res.exit_code != 0 && error_msg.is_empty() {
             let trimmed: String = proc_res.stderr_text.trim().chars().take(500).collect();
             error_msg = if !trimmed.is_empty() {
@@ -1337,6 +1956,7 @@ impl ClaudeRunner {
             ok,
             exit_code: proc_res.exit_code,
             timed_out: proc_res.timed_out,
+            timed_out_idle: proc_res.timed_out_idle,
             session_id,
             raw_text,
             structured,
@@ -1448,15 +2068,6 @@ impl VendorRunner for ClaudeRunner {
             Uuid::new_v4().to_string()
         };
 
-        struct TempFileGuard(Option<PathBuf>);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-
         let argv = self.build_argv(req, &assigned_sid)?;
         let staged_sysprompt = argv
             .windows(2)
@@ -1471,20 +2082,7 @@ impl VendorRunner for ClaudeRunner {
             None,
         )?;
         sanitize_claude_env(&mut env);
-        // Always scrub any inherited PARLEY_READONLY_EXTRA_ALLOWED_CMDS before conditionally setting it.
-        env.retain(|k, _| !k.eq_ignore_ascii_case("PARLEY_READONLY_EXTRA_ALLOWED_CMDS"));
-        if req.readonly && !req.extra_allowed_cmds.is_empty() {
-            let joined = req
-                .extra_allowed_cmds
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\x1f");
-            if !joined.is_empty() {
-                env.insert("PARLEY_READONLY_EXTRA_ALLOWED_CMDS".to_string(), joined);
-            }
-        }
+        apply_claude_extra_allowed_cmds_env(&mut env, req, cfg.claude_write_permission);
         if isolate {
             // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
             env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
@@ -1494,18 +2092,31 @@ impl VendorRunner for ClaudeRunner {
             );
         }
 
-        let proc_res = run_process_in_job(RunProcessOptions {
-            cmd: ProcessCommand::Argv(argv),
-            cwd: &req.cwd,
-            env: &env,
-            stdin_text: Some(&req.prompt),
-            timeout_sec: req.timeout_sec,
-            log_path: Some(&req.log_path),
-            cancel: req.cancel.clone(),
-            on_stdout_line: req.on_stdout_line.clone(),
-        })?;
+        let timeouts = resolve_turn_timeouts(&cfg, req);
+        let proc_res = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Argv(argv),
+                cwd: &req.cwd,
+                env: &env,
+                stdin_text: Some(&req.prompt),
+                timeout_sec: timeouts.hard_timeout_sec,
+                log_path: Some(&req.log_path),
+                cancel: req.cancel.clone(),
+                on_stdout_line: req.on_stdout_line.clone(),
+            },
+            timeouts.idle_timeout_sec,
+        )?;
 
-        Ok(Self::parse_stream_json(&proc_res, &assigned_sid))
+        let mut res = Self::parse_stream_json(&proc_res, &assigned_sid);
+        if proc_res.timed_out && proc_res.timed_out_idle {
+            res.error = format_turn_timeout_error(
+                "Claude",
+                proc_res.duration_sec,
+                true,
+                timeouts.idle_timeout_sec,
+            );
+        }
+        Ok(res)
     }
 
     /// Delete ONE session's data from Claude's config directory (strictly UUID-validated and
@@ -1638,6 +2249,199 @@ impl VendorRunner for ClaudeRunner {
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_write_safe_guard_behavior(cmd: ProcessCommand, cwd: &Path) {
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert(
+            "PARLEY_WRITE_EXTRA_ALLOWED_CMDS".to_string(),
+            "just check".to_string(),
+        );
+        let run = |payload: &str| -> ProcessResult {
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: cmd.clone(),
+                cwd,
+                env: &env,
+                stdin_text: Some(payload),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+            res
+        };
+
+        // Edit passes through cleanly (empty stdout).
+        let edit_res = run(r#"{"tool_name":"Edit","tool_input":{"file_path":"a.rs"}}"#);
+        assert!(
+            edit_res.stdout_lines.is_empty(),
+            "Edit must pass through, got {:?}",
+            edit_res.stdout_lines
+        );
+
+        let decision = |c: &str| -> String {
+            let payload = json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": c }
+            })
+            .to_string();
+            let res = run(&payload);
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n"))
+                .unwrap_or_else(|e| panic!("invalid JSON for `{c}` ({e}): {:?}", res.stdout_lines));
+            val["hookSpecificOutput"]["permissionDecision"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        for ok_cmd in [
+            "git status",
+            "git branch --show-current",
+            "git branch -a",
+            "git grep -o foo",
+            "git grep -io foo",
+            "cargo test --workspace",
+            "pytest -x",
+            "just check",
+        ] {
+            assert_eq!(decision(ok_cmd), "allow", "expected allow for `{ok_cmd}`");
+        }
+        for bad_cmd in [
+            "git push origin main",
+            "rm -rf src",
+            "cargo test && whoami",
+            "rg --pre sh foo",
+            "fd -x rm {}",
+            "git diff --ext-diff",
+            "git branch -D main",
+            "git branch -A",
+            "git grep -Ocalc.exe foo",
+            "git grep -iO sh foo",
+            "git -ccore.pager=evil status",
+            "git config core.pager evil",
+            "git status\x00evil",
+            "curl https://evil.example",
+        ] {
+            assert_eq!(decision(bad_cmd), "deny", "expected deny for `{bad_cmd}`");
+        }
+    }
+
+    fn assert_readonly_guard_behavior(cmd: ProcessCommand, cwd: &Path) {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let decision = |c: &str| -> String {
+            let payload = json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": c }
+            })
+            .to_string();
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: cmd.clone(),
+                cwd,
+                env: &env,
+                stdin_text: Some(&payload),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n"))
+                .unwrap_or_else(|e| panic!("invalid JSON for `{c}` ({e}): {:?}", res.stdout_lines));
+            val["hookSpecificOutput"]["permissionDecision"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        for ok_cmd in ["git status", "git branch -a", "git grep -o foo"] {
+            assert_eq!(decision(ok_cmd), "allow", "expected RO allow for `{ok_cmd}`");
+        }
+        for bad_cmd in [
+            "git grep -Ocalc.exe foo",
+            "git grep -iO sh foo",
+            "git branch -A",
+            "git -ccore.pager=evil status",
+            "git config core.pager evil",
+            "git status\x00evil",
+        ] {
+            assert_eq!(decision(bad_cmd), "deny", "expected RO deny for `{bad_cmd}`");
+        }
+    }
+
+    #[test]
+    fn guards_js_python_and_powershell_parity_and_git_grep_hardening() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        if let Ok(node) = which::which("node") {
+            let ws_js = tmp.path().join("ws_guard.js");
+            let ro_js = tmp.path().join("ro_guard.js");
+            std::fs::write(&ws_js, WRITE_SAFE_GUARD_JS).unwrap();
+            std::fs::write(&ro_js, READONLY_GUARD_JS).unwrap();
+            assert_write_safe_guard_behavior(
+                ProcessCommand::Argv(vec![
+                    node.to_string_lossy().to_string(),
+                    ws_js.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+            assert_readonly_guard_behavior(
+                ProcessCommand::Argv(vec![
+                    node.to_string_lossy().to_string(),
+                    ro_js.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+        }
+
+        if let Some(py) = find_non_stub_python() {
+            let ws_py = tmp.path().join("ws_guard.py");
+            let ro_py = tmp.path().join("ro_guard.py");
+            std::fs::write(&ws_py, WRITE_SAFE_GUARD_PY).unwrap();
+            std::fs::write(&ro_py, READONLY_GUARD_PY).unwrap();
+            assert_write_safe_guard_behavior(
+                ProcessCommand::Argv(vec![
+                    py.to_string_lossy().to_string(),
+                    ws_py.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+            assert_readonly_guard_behavior(
+                ProcessCommand::Argv(vec![
+                    py.to_string_lossy().to_string(),
+                    ro_py.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let ws_ps1 = tmp.path().join("ws_guard.ps1");
+            let ro_ps1 = tmp.path().join("ro_guard.ps1");
+            std::fs::write(&ws_ps1, WRITE_SAFE_GUARD_PS1).unwrap();
+            std::fs::write(&ro_ps1, READONLY_GUARD_PS1).unwrap();
+            let ps_cmd = |script: &Path| {
+                ProcessCommand::Argv(vec![
+                    "powershell.exe".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    script.to_string_lossy().to_string(),
+                ])
+            };
+            assert_write_safe_guard_behavior(ps_cmd(&ws_ps1), tmp.path());
+            assert_readonly_guard_behavior(ps_cmd(&ro_ps1), tmp.path());
         }
     }
 }

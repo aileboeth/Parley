@@ -269,6 +269,23 @@ pub fn write_claude_runtime_settings(
     user_claude_settings: Option<&Path>,
     readonly_guard_cmd: Option<&str>,
 ) -> Result<ClaudeEnvSyncReport> {
+    write_claude_runtime_settings_with_hook(
+        dest_path,
+        target_claude_home,
+        user_claude_settings,
+        readonly_guard_cmd
+            .map(|cmd| ("Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell", cmd)),
+    )
+}
+
+/// Generalized variant of [`write_claude_runtime_settings`] allowing an arbitrary
+/// `PreToolUse` `(matcher, command)` pair (e.g. `Bash|PowerShell` for `SafeWrite` mode).
+pub fn write_claude_runtime_settings_with_hook(
+    dest_path: &Path,
+    target_claude_home: &Path,
+    user_claude_settings: Option<&Path>,
+    pre_tool_use_hook: Option<(&str, &str)>,
+) -> Result<ClaudeEnvSyncReport> {
     let src = user_claude_settings
         .map(PathBuf::from)
         .or_else(|| default_user_claude_settings(target_claude_home));
@@ -311,13 +328,13 @@ pub fn write_claude_runtime_settings(
         }
     }
 
-    if let Some(guard_cmd) = readonly_guard_cmd {
+    if let Some((matcher, guard_cmd)) = pre_tool_use_hook {
         out_map.insert(
             "hooks".to_string(),
             json!({
                 "PreToolUse": [
                     {
-                        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+                        "matcher": matcher,
                         "hooks": [
                             {
                                 "type": "command",

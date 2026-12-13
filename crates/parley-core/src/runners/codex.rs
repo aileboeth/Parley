@@ -17,10 +17,13 @@ use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
 use crate::runners::claude::sanitize_claude_env;
 use crate::runners::{
-    extract_json_fallback, extract_rate_limit_reset_hint, SessionErrorKind, TurnRequest,
-    TurnResult, VendorRunner,
+    extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
+    resolve_turn_timeouts, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
 };
-use crate::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProcessOptions};
+use crate::win_job::{
+    run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
+    RunProcessOptions,
+};
 
 /// Safe per-section byte budget for Codex `developer_instructions` (below Codex's 4KB truncation cap).
 pub const MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES: usize = 3_900;
@@ -498,7 +501,12 @@ impl CodexRunner {
         if proc_res.cancelled && error_msg.is_empty() {
             error_msg = "Cancelled".to_string();
         } else if proc_res.timed_out && error_msg.is_empty() {
-            error_msg = format!("Codex turn timed out after {}s", proc_res.duration_sec);
+            error_msg = format_turn_timeout_error(
+                "Codex",
+                proc_res.duration_sec,
+                proc_res.timed_out_idle,
+                None,
+            );
         } else if proc_res.exit_code != 0 && error_msg.is_empty() {
             let trimmed: String = proc_res.stderr_text.trim().chars().take(500).collect();
             error_msg = if !trimmed.is_empty() {
@@ -544,6 +552,7 @@ impl CodexRunner {
             ok,
             exit_code: proc_res.exit_code,
             timed_out: proc_res.timed_out,
+            timed_out_idle: proc_res.timed_out_idle,
             session_id,
             raw_text,
             structured,
@@ -690,22 +699,31 @@ impl VendorRunner for CodexRunner {
             );
         }
 
-        let proc_res = run_process_in_job(RunProcessOptions {
-            cmd: ProcessCommand::Argv(argv),
-            cwd: &req.cwd,
-            env: &env,
-            stdin_text: Some(&req.prompt),
-            timeout_sec: req.timeout_sec,
-            log_path: Some(&req.log_path),
-            cancel: req.cancel.clone(),
-            on_stdout_line: req.on_stdout_line.clone(),
-        })?;
+        let timeouts = resolve_turn_timeouts(&cfg, req);
+        let proc_res = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Argv(argv),
+                cwd: &req.cwd,
+                env: &env,
+                stdin_text: Some(&req.prompt),
+                timeout_sec: timeouts.hard_timeout_sec,
+                log_path: Some(&req.log_path),
+                cancel: req.cancel.clone(),
+                on_stdout_line: req.on_stdout_line.clone(),
+            },
+            timeouts.idle_timeout_sec,
+        )?;
 
-        Ok(Self::parse_jsonl(
-            &proc_res,
-            &req.session_id,
-            Some(&last_msg_file),
-        ))
+        let mut res = Self::parse_jsonl(&proc_res, &req.session_id, Some(&last_msg_file));
+        if proc_res.timed_out && proc_res.timed_out_idle {
+            res.error = format_turn_timeout_error(
+                "Codex",
+                proc_res.duration_sec,
+                true,
+                timeouts.idle_timeout_sec,
+            );
+        }
+        Ok(res)
     }
 
     fn cleanup_session(&self, session_id: &str, _worktree_path: Option<&Path>) -> CleanupResult {

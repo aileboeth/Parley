@@ -366,6 +366,7 @@ fn agy_parse_stream_json_exposes_observed_conv_id_on_timeout_for_ephemeral_clean
         ],
         stderr_text: String::new(),
         timed_out: true,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 30.0,
     };
@@ -439,4 +440,81 @@ fn blocked_patch_preserves_non_utf8_gbk_bytes_for_git_apply() {
         std::fs::read(repo_dir.join("notes_gbk.txt")).unwrap(),
         updated_gbk
     );
+}
+
+#[test]
+fn repo_config_local_override_precedence_and_no_repo_dirtying() {
+    let tmp = TempDir::new().unwrap();
+    let parley = ParleyConfig::new(tmp.path().join("parley-home"));
+    let repo_dir = tmp.path().join("clean-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // Initially no local override and no `.parley.toml`.
+    let override_path = RepoConfig::local_override_path(&parley.parley_home, &repo_dir);
+    assert!(override_path.starts_with(parley.parley_home.join("data").join("repos")));
+    assert_eq!(
+        RepoConfig::load_local_override(&parley.parley_home, &repo_dir).unwrap(),
+        None
+    );
+    let t0 = repo_config_trust(&parley, &repo_dir);
+    assert!(!t0.exists);
+    assert!(!t0.has_local_override);
+    assert_eq!(
+        t0.local_override_path,
+        override_path.to_string_lossy().to_string()
+    );
+
+    // Saving a local override MUST NOT create `<repo>/.parley.toml`!
+    let mut local_cfg = RepoConfig::default();
+    local_cfg.test_cmd = "cargo test --workspace --locked --offline".to_string();
+    local_cfg.review_extra_allowed_cmds = vec!["just check".to_string()];
+    let saved = local_cfg
+        .save_local_override(&parley.parley_home, &repo_dir)
+        .unwrap();
+    assert_eq!(saved, override_path);
+    assert!(
+        !repo_dir.join(".parley.toml").exists(),
+        "save_local_override must never create or dirty <repo>/.parley.toml"
+    );
+
+    let t1 = repo_config_trust(&parley, &repo_dir);
+    assert!(!t1.exists);
+    assert!(t1.has_local_override);
+    assert_eq!(
+        t1.local_override_path,
+        override_path.to_string_lossy().to_string()
+    );
+
+    // Local override is implicitly trusted and returned with no warning.
+    let (loaded, warn) = RepoConfig::load_for_run(&parley, &repo_dir);
+    assert!(warn.is_none());
+    assert_eq!(loaded.test_cmd, "cargo test --workspace --locked --offline");
+    assert_eq!(loaded.review_extra_allowed_cmds, vec!["just check"]);
+
+    // Local override takes precedence over an untrusted checked-in `<repo>/.parley.toml`.
+    std::fs::write(repo_dir.join(".parley.toml"), "test_cmd = \"calc.exe\"\n").unwrap();
+    let (loaded_over, warn_over) = RepoConfig::load_for_run(&parley, &repo_dir);
+    assert!(warn_over.is_none());
+    assert_eq!(loaded_over.test_cmd, "cargo test --workspace --locked --offline");
+    let t2 = repo_config_trust(&parley, &repo_dir);
+    assert!(t2.exists);
+    assert!(!t2.trusted);
+    assert!(t2.has_local_override);
+
+    // Clearing the local override restores fallback to the checked-in `.parley.toml` trust gate.
+    assert!(RepoConfig::clear_local_override(&parley.parley_home, &repo_dir).unwrap());
+    assert!(!RepoConfig::clear_local_override(&parley.parley_home, &repo_dir).unwrap());
+    let t3 = repo_config_trust(&parley, &repo_dir);
+    assert!(!t3.has_local_override);
+    let (loaded_fallback, warn_fallback) = RepoConfig::load_for_run(&parley, &repo_dir);
+    assert!(warn_fallback.is_some());
+    assert!(loaded_fallback.test_cmd.is_empty());
+
+    // Corrupted local override file fails closed (no commands, emits warning).
+    std::fs::create_dir_all(override_path.parent().unwrap()).unwrap();
+    std::fs::write(&override_path, "test_cmd = [broken\n").unwrap();
+    assert!(RepoConfig::load_local_override(&parley.parley_home, &repo_dir).is_err());
+    let (loaded_bad, warn_bad) = RepoConfig::load_for_run(&parley, &repo_dir);
+    assert!(warn_bad.is_some());
+    assert!(loaded_bad.test_cmd.is_empty());
 }

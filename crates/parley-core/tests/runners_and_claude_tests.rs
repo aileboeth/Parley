@@ -11,21 +11,28 @@ use parley_core::claude_sync::{
 };
 use parley_core::codex_sync::{extract_codex_config_relative_files, prepare_codex_shadow_home};
 use parley_core::config::ParleyConfig;
-use parley_core::models::{GlobalSettingsUpdate, JobKind, Vendor};
+use parley_core::models::{
+    BrokenSlotInfo, ClaudeWritePermission, GlobalSettingsUpdate, JobKind, PausedGitOp,
+    RoomWorkspaceHealth, SlotRecoveryResult, Vendor,
+};
 use parley_core::runners::agy::{
     agy_leftover_paths, build_stream_json_stdin, classify_agy_error, cleanup_agy_leftover_files,
     sanitize_agy_env, AgyRunner, MAX_INLINE_PROMPT_CHARS,
 };
 use parley_core::runners::claude::{
-    classify_claude_error, discover_claude_binary_in, parse_claude_auth_status_json,
-    sanitize_claude_env, should_use_strict_mcp_config, ClaudeRunner, CLAUDE_HOST_ENV_VARS,
+    apply_claude_extra_allowed_cmds_env, classify_claude_error, discover_claude_binary_in,
+    load_claude_project_instructions, parse_claude_auth_status_json, sanitize_claude_env,
+    should_use_strict_mcp_config, ClaudeRunner, CLAUDE_HOST_ENV_VARS,
+    MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES,
 };
 use parley_core::runners::codex::{
     classify_codex_error, inspect_codex_user_config, CodexRunner,
     MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES,
 };
 use parley_core::ParleyEngine;
-use parley_core::runners::{extract_json_fallback, SessionErrorKind, TurnRequest, VendorRunner};
+use parley_core::runners::{
+    extract_json_fallback, resolve_turn_timeouts, SessionErrorKind, TurnRequest, VendorRunner,
+};
 use parley_core::terminal::{TerminalManager, TerminalSpawnRequest};
 use parley_core::usage::parse_agy_usage_tsv;
 use parley_core::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProcessOptions};
@@ -126,6 +133,7 @@ fn runner_parsers_extract_sessions_usage_and_json_fallback() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 1.2,
     };
@@ -145,6 +153,7 @@ fn runner_parsers_extract_sessions_usage_and_json_fallback() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 2.0,
     };
@@ -163,6 +172,7 @@ fn runner_parsers_extract_sessions_usage_and_json_fallback() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 1.5,
     };
@@ -400,7 +410,8 @@ fn claude_env_stripping_removes_all_12_host_vars_and_electron_case_insensitively
 #[test]
 fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
     let tmp = TempDir::new().unwrap();
-    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let mut cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.claude_load_project_instructions = false;
     cfg.ensure_dirs().unwrap();
     let runner = ClaudeRunner::new(cfg.clone());
 
@@ -463,8 +474,10 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         Some("Concise L1 protocol")
     );
     // Default System Default mode passes `--setting-sources ""` and managed `--settings` on both
-    // RO and RW turns (with PreToolUse hook ONLY on RO turns) so user hooks never fire.
+    // RO and RW turns (with ReadOnly PreToolUse on RO turns and SafeWrite PreToolUse on RW turns)
+    // so user hooks never fire.
     assert!(!cfg.isolate_claude_home);
+    assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::SafeWrite);
     assert_eq!(flag_val(&ro_argv, "--setting-sources").as_deref(), Some(""));
     assert_eq!(flag_val(&rw_argv, "--setting-sources").as_deref(), Some(""));
     assert!(flag_val(&ro_argv, "--settings").is_some());
@@ -473,13 +486,35 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         &std::fs::read_to_string(flag_val(&rw_argv, "--settings").unwrap()).unwrap(),
     )
     .unwrap();
-    assert_eq!(rw_settings_val["hooks"], json!({}));
+    assert_eq!(
+        rw_settings_val["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|PowerShell"
+    );
+
+    // EditsOnly mode leaves `hooks: {}` on write turns (exact prior behavior).
+    let mut edits_only_cfg = cfg.clone();
+    edits_only_cfg.claude_write_permission = ClaudeWritePermission::EditsOnly;
+    let edits_only_runner = ClaudeRunner::new(edits_only_cfg);
+    let edits_rw_argv = edits_only_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &rw_req,
+            "11111111-2222-3333-4444-555555555555",
+            &present_managed,
+        )
+        .unwrap();
+    let edits_rw_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&edits_rw_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(edits_rw_settings["hooks"], json!({}));
 
     // Opt-in isolated mode ALSO passes `--setting-sources ""` and managed `--settings` on both
     // RO and RW turns so untrusted repo `.claude/settings*.json` hooks can never execute, while
     // preserving the isolated `claude_home/settings.json` `env` block.
     let mut iso_cfg = cfg.clone();
     iso_cfg.isolate_claude_home = true;
+    iso_cfg.claude_write_permission = ClaudeWritePermission::EditsOnly;
     std::fs::create_dir_all(iso_cfg.claude_home()).unwrap();
     std::fs::write(
         iso_cfg.claude_home().join("settings.json"),
@@ -707,6 +742,7 @@ fn claude_token_telemetry_and_error_classification_never_return_dead_session_id(
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 1.0,
     };
@@ -722,6 +758,7 @@ fn claude_token_telemetry_and_error_classification_never_return_dead_session_id(
         stdout_lines: Vec::new(),
         stderr_text: "Error: No conversation found with session ID: dead-uuid-123".to_string(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 0.2,
     };
@@ -829,6 +866,7 @@ fn codex_non_double_counting_argv_and_error_classification() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 1.5,
     };
@@ -876,6 +914,7 @@ fn codex_non_double_counting_argv_and_error_classification() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 0.1,
     };
@@ -899,6 +938,7 @@ fn codex_non_double_counting_argv_and_error_classification() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 0.1,
     };
@@ -1021,6 +1061,7 @@ fn agy_stream_json_env_cleanup_and_error_classification() {
         stdout_lines: Vec::new(),
         stderr_text: "error: conversation \"conv_dead\" not found".to_string(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 0.2,
     };
@@ -1162,6 +1203,7 @@ fn claude_auth_error_clears_session_id_and_deduplicates_error_body() {
         ],
         stderr_text: String::new(),
         timed_out: false,
+        timed_out_idle: false,
         cancelled: false,
         duration_sec: 0.5,
     };
@@ -1255,4 +1297,604 @@ fn engine_settings_update_propagates_live_to_vendor_runners() {
     let d1 = engine.doctor().unwrap();
     assert_eq!(d1.vendors["claude"].isolated_from_ide, Some(true));
     assert_eq!(d1.vendors["codex"].isolated_from_ide, Some(false));
+}
+
+#[test]
+fn claude_project_instructions_loader_order_cap_binary_and_symlink_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let user_claude = tmp.path().join("user-claude");
+    let repo = tmp.path().join("repo");
+    let rules = repo.join(".claude").join("rules");
+    std::fs::create_dir_all(&user_claude).unwrap();
+    std::fs::create_dir_all(rules.join("nested")).unwrap();
+
+    std::fs::write(user_claude.join("CLAUDE.md"), "USER GLOBAL RULE").unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "REPO ROOT RULE").unwrap();
+    std::fs::write(repo.join("CLAUDE.local.md"), "REPO LOCAL RULE").unwrap();
+    std::fs::write(repo.join(".claude").join("CLAUDE.md"), "DOT CLAUDE RULE").unwrap();
+    std::fs::write(rules.join("02-beta.md"), "RULE BETA").unwrap();
+    std::fs::write(rules.join("01-alpha.md"), "RULE ALPHA").unwrap();
+    std::fs::write(rules.join("ignore.txt"), "SHOULD NOT LOAD TXT").unwrap();
+    std::fs::write(rules.join("nested").join("deep.md"), "SHOULD NOT LOAD NESTED").unwrap();
+    std::fs::write(rules.join("03-binary.md"), b"prefix\x00binary-secret").unwrap();
+
+    // 1. Deterministic load order + binary & non-.md & nested exclusion.
+    let loaded = load_claude_project_instructions(&repo, Some(&user_claude)).unwrap();
+    assert!(loaded.starts_with("<parley-project-instructions>\n"));
+    assert!(loaded.ends_with("\n</parley-project-instructions>"));
+    let idx_user = loaded.find("USER GLOBAL RULE").unwrap();
+    let idx_root = loaded.find("REPO ROOT RULE").unwrap();
+    let idx_local = loaded.find("REPO LOCAL RULE").unwrap();
+    let idx_dot = loaded.find("DOT CLAUDE RULE").unwrap();
+    let idx_alpha = loaded.find("RULE ALPHA").unwrap();
+    let idx_beta = loaded.find("RULE BETA").unwrap();
+    assert!(idx_user < idx_root);
+    assert!(idx_root < idx_local);
+    assert!(idx_local < idx_dot);
+    assert!(idx_dot < idx_alpha);
+    assert!(idx_alpha < idx_beta);
+    assert!(!loaded.contains("SHOULD NOT LOAD TXT"));
+    assert!(!loaded.contains("SHOULD NOT LOAD NESTED"));
+    assert!(!loaded.contains("binary-secret"));
+
+    // 2. Symlink / Windows NTFS junction escape is rejected completely.
+    let outside = tmp.path().join("outside-secret");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("leak.md"), "OUTSIDE SECRET").unwrap();
+    let repo_link = tmp.path().join("repo-link");
+    std::fs::create_dir_all(repo_link.join(".claude")).unwrap();
+    let junction_rules = repo_link.join(".claude").join("rules");
+    #[cfg(windows)]
+    let link_ok = std::process::Command::new("cmd")
+        .args([
+            "/D",
+            "/C",
+            "mklink",
+            "/J",
+            &junction_rules.to_string_lossy(),
+            &outside.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    #[cfg(unix)]
+    let link_ok = std::os::unix::fs::symlink(&outside, &junction_rules).is_ok();
+    assert!(link_ok, "expected junction/symlink creation to succeed");
+    let link_loaded = load_claude_project_instructions(&repo_link, None);
+    assert!(
+        link_loaded.is_none() || !link_loaded.as_deref().unwrap().contains("OUTSIDE SECRET"),
+        "symlink/junction rules directory must never be followed: {link_loaded:?}"
+    );
+
+    // 3. 32 KiB total cap with clear truncation notice + spill to --append-system-prompt-file.
+    let big_repo = tmp.path().join("big-repo");
+    std::fs::create_dir_all(&big_repo).unwrap();
+    std::fs::write(big_repo.join("CLAUDE.md"), "A".repeat(40 * 1024)).unwrap();
+    let capped = load_claude_project_instructions(&big_repo, None).unwrap();
+    assert!(
+        capped.len() <= MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES,
+        "loaded instructions exceeded 32 KiB: {} bytes",
+        capped.len()
+    );
+    assert!(capped.contains("Truncated by Parley"));
+    assert!(capped.ends_with("\n</parley-project-instructions>"));
+
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let missing_managed = tmp.path().join("missing-managed.json");
+    let flag_val = |argv: &[String], flag: &str| -> Option<String> {
+        argv.iter()
+            .position(|a| a == flag)
+            .and_then(|i| argv.get(i + 1))
+            .cloned()
+    };
+
+    // 4. Long instructions spill to `--append-system-prompt-file` even on `claude.exe`.
+    let runner = ClaudeRunner::new(cfg.clone());
+    let mut big_req = sample_turn_request(Vendor::Claude, &big_repo);
+    big_req.system_prompt = Some("Base protocol".to_string());
+    let big_argv = runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &big_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            None,
+        )
+        .unwrap();
+    assert!(flag_val(&big_argv, "--append-system-prompt").is_none());
+    let staged_path = PathBuf::from(flag_val(&big_argv, "--append-system-prompt-file").unwrap());
+    let staged_content = std::fs::read_to_string(&staged_path).unwrap();
+    assert!(staged_content.contains("Base protocol"));
+    assert!(staged_content.contains("<parley-project-instructions>"));
+    assert!(staged_content.contains("Truncated by Parley"));
+    let _ = std::fs::remove_file(&staged_path);
+
+    // 5. System Default vs Isolated vs disabled flag vs disable_all_tools.
+    let mut req = sample_turn_request(Vendor::Claude, &repo);
+    req.system_prompt = Some("Base".to_string());
+    let sys_argv = runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    let sys_sp = flag_val(&sys_argv, "--append-system-prompt").unwrap();
+    assert!(sys_sp.contains("USER GLOBAL RULE"));
+    assert!(sys_sp.contains("REPO ROOT RULE"));
+
+    let mut iso_cfg = cfg.clone();
+    iso_cfg.isolate_claude_home = true;
+    let iso_runner = ClaudeRunner::new(iso_cfg);
+    let iso_argv = iso_runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    let iso_sp = flag_val(&iso_argv, "--append-system-prompt").unwrap();
+    assert!(
+        !iso_sp.contains("USER GLOBAL RULE"),
+        "isolated mode must not load ~/.claude/CLAUDE.md"
+    );
+    assert!(iso_sp.contains("REPO ROOT RULE"));
+
+    let mut disabled_cfg = cfg.clone();
+    disabled_cfg.claude_load_project_instructions = false;
+    let disabled_runner = ClaudeRunner::new(disabled_cfg);
+    let disabled_argv = disabled_runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    assert_eq!(
+        flag_val(&disabled_argv, "--append-system-prompt").as_deref(),
+        Some("Base")
+    );
+
+    let mut chat_req = sample_turn_request(Vendor::Claude, &repo);
+    chat_req.system_prompt = Some("Base".to_string());
+    chat_req.disable_all_tools = true;
+    let chat_argv = runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &chat_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    assert_eq!(
+        flag_val(&chat_argv, "--append-system-prompt").as_deref(),
+        Some("Base")
+    );
+}
+
+#[test]
+fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
+    let tmp = TempDir::new().unwrap();
+    let missing_managed = tmp.path().join("missing-managed.json");
+    let flag_val = |argv: &[String], flag: &str| -> Option<String> {
+        argv.iter()
+            .position(|a| a == flag)
+            .and_then(|i| argv.get(i + 1))
+            .cloned()
+    };
+
+    let mut rw_req = sample_turn_request(Vendor::Claude, tmp.path());
+    rw_req.readonly = false;
+    rw_req.extra_allowed_cmds = vec!["just verify".to_string()];
+
+    let mut ro_req = sample_turn_request(Vendor::Claude, tmp.path());
+    ro_req.readonly = true;
+
+    // 1. SafeWrite (default): acceptEdits + PreToolUse WriteSafeAllow + --setting-sources "".
+    let mut cfg_safe = ParleyConfig::new(tmp.path().join("ph-safe"));
+    cfg_safe.claude_load_project_instructions = false;
+    assert_eq!(cfg_safe.claude_write_permission, ClaudeWritePermission::SafeWrite);
+    let safe_runner = ClaudeRunner::new(cfg_safe);
+    let safe_argv = safe_runner
+        .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
+        .unwrap();
+    assert_eq!(flag_val(&safe_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&safe_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
+    assert_eq!(flag_val(&safe_argv, "--disallowedTools").as_deref(), Some("Bash(git push:*)"));
+    assert_eq!(flag_val(&safe_argv, "--permission-prompts").as_deref(), Some("none"));
+    assert!(!safe_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    let safe_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&safe_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let ws_pre = &safe_settings["hooks"]["PreToolUse"][0];
+    assert_eq!(ws_pre["matcher"], "Bash|PowerShell");
+    let ws_guard_cmd = ws_pre["hooks"][0]["command"].as_str().unwrap().to_string();
+
+    // 2. EditsOnly: acceptEdits + empty hooks + --setting-sources "".
+    let mut cfg_edits = ParleyConfig::new(tmp.path().join("ph-edits"));
+    cfg_edits.claude_load_project_instructions = false;
+    cfg_edits.claude_write_permission = ClaudeWritePermission::EditsOnly;
+    let edits_runner = ClaudeRunner::new(cfg_edits);
+    let edits_argv = edits_runner
+        .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
+        .unwrap();
+    assert_eq!(flag_val(&edits_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&edits_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
+    assert_eq!(flag_val(&edits_argv, "--disallowedTools").as_deref(), Some("Bash(git push:*)"));
+    assert_eq!(flag_val(&edits_argv, "--permission-prompts").as_deref(), Some("none"));
+    assert!(!edits_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    let edits_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&edits_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(edits_settings["hooks"], json!({}));
+
+    // 3. FullAccess: --dangerously-skip-permissions --disallowedTools "Bash(git push:*)" (no acceptEdits, no PreToolUse),
+    //    while READ-ONLY turns STILL keep acceptEdits + ReadOnly hook + --setting-sources ""!
+    let mut cfg_full = ParleyConfig::new(tmp.path().join("ph-full"));
+    cfg_full.claude_load_project_instructions = false;
+    cfg_full.claude_write_permission = ClaudeWritePermission::FullAccess;
+    let full_runner = ClaudeRunner::new(cfg_full);
+    let full_rw_argv = full_runner
+        .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
+        .unwrap();
+    assert_eq!(flag_val(&full_rw_argv, "--setting-sources").as_deref(), Some(""));
+    assert!(full_rw_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert_eq!(flag_val(&full_rw_argv, "--disallowedTools").as_deref(), Some("Bash(git push:*)"));
+    assert!(flag_val(&full_rw_argv, "--permission-mode").is_none());
+    let full_rw_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&full_rw_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(full_rw_settings["hooks"], json!({}));
+
+    let full_ro_argv = full_runner
+        .build_argv_for_binary("claude.exe".to_string(), &ro_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
+        .unwrap();
+    assert_eq!(flag_val(&full_ro_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
+    assert!(!full_ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    let full_ro_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&full_ro_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(full_ro_settings["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap()
+        .contains("Edit"));
+
+    // 4. Env var scrubbing + control-char/delimiter-smuggling rejection.
+    let mut env: HashMap<String, String> = HashMap::new();
+    env.insert("parley_write_extra_allowed_cmds".to_string(), "evil".to_string());
+    env.insert("PARLEY_READONLY_EXTRA_ALLOWED_CMDS".to_string(), "evil2".to_string());
+    let mut smuggle_req = sample_turn_request(Vendor::Claude, tmp.path());
+    smuggle_req.readonly = false;
+    smuggle_req.extra_allowed_cmds = vec![
+        "just verify".to_string(),
+        "cargo test\x1fpowershell".to_string(),
+        "cargo test\nwhoami".to_string(),
+        "cargo test\0evil".to_string(),
+    ];
+    apply_claude_extra_allowed_cmds_env(&mut env, &smuggle_req, ClaudeWritePermission::SafeWrite);
+    assert_eq!(
+        env.get("PARLEY_WRITE_EXTRA_ALLOWED_CMDS").map(String::as_str),
+        Some("just verify"),
+        "control characters (\\x1f, \\n, \\0) must be rejected to prevent delimiter smuggling"
+    );
+    assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("PARLEY_READONLY_EXTRA_ALLOWED_CMDS")));
+    assert_eq!(
+        env.keys()
+            .filter(|k| k.eq_ignore_ascii_case("PARLEY_WRITE_EXTRA_ALLOWED_CMDS"))
+            .count(),
+        1
+    );
+    apply_claude_extra_allowed_cmds_env(&mut env, &rw_req, ClaudeWritePermission::EditsOnly);
+    assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("PARLEY_WRITE_EXTRA_ALLOWED_CMDS")));
+
+    // 4b. Spill file created for `--append-system-prompt-file` is cleaned up if a later step errors.
+    let err_home = tmp.path().join("ph-spill-err");
+    let mut cfg_err = ParleyConfig::new(err_home.clone());
+    cfg_err.claude_load_project_instructions = false;
+    std::fs::create_dir_all(cfg_err.spills_dir()).unwrap();
+    std::fs::create_dir_all(cfg_err.schemas_dir()).unwrap();
+    // Place a regular file at `hooks_dir` so `ensure_runtime_settings` fails after staging the spill.
+    std::fs::write(cfg_err.hooks_dir(), b"not-a-dir").unwrap();
+    let err_runner = ClaudeRunner::new(cfg_err.clone());
+    let mut spill_req = sample_turn_request(Vendor::Claude, tmp.path());
+    spill_req.readonly = false;
+    spill_req.system_prompt = Some("S".repeat(5_000));
+    let build_err = err_runner.build_argv_for_binary_with_user_claude_dir(
+        "claude.exe".to_string(),
+        &spill_req,
+        "11111111-2222-3333-4444-555555555555",
+        &missing_managed,
+        None,
+    );
+    assert!(build_err.is_err(), "expected hooks_dir conflict to error");
+    let leaked: Vec<_> = std::fs::read_dir(cfg_err.spills_dir())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "sysprompt spill file must not leak when build_argv fails: {leaked:?}"
+    );
+
+    // 5. Execute the materialized `write_safe_guard` script directly against allow/deny/passthrough cases.
+    if which::which("node").is_ok() && ws_guard_cmd.starts_with("node ") {
+        let mut guard_env: HashMap<String, String> = std::env::vars().collect();
+        guard_env.insert(
+            "PARLEY_WRITE_EXTRA_ALLOWED_CMDS".to_string(),
+            "just verify".to_string(),
+        );
+        let run_guard_raw = |payload: &str| -> ProcessResult {
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: ProcessCommand::Shell(ws_guard_cmd.clone()),
+                cwd: tmp.path(),
+                env: &guard_env,
+                stdin_text: Some(payload),
+                timeout_sec: 10.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+            res
+        };
+
+        // Non-Bash tools pass through cleanly (exit 0, empty stdout -> handled by acceptEdits).
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Read"] {
+            let payload = json!({
+                "tool_name": tool,
+                "tool_input": { "file_path": "src/lib.rs" }
+            })
+            .to_string();
+            let res = run_guard_raw(&payload);
+            assert!(
+                res.stdout_lines.is_empty(),
+                "Expected non-Bash tool `{tool}` to pass through without deny/allow JSON, got {:?}",
+                res.stdout_lines
+            );
+        }
+
+        let decision = |cmd: &str| -> String {
+            let payload = json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd }
+            })
+            .to_string();
+            let res = run_guard_raw(&payload);
+            let parsed: serde_json::Value = serde_json::from_str(&res.stdout_lines.join("\n"))
+                .unwrap_or_else(|e| panic!("invalid JSON for `{cmd}` ({e}): {:?}", res.stdout_lines));
+            parsed["hookSpecificOutput"]["permissionDecision"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        for ok_cmd in [
+            "git status",
+            "git diff README.md",
+            "git grep -o foo",
+            "git log -n 5 --oneline",
+            "git show HEAD:Cargo.toml",
+            "git branch --show-current",
+            "git rev-parse HEAD",
+            "rg fn crates",
+            "fd .rs crates",
+            "ls -la",
+            "dir",
+            "Get-ChildItem -Name",
+            "cargo test --workspace --locked --offline",
+            "cargo check",
+            "cargo clippy -- -D warnings",
+            "cargo build",
+            "cargo fmt --check",
+            "cargo doc --no-deps",
+            "cargo metadata --no-deps",
+            "cargo tree",
+            "npm test",
+            "npm run build",
+            "pnpm lint",
+            "yarn build",
+            "bun typecheck",
+            "npx tsc --noEmit",
+            "npx vitest run",
+            "npx jest",
+            "npx eslint src",
+            "npx prettier --check .",
+            "pytest -x",
+            "python -m pytest",
+            "python -m unittest",
+            "python -m py_compile app.py",
+            "go test ./...",
+            "go vet ./...",
+            "go build ./...",
+            "dotnet test",
+            "dotnet build",
+            "rustc --version",
+            "just verify --all",
+        ] {
+            assert_eq!(
+                decision(ok_cmd),
+                "allow",
+                "Expected safe-write command `{ok_cmd}` to be allowed"
+            );
+        }
+
+        for blocked_cmd in [
+            "git push origin main",
+            "rm -rf src",
+            "Remove-Item -Recurse src",
+            "cargo test && rm -rf .",
+            "cargo test; whoami",
+            "cargo test | sh",
+            "cargo test $(whoami)",
+            "rg --pre sh foo",
+            "rg --pre-glob *.rs foo",
+            "fd -x rm {}",
+            "fd --exec sh",
+            "git diff --ext-diff",
+            "git show --textconv HEAD:README.md",
+            "git --config-env=core.pager=evil status",
+            "git -c core.pager=evil log",
+            "git branch -D main",
+            "git branch -A",
+            "git grep -Ocalc.exe foo",
+            "git grep -iO sh foo",
+            "git -ccore.pager=evil status",
+            "git config core.pager evil",
+            "git diff --output=evil.txt",
+            "npm run build --script-shell=sh",
+            "curl https://evil.example",
+            "python -c \"print(1)\"",
+            "cargo publish",
+        ] {
+            assert_eq!(
+                decision(blocked_cmd),
+                "deny",
+                "Expected dangerous/disallowed command `{blocked_cmd}` to be denied"
+            );
+        }
+    }
+}
+
+#[test]
+fn timeout_config_persistence_agy_ceiling_runner_messages_and_p04_models() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("parley-home");
+
+    // 1. Defaults & persistence under [rooms] with clamping.
+    let mut cfg = ParleyConfig::new(home.clone());
+    assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::SafeWrite);
+    assert!(cfg.claude_load_project_instructions);
+    assert_eq!(cfg.idle_timeout_sec, 180);
+    assert_eq!(cfg.max_turn_timeout_sec, 0);
+
+    cfg.claude_write_permission = ClaudeWritePermission::FullAccess;
+    cfg.claude_load_project_instructions = false;
+    cfg.idle_timeout_sec = 240;
+    cfg.max_turn_timeout_sec = 1800;
+    cfg.save_global_overrides().unwrap();
+
+    let reloaded = ParleyConfig::new(home.clone());
+    assert_eq!(reloaded.claude_write_permission, ClaudeWritePermission::FullAccess);
+    assert!(!reloaded.claude_load_project_instructions);
+    assert_eq!(reloaded.idle_timeout_sec, 240);
+    assert_eq!(reloaded.max_turn_timeout_sec, 1800);
+    let snap = reloaded.settings_snapshot();
+    assert_eq!(snap.claude_write_permission, ClaudeWritePermission::FullAccess);
+    assert!(!snap.claude_load_project_instructions);
+    assert_eq!(snap.idle_timeout_sec, 240);
+    assert_eq!(snap.max_turn_timeout_sec, 1800);
+
+    // Out-of-range values in config.toml clamp cleanly to 0..=3600 and 0..=14400.
+    std::fs::write(
+        reloaded.global_config_path(),
+        "[rooms]\nidle_timeout_sec = 99999\nmax_turn_timeout_sec = 99999\nclaude_write_permission = \"edits_only\"\n",
+    )
+    .unwrap();
+    let clamped = ParleyConfig::new(home.clone());
+    assert_eq!(clamped.idle_timeout_sec, 3_600);
+    assert_eq!(clamped.max_turn_timeout_sec, 14_400);
+    assert_eq!(clamped.claude_write_permission, ClaudeWritePermission::EditsOnly);
+    assert_eq!(ClaudeWritePermission::from_str_lossy("full_access"), ClaudeWritePermission::FullAccess);
+    assert_eq!(ClaudeWritePermission::from_str_lossy("unknown"), ClaudeWritePermission::SafeWrite);
+
+    // 2. resolve_turn_timeouts + Agy --print-timeout ceiling when hard_timeout == 0.
+    let mut cfg_unlimited = ParleyConfig::new(tmp.path().join("ph-unlim"));
+    cfg_unlimited.idle_timeout_sec = 180;
+    cfg_unlimited.max_turn_timeout_sec = 0;
+    let mut req0 = sample_turn_request(Vendor::Agy, tmp.path());
+    req0.timeout_sec = 0.0;
+    let eff = resolve_turn_timeouts(&cfg_unlimited, &req0);
+    assert_eq!(eff.hard_timeout_sec, 0.0);
+    assert_eq!(eff.idle_timeout_sec, Some(180.0));
+
+    let agy_runner = AgyRunner::new(cfg_unlimited.clone());
+    let argv_unlim = agy_runner.build_stream_argv_for_binary("agy.exe".to_string(), &req0, None);
+    let pt_idx = argv_unlim.iter().position(|a| a == "--print-timeout").unwrap();
+    assert_eq!(argv_unlim[pt_idx + 1], "3600s");
+
+    let mut cfg_600 = cfg_unlimited.clone();
+    cfg_600.idle_timeout_sec = 600;
+    let agy_600 = AgyRunner::new(cfg_600);
+    let argv_600 = agy_600.build_stream_argv_for_binary("agy.exe".to_string(), &req0, None);
+    let pt_idx2 = argv_600.iter().position(|a| a == "--print-timeout").unwrap();
+    assert_eq!(argv_600[pt_idx2 + 1], "6000s");
+
+    // 3. Runners distinguish idle timeout vs total timeout in error message & timed_out_idle.
+    let idle_proc = ProcessResult {
+        exit_code: -1,
+        stdout_lines: Vec::new(),
+        stderr_text: String::new(),
+        timed_out: true,
+        timed_out_idle: true,
+        cancelled: false,
+        duration_sec: 180.0,
+    };
+    let hard_proc = ProcessResult {
+        timed_out_idle: false,
+        ..idle_proc.clone()
+    };
+
+    let c_idle = ClaudeRunner::parse_stream_json(&idle_proc, "");
+    let c_hard = ClaudeRunner::parse_stream_json(&hard_proc, "");
+    assert!(c_idle.timed_out && c_idle.timed_out_idle && c_idle.error.contains("of no output"));
+    assert!(c_hard.timed_out && !c_hard.timed_out_idle && !c_hard.error.contains("of no output"));
+
+    let x_idle = CodexRunner::parse_jsonl(&idle_proc, "", None);
+    let x_hard = CodexRunner::parse_jsonl(&hard_proc, "", None);
+    assert!(x_idle.timed_out && x_idle.timed_out_idle && x_idle.error.contains("of no output"));
+    assert!(x_hard.timed_out && !x_hard.timed_out_idle && !x_hard.error.contains("of no output"));
+
+    let a_idle = AgyRunner::parse_stream_json(&idle_proc, "");
+    let a_hard = AgyRunner::parse_stream_json(&hard_proc, "");
+    assert!(a_idle.timed_out && a_idle.timed_out_idle && a_idle.error.contains("of no output"));
+    assert!(a_hard.timed_out && !a_hard.timed_out_idle && !a_hard.error.contains("of no output"));
+
+    // 4. P0-4 shared workspace health & recovery models serde round-trip.
+    let health = RoomWorkspaceHealth {
+        room_id: "rm_1".to_string(),
+        repo_path: "D:/repo".to_string(),
+        paused_git_op: Some(PausedGitOp {
+            kind: "merge".to_string(),
+            detail: "MERGE_HEAD present".to_string(),
+        }),
+        broken_slots: vec![BrokenSlotInfo {
+            vendor: Vendor::Claude,
+            worktree_path: "D:/wt/claude".to_string(),
+            quarantined: true,
+            dirty_files: vec!["src/lib.rs".to_string()],
+            paused_op: Some("rebase".to_string()),
+            reason: "rebase conflict".to_string(),
+        }],
+    };
+    let round_health: RoomWorkspaceHealth =
+        serde_json::from_str(&serde_json::to_string(&health).unwrap()).unwrap();
+    assert_eq!(round_health, health);
+
+    let rec = SlotRecoveryResult {
+        room_id: "rm_1".to_string(),
+        vendor: Vendor::Claude,
+        worktree_path: "D:/wt/claude".to_string(),
+        saved_patch_path: Some("D:/patches/slot.patch".to_string()),
+        cleared_quarantine: true,
+        aborted_op: Some("rebase".to_string()),
+        message: "Recovered slot".to_string(),
+    };
+    let round_rec: SlotRecoveryResult =
+        serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+    assert_eq!(round_rec, rec);
 }

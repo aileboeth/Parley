@@ -3,10 +3,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,6 +36,7 @@ pub struct ProcessResult {
     pub stdout_lines: Vec<String>,
     pub stderr_text: String,
     pub timed_out: bool,
+    pub timed_out_idle: bool,
     pub cancelled: bool,
     pub duration_sec: f64,
 }
@@ -314,8 +315,35 @@ impl BoundedStderrBuffer {
     }
 }
 
+struct ActivityTrackingReader<R> {
+    inner: R,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for ActivityTrackingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let elapsed = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
 /// Spawn a subprocess inside a Win32 Job Object and stream stdout line-by-line.
 pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> {
+    run_process_in_job_with_idle(opts, None)
+}
+
+/// Spawn a subprocess inside a Win32 Job Object with optional idle (no-output) timeout
+/// detection in addition to the optional wall-clock cap (`opts.timeout_sec <= 0.0` disables
+/// the wall-clock cap so streaming turns can run as long as they keep producing output).
+pub fn run_process_in_job_with_idle(
+    opts: RunProcessOptions<'_>,
+    idle_timeout_sec: Option<f64>,
+) -> Result<ProcessResult> {
     let started = Instant::now();
 
     let mut cmd = match &opts.cmd {
@@ -394,15 +422,22 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         }
     });
 
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+
     let child_stdout = child.stdout.take();
     let on_line = opts.on_stdout_line.clone();
     let stdout_done = Arc::new(AtomicBool::new(false));
     let stdout_done_flag = stdout_done.clone();
+    let out_activity = last_activity_ms.clone();
     let t_out = thread::spawn(move || {
         let mut captured = BoundedStdoutBuffer::new(MAX_CAPTURED_STDOUT_BYTES);
         let mut log_fh = log_file;
         if let Some(stdout) = child_stdout {
-            let mut reader = BufReader::new(stdout);
+            let mut reader = BufReader::new(ActivityTrackingReader {
+                inner: stdout,
+                started,
+                last_activity_ms: out_activity,
+            });
             let mut buf = Vec::new();
             let mut line_no = 0usize;
             loop {
@@ -435,10 +470,15 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
     let child_stderr = child.stderr.take();
     let stderr_done = Arc::new(AtomicBool::new(false));
     let stderr_done_flag = stderr_done.clone();
+    let err_activity = last_activity_ms.clone();
     let t_err = thread::spawn(move || {
         let mut captured = BoundedStderrBuffer::new(MAX_CAPTURED_STDERR_BYTES);
         if let Some(stderr) = child_stderr {
-            let mut reader = BufReader::new(stderr);
+            let mut reader = BufReader::new(ActivityTrackingReader {
+                inner: stderr,
+                started,
+                last_activity_ms: err_activity,
+            });
             let mut buf = Vec::new();
             loop {
                 buf.clear();
@@ -455,8 +495,16 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         captured.into_string()
     });
 
-    let timeout = Duration::from_secs_f64(opts.timeout_sec.max(1.0));
+    let hard_timeout = if opts.timeout_sec.is_finite() && opts.timeout_sec > 0.0 {
+        Some(Duration::from_secs_f64(opts.timeout_sec))
+    } else {
+        None
+    };
+    let idle_timeout_ms = idle_timeout_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 1000.0).round().max(1.0) as u64);
     let mut timed_out = false;
+    let mut timed_out_idle = false;
     let mut cancelled = false;
     let mut exit_status = None;
 
@@ -471,9 +519,22 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
                 break;
             }
         }
-        if started.elapsed() >= timeout {
-            timed_out = true;
-            break;
+        let elapsed = started.elapsed();
+        if let Some(limit) = hard_timeout {
+            if elapsed >= limit {
+                timed_out = true;
+                timed_out_idle = false;
+                break;
+            }
+        }
+        if let Some(idle_ms) = idle_timeout_ms {
+            let now_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) >= idle_ms {
+                timed_out = true;
+                timed_out_idle = true;
+                break;
+            }
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -519,6 +580,7 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         stdout_lines,
         stderr_text,
         timed_out,
+        timed_out_idle,
         cancelled,
         duration_sec,
     })
@@ -565,5 +627,137 @@ mod tests {
         let text = err.into_string();
         assert!(text.len() <= 10);
         assert!(text.ends_with("错误三"));
+    }
+
+    #[test]
+    fn idle_timeout_kills_silent_process_with_timed_out_idle_flag() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let cwd = std::env::temp_dir();
+        #[cfg(windows)]
+        let script = "ping -n 10 127.0.0.1 >nul".to_string();
+        #[cfg(not(windows))]
+        let script = "sleep 10".to_string();
+
+        let res = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Shell(script),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 0.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            },
+            Some(0.6),
+        )
+        .unwrap();
+
+        assert!(res.timed_out, "expected idle timeout to trigger");
+        assert!(res.timed_out_idle, "expected timed_out_idle == true");
+        assert!(
+            res.duration_sec < 5.0,
+            "silent process should be killed promptly, got {}s",
+            res.duration_sec
+        );
+    }
+
+    #[test]
+    fn streaming_stdout_and_stderr_survive_past_idle_timeout_when_hard_cap_is_zero() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let cwd = std::env::temp_dir();
+
+        // 1. Streaming stdout every ~1s for ~2s with idle_timeout = 1.6s and timeout_sec = 0.0.
+        #[cfg(windows)]
+        let out_script =
+            "echo tick1 & ping -n 2 127.0.0.1 >nul & echo tick2 & ping -n 2 127.0.0.1 >nul & echo tick3"
+                .to_string();
+        #[cfg(not(windows))]
+        let out_script = "echo tick1; sleep 0.9; echo tick2; sleep 0.9; echo tick3".to_string();
+
+        let res_out = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Shell(out_script),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 0.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            },
+            Some(1.6),
+        )
+        .unwrap();
+
+        assert_eq!(res_out.exit_code, 0, "stderr: {}", res_out.stderr_text);
+        assert!(!res_out.timed_out, "streaming stdout should not time out");
+        assert!(!res_out.timed_out_idle);
+        assert!(
+            res_out.duration_sec >= 1.5,
+            "expected run past idle window, got {}s",
+            res_out.duration_sec
+        );
+        assert_eq!(res_out.stdout_lines.len(), 3);
+
+        // 2. Streaming stderr-only also resets the idle timer.
+        #[cfg(windows)]
+        let err_script =
+            "echo err1 1>&2 & ping -n 2 127.0.0.1 >nul & echo err2 1>&2 & ping -n 2 127.0.0.1 >nul & echo err3 1>&2"
+                .to_string();
+        #[cfg(not(windows))]
+        let err_script =
+            "echo err1 1>&2; sleep 0.9; echo err2 1>&2; sleep 0.9; echo err3 1>&2".to_string();
+
+        let res_err = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Shell(err_script),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 0.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            },
+            Some(1.6),
+        )
+        .unwrap();
+
+        assert_eq!(res_err.exit_code, 0);
+        assert!(!res_err.timed_out, "streaming stderr should reset idle timer");
+        assert!(!res_err.timed_out_idle);
+        assert!(res_err.stderr_text.contains("err3"));
+    }
+
+    #[test]
+    fn hard_timeout_fires_with_timed_out_idle_false_even_while_streaming() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let cwd = std::env::temp_dir();
+        #[cfg(windows)]
+        let script = "for /L %i in (1,1,15) do @(echo tick%i & ping -n 2 127.0.0.1 >nul)".to_string();
+        #[cfg(not(windows))]
+        let script = "for i in $(seq 1 15); do echo tick$i; sleep 0.5; done".to_string();
+
+        let res = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Shell(script),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 1.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            },
+            Some(10.0),
+        )
+        .unwrap();
+
+        assert!(res.timed_out, "expected hard timeout to trigger");
+        assert!(
+            !res.timed_out_idle,
+            "hard timeout must report timed_out_idle == false"
+        );
     }
 }
