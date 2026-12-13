@@ -923,15 +923,19 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
         }
 
         // If this message replies to a code_change card, attach compact fair-budget diff context.
-        if let Some(ref_id) = msg.reply_to_msg_id {
-            if attached_ref_ids.insert(ref_id) {
-                if let Some(target_msg) = find_message_by_id(ref_id, unseen, input.lookup_messages)
-                {
-                    if let Some(review_block) =
-                        format_referenced_code_change(target_msg, &profile)
+        // Skip System notices (e.g. `change_discarded`) so discarding a card never injects its diff.
+        if msg.sender != RoomSender::System {
+            if let Some(ref_id) = msg.reply_to_msg_id {
+                if attached_ref_ids.insert(ref_id) {
+                    if let Some(target_msg) =
+                        find_message_by_id(ref_id, unseen, input.lookup_messages)
                     {
-                        rendered.push('\n');
-                        rendered.push_str(&review_block);
+                        if let Some(review_block) =
+                            format_referenced_code_change(target_msg, &profile)
+                        {
+                            rendered.push('\n');
+                            rendered.push_str(&review_block);
+                        }
                     }
                 }
             }
@@ -1414,6 +1418,7 @@ fn build_current_state_ledger(
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut branch_statuses: Vec<String> = Vec::new();
     let mut seen_branches: BTreeSet<String> = BTreeSet::new();
+    let mut discarded_branches: Vec<(String, String)> = Vec::new();
     let mut latest_test: Option<(i64, i32)> = None;
     let mut active_blocks: Vec<String> = Vec::new();
 
@@ -1421,22 +1426,32 @@ fn build_current_state_ledger(
         let Some(att) = &msg.attachment else {
             continue;
         };
-        if latest_test.is_none() {
+        if latest_test.is_none() && att.unblocked_action != "discard" {
             if let Some(code) = att.test_exit_code {
                 latest_test = Some((msg.msg_id, code));
             }
         }
         if att.kind == "code_change" {
-            for f in &att.changed_files {
-                if seen_files.insert(f.clone()) {
-                    changed_files.push(f.clone());
-                }
-            }
             let key = if !att.branch_name.is_empty() {
                 att.branch_name.clone()
             } else {
                 format!("direct#{}", msg.msg_id)
             };
+            if att.unblocked_action == "discard" {
+                discarded_branches.push((
+                    key.clone(),
+                    format!(
+                        "`{key}` (discarded, {} files, +{} -{})",
+                        att.total_files, att.total_additions, att.total_deletions
+                    ),
+                ));
+                continue;
+            }
+            for f in &att.changed_files {
+                if seen_files.insert(f.clone()) {
+                    changed_files.push(f.clone());
+                }
+            }
             if seen_branches.insert(key.clone()) {
                 let status = if att.reverted {
                     "reverted"
@@ -1457,6 +1472,11 @@ fn build_current_state_ledger(
             && !att.hard_blocks.is_empty()
         {
             active_blocks.push(format!("#{}: {}", msg.msg_id, att.hard_blocks.join("; ")));
+        }
+    }
+    for (key, label) in discarded_branches {
+        if seen_branches.insert(key) {
+            branch_statuses.push(label);
         }
     }
 
@@ -1506,6 +1526,8 @@ fn format_attachment_tier0(msg: &RoomMessageRecord, command_tail_chars: usize) -
         "code_change" => {
             let status = if att.reverted {
                 "reverted"
+            } else if att.unblocked_action == "discard" {
+                "discarded"
             } else if att.merged {
                 "merged"
             } else if !att.branch_name.is_empty() {
@@ -1552,7 +1574,11 @@ fn format_attachment_tier0(msg: &RoomMessageRecord, command_tail_chars: usize) -
             parts.push(format!("[Safety blocked: {}]", att.hard_blocks.join("; ")));
         }
         "readonly_violation" => {
-            parts.push("[Read-only violation reverted]".to_string());
+            if att.reverted {
+                parts.push("[Read-only violation reverted]".to_string());
+            } else {
+                parts.push("[Read-only violation (not reverted; edits remain on disk)]".to_string());
+            }
         }
         other if !other.is_empty() => {
             parts.push(format!("[Attachment: {other}]"));
@@ -1572,6 +1598,8 @@ fn format_attachment_brief(msg: &RoomMessageRecord) -> Option<String> {
         "code_change" => {
             let status = if att.reverted {
                 "reverted"
+            } else if att.unblocked_action == "discard" {
+                "discarded"
             } else if att.merged {
                 "merged"
             } else {
@@ -1588,9 +1616,57 @@ fn format_attachment_brief(msg: &RoomMessageRecord) -> Option<String> {
             ))
         }
         "safety_blocked" => Some(format!("[Safety blocked: {}]", att.hard_blocks.join("; "))),
-        "readonly_violation" => Some("[Read-only violation]".to_string()),
+        "readonly_violation" => Some(if att.reverted {
+            "[Read-only violation reverted]".to_string()
+        } else {
+            "[Read-only violation (not reverted)]".to_string()
+        }),
         _ => None,
     }
+}
+
+fn strip_outer_parley_history_tag(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(open_len) = parse_open_tag(trimmed, "parley-history") else {
+        return trimmed;
+    };
+    let mut scan = open_len;
+    let mut depth = 1usize;
+    while scan < trimmed.len() && depth > 0 {
+        let Some(next_rel) = trimmed[scan..].find('<') else {
+            return trimmed;
+        };
+        let cur = scan + next_rel;
+        if let Some(sub_open) = parse_open_tag(&trimmed[cur..], "parley-history") {
+            depth += 1;
+            scan = cur + sub_open;
+        } else if let Some(sub_close) = parse_close_tag(&trimmed[cur..], "parley-history") {
+            depth -= 1;
+            if depth == 0 {
+                if trimmed[cur + sub_close..].trim().is_empty() {
+                    return trimmed[open_len..cur].trim();
+                }
+                return trimmed;
+            }
+            scan = cur + sub_close;
+        } else {
+            scan = cur + 1;
+        }
+    }
+    trimmed
+}
+
+fn sanitize_message_content(msg: &RoomMessageRecord) -> String {
+    let trimmed = msg.content_md.trim();
+    if msg.sender == RoomSender::System
+        && msg
+            .attachment
+            .as_ref()
+            .is_some_and(|a| a.kind == "fork_summary")
+    {
+        return collapse_nested_references(strip_outer_parley_history_tag(trimmed));
+    }
+    collapse_nested_references(trimmed)
 }
 
 fn render_handoff_tier0(
@@ -1605,7 +1681,7 @@ fn render_handoff_tier0(
         .unwrap_or_default();
     let header = format!("### [#{}] {speaker}{reply_tag}", msg.msg_id);
 
-    let sanitized = collapse_nested_references(msg.content_md.trim());
+    let sanitized = sanitize_message_content(msg);
     let is_peer_ai = matches!(msg.sender, RoomSender::Vendor(v) if v != target_vendor);
 
     let (body, capped) = if is_peer_ai && estimate_tokens(&sanitized) > profile.max_single_peer_tokens
@@ -1637,7 +1713,7 @@ fn render_handoff_tier1(
     profile: &VendorContextProfile,
 ) -> String {
     let speaker = english_speaker_label(msg.sender, target_vendor);
-    let sanitized = collapse_nested_references(msg.content_md.trim());
+    let sanitized = sanitize_message_content(msg);
     let brief_body = strip_verbose_code_blocks_for_brief(&sanitized);
     let brief_cap = (profile.max_single_peer_tokens / 4).clamp(120, 320);
     let clipped = cap_text_to_tokens_head_tail(&brief_body, brief_cap);
@@ -1656,7 +1732,7 @@ fn render_handoff_tier1(
 
 fn render_handoff_tier2(msg: &RoomMessageRecord, target_vendor: Vendor) -> String {
     let speaker = english_speaker_label(msg.sender, target_vendor);
-    let sanitized = collapse_nested_references(msg.content_md.trim());
+    let sanitized = sanitize_message_content(msg);
     let single_line: String = sanitized
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1853,7 +1929,7 @@ fn render_delta_message_tier0(
         .unwrap_or_default();
     let prefix = format!("[#{} {speaker}{reply_tag}]:", msg.msg_id);
 
-    let sanitized = collapse_nested_references(msg.content_md.trim());
+    let sanitized = sanitize_message_content(msg);
     let is_peer_ai = matches!(msg.sender, RoomSender::Vendor(v) if v != target_vendor);
 
     let mut spill_path: Option<PathBuf> = None;
@@ -1925,7 +2001,7 @@ fn format_referenced_code_change(
     profile: &VendorContextProfile,
 ) -> Option<String> {
     let att = target_msg.attachment.as_ref()?;
-    if att.kind != "code_change" {
+    if att.kind != "code_change" || att.unblocked_action == "discard" {
         return None;
     }
     let author = match target_msg.sender {

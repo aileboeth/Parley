@@ -21,9 +21,9 @@ use crate::config::{normalize_path, repo_slug, ParleyConfig, RepoConfig};
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_live_log_line, EventBus};
 use crate::git_ops::{
-    ensure_pre_push_hook, get_current_branch, inspect_repo_live, list_parley_branches,
-    list_tracked_files, run_git, validate_git_repo, ReadonlySnapshot, SnapshotBase,
-    WorktreeManager,
+    build_seat_env, ensure_pre_push_hook, get_current_branch, get_symbolic_branch,
+    inspect_repo_live, is_ancestor, list_parley_branches, list_tracked_files, resolve_commit,
+    run_git, validate_git_repo, ReadonlySnapshot, SnapshotBase, WorktreeManager,
 };
 use crate::models::{
     consult_result_schema, delegate_result_schema, review_result_schema, CleanupResult,
@@ -40,7 +40,7 @@ use crate::runners::agy::{cleanup_agy_leftover_files, resolve_agy_cli_home, AgyR
 use crate::runners::claude::ClaudeRunner;
 use crate::runners::codex::CodexRunner;
 use crate::runners::{TurnRequest, VendorRunner};
-use crate::safety::stage_scan_and_commit;
+use crate::safety::{stage_scan_and_commit, SafetyVerdict};
 use crate::storage::{utc_now_iso, JobUpdate, NewJobRecord, Storage, TurnFinish};
 use crate::terminal::TerminalManager;
 use crate::updater::{
@@ -812,9 +812,41 @@ impl ParleyEngine {
             .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
         let p = validate_git_repo(Path::new(&row.path))?;
         let clean = cfg.sanitized();
+
+        // Serialize `.parley.toml` writes with direct-mode turns / merges on this repository.
+        let rw = self.direct_repo_rwlock(&p);
+        let _repo_guard = match rw.try_write() {
+            Ok(g) => g,
+            Err(_) => match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| rw.blocking_write())
+                }
+                Ok(_) => {
+                    let mut attempts = 0usize;
+                    loop {
+                        if let Ok(g) = rw.try_write() {
+                            break g;
+                        }
+                        attempts += 1;
+                        if attempts > 500 {
+                            return Err(ParleyError::Conflict(
+                                "Repository is busy; retry updating .parley.toml shortly."
+                                    .to_string(),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(_) => rw.blocking_write(),
+            },
+        };
+
+        let expected_fp = crate::config::repo_config_sha256(clean.to_toml_string().as_bytes());
         let saved = clean.save(&p)?;
-        // The user wrote this content through Parley: its commands are trusted as written.
-        crate::config::trust_repo_config(&self.config_snapshot(), &p, None)?;
+        // Pin trust to the exact SHA-256 of the bytes Parley just wrote.
+        crate::config::trust_repo_config(&self.config_snapshot(), &p, Some(&expected_fp))?;
+        drop(_repo_guard);
+
         self.inner.events.emit(
             "repo.updated",
             json!({"action": "config_updated", "repo_id": repo_id, "path": p.to_string_lossy()}),
@@ -1117,8 +1149,6 @@ impl ParleyEngine {
         }
         let repo_path = validate_git_repo(Path::new(&req.repo_path))?;
         self.auto_register_repo(&repo_path)?;
-        // Commands from an untrusted .parley.toml are dropped (see RepoConfig::load_for_run).
-        let (repo_cfg, _untrusted) = RepoConfig::load_for_run(&self.config_snapshot(), &repo_path);
 
         let is_resume = req.job_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
         let job = if is_resume {
@@ -1138,6 +1168,13 @@ impl ParleyEngine {
                 return Err(ParleyError::InvalidInput(format!(
                     "Job {jid} belongs to vendor `{}`, not `{}`.",
                     existing.vendor, req.vendor
+                )));
+            }
+            if normalize_path(Path::new(&existing.repo_path)) != repo_path {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Job {jid} belongs to repository `{}`, not `{}`.",
+                    existing.repo_path,
+                    repo_path.display()
                 )));
             }
             if existing.status.is_active() {
@@ -1223,7 +1260,6 @@ impl ParleyEngine {
                 .run_delegate_task(
                     task_job_id.clone(),
                     repo_path,
-                    repo_cfg,
                     req.task,
                     user_verbatim,
                     is_resume,
@@ -1262,8 +1298,6 @@ impl ParleyEngine {
 
         let repo_path = validate_git_repo(Path::new(&req.repo_path))?;
         self.auto_register_repo(&repo_path)?;
-        // Commands from an untrusted .parley.toml are dropped (see RepoConfig::load_for_run).
-        let (repo_cfg, _untrusted) = RepoConfig::load_for_run(&self.config_snapshot(), &repo_path);
         let group_id = short_id("c");
         let base_branch = get_current_branch(&repo_path)?;
 
@@ -1311,7 +1345,6 @@ impl ParleyEngine {
             let engine = self.clone();
             let task_jid = job_id.clone();
             let rp = repo_path.clone();
-            let rcfg = repo_cfg.clone();
             let q = req.question.clone();
             let uv = verbatim.clone();
             let files = req.files.clone();
@@ -1324,7 +1357,6 @@ impl ParleyEngine {
                         task_jid.clone(),
                         vendor,
                         rp,
-                        rcfg,
                         q,
                         uv,
                         files,
@@ -1377,8 +1409,6 @@ impl ParleyEngine {
         }
 
         let repo_path = validate_git_repo(Path::new(&target.repo_path))?;
-        // Commands from an untrusted .parley.toml are dropped (see RepoConfig::load_for_run).
-        let (repo_cfg, _untrusted) = RepoConfig::load_for_run(&self.config_snapshot(), &repo_path);
         let job_id = short_id("r");
         let prompt = if req.instructions.trim().is_empty() {
             format!("Review job {} ({})", target.job_id, target.branch_name)
@@ -1419,7 +1449,6 @@ impl ParleyEngine {
                     req.reviewer,
                     target,
                     repo_path,
-                    repo_cfg,
                     req.instructions,
                     req.model,
                     req.timeout_sec,
@@ -1478,7 +1507,6 @@ impl ParleyEngine {
         &self,
         job_id: String,
         repo_path: PathBuf,
-        repo_cfg: RepoConfig,
         turn_task: String,
         user_verbatim: String,
         is_resume: bool,
@@ -1498,14 +1526,20 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
+            // Strict global lock hierarchy: vendor_locks -> slot_lock.
             let vlock = self.inner.vendor_locks[&vendor].clone();
             let _guard = vlock.lock().await;
+            let slot_lock = self.slot_resource_lock(&repo_path, vendor);
+            let _slot_guard = slot_lock.lock().await;
 
             let job_opt = self.inner.storage.get_job(&job_id)?;
             if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
                 return Ok(());
             }
             let job = job_opt.expect("job checked above");
+
+            let cfg = self.config_snapshot();
+            let (repo_cfg, untrusted_cfg_warning) = RepoConfig::load_for_run(&cfg, &repo_path);
 
             let turn_no = job.turn_count + 1;
             let job_dir = self.inner.storage.job_dir(&job_id)?;
@@ -1531,23 +1565,27 @@ impl ParleyEngine {
             );
             self.notify_state_change();
 
-            let cfg = self.config_snapshot();
-            let prep = {
+            let (prep, pre_head) = {
                 let eng = self.clone();
+                let cfg_c = cfg.clone();
                 let rp = repo_path.clone();
                 let bn = job.branch_name.clone();
                 let bb = job.base_branch.clone();
                 let rcfg = repo_cfg.clone();
-                tokio::task::spawn_blocking(move || {
-                    eng.inner.worktrees.prepare_branch_for_turn(
-                        &cfg,
+                let cf = cancel_flag.clone();
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let prep = eng.inner.worktrees.prepare_branch_for_turn_with_cancel(
+                        &cfg_c,
                         &rp,
                         vendor.as_str(),
                         &bn,
                         &bb,
                         turn_no == 1,
                         &rcfg,
-                    )
+                        Some(cf),
+                    )?;
+                    let head = resolve_commit(&prep.worktree_path, "HEAD").unwrap_or_default();
+                    Ok((prep, head))
                 })
                 .await
                 .map_err(|e| ParleyError::Runner(format!("join error: {e}")))??
@@ -1655,7 +1693,77 @@ impl ParleyEngine {
                 let rcfg = repo_cfg.clone();
                 let ap = job.allowed_paths.clone();
                 let jdir = job_dir.clone();
-                tokio::task::spawn_blocking(move || {
+                let bn = job.branch_name.clone();
+                let pre_head_c = pre_head.clone();
+                tokio::task::spawn_blocking(move || -> Result<SafetyVerdict> {
+                    if !pre_head_c.is_empty() {
+                        let cur_branch = get_symbolic_branch(&wt);
+                        let after_head = resolve_commit(&wt, "HEAD");
+                        if cur_branch.as_deref() != Some(bn.as_str()) {
+                            let reset_ok = run_git(
+                                &wt,
+                                &["checkout", "--quiet", "-f", "-B", &bn, &pre_head_c],
+                                false,
+                            )
+                            .map(|r| r.exit_code == 0)
+                            .unwrap_or(false);
+                            let clean_ok = run_git(&wt, &["clean", "-fdq"], false)
+                                .map(|r| r.exit_code == 0)
+                                .unwrap_or(false);
+                            return Ok(SafetyVerdict {
+                                passed: false,
+                                has_changes: false,
+                                staged_files: Vec::new(),
+                                deleted_files: Vec::new(),
+                                commit_sha: String::new(),
+                                hard_blocks: vec![format!(
+                                    "Unauthorized branch switch detected in delegate worktree (expected `{bn}`, found `{}`). Worktree reset.",
+                                    cur_branch.as_deref().unwrap_or("detached"),
+                                )],
+                                warnings: Vec::new(),
+                                blocked_patch_path: String::new(),
+                                worktree_reset_ok: reset_ok && clean_ok,
+                            });
+                        }
+                        match after_head {
+                            Some(ah) if ah == pre_head_c => {}
+                            Some(ah) if is_ancestor(&wt, &pre_head_c, &ah) => {
+                                // Agent ran `git commit` directly: soft-reset back to pre_head
+                                // so every committed change passes through safety scanning.
+                                run_git(&wt, &["reset", "--soft", &pre_head_c], true)?;
+                            }
+                            other => {
+                                let reset_ok = run_git(
+                                    &wt,
+                                    &["checkout", "--quiet", "-f", "-B", &bn, &pre_head_c],
+                                    false,
+                                )
+                                .map(|r| r.exit_code == 0)
+                                .unwrap_or(false);
+                                let clean_ok = run_git(&wt, &["clean", "-fdq"], false)
+                                    .map(|r| r.exit_code == 0)
+                                    .unwrap_or(false);
+                                let after_label = other
+                                    .as_deref()
+                                    .map(|s| &s[..s.len().min(10)])
+                                    .unwrap_or("unborn/none");
+                                return Ok(SafetyVerdict {
+                                    passed: false,
+                                    has_changes: false,
+                                    staged_files: Vec::new(),
+                                    deleted_files: Vec::new(),
+                                    commit_sha: String::new(),
+                                    hard_blocks: vec![format!(
+                                        "Unauthorized git history rewrite detected in delegate worktree (HEAD {} -> {after_label}). Worktree reset.",
+                                        &pre_head_c[..pre_head_c.len().min(10)],
+                                    )],
+                                    warnings: Vec::new(),
+                                    blocked_patch_path: String::new(),
+                                    worktree_reset_ok: reset_ok && clean_ok,
+                                });
+                            }
+                        }
+                    }
                     stage_scan_and_commit(
                         &wt,
                         &jid,
@@ -1714,7 +1822,9 @@ impl ParleyEngine {
             let mut test_exit_code: Option<i32> = None;
             let mut test_output = String::new();
             if verdict.passed
-                && !repo_cfg.test_cmd.is_empty()
+                && verdict.has_changes
+                && !interrupted
+                && !repo_cfg.test_cmd.trim().is_empty()
                 && !cancel_flag.load(Ordering::SeqCst)
             {
                 self.inner.events.emit(
@@ -1722,16 +1832,13 @@ impl ParleyEngine {
                     json!({"job_id": job_id, "cmd": repo_cfg.test_cmd}),
                     &job_id,
                 );
-                let mut t_env: HashMap<String, String> = std::env::vars().collect();
-                t_env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
-                t_env.insert("PYTHONUTF8".to_string(), "1".to_string());
-                t_env.insert("PORT".to_string(), prep.port.to_string());
+                let t_env = build_seat_env(&cfg.hooks_dir(), vendor.as_str(), prep.port, None)?;
 
                 let cmd_str = repo_cfg.test_cmd.clone();
                 let wt = prep.worktree_path.clone();
                 let cf = cancel_flag.clone();
                 let test_res = tokio::task::spawn_blocking(move || {
-                    run_process_in_job(RunProcessOptions {
+                    let res = run_process_in_job(RunProcessOptions {
                         cmd: ProcessCommand::Shell(cmd_str),
                         cwd: &wt,
                         env: &t_env,
@@ -1740,7 +1847,11 @@ impl ParleyEngine {
                         log_path: None,
                         cancel: Some(cf),
                         on_stdout_line: None,
-                    })
+                    });
+                    // Always clean test artifacts so the worktree slot stays clean for the next turn.
+                    let _ = run_git(&wt, &["reset", "--hard", "--quiet"], false);
+                    let _ = run_git(&wt, &["clean", "-fdq"], false);
+                    res
                 })
                 .await
                 .map_err(|e| ParleyError::Runner(format!("test join error: {e}")))??;
@@ -1775,6 +1886,9 @@ impl ParleyEngine {
             };
 
             let mut warnings = verdict.warnings.clone();
+            if let Some(w) = untrusted_cfg_warning {
+                warnings.push(w);
+            }
             if t_res.structured.is_none() && !t_res.raw_text.is_empty() {
                 warnings.push(
                     "Structured JSON output unavailable; degraded gracefully to plain text + git diff."
@@ -1907,6 +2021,7 @@ impl ParleyEngine {
 
         if let Err(err) = result {
             let msg = err.to_string();
+            let _ = self.inner.storage.fail_running_turns_for_job(&job_id, &msg);
             let _ = self.inner.storage.update_job(
                 &job_id,
                 JobUpdate {
@@ -1941,7 +2056,6 @@ impl ParleyEngine {
         job_id: String,
         vendor: Vendor,
         repo_path: PathBuf,
-        repo_cfg: RepoConfig,
         question: String,
         user_verbatim: String,
         files: Vec<String>,
@@ -1963,6 +2077,9 @@ impl ParleyEngine {
             if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
                 return Ok(());
             }
+
+            let cfg = self.config_snapshot();
+            let (repo_cfg, untrusted_cfg_warning) = RepoConfig::load_for_run(&cfg, &repo_path);
 
             let log_path = self.inner.storage.job_dir(&job_id)?.join("turn_1.jsonl");
             self.inner.storage.update_job(
@@ -2032,7 +2149,10 @@ impl ParleyEngine {
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))?;
-            let warnings = self.finish_readonly_snapshot(&job_id, vendor, snapshot).await;
+            let mut warnings = self.finish_readonly_snapshot(&job_id, vendor, snapshot).await;
+            if let Some(w) = untrusted_cfg_warning {
+                warnings.push(w);
+            }
             let t_res = t_res?;
 
             let status = if cancel_flag.load(Ordering::SeqCst) {
@@ -2103,6 +2223,7 @@ impl ParleyEngine {
 
         if let Err(err) = result {
             let msg = err.to_string();
+            let _ = self.inner.storage.fail_running_turns_for_job(&job_id, &msg);
             let _ = self.inner.storage.update_job(
                 &job_id,
                 JobUpdate {
@@ -2138,7 +2259,6 @@ impl ParleyEngine {
         reviewer: Vendor,
         target_job: JobRecord,
         repo_path: PathBuf,
-        repo_cfg: RepoConfig,
         instructions: String,
         req_model: Option<String>,
         timeout_sec: Option<u64>,
@@ -2158,6 +2278,9 @@ impl ParleyEngine {
             if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
                 return Ok(());
             }
+
+            let cfg = self.config_snapshot();
+            let (repo_cfg, untrusted_cfg_warning) = RepoConfig::load_for_run(&cfg, &repo_path);
 
             let log_path = self.inner.storage.job_dir(&job_id)?.join("turn_1.jsonl");
             self.inner.storage.update_job(
@@ -2208,10 +2331,9 @@ impl ParleyEngine {
                 self.resolve_model_effort(reviewer, &repo_cfg, req_model.as_deref(), None);
 
             let mut extra_cmds = repo_cfg.review_extra_allowed_cmds.clone();
-            if let Some(first_tok) = repo_cfg.test_cmd.split_whitespace().next() {
-                if !first_tok.is_empty() && !extra_cmds.iter().any(|c| c == first_tok) {
-                    extra_cmds.push(first_tok.to_string());
-                }
+            let tc = repo_cfg.test_cmd.trim();
+            if !tc.is_empty() && !extra_cmds.iter().any(|c| c == tc) {
+                extra_cmds.push(tc.to_string());
             }
 
             let events_for_line = self.inner.events.clone();
@@ -2252,7 +2374,12 @@ impl ParleyEngine {
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))?;
-            let warnings = self.finish_readonly_snapshot(&job_id, reviewer, snapshot).await;
+            let mut warnings = self
+                .finish_readonly_snapshot(&job_id, reviewer, snapshot)
+                .await;
+            if let Some(w) = untrusted_cfg_warning {
+                warnings.push(w);
+            }
             let t_res = t_res?;
 
             let status = if cancel_flag.load(Ordering::SeqCst) {
@@ -2337,6 +2464,7 @@ impl ParleyEngine {
 
         if let Err(err) = result {
             let msg = err.to_string();
+            let _ = self.inner.storage.fail_running_turns_for_job(&job_id, &msg);
             let _ = self.inner.storage.update_job(
                 &job_id,
                 JobUpdate {
@@ -2480,13 +2608,21 @@ impl ParleyEngine {
         let rp = PathBuf::from(&job.repo_path);
         let bn = job.branch_name.clone();
         let bb = job.base_branch.clone();
-        let mut res = tokio::task::spawn_blocking(move || {
-            eng.inner
-                .worktrees
-                .merge_branch_into_main(&rp, &bn, &bb, req.no_ff)
-        })
-        .await
-        .map_err(|e| ParleyError::Git(format!("merge join error: {e}")))??;
+        // Acquire direct repo write lock ONLY around merging into the main working tree and drop
+        // it BEFORE `delete_merged_branch` (which try-locks vendor_locks -> slot_lock) to preserve
+        // strict global lock ordering.
+        let mut res = {
+            let direct_rw = self.direct_repo_rwlock(&rp);
+            let _direct_write_guard = direct_rw.write().await;
+            let rp_c = rp.clone();
+            tokio::task::spawn_blocking(move || {
+                eng.inner
+                    .worktrees
+                    .merge_branch_into_main(&rp_c, &bn, &bb, req.no_ff)
+            })
+            .await
+            .map_err(|e| ParleyError::Git(format!("merge join error: {e}")))??
+        };
 
         let updated = self.inner.storage.update_job(
             job_id,
@@ -2531,19 +2667,27 @@ impl ParleyEngine {
     /// branch checked out. The slot is only touched while its vendor lock is free: if another
     /// job holds it, that job has switched the slot to its own branch already.
     async fn delete_merged_branch(&self, job: &JobRecord) -> std::result::Result<(), String> {
+        let rp = PathBuf::from(&job.repo_path);
         let vlock = self.inner.vendor_locks[&job.vendor].clone();
-        let guard = vlock.try_lock_owned().ok();
-        let slot = if guard.is_some() && !job.worktree_path.is_empty() {
+        let vguard = vlock.try_lock_owned().ok();
+        let sguard = if vguard.is_some() {
+            self.slot_resource_lock(&rp, job.vendor)
+                .try_lock_owned()
+                .ok()
+        } else {
+            None
+        };
+        let slot = if vguard.is_some() && sguard.is_some() && !job.worktree_path.is_empty() {
             Some(PathBuf::from(&job.worktree_path))
         } else {
             None
         };
         let eng = self.clone();
-        let rp = PathBuf::from(&job.repo_path);
         let bn = job.branch_name.clone();
         let res = tokio::task::spawn_blocking(move || {
             let r = eng.inner.worktrees.delete_merged_branch(&rp, &bn, slot.as_deref());
-            drop(guard);
+            drop(sguard);
+            drop(vguard);
             r
         })
         .await
@@ -2660,8 +2804,24 @@ impl ParleyEngine {
         let patch_str = job.blocked_patch_path.clone();
 
         let updated = {
+            // Strict global lock hierarchy: vendor_locks -> slot_lock.
             let vlock = self.inner.vendor_locks[&vendor].clone();
             let _guard = vlock.lock().await;
+            let slot_lock = self.slot_resource_lock(Path::new(&repo_str), vendor);
+            let _slot_guard = slot_lock.lock().await;
+
+            // Re-read job under lock to prevent concurrent unblock/double-apply races.
+            let latest_job = self
+                .inner
+                .storage
+                .get_job(job_id)?
+                .ok_or_else(|| ParleyError::NotFound(format!("Job not found: {job_id}")))?;
+            if latest_job.status != JobStatus::Blocked {
+                return Err(ParleyError::Conflict(format!(
+                    "Job {job_id} is not blocked (status={}).",
+                    latest_job.status
+                )));
+            }
 
             let wt_opt = if wt_str.is_empty() {
                 None
@@ -2672,7 +2832,7 @@ impl ParleyEngine {
             if let Some(wt) = wt_opt.clone() {
                 if wt.join(".git").exists() {
                     // Always reset worktree to HEAD and clean non-ignored untracked files under
-                    // vendor lock for both actions; blocked content remains preserved in blocked.patch.
+                    // vendor + slot lock for both actions; blocked content remains preserved in blocked.patch.
                     tokio::task::spawn_blocking(move || -> Result<()> {
                         run_git(&wt, &["reset", "--hard", "HEAD"], true)?;
                         run_git(&wt, &["clean", "-fd"], true)?;
@@ -2688,14 +2848,23 @@ impl ParleyEngine {
                 let jid = job_id.to_string();
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     run_git(&wt, &["switch", &branch_name], true)?;
-                    run_git(&wt, &["apply", "--binary", &patch_str], true)?;
-                    run_git(&wt, &["add", "-A"], true)?;
-                    let msg = format!("parley({jid}): human-approved blocked patch");
-                    crate::git_ops::run_git_with_fallback_identity(
-                        &wt,
-                        &["commit", "-m", &msg],
-                        true,
-                    )?;
+                    let apply_res = (|| -> Result<()> {
+                        run_git(&wt, &["apply", "--check", "--binary", &patch_str], true)?;
+                        run_git(&wt, &["apply", "--binary", &patch_str], true)?;
+                        run_git(&wt, &["add", "-A"], true)?;
+                        let msg = format!("parley({jid}): human-approved blocked patch");
+                        crate::git_ops::run_git_with_fallback_identity(
+                            &wt,
+                            &["commit", "-m", &msg],
+                            true,
+                        )?;
+                        Ok(())
+                    })();
+                    if let Err(err) = apply_res {
+                        let _ = run_git(&wt, &["reset", "--hard", "HEAD"], false);
+                        let _ = run_git(&wt, &["clean", "-fd"], false);
+                        return Err(err);
+                    }
                     Ok(())
                 })
                 .await
@@ -2775,10 +2944,16 @@ impl ParleyEngine {
             let jobs_dir = cfg.jobs_dir();
             let rooms_data = cfg.data_dir().join("rooms");
             let ttl = cfg.spill_ttl_days;
+            let referenced_snaps = self
+                .inner
+                .storage
+                .list_referenced_direct_snapshots()
+                .unwrap_or_default();
             report.pruned_spill_files = tokio::task::spawn_blocking(move || {
                 gc_spill_tree(&spills, ttl, dry_run, 0)
                     + gc_legacy_prompt_files(&jobs_dir, ttl, dry_run, 0)
                     + gc_legacy_prompt_files(&rooms_data, ttl, dry_run, 0)
+                    + gc_orphan_direct_snapshots(&rooms_data, &referenced_snaps, dry_run)
             })
             .await
             .unwrap_or(0);
@@ -2851,18 +3026,71 @@ impl ParleyEngine {
             .emit("storage.gc", json!({ "report": report }), "");
         Ok(report)
     }
+}
 
-    fn slot_resource_lock(&self, repo: &Path, vendor: Vendor) -> Arc<AsyncMutex<()>> {
-        let key = format!("slot:{}:{}", repo_slug(repo), vendor.as_str());
-        let mut map = self
-            .inner
-            .resource_locks
-            .lock()
-            .expect("resource_locks lock");
-        map.entry(key)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+/// Remove orphan Direct-mode `data/rooms/<room_id>/snapshots/msg_<id>` directories that are no
+/// longer referenced by any active or un-reverted message (skipping symlinks/junctions and recent
+/// directories created within the last 10 minutes to avoid racing newly started turns).
+fn gc_orphan_direct_snapshots(
+    rooms_data_dir: &Path,
+    referenced: &HashSet<(String, i64)>,
+    dry_run: bool,
+) -> usize {
+    let Ok(room_entries) = std::fs::read_dir(rooms_data_dir) else {
+        return 0;
+    };
+    let min_age = Duration::from_secs(600);
+    let mut removed = 0usize;
+    for room_entry in room_entries.flatten() {
+        let room_dir = room_entry.path();
+        let Ok(rm_meta) = std::fs::symlink_metadata(&room_dir) else {
+            continue;
+        };
+        if !rm_meta.is_dir() || is_link_like(&rm_meta) {
+            continue;
+        }
+        let Some(room_id) = room_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let snaps_dir = room_dir.join("snapshots");
+        let Ok(snaps_meta) = std::fs::symlink_metadata(&snaps_dir) else {
+            continue;
+        };
+        if !snaps_meta.is_dir() || is_link_like(&snaps_meta) {
+            continue;
+        }
+        let Ok(snap_entries) = std::fs::read_dir(&snaps_dir) else {
+            continue;
+        };
+        for snap_entry in snap_entries.flatten() {
+            let snap_path = snap_entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&snap_path) else {
+                continue;
+            };
+            if !meta.is_dir() || is_link_like(&meta) {
+                continue;
+            }
+            let Some(name) = snap_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(msg_id) = name.strip_prefix("msg_").and_then(|s| s.parse::<i64>().ok()) else {
+                continue;
+            };
+            if referenced.contains(&(room_id.to_string(), msg_id)) {
+                continue;
+            }
+            if !file_older_than(&meta, min_age) {
+                continue;
+            }
+            if dry_run || std::fs::remove_dir_all(&snap_path).is_ok() {
+                removed += 1;
+            }
+        }
+        if !dry_run {
+            let _ = std::fs::remove_dir(&snaps_dir);
+        }
     }
+    removed
 }
 
 /// `parley/rm_<id>-<vendor>` whose room id no longer exists.

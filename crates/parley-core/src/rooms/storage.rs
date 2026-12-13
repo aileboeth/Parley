@@ -340,7 +340,13 @@ impl Storage {
     }
 
     pub fn update_room(&self, room_id: &str, patch: &RoomUpdateFields) -> Result<RoomRecord> {
-        let Some(mut cur) = self.get_room(room_id)? else {
+        let now = utc_now_iso();
+        let conn = self.conn_lock();
+        let sql = format!("{ROOM_SELECT_SQL} WHERE r.room_id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&sql, params![room_id], row_to_room)
+            .optional()?
+        else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
         if let Some(t) = &patch.title {
@@ -370,34 +376,31 @@ impl Storage {
         if let Some(csp) = &patch.custom_system_prompt {
             cur.custom_system_prompt = csp.clone();
         }
-        let now = utc_now_iso();
-        {
-            let conn = self.conn_lock();
-            conn.execute(
-                r#"
-                UPDATE rooms
-                SET title = ?1, repo_path = ?2, base_branch = ?3, edit_mode = ?4,
-                    auto_chat_enabled = ?5, auto_chat_max_rounds = ?6,
-                    write_lock_sticky = ?7, archived = ?8, updated_at = ?9,
-                    custom_system_prompt = ?11
-                WHERE room_id = ?10
-                "#,
-                params![
-                    cur.title,
-                    cur.repo_path,
-                    cur.base_branch,
-                    cur.edit_mode.as_str(),
-                    if cur.auto_chat_enabled { 1 } else { 0 },
-                    cur.auto_chat_max_rounds as i64,
-                    if cur.write_lock_sticky { 1 } else { 0 },
-                    if cur.archived { 1 } else { 0 },
-                    now,
-                    room_id,
-                    cur.custom_system_prompt,
-                ],
-            )?;
-        }
-        self.get_room(room_id)?
+        conn.execute(
+            r#"
+            UPDATE rooms
+            SET title = ?1, repo_path = ?2, base_branch = ?3, edit_mode = ?4,
+                auto_chat_enabled = ?5, auto_chat_max_rounds = ?6,
+                write_lock_sticky = ?7, archived = ?8, updated_at = ?9,
+                custom_system_prompt = ?11
+            WHERE room_id = ?10
+            "#,
+            params![
+                cur.title,
+                cur.repo_path,
+                cur.base_branch,
+                cur.edit_mode.as_str(),
+                if cur.auto_chat_enabled { 1 } else { 0 },
+                cur.auto_chat_max_rounds as i64,
+                if cur.write_lock_sticky { 1 } else { 0 },
+                if cur.archived { 1 } else { 0 },
+                now,
+                room_id,
+                cur.custom_system_prompt,
+            ],
+        )?;
+        conn.query_row(&sql, params![room_id], row_to_room)
+            .optional()?
             .ok_or_else(|| ParleyError::NotFound(format!("Room `{room_id}` not found")))
     }
 
@@ -444,7 +447,16 @@ impl Storage {
         vendor: Vendor,
         patch: &RoomMemberUpdateFields,
     ) -> Result<RoomMemberRecord> {
-        let Some(mut cur) = self.get_room_member(room_id, vendor)? else {
+        let now = utc_now_iso();
+        let conn = self.conn_lock();
+        let Some(mut cur) = conn
+            .query_row(
+                "SELECT * FROM room_members WHERE room_id = ?1 AND vendor = ?2",
+                params![room_id, vendor.as_str()],
+                row_to_member,
+            )
+            .optional()?
+        else {
             return Err(ParleyError::NotFound(format!(
                 "Member `{}` not found in room `{room_id}`",
                 vendor.as_str()
@@ -489,43 +501,44 @@ impl Storage {
         if let Some(ts) = &patch.last_active_at {
             cur.last_active_at = if ts.is_empty() { None } else { Some(ts.clone()) };
         }
-        let now = utc_now_iso();
-        {
-            let conn = self.conn_lock();
-            conn.execute(
-                r#"
-                UPDATE room_members
-                SET enabled = ?1, native_session_id = ?2, session_cwd = ?3,
-                    branch_name = ?4, last_seen_msg_id = ?5, model = ?6, effort = ?7,
-                    total_input_tokens = ?8, total_cache_read_tokens = ?9,
-                    total_output_tokens = ?10, updated_at = ?11,
-                    last_turn_context_tokens = ?14, turn_count = ?15,
-                    last_state_fingerprint = ?16, last_active_at = ?17
-                WHERE room_id = ?12 AND vendor = ?13
-                "#,
-                params![
-                    if cur.enabled { 1 } else { 0 },
-                    cur.native_session_id,
-                    cur.session_cwd,
-                    cur.branch_name,
-                    cur.last_seen_msg_id,
-                    cur.model,
-                    cur.effort,
-                    cur.total_input_tokens,
-                    cur.total_cache_read_tokens,
-                    cur.total_output_tokens,
-                    now,
-                    room_id,
-                    vendor.as_str(),
-                    cur.last_turn_context_tokens.min(i64::MAX as u64) as i64,
-                    cur.turn_count.min(i64::MAX as u64) as i64,
-                    cur.last_state_fingerprint,
-                    cur.last_active_at,
-                ],
-            )?;
-        }
-        self.get_room_member(room_id, vendor)?
-            .ok_or_else(|| ParleyError::NotFound(format!("Room member not found: {room_id}/{vendor}")))
+        conn.execute(
+            r#"
+            UPDATE room_members
+            SET enabled = ?1, native_session_id = ?2, session_cwd = ?3,
+                branch_name = ?4, last_seen_msg_id = ?5, model = ?6, effort = ?7,
+                total_input_tokens = ?8, total_cache_read_tokens = ?9,
+                total_output_tokens = ?10, updated_at = ?11,
+                last_turn_context_tokens = ?14, turn_count = ?15,
+                last_state_fingerprint = ?16, last_active_at = ?17
+            WHERE room_id = ?12 AND vendor = ?13
+            "#,
+            params![
+                if cur.enabled { 1 } else { 0 },
+                cur.native_session_id,
+                cur.session_cwd,
+                cur.branch_name,
+                cur.last_seen_msg_id,
+                cur.model,
+                cur.effort,
+                cur.total_input_tokens,
+                cur.total_cache_read_tokens,
+                cur.total_output_tokens,
+                now,
+                room_id,
+                vendor.as_str(),
+                cur.last_turn_context_tokens.min(i64::MAX as u64) as i64,
+                cur.turn_count.min(i64::MAX as u64) as i64,
+                cur.last_state_fingerprint,
+                cur.last_active_at,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT * FROM room_members WHERE room_id = ?1 AND vendor = ?2",
+            params![room_id, vendor.as_str()],
+            row_to_member,
+        )
+        .optional()?
+        .ok_or_else(|| ParleyError::NotFound(format!("Room member not found: {room_id}/{vendor}")))
     }
 
     pub fn reset_room_member_sessions(&self, room_id: &str, vendors: &[Vendor]) -> Result<()> {
@@ -759,6 +772,16 @@ impl Storage {
         })
     }
 
+    pub fn update_room_step_detail(&self, step_id: i64, detail: &str) -> Result<()> {
+        let ts = utc_now_iso();
+        let conn = self.conn_lock();
+        conn.execute(
+            "UPDATE room_message_steps SET detail = ?1, ts = ?2 WHERE id = ?3",
+            params![detail, ts, step_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_room_message(&self, msg_id: i64) -> Result<Option<RoomMessageRecord>> {
         let conn = self.conn_lock();
         let Some(mut msg) = conn
@@ -888,6 +911,41 @@ impl Storage {
             .query_map(params![room_id], row_to_message)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// `(room_id, msg_id)` pairs that still reference a Direct-mode revert snapshot on disk
+    /// (un-reverted attachments with a non-empty `direct_snapshot_path`), plus active messages.
+    pub fn list_referenced_direct_snapshots(&self) -> Result<HashSet<(String, i64)>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT room_id, msg_id, status, attachment_json
+            FROM room_messages
+            WHERE status IN ('queued', 'streaming') OR attachment_json != ''
+            "#,
+        )?;
+        let mut out = HashSet::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (room_id, msg_id, status, att_json) = row?;
+            if status == "queued" || status == "streaming" {
+                out.insert((room_id, msg_id));
+                continue;
+            }
+            if let Some(att) = parse_attachment_json(&att_json) {
+                if !att.reverted && !att.direct_snapshot_path.is_empty() {
+                    out.insert((room_id, msg_id));
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn recover_interrupted_room_messages(&self) -> Result<usize> {

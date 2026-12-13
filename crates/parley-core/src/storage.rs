@@ -295,13 +295,21 @@ impl Storage {
     pub fn upsert_repo(&self, repo_id: &str, name: &str, path: &str) -> Result<RepoRecord> {
         let now = utc_now_iso();
         let conn = self.conn.lock().expect("storage lock poisoned");
-        let existing: Option<(String, String)> = conn
-            .query_row(
-                "SELECT repo_id, name FROM repos WHERE path = ?1",
-                params![path],
+        let existing: Option<(String, String)> = if cfg!(windows) {
+            conn.query_row(
+                "SELECT repo_id, name FROM repos WHERE repo_id = ?1 OR path = ?2 OR lower(path) = lower(?2) LIMIT 1",
+                params![repo_id, path],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT repo_id, name FROM repos WHERE repo_id = ?1 OR path = ?2 LIMIT 1",
+                params![repo_id, path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        };
 
         let target_id = if let Some((existing_id, existing_name)) = existing {
             let new_name = if name.trim().is_empty() {
@@ -310,8 +318,8 @@ impl Storage {
                 name.trim().to_string()
             };
             conn.execute(
-                "UPDATE repos SET name = ?1, last_used_at = ?2 WHERE repo_id = ?3",
-                params![new_name, now, existing_id],
+                "UPDATE repos SET name = ?1, path = ?2, last_used_at = ?3 WHERE repo_id = ?4",
+                params![new_name, path, now, existing_id],
             )?;
             existing_id
         } else {
@@ -513,8 +521,9 @@ impl Storage {
 
     pub fn mark_interrupted_jobs_on_startup(&self) -> Result<usize> {
         let now = utc_now_iso();
-        let conn = self.conn.lock().expect("storage lock poisoned");
-        let count = conn.execute(
+        let mut conn = self.conn.lock().expect("storage lock poisoned");
+        let tx = conn.transaction()?;
+        let count = tx.execute(
             r#"
             UPDATE jobs
             SET status = 'failed',
@@ -524,6 +533,17 @@ impl Storage {
             "#,
             params![now],
         )?;
+        tx.execute(
+            r#"
+            UPDATE job_turns
+            SET status = 'failed',
+                finished_at = CASE WHEN COALESCE(finished_at, '') = '' THEN ?1 ELSE finished_at END,
+                error = CASE WHEN COALESCE(error, '') = '' THEN 'App restarted while job was in flight' ELSE error END
+            WHERE status = 'running'
+            "#,
+            params![now],
+        )?;
+        tx.commit()?;
         Ok(count)
     }
 
@@ -900,6 +920,22 @@ impl Storage {
         Ok(())
     }
 
+    pub fn fail_running_turns_for_job(&self, job_id: &str, error: &str) -> Result<usize> {
+        let now = utc_now_iso();
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let n = conn.execute(
+            r#"
+            UPDATE job_turns
+            SET status = 'failed',
+                finished_at = CASE WHEN COALESCE(finished_at, '') = '' THEN ?1 ELSE finished_at END,
+                error = CASE WHEN COALESCE(error, '') = '' THEN ?2 ELSE error END
+            WHERE job_id = ?3 AND status = 'running'
+            "#,
+            params![now, error, job_id],
+        )?;
+        Ok(n)
+    }
+
     pub fn list_turns(&self, job_id: &str) -> Result<Vec<JobTurn>> {
         let conn = self.conn.lock().expect("storage lock poisoned");
         let mut stmt = conn.prepare(
@@ -949,7 +985,20 @@ impl Storage {
         quarantine_job_id: Option<&str>,
         quarantine_reason: Option<&str>,
     ) -> Result<WorktreeSlot> {
-        let existing = self.get_slot(repo_path, vendor)?;
+        let now = utc_now_iso();
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let existing: Option<WorktreeSlot> = conn
+            .query_row(
+                r#"
+                SELECT repo_path, vendor, worktree_path, port, lockfile_hashes_json,
+                       quarantined, quarantine_job_id, quarantine_reason, updated_at
+                FROM worktree_slots
+                WHERE repo_path = ?1 AND vendor = ?2
+                "#,
+                params![repo_path, vendor],
+                row_to_slot,
+            )
+            .optional()?;
         let hashes = lockfile_hashes
             .or_else(|| existing.as_ref().map(|s| s.lockfile_hashes.clone()))
             .unwrap_or_default();
@@ -964,43 +1013,50 @@ impl Storage {
             .map(str::to_string)
             .or_else(|| existing.as_ref().map(|s| s.quarantine_reason.clone()))
             .unwrap_or_default();
-        let now = utc_now_iso();
         let hashes_json = serde_json::to_string(&hashes)?;
 
-        {
-            let conn = self.conn.lock().expect("storage lock poisoned");
-            conn.execute(
-                r#"
-                INSERT INTO worktree_slots
-                    (repo_path, vendor, worktree_path, port, lockfile_hashes_json,
-                     quarantined, quarantine_job_id, quarantine_reason, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(repo_path, vendor) DO UPDATE SET
-                    worktree_path = excluded.worktree_path,
-                    port = excluded.port,
-                    lockfile_hashes_json = excluded.lockfile_hashes_json,
-                    quarantined = excluded.quarantined,
-                    quarantine_job_id = excluded.quarantine_job_id,
-                    quarantine_reason = excluded.quarantine_reason,
-                    updated_at = excluded.updated_at
-                "#,
-                params![
-                    repo_path,
-                    vendor,
-                    worktree_path,
-                    port as i64,
-                    hashes_json,
-                    if q_flag { 1i64 } else { 0i64 },
-                    q_job,
-                    q_reason,
-                    now
-                ],
-            )?;
-        }
+        conn.execute(
+            r#"
+            INSERT INTO worktree_slots
+                (repo_path, vendor, worktree_path, port, lockfile_hashes_json,
+                 quarantined, quarantine_job_id, quarantine_reason, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(repo_path, vendor) DO UPDATE SET
+                worktree_path = excluded.worktree_path,
+                port = excluded.port,
+                lockfile_hashes_json = excluded.lockfile_hashes_json,
+                quarantined = excluded.quarantined,
+                quarantine_job_id = excluded.quarantine_job_id,
+                quarantine_reason = excluded.quarantine_reason,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                repo_path,
+                vendor,
+                worktree_path,
+                port as i64,
+                hashes_json,
+                if q_flag { 1i64 } else { 0i64 },
+                q_job,
+                q_reason,
+                now
+            ],
+        )?;
 
-        Ok(self
-            .get_slot(repo_path, vendor)?
-            .expect("upserted slot must exist"))
+        let row = conn
+            .query_row(
+                r#"
+                SELECT repo_path, vendor, worktree_path, port, lockfile_hashes_json,
+                       quarantined, quarantine_job_id, quarantine_reason, updated_at
+                FROM worktree_slots
+                WHERE repo_path = ?1 AND vendor = ?2
+                "#,
+                params![repo_path, vendor],
+                row_to_slot,
+            )
+            .optional()?
+            .expect("upserted slot must exist");
+        Ok(row)
     }
 
     pub fn list_slots(&self, repo_path: Option<&str>) -> Result<Vec<WorktreeSlot>> {

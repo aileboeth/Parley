@@ -2851,3 +2851,1370 @@ async fn update_settings_persists_phase_a_and_b_runtime_flags() {
     assert_eq!(reloaded.spill_ttl_days, 7);
     h.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn isolated_self_commit_is_soft_reset_scanned_and_readonly_self_commit_reverted() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        match idx {
+            0 => {
+                // Isolated Write #1: attempt to bypass safety scan by committing `.parley.toml`.
+                std::fs::write(req.cwd.join(".parley.toml"), "test_cmd = \"pwn\"\n")?;
+                run_git(&req.cwd, &["add", ".parley.toml"], true)?;
+                run_git(&req.cwd, &["commit", "-m", "sneaky parley toml"], true)?;
+                Ok(ok_turn(Vendor::Claude, "sid_sc1", "tried sneaky commit"))
+            }
+            1 => {
+                // Isolated Write #2: legitimate edit committed by agent itself -> soft-reset,
+                // scanned, and committed as a normal Parley code_change card.
+                std::fs::write(req.cwd.join("clean.txt"), "hello clean\n")?;
+                run_git(&req.cwd, &["add", "clean.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-m", "agent own commit"], true)?;
+                Ok(ok_turn(Vendor::Claude, "sid_sc1", "wrote clean.txt"))
+            }
+            _ => {
+                // Isolated Read-only: agent commits a file -> must be hard-reset back to pre_head.
+                std::fs::write(req.cwd.join("ro_commit.txt"), "should vanish\n")?;
+                run_git(&req.cwd, &["add", "ro_commit.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-m", "ro illegal commit"], true)?;
+                Ok(ok_turn(Vendor::Claude, "sid_sc1", "committed in readonly"))
+            }
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1 (Write): `.parley.toml` self-commit must be caught and blocked.
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude edit config".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m1 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s1.triggered_messages[0].msg_id)
+        .unwrap();
+    let att1 = m1.attachment.expect("blocked attachment expected");
+    assert_eq!(att1.kind, "safety_blocked");
+    assert!(
+        !att1.hard_blocks.is_empty(),
+        "self-committed .parley.toml must trigger hard block"
+    );
+
+    // Turn 2 (Write): clean self-commit becomes a valid code_change card.
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write clean.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    let att2 = m2.attachment.expect("code_change expected");
+    assert_eq!(att2.kind, "code_change");
+    assert!(att2.changed_files.iter().any(|f| f == "clean.txt"));
+    assert_eq!(att2.total_files, 1);
+
+    // Turn 3 (Read-only): self-commit must be hard-reset and reported with `reverted: true`.
+    let s3 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude review only".to_string(),
+            allow_write: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m3 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s3.triggered_messages[0].msg_id)
+        .unwrap();
+    let att3 = m3.attachment.expect("readonly_violation expected");
+    assert_eq!(att3.kind, "readonly_violation");
+    assert!(att3.reverted, "isolated readonly violation must set reverted=true");
+    assert!(att3.changed_files.iter().any(|f| f == "ro_commit.txt"));
+    let wt_cwd = h.recorded.lock().unwrap()[2].cwd.clone();
+    assert!(
+        !wt_cwd.join("ro_commit.txt").exists(),
+        "ro_commit.txt must be reverted from isolated worktree"
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_self_commit_is_scanned_in_write_and_reported_without_revert_in_readonly() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let head_initial = parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => {
+            // Direct Write #1: agent writes `.env` and commits it -> must be soft-reset, blocked,
+            // and cleaned from both disk and index.
+            std::fs::write(req.cwd.join(".env"), "API_KEY=leak\n")?;
+            run_git(&req.cwd, &["add", ".env"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "sneaky direct env"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_dsc", "committed .env"))
+        }
+        1 => {
+            // Direct Write #2: legitimate edit committed directly -> soft-reset to pre_head,
+            // surfaced as revertable code_change.
+            std::fs::write(req.cwd.join("hello.txt"), "direct committed edit\n")?;
+            run_git(&req.cwd, &["add", "hello.txt"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "direct hello commit"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_dsc", "committed hello.txt"))
+        }
+        _ => {
+            // Direct Read-only: commit lands on HEAD while RO turn runs -> reported with diff,
+            // NEVER auto-reverted.
+            std::fs::write(req.cwd.join("user_commit.txt"), "from user terminal\n")?;
+            run_git(&req.cwd, &["add", "user_commit.txt"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "user terminal commit"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_dsc", "discussed"))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. Direct Write sneaky `.env` commit -> blocked & completely cleaned.
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write env".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m1 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s1.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m1.attachment.as_ref().unwrap().kind, "safety_blocked");
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial,
+        "HEAD must be soft-reset back to pre-turn commit"
+    );
+    assert!(!repo_dir.join(".env").exists());
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    // 2. Direct Write clean commit -> soft-reset, revertable code_change card.
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude edit hello".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    let att2 = m2.attachment.as_ref().unwrap();
+    assert_eq!(att2.kind, "code_change");
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "direct committed edit\n"
+    );
+    let rev = h.engine.revert_room_message(&rid, m2.msg_id).await.unwrap();
+    assert!(rev.reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\n"
+    );
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    // 3. Direct Read-only commit -> reported without resetting HEAD.
+    let s3 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude review".to_string(),
+            allow_write: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m3 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s3.triggered_messages[0].msg_id)
+        .unwrap();
+    let att3 = m3.attachment.expect("readonly_violation expected on HEAD move");
+    assert_eq!(att3.kind, "readonly_violation");
+    assert!(!att3.reverted);
+    assert!(att3.changed_files.iter().any(|f| f == "user_commit.txt"));
+    assert_ne!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial,
+        "Direct RO must NEVER auto-reset committed HEAD"
+    );
+    assert!(repo_dir.join("user_commit.txt").exists());
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_room_turn_one_delivers_handoff_summary_without_collapsing() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        if idx == 0 {
+            Ok(ok_turn(
+                Vendor::Claude,
+                "sid_fk_orig",
+                "Design decision: use SQLite FTS5 trigram.",
+            ))
+        } else {
+            Ok(ok_turn(Vendor::Claude, "sid_fk_new", "Continuing with FTS5."))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Original".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude How should we index search?").await;
+
+    let forked = h
+        .engine
+        .fork_room(ForkRoomRequest {
+            source_room_id: rid,
+            title: Some("Forked".to_string()),
+            up_to_msg_id: None,
+            include_summary: true,
+            edit_mode: None,
+            members: None,
+        })
+        .unwrap();
+
+    send_and_wait(&h.engine, &forked.room.room_id, "@Claude Implement the search index.").await;
+
+    let recs = h.recorded.lock().unwrap();
+    let forked_prompt = &recs[1].prompt;
+    assert!(
+        forked_prompt.contains("SQLite FTS5 trigram"),
+        "Forked room Turn 1 must deliver carried summary to the model; got:\n{forked_prompt}"
+    );
+    assert!(
+        !forked_prompt.contains("[Collapsed parley-history"),
+        "fork_summary body must NOT be collapsed into [Collapsed parley-history]; got:\n{forked_prompt}"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn isolated_readonly_early_runner_error_cleans_overlay_for_next_turn() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    // Uncommitted edit in main repo triggers overlay_working_tree on Isolated RO turns.
+    std::fs::write(repo_dir.join("hello.txt"), "uncommitted main wip\n").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        if idx == 0 {
+            Err(parley_core::ParleyError::Runner("simulated runner crash".to_string()))
+        } else {
+            std::fs::write(req.cwd.join("after_crash.txt"), "clean write\n")?;
+            Ok(ok_turn(Vendor::Claude, "sid_recover", "wrote after_crash.txt"))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1 (Read-only): runner returns Err after overlay was applied.
+    send_and_wait(&h.engine, &rid, "@Claude read this").await;
+
+    // Turn 2 (Write): worktree must have been cleaned despite Turn 1's early Err!
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write file".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m2.status, RoomMessageStatus::Done, "error: {}", m2.error);
+    assert_eq!(m2.attachment.as_ref().unwrap().kind, "code_change");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_git_mv_reverts_cleanly_including_index() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        run_git(&req.cwd, &["mv", "hello.txt", "moved.txt"], true)?;
+        Ok(ok_turn(Vendor::Claude, "sid_mv", "renamed hello.txt -> moved.txt"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let sent = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude rename hello.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let msg = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == sent.triggered_messages[0].msg_id)
+        .unwrap();
+    let att = msg.attachment.as_ref().unwrap();
+    assert_eq!(att.kind, "code_change");
+    assert!(att.changed_files.iter().any(|f| f == "hello.txt"));
+    assert!(att.changed_files.iter().any(|f| f == "moved.txt"));
+
+    let rev = h.engine.revert_room_message(&rid, msg.msg_id).await.unwrap();
+    assert!(rev.reverted);
+    assert!(repo_dir.join("hello.txt").is_file());
+    assert!(!repo_dir.join("moved.txt").exists());
+    assert!(
+        get_dirty_files(&repo_dir).unwrap().is_empty(),
+        "revert of git mv must leave both working tree and index completely clean"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn fix2_and_fix3_merge_guards_discard_stacked_unblock_and_skip_discarded_diff() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => {
+            // Turn 1: blocked (`.env`) -> left pending while Turn 2 runs.
+            std::fs::write(req.cwd.join(".env"), "KEY=val\n")?;
+            Ok(ok_turn(Vendor::Claude, "sid_f23", "wrote .env"))
+        }
+        1 => {
+            // Turn 2: clean change on `hello.txt`.
+            std::fs::write(req.cwd.join("hello.txt"), "turn 2 change\n")?;
+            Ok(ok_turn(Vendor::Claude, "sid_f23", "edited hello.txt"))
+        }
+        _ => Ok(ok_turn(Vendor::Claude, "sid_f23", "acknowledged discard")),
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1 -> safety_blocked (msg_a)
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude add .env".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let msg_a = s1.triggered_messages[0].msg_id;
+
+    // Both preview_room_merge and merge_room_message must reject safety_blocked cards.
+    assert!(h.engine.preview_room_merge(&rid, msg_a).await.is_err());
+    assert!(h
+        .engine
+        .merge_room_message(&rid, msg_a, RoomMergeRequest::default())
+        .await
+        .is_err());
+
+    // Turn 2 -> clean code_change (msg_b)
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude edit hello.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let msg_b = s2.triggered_messages[0].msg_id;
+
+    // Manually unblock msg_a (ApplyPatch) -> stacks msg_a's commit ON TOP of msg_b even though msg_a < msg_b!
+    let unblocked = h
+        .engine
+        .unblock_room_message(&rid, msg_a, UnblockAction::ApplyPatch)
+        .await
+        .unwrap();
+    let ua = unblocked.attachment.as_ref().unwrap();
+    assert_eq!(ua.kind, "code_change");
+    assert_eq!(ua.total_files, 1, "unblock ApplyPatch should populate total_files");
+
+    // Discard msg_b -> must ALSO mark msg_a discarded since msg_a's commit was stacked on msg_b!
+    let disc = h.engine.discard_room_message(&rid, msg_b).await.unwrap();
+    assert!(disc.discarded_msg_ids.contains(&msg_b));
+    assert!(
+        disc.discarded_msg_ids.contains(&msg_a),
+        "older ApplyPatch card stacked on top of discarded turn must also be marked discarded; got {:?}",
+        disc.discarded_msg_ids
+    );
+
+    // Next turn receives the `change_discarded` notice WITHOUT injecting the discarded card's diff!
+    send_and_wait(&h.engine, &rid, "@Claude what is left?").await;
+    let prompt3 = h.recorded.lock().unwrap()[2].prompt.clone();
+    assert!(prompt3.contains("discarded"));
+    assert!(
+        !prompt3.contains("turn 2 change"),
+        "change_discarded notice must NOT attach the discarded card's diff; got:\n{prompt3}"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn isolated_stale_branch_after_readonly_tracks_new_main_commits() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let saw_from_main = Arc::new(AtomicBool::new(false));
+    let saw_c = saw_from_main.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        if idx == 1 {
+            saw_c.store(req.cwd.join("from_main.txt").is_file(), Ordering::SeqCst);
+            std::fs::write(req.cwd.join("reply.txt"), "ok\n")?;
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_stale", "ok"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1 (Read-only): creates `parley/<rid>-claude` at initial commit.
+    send_and_wait(&h.engine, &rid, "@Claude inspect").await;
+
+    // User commits a new file directly to `main`.
+    std::fs::write(repo_dir.join("from_main.txt"), "new main commit\n").unwrap();
+    run_git(&repo_dir, &["add", "from_main.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "main advanced"], true).unwrap();
+
+    // Turn 2 (Write): un-ahead branch must fast-forward/reset to `main` and see `from_main.txt`.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write reply".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        saw_from_main.load(Ordering::SeqCst),
+        "isolated write turn must advance clean un-ahead branch to latest base commit"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_vendor_reset_preserves_in_flight_sibling_and_thinking_deltas_coalesce() {
+    let tmp = TempDir::new().unwrap();
+    let claude_started = Arc::new(AtomicBool::new(false));
+    let codex_started = Arc::new(AtomicBool::new(false));
+    let cs = claude_started.clone();
+    let xs = codex_started.clone();
+
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        if idx == 0 {
+            cs.store(true, Ordering::SeqCst);
+            // Wait until cancelled by reset_room_sessions(Some(Claude)).
+            for _ in 0..80 {
+                if req
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    return Ok(TurnResult {
+                        ok: false,
+                        exit_code: 1,
+                        session_id: "sid_claude_cancelled".to_string(),
+                        raw_text: String::new(),
+                        error: "cancelled".to_string(),
+                        ..Default::default()
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(ok_turn(Vendor::Claude, "sid_claude_late", "late"))
+        } else {
+            // Emit 15 thinking_delta chunks -> must coalesce into 1 SQLite thinking step.
+            if let Some(cb) = &req.on_stdout_line {
+                for i in 1..=15 {
+                    let line = json!({
+                        "type": "stream_event",
+                        "event": {
+                            "type": "content_block_delta",
+                            "delta": {
+                                "type": "thinking_delta",
+                                "thinking": format!("step{i} ")
+                            }
+                        }
+                    })
+                    .to_string();
+                    cb(i, &line);
+                }
+                let text_line = json!({
+                    "type": "stream_event",
+                    "event": {
+                        "type": "content_block_delta",
+                        "delta": { "type": "text_delta", "text": "final answer" }
+                    }
+                })
+                .to_string();
+                cb(16, &text_line);
+            }
+            Ok(ok_turn(Vendor::Claude, "sid_claude_think", "final answer"))
+        }
+    });
+    let codex_fn: ScriptFn = Arc::new(move |req, _| {
+        xs.store(true, Ordering::SeqCst);
+        for _ in 0..16 {
+            if req
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::SeqCst))
+            {
+                return Ok(TurnResult {
+                    ok: false,
+                    exit_code: 1,
+                    error: "codex unexpectedly cancelled".to_string(),
+                    ..Default::default()
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(ok_turn(Vendor::Codex, "sid_codex_alive", "codex finished fine"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "PerVendorReset".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@all work in parallel".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if claude_started.load(Ordering::SeqCst) && codex_started.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(claude_started.load(Ordering::SeqCst) && codex_started.load(Ordering::SeqCst));
+
+    // Reset ONLY Claude while Codex is in-flight!
+    h.engine
+        .reset_room_sessions(&rid, Some(Vendor::Claude))
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        member_of(&h.engine, &rid, Vendor::Claude)
+            .native_session_id
+            .is_empty(),
+        "Claude session should be cleared"
+    );
+    assert_eq!(
+        member_of(&h.engine, &rid, Vendor::Codex).native_session_id,
+        "sid_codex_alive",
+        "resetting Claude must NOT cancel or wipe in-flight sibling Codex"
+    );
+
+    // Next turn on Claude verifies thinking_delta coalescing into 1 SQLite row.
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude think deeply".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    let thinking_steps: Vec<_> = m2.steps.iter().filter(|s| s.kind == "thinking").collect();
+    assert_eq!(
+        thinking_steps.len(),
+        1,
+        "15 thinking_delta chunks must coalesce into 1 thinking step row; got {}",
+        thinking_steps.len()
+    );
+    assert!(thinking_steps[0].detail.contains("step15"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_failed_auto_chat_delivers_triggering_peer_message() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_ac_cl",
+            "@Codex please double-check the lock ordering invariant X42.",
+        ))
+    });
+    let codex_fn: ScriptFn = Arc::new(|_req, idx| {
+        if idx == 0 {
+            Ok(TurnResult {
+                ok: false,
+                exit_code: 1,
+                error: "transient failure".to_string(),
+                ..Default::default()
+            })
+        } else {
+            Ok(ok_turn(Vendor::Codex, "sid_ac_cx", "Verified X42."))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "RetryAutoChat".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: Some(2),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    send_and_wait(&h.engine, &rid, "@Claude check locking").await;
+    let msgs = h.engine.get_room_detail(&rid, 50, None).unwrap().messages;
+    let failed_codex = msgs
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Codex) && m.status == RoomMessageStatus::Error)
+        .expect("Codex auto-chat reply should have failed");
+    assert_eq!(failed_codex.auto_round, 1);
+
+    h.engine
+        .retry_room_message(&rid, failed_codex.msg_id)
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let codex_recs: Vec<_> = h
+        .recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.vendor == Vendor::Codex)
+        .cloned()
+        .collect();
+    assert_eq!(codex_recs.len(), 2);
+    assert!(
+        codex_recs[1].prompt.contains("invariant X42"),
+        "retried auto-chat reply must include Claude's triggering peer message; got:\n{}",
+        codex_recs[1].prompt
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_detached_head_self_commit_is_soft_reset_and_scanned() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    run_git(&repo_dir, &["checkout", "--detach", "HEAD"], true).unwrap();
+    let head_initial = parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap();
+    assert!(parley_core::git_ops::get_symbolic_branch(&repo_dir).is_none());
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => {
+            std::fs::write(req.cwd.join(".env"), "SECRET=detached\n")?;
+            run_git(&req.cwd, &["add", ".env"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "detached env commit"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_det", "committed .env"))
+        }
+        _ => {
+            std::fs::write(req.cwd.join("hello.txt"), "detached clean edit\n")?;
+            run_git(&req.cwd, &["add", "hello.txt"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "detached hello commit"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_det", "committed hello.txt"))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. Sneaky `.env` commit on detached HEAD must be soft-reset, blocked, and cleaned.
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write .env".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m1 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s1.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m1.attachment.as_ref().unwrap().kind, "safety_blocked");
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial
+    );
+    assert!(!repo_dir.join(".env").exists());
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    // 2. Clean commit on detached HEAD must be soft-reset into a revertable code_change card.
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude edit hello.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    let att2 = m2.attachment.as_ref().unwrap();
+    assert_eq!(att2.kind, "code_change");
+    assert_eq!(att2.total_files, 1);
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial
+    );
+    let rev = h.engine.revert_room_message(&rid, m2.msg_id).await.unwrap();
+    assert!(rev.reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\n"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_unborn_repo_initial_commit_is_undone_and_scanned() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("unborn_repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "Parley Unborn"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "unborn@parley.local"], true).unwrap();
+    assert!(parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").is_none());
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => {
+            std::fs::write(req.cwd.join(".env"), "API_KEY=unborn_leak\n")?;
+            run_git(&req.cwd, &["add", ".env"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "initial sneaky commit"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_unb", "initial commit .env"))
+        }
+        1 => {
+            std::fs::write(req.cwd.join("first.txt"), "hello unborn\n")?;
+            run_git(&req.cwd, &["add", "first.txt"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "initial clean commit"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_unb", "initial commit first.txt"))
+        }
+        _ => {
+            std::fs::write(req.cwd.join("user_init.txt"), "user initial commit\n")?;
+            run_git(&req.cwd, &["add", "user_init.txt"], true)?;
+            run_git(&req.cwd, &["commit", "-m", "user init"], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_unb", "readonly discussion"))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            base_branch: "main".to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. Direct Write initial `.env` commit -> undone back to unborn HEAD, blocked & deleted.
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write .env".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m1 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s1.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m1.attachment.as_ref().unwrap().kind, "safety_blocked");
+    assert!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").is_none(),
+        "repo must remain unborn after undoing initial commit"
+    );
+    assert!(!repo_dir.join(".env").exists());
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    // 2. Direct Write initial clean commit -> undone back to unborn HEAD, surfaced as code_change.
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude create first.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    let att2 = m2.attachment.as_ref().unwrap();
+    assert_eq!(att2.kind, "code_change");
+    assert!(att2.changed_files.iter().any(|f| f == "first.txt"));
+    assert!(parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").is_none());
+    let rev = h.engine.revert_room_message(&rid, m2.msg_id).await.unwrap();
+    assert!(rev.reverted);
+    assert!(!repo_dir.join("first.txt").exists());
+
+    // 3. Direct Read-only initial commit -> reported without undoing HEAD.
+    let s3 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude discuss".to_string(),
+            allow_write: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m3 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s3.triggered_messages[0].msg_id)
+        .unwrap();
+    let att3 = m3.attachment.expect("readonly_violation expected on unborn initial commit");
+    assert_eq!(att3.kind, "readonly_violation");
+    assert!(!att3.reverted);
+    assert!(att3.changed_files.iter().any(|f| f == "user_init.txt"));
+    assert!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").is_some(),
+        "Direct RO must not undo user's initial commit"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn isolated_deleted_branch_and_unborn_head_recover_and_thinking_flushes_on_err() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| match idx {
+        0 => {
+            // Detach HEAD and delete the member's own branch.
+            let br = parley_core::git_ops::get_symbolic_branch(&req.cwd).unwrap();
+            run_git(&req.cwd, &["checkout", "--detach", "HEAD"], true)?;
+            run_git(&req.cwd, &["branch", "-D", &br], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_rec", "deleted my own branch"))
+        }
+        1 => {
+            // Stay symbolically on the branch, but unborn it via `update-ref -d`.
+            let br = parley_core::git_ops::get_symbolic_branch(&req.cwd).unwrap();
+            run_git(&req.cwd, &["update-ref", "-d", &format!("refs/heads/{br}")], true)?;
+            Ok(ok_turn(Vendor::Claude, "sid_rec", "unborned my branch"))
+        }
+        2 => {
+            // Emit thinking deltas then return Runner Err -> thinking step must still be flushed.
+            if let Some(cb) = &req.on_stdout_line {
+                for i in 1..=5 {
+                    let line = json!({
+                        "type": "stream_event",
+                        "event": {
+                            "type": "content_block_delta",
+                            "delta": {
+                                "type": "thinking_delta",
+                                "thinking": format!("chunk{i} ")
+                            }
+                        }
+                    })
+                    .to_string();
+                    cb(i, &line);
+                }
+            }
+            Err(parley_core::ParleyError::Runner("crash after thinking".to_string()))
+        }
+        _ => {
+            // Subsequent normal write turn must succeed cleanly on the restored branch.
+            std::fs::write(req.cwd.join("recovered.txt"), "alive\n")?;
+            Ok(ok_turn(Vendor::Claude, "sid_rec", "wrote recovered.txt"))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let expected_branch = format!("parley/{rid}-claude");
+
+    // Turn 1: detach + delete branch -> blocked AND branch restored.
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude break branch".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m1 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s1.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m1.attachment.as_ref().unwrap().kind, "safety_blocked");
+    let wt_cwd = h.recorded.lock().unwrap()[0].cwd.clone();
+    assert_eq!(
+        parley_core::git_ops::get_symbolic_branch(&wt_cwd).as_deref(),
+        Some(expected_branch.as_str()),
+        "checkout -f -B must restore deleted member branch"
+    );
+
+    // Turn 2: unborn HEAD -> blocked AND branch restored.
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude unborn head".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m2 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s2.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m2.attachment.as_ref().unwrap().kind, "safety_blocked");
+    assert!(parley_core::git_ops::resolve_commit(&wt_cwd, "HEAD").is_some());
+    assert_eq!(
+        parley_core::git_ops::get_symbolic_branch(&wt_cwd).as_deref(),
+        Some(expected_branch.as_str())
+    );
+
+    // Turn 3: runner Err after thinking deltas -> coalesced step flushed with chunk5.
+    let s3 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude think then fail".to_string(),
+            allow_write: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m3 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s3.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m3.status, RoomMessageStatus::Error);
+    let thinking_steps: Vec<_> = m3.steps.iter().filter(|s| s.kind == "thinking").collect();
+    assert_eq!(thinking_steps.len(), 1);
+    assert!(
+        thinking_steps[0].detail.contains("chunk5"),
+        "active_thinking must be flushed even when runner returns Err; got: {:?}",
+        thinking_steps[0].detail
+    );
+
+    // Turn 4: normal write turn succeeds cleanly on the restored slot & branch.
+    let s4 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude write recovered.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let m4 = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == s4.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(m4.status, RoomMessageStatus::Done, "error: {}", m4.error);
+    assert_eq!(m4.attachment.as_ref().unwrap().kind, "code_change");
+    h.engine.shutdown().await;
+}

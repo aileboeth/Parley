@@ -19,6 +19,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub enum RoomStreamChunk {
     /// Incremental text delta (from Claude `--include-partial-messages` or Agy `text_delta`).
     TextDelta(String),
+    /// Incremental thinking/reasoning delta (coalesced into one active thinking step per block).
+    ThinkingDelta(String),
     /// Completed assistant text block (fallback when the vendor does not emit token deltas).
     AssistantBlockText(String),
     /// Tool call, shell command, or thinking step for the collapsible activity pill.
@@ -72,12 +74,10 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                         if let Some(txt) =
                                             delta.get("thinking").and_then(Value::as_str)
                                         {
-                                            if !txt.trim().is_empty() {
-                                                out.push(RoomStreamChunk::Step {
-                                                    kind: "thinking".to_string(),
-                                                    label: "Thinking".to_string(),
-                                                    detail: truncate_chars(txt.trim(), 240),
-                                                });
+                                            if !txt.is_empty() {
+                                                out.push(RoomStreamChunk::ThinkingDelta(
+                                                    txt.to_string(),
+                                                ));
                                             }
                                         }
                                     }

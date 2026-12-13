@@ -37,6 +37,8 @@ enum MockBehavior {
     /// Fresh turns succeed with `sid_fresh`; resumed turns report the native session as missing
     /// (e.g. externally deleted by a cleanup tool).
     SessionMissingOnResume,
+    /// Writes `.env` and commits it directly inside the worktree (`git add && git commit`).
+    SelfCommitSecretEnv,
 }
 
 struct MockRunner {
@@ -260,6 +262,25 @@ impl VendorRunner for MockRunner {
                 error: String::new(),
                 ..Default::default()
             }),
+            MockBehavior::SelfCommitSecretEnv => {
+                std::fs::write(req.cwd.join(".env"), "SECRET=bypass\n")?;
+                run_git(&req.cwd, &["add", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-m", "agent sneaky commit"], true)?;
+                Ok(TurnResult {
+                    ok: true,
+                    exit_code: 0,
+                    session_id: format!("sid_{}", self.vendor),
+                    raw_text: "committed .env directly".to_string(),
+                    structured: Some(json!({
+                        "status": "done",
+                        "summary": "committed .env",
+                        "changed_files": [".env"],
+                        "questions": [],
+                        "notes": ""
+                    })),
+                    ..Default::default()
+                })
+            }
         }
     }
 
@@ -1017,4 +1038,144 @@ async fn health_exposes_repository_and_auto_update_setting_persists() {
         "auto_check_updates=false must persist across restarts"
     );
     reloaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_delegate_self_commit_is_soft_reset_and_safety_scanned() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::SelfCommitSecretEnv,
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+
+    let job = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Try bypassing safety via git commit".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let waited = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![job.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        waited.jobs[0].status,
+        JobStatus::Blocked,
+        "agent self-committed .env must be caught and blocked by safety scan"
+    );
+    assert!(
+        !Path::new(&waited.jobs[0].worktree_path).join(".env").exists(),
+        "blocked self-committed .env must be reset out of worktree"
+    );
+    let ls = run_git(&repo, &["ls-tree", "-r", "--name-only", &job.branch_name], true).unwrap();
+    assert!(
+        !ls.stdout.lines().any(|l| l.trim() == ".env"),
+        ".env must not remain committed on the branch"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_delegate_resume_rejects_mismatched_repo_path() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo_a");
+    let repo_b = tmp.path().join("repo_b");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    init_repo(&repo_a);
+    init_repo(&repo_b);
+
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(MockRunner {
+                vendor: v,
+                behavior: MockBehavior::WriteCleanFile {
+                    filename: "feat.txt".to_string(),
+                    content: "ok\n".to_string(),
+                },
+                cleanups: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+
+    let job_a = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Claude,
+            repo_path: repo_a.to_string_lossy().to_string(),
+            task: "Edit repo_a".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![job_a.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let err = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Claude,
+            repo_path: repo_b.to_string_lossy().to_string(),
+            task: "Wrong repo resume".to_string(),
+            user_verbatim: String::new(),
+            job_id: Some(job_a.job_id.clone()),
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, parley_core::ParleyError::InvalidInput(_)),
+        "expected InvalidInput on repo mismatch, got: {err}"
+    );
+
+    engine.shutdown().await;
 }
