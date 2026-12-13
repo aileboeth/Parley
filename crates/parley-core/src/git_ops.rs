@@ -541,6 +541,27 @@ pub fn delete_branch_if_exists(repo_path: &Path, branch_name: &str) -> Result<bo
     Ok(true)
 }
 
+/// Resolve `rev` to a full commit sha, if it names a commit.
+pub fn resolve_commit(repo_path: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    run_git(repo_path, &["rev-parse", "--verify", "--quiet", &spec], false)
+        .ok()
+        .filter(|r| r.exit_code == 0)
+        .map(|r| r.stdout.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether `ancestor` is `descendant` or one of its ancestors.
+pub fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> bool {
+    run_git(
+        repo_path,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        false,
+    )
+    .map(|r| r.exit_code == 0)
+    .unwrap_or(false)
+}
+
 pub fn branch_exists(repo_path: &Path, branch_name: &str) -> bool {
     let ref_name = format!("refs/heads/{branch_name}");
     run_git(repo_path, &["show-ref", "--verify", &ref_name], false)
@@ -1185,18 +1206,34 @@ impl WorktreeManager {
         branch_name: &str,
         base_branch: &str,
     ) -> Result<MergePreview> {
-        let dirty = get_dirty_files(repo_path)?;
-        let current_branch = get_current_branch(repo_path)?;
-        let on_base_branch = !base_branch_mismatch(repo_path, &current_branch, base_branch);
         if !branch_exists(repo_path, branch_name) {
             return Err(ParleyError::Git(format!(
                 "Branch {branch_name} does not exist."
             )));
         }
+        self.preview_merge_ref_into(repo_path, branch_name, branch_name, base_branch)
+    }
+
+    /// Like [`Self::preview_merge_into`] for any commit-ish `merge_ref` (e.g. one turn's commit
+    /// on a branch that has later turns too); `label` names it in the result (the branch).
+    pub fn preview_merge_ref_into(
+        &self,
+        repo_path: &Path,
+        merge_ref: &str,
+        label: &str,
+        base_branch: &str,
+    ) -> Result<MergePreview> {
+        let dirty = get_dirty_files(repo_path)?;
+        let current_branch = get_current_branch(repo_path)?;
+        let on_base_branch = !base_branch_mismatch(repo_path, &current_branch, base_branch);
+        if resolve_commit(repo_path, merge_ref).is_none() {
+            return Err(ParleyError::Git(format!("{label} ({merge_ref}) does not exist.")));
+        }
+        let branch_name = label;
 
         let res = run_git(
             repo_path,
-            &["merge-tree", "--write-tree", "--name-only", "HEAD", branch_name],
+            &["merge-tree", "--write-tree", "--name-only", "HEAD", merge_ref],
             false,
         )?;
         let has_conflicts = res.exit_code != 0;
@@ -1242,6 +1279,20 @@ impl WorktreeManager {
         base_branch: &str,
         no_ff: bool,
     ) -> Result<MergeResult> {
+        self.merge_ref_into_main(repo_path, branch_name, branch_name, base_branch, no_ff)
+    }
+
+    /// Like [`Self::merge_branch_into_main`] for any commit-ish `merge_ref` (e.g. one turn's
+    /// commit on a branch that has later turns too); `label` names it (the branch).
+    pub fn merge_ref_into_main(
+        &self,
+        repo_path: &Path,
+        merge_ref: &str,
+        label: &str,
+        base_branch: &str,
+        no_ff: bool,
+    ) -> Result<MergeResult> {
+        let branch_name = label;
         let current = get_current_branch(repo_path)?;
         if base_branch_mismatch(repo_path, &current, base_branch) {
             return Err(ParleyError::Conflict(format!(
@@ -1259,7 +1310,12 @@ impl WorktreeManager {
                 sample.join("\n")
             )));
         }
-        if !branch_exists(repo_path, branch_name) {
+        let exists = if merge_ref == branch_name {
+            branch_exists(repo_path, branch_name)
+        } else {
+            resolve_commit(repo_path, merge_ref).is_some()
+        };
+        if !exists {
             return Err(ParleyError::Git(format!(
                 "Branch {branch_name} does not exist."
             )));
@@ -1267,9 +1323,9 @@ impl WorktreeManager {
 
         let msg = format!("Merge {branch_name} via Parley");
         let args: Vec<&str> = if no_ff {
-            vec!["merge", "--no-ff", "-m", &msg, branch_name]
+            vec!["merge", "--no-ff", "-m", &msg, merge_ref]
         } else {
-            vec!["merge", branch_name]
+            vec!["merge", merge_ref]
         };
 
         let res = run_git_with_fallback_identity(repo_path, &args, false)?;

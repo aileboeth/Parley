@@ -20,8 +20,9 @@ use crate::error::{ParleyError, Result};
 use crate::events::{parse_room_stream_line, RoomStreamChunk};
 use crate::git_ops::{
     branch_exists, build_seat_env, delete_branch_if_exists, detach_worktree_from_branch,
-    get_current_branch, get_dirty_files, list_parley_branches, run_git,
-    run_git_with_fallback_identity, validate_git_repo, worktree_fingerprint, WorktreeManager,
+    get_current_branch, get_dirty_files, is_ancestor, list_parley_branches, resolve_commit,
+    run_git, run_git_with_fallback_identity, validate_git_repo, worktree_fingerprint,
+    WorktreeManager,
 };
 use crate::models::{
     CleanupResult, JobKind, MergePreview, MergeResult, StructuredDiff, UnblockAction, Vendor,
@@ -828,6 +829,23 @@ fn apply_direct_revert_manifest(manifest: &DirectRevertManifest) -> (Vec<String>
     }
 
     (restored, deleted, warnings)
+}
+
+/// What merging an isolated change card merges: the card's own commit (plus any earlier
+/// unmerged turns beneath it on the member's branch), never later turns stacked on top.
+/// Cards without a recorded commit fall back to the whole branch.
+fn isolated_card_merge_ref(att: &RoomAttachment) -> Result<String> {
+    if att.commit_sha.is_empty() {
+        return Ok(att.branch_name.clone());
+    }
+    let repo = Path::new(&att.repo_path);
+    if !branch_exists(repo, &att.branch_name) || !is_ancestor(repo, &att.commit_sha, &att.branch_name) {
+        return Err(ParleyError::Conflict(format!(
+            "This turn's change is no longer on `{}` (already merged, discarded or deleted).",
+            att.branch_name
+        )));
+    }
+    Ok(att.commit_sha.clone())
 }
 
 fn branch_ahead_count(repo_path: &Path, base_branch: &str, branch_name: &str) -> usize {
@@ -2517,6 +2535,8 @@ impl ParleyEngine {
         let mut direct_pre_tracked: BTreeSet<String> = BTreeSet::new();
         let mut direct_pre_backups: HashMap<String, String> = HashMap::new();
         let mut pre_warnings: Vec<String> = Vec::new();
+        // Isolated write turns: branch tip before the turn (the card's diff covers this turn only).
+        let mut isolated_turn_base = String::new();
 
         let turn_started_at = Instant::now();
         let target_cwd: PathBuf = if is_pure_chat {
@@ -2537,8 +2557,8 @@ impl ParleyEngine {
             let rcfg = repo_cfg.clone();
 
             if mode == RoomTurnMode::Write {
-                let prep = tokio::task::spawn_blocking(move || {
-                    eng.inner.worktrees.prepare_branch_for_turn(
+                let (prep, start_sha) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let prep = eng.inner.worktrees.prepare_branch_for_turn(
                         &cfg_c,
                         &rp,
                         vendor.as_str(),
@@ -2546,11 +2566,17 @@ impl ParleyEngine {
                         &base,
                         false,
                         &rcfg,
-                    )
+                    )?;
+                    let sha = run_git(&prep.worktree_path, &["rev-parse", "HEAD"], true)?
+                        .stdout
+                        .trim()
+                        .to_string();
+                    Ok((prep, sha))
                 })
                 .await
                 .map_err(|e| ParleyError::Git(format!("worktree join error: {e}")))??;
                 port = prep.port;
+                isolated_turn_base = start_sha;
                 prep.worktree_path
             } else {
                 // Readonly in isolated mode: KEEP the exact same worktree slot cwd so native
@@ -3096,6 +3122,7 @@ impl ParleyEngine {
                     repo_path: room.repo_path.clone(),
                     base_branch: room.base_branch.clone(),
                     branch_name: branch_name.clone(),
+                    turn_base_sha: isolated_turn_base.clone(),
                     changed_files: verdict.staged_files,
                     hard_blocks: verdict.hard_blocks,
                     warnings: verdict.warnings,
@@ -3139,14 +3166,18 @@ impl ParleyEngine {
                 } else {
                     room.base_branch.clone()
                 };
+                // The member's branch accumulates its unmerged turns: diff THIS turn only
+                // (branch tip before the turn .. this turn's commit), not base...branch.
+                let (from, to) = if !isolated_turn_base.is_empty() && !verdict.commit_sha.is_empty() {
+                    (isolated_turn_base.clone(), verdict.commit_sha.clone())
+                } else {
+                    (base.clone(), branch_name.clone())
+                };
                 let (raw_diff, _) =
                     self.inner
                         .worktrees
-                        .get_diff_text(&repo_path, &base, &branch_name, 500_000);
-                let diff_stat = self
-                    .inner
-                    .worktrees
-                    .get_diff_stat(&repo_path, &base, &branch_name);
+                        .get_diff_text(&repo_path, &from, &to, 500_000);
+                let diff_stat = self.inner.worktrees.get_diff_stat(&repo_path, &from, &to);
                 let parsed = parse_unified_diff(&raw_diff, 2000);
                 let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
                 let _ = std::fs::write(&diff_path, raw_diff.as_bytes());
@@ -3158,6 +3189,7 @@ impl ParleyEngine {
                     base_branch: base,
                     branch_name: branch_name.clone(),
                     commit_sha: verdict.commit_sha,
+                    turn_base_sha: isolated_turn_base.clone(),
                     diff_path: diff_path.to_string_lossy().to_string(),
                     total_files: parsed.total_files,
                     total_additions: parsed.total_additions,
@@ -3636,6 +3668,11 @@ impl ParleyEngine {
         if att.kind == "safety_blocked" && !att.blocked_patch_path.is_empty() {
             return Ok(std::fs::read_to_string(&att.blocked_patch_path).unwrap_or_default());
         }
+        // The diff saved when the turn finished is that turn's own change. The live branch
+        // diff would also show the member's later turns stacked on the same branch.
+        if !att.diff_path.is_empty() && Path::new(&att.diff_path).is_file() {
+            return Ok(std::fs::read_to_string(&att.diff_path).unwrap_or_default());
+        }
         if att.edit_mode == RoomEditMode::Isolated
             && !att.repo_path.is_empty()
             && !att.branch_name.is_empty()
@@ -3653,9 +3690,6 @@ impl ParleyEngine {
                 500_000,
             );
             return Ok(raw);
-        }
-        if !att.diff_path.is_empty() && Path::new(&att.diff_path).is_file() {
-            return Ok(std::fs::read_to_string(&att.diff_path).unwrap_or_default());
         }
         Ok(String::new())
     }
@@ -3705,9 +3739,14 @@ impl ParleyEngine {
         let rp = PathBuf::from(&att.repo_path);
         let br = att.branch_name.clone();
         let base = att.base_branch.clone();
-        tokio::task::spawn_blocking(move || eng.inner.worktrees.preview_merge_into(&rp, &br, &base))
-            .await
-            .map_err(|e| ParleyError::Git(format!("preview merge join error: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            let merge_ref = isolated_card_merge_ref(&att)?;
+            eng.inner
+                .worktrees
+                .preview_merge_ref_into(&rp, &merge_ref, &br, &base)
+        })
+        .await
+        .map_err(|e| ParleyError::Git(format!("preview merge join error: {e}")))?
     }
 
     pub async fn merge_room_message(
@@ -3740,42 +3779,69 @@ impl ParleyEngine {
             ));
         };
 
+        if att.merged {
+            return Err(ParleyError::InvalidInput(
+                "This change is already merged".to_string(),
+            ));
+        }
+        if att.unblocked_action == "discard" {
+            return Err(ParleyError::InvalidInput(
+                "This change was discarded".to_string(),
+            ));
+        }
+
         let rp = PathBuf::from(&att.repo_path);
         let slot_lock = self.resource_lock(&format!("slot:{}:{}", repo_slug(&rp), vendor.as_str()));
         let _slot_guard = slot_lock.lock().await;
+
+        // Merge this card's own commit (with any earlier unmerged turns beneath it), never the
+        // member's later turns stacked on the same branch.
+        let merge_ref = isolated_card_merge_ref(&att)?;
+        let target_sha = resolve_commit(&rp, &merge_ref).unwrap_or_default();
 
         let eng = self.clone();
         let rp_c = rp.clone();
         let br = att.branch_name.clone();
         let base = att.base_branch.clone();
         let no_ff = req.no_ff;
+        let ref_c = merge_ref.clone();
         let mut merge_res = tokio::task::spawn_blocking(move || {
             eng.inner
                 .worktrees
-                .merge_branch_into_main(&rp_c, &br, &base, no_ff)
+                .merge_ref_into_main(&rp_c, &ref_c, &br, &base, no_ff)
         })
         .await
         .map_err(|e| ParleyError::Git(format!("room merge join error: {e}")))??;
 
         if req.delete_branch {
-            let cfg = self.config_snapshot();
-            let wt = crate::git_ops::WorktreeManager::worktree_path_for(&cfg, &rp, vendor.as_str());
-            let eng2 = self.clone();
-            let rp2 = rp.clone();
-            let br2 = att.branch_name.clone();
-            let del_res = tokio::task::spawn_blocking(move || {
-                eng2.inner
-                    .worktrees
-                    .delete_merged_branch(&rp2, &br2, Some(&wt))
-            })
-            .await
-            .map_err(|e| ParleyError::Git(format!("branch delete join error: {e}")))?;
-            match del_res {
-                Ok(()) => merge_res.branch_deleted = true,
-                Err(warn) => merge_res.warnings.push(warn),
+            let tip = resolve_commit(&rp, &att.branch_name).unwrap_or_default();
+            if !target_sha.is_empty() && tip != target_sha {
+                merge_res.warnings.push(format!(
+                    "`{}` 上还有后面几轮没合并的改动，分支保留。",
+                    att.branch_name
+                ));
+            } else {
+                let cfg = self.config_snapshot();
+                let wt =
+                    crate::git_ops::WorktreeManager::worktree_path_for(&cfg, &rp, vendor.as_str());
+                let eng2 = self.clone();
+                let rp2 = rp.clone();
+                let br2 = att.branch_name.clone();
+                let del_res = tokio::task::spawn_blocking(move || {
+                    eng2.inner
+                        .worktrees
+                        .delete_merged_branch(&rp2, &br2, Some(&wt))
+                })
+                .await
+                .map_err(|e| ParleyError::Git(format!("branch delete join error: {e}")))?;
+                match del_res {
+                    Ok(()) => merge_res.branch_deleted = true,
+                    Err(warn) => merge_res.warnings.push(warn),
+                }
             }
         }
 
+        // This card, and every earlier unmerged card of the same branch the merge covered.
         att.merged = true;
         att.merge_commit = merge_res.merge_commit.clone();
         let updated_msg = self
@@ -3787,6 +3853,34 @@ impl ParleyEngine {
             json!({ "room_id": room_id, "message": updated_msg }),
             room_id,
         );
+        if !target_sha.is_empty() {
+            for rec in self.inner.storage.list_room_attachment_messages(room_id)? {
+                let Some(mut other) = rec.attachment else { continue };
+                let covered = rec.msg_id != msg_id
+                    && other.kind == "code_change"
+                    && other.edit_mode == RoomEditMode::Isolated
+                    && other.repo_path == att.repo_path
+                    && other.branch_name == att.branch_name
+                    && !other.merged
+                    && other.unblocked_action != "discard"
+                    && !other.commit_sha.is_empty()
+                    && is_ancestor(&rp, &other.commit_sha, &target_sha);
+                if !covered {
+                    continue;
+                }
+                other.merged = true;
+                other.merge_commit = merge_res.merge_commit.clone();
+                let updated = self
+                    .inner
+                    .storage
+                    .update_room_message_attachment(rec.msg_id, &other)?;
+                self.inner.events.emit(
+                    "room.message.updated",
+                    json!({ "room_id": room_id, "message": updated }),
+                    room_id,
+                );
+            }
+        }
 
         Ok(merge_res)
     }
@@ -3849,29 +3943,37 @@ impl ParleyEngine {
                     let patch_p = att.blocked_patch_path.clone();
                     let rp_c = rp.clone();
                     let rid_owned = room_id.to_string();
-                    let commit_sha = tokio::task::spawn_blocking(move || -> Result<String> {
-                        if branch_exists(&rp_c, &br) {
-                            run_git(&wt, &["switch", "--quiet", &br], true)?;
-                        } else {
-                            run_git(&wt, &["switch", "-c", &br, &base], true)?;
-                        }
-                        run_git(&wt, &["reset", "--hard", "HEAD"], true)?;
-                        run_git(&wt, &["clean", "-fd"], true)?;
-                        run_git(&wt, &["apply", "--binary", "--whitespace=nowarn", &patch_p], true)?;
-                        run_git(&wt, &["add", "-A"], true)?;
-                        let cmsg = format!("parley({rid_owned}): manual unblock msg {msg_id}");
-                        run_git_with_fallback_identity(&wt, &["commit", "-m", &cmsg], true)?;
-                        let sha = run_git(&wt, &["rev-parse", "HEAD"], true)?
-                            .stdout
-                            .trim()
-                            .to_string();
-                        Ok(sha)
-                    })
-                    .await
-                    .map_err(|e| ParleyError::Git(format!("unblock join error: {e}")))??;
+                    let (turn_base_sha, commit_sha) =
+                        tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+                            if branch_exists(&rp_c, &br) {
+                                run_git(&wt, &["switch", "--quiet", &br], true)?;
+                            } else {
+                                run_git(&wt, &["switch", "-c", &br, &base], true)?;
+                            }
+                            run_git(&wt, &["reset", "--hard", "HEAD"], true)?;
+                            run_git(&wt, &["clean", "-fd"], true)?;
+                            let before = run_git(&wt, &["rev-parse", "HEAD"], true)?
+                                .stdout
+                                .trim()
+                                .to_string();
+                            run_git(&wt, &["apply", "--binary", "--whitespace=nowarn", &patch_p], true)?;
+                            run_git(&wt, &["add", "-A"], true)?;
+                            let cmsg = format!("parley({rid_owned}): manual unblock msg {msg_id}");
+                            run_git_with_fallback_identity(&wt, &["commit", "-m", &cmsg], true)?;
+                            let sha = run_git(&wt, &["rev-parse", "HEAD"], true)?
+                                .stdout
+                                .trim()
+                                .to_string();
+                            Ok((before, sha))
+                        })
+                        .await
+                        .map_err(|e| ParleyError::Git(format!("unblock join error: {e}")))??;
 
                     att.kind = "code_change".to_string();
                     att.commit_sha = commit_sha;
+                    att.turn_base_sha = turn_base_sha;
+                    // The applied patch is exactly this card's change.
+                    att.diff_path = att.blocked_patch_path.clone();
                     att.unblocked_action = "apply_patch".to_string();
                     att.warnings
                         .push("已人工确认放行并提交被拦截的补丁。".to_string());

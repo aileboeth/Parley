@@ -292,6 +292,10 @@ pub struct RoomAttachment {
     pub branch_name: String,
     #[serde(default)]
     pub commit_sha: String,
+    /// Isolated cards: the branch tip right before this turn, so the card's diff and actions
+    /// cover this turn only (`turn_base_sha..commit_sha`). Empty on cards made before 2026-12-13.
+    #[serde(default)]
+    pub turn_base_sha: String,
     #[serde(default)]
     pub diff_path: String,
     #[serde(default)]

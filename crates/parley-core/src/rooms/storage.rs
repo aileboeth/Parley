@@ -874,6 +874,22 @@ impl Storage {
         Ok(rows)
     }
 
+    /// Every message in the room that carries a card (attachment), oldest first, without steps.
+    pub fn list_room_attachment_messages(&self, room_id: &str) -> Result<Vec<RoomMessageRecord>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT * FROM room_messages
+            WHERE room_id = ?1 AND attachment_json != ''
+            ORDER BY msg_id ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![room_id], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn recover_interrupted_room_messages(&self) -> Result<usize> {
         let now = utc_now_iso();
         let conn = self.conn_lock();

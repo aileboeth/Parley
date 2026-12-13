@@ -258,9 +258,11 @@ impl Workbench {
                     }
                 }
                 row = row.child(div().flex_1());
-                if let Some(s) = state {
+                // A held patch you applied ("apply_patch") is still waiting to be merged.
+                let settled = att.merged || att.unblocked_action == "discard";
+                if let (true, Some(s)) = (settled, state) {
                     row = row.child(s);
-                } else if !archived {
+                } else if !archived && !settled {
                     row = row.child(self.merge_controls(id, att, cx));
                 }
             }

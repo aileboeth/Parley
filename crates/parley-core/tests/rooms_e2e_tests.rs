@@ -800,6 +800,105 @@ async fn isolated_room_keeps_stable_cwd_across_discuss_and_write_and_merges() {
     engine.shutdown().await;
 }
 
+/// Write turns of one member, as (room id, card msg ids), with Claude writing `files[i]` on turn i.
+async fn isolated_write_turns(engine: &ParleyEngine, repo_dir: &Path, turns: usize) -> (String, Vec<i64>) {
+    let rid = engine
+        .create_room(CreateRoomRequest {
+            title: "per-turn".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let mut cards = Vec::new();
+    for i in 0..turns {
+        engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: format!("@Claude write step {i}"),
+                allow_write: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 15.0,
+            })
+            .await
+            .unwrap();
+        let msg = engine.get_room_detail(&rid, 50, None).unwrap().messages.last().unwrap().clone();
+        assert_eq!(
+            msg.attachment.as_ref().map(|a| a.kind.as_str()),
+            Some("code_change"),
+            "turn {i} should leave a change card"
+        );
+        cards.push(msg.msg_id);
+    }
+    (rid, cards)
+}
+
+fn card_of(engine: &ParleyEngine, rid: &str, msg_id: i64) -> parley_core::rooms::RoomAttachment {
+    engine
+        .get_room_detail(rid, 100, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == msg_id)
+        .and_then(|m| m.attachment)
+        .unwrap()
+}
+
+/// Regression (review 2026-12-13): a member's write turns stack on one branch, but every card
+/// showed (and merged) the whole branch, and after a merge deleted the branch the other cards
+/// still offered "merge" and failed with "Branch does not exist".
+#[tokio::test]
+async fn isolated_cards_diff_and_merge_their_own_turn_only() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        std::fs::write(req.cwd.join(format!("step{idx}.txt")), format!("step {idx}\n"))?;
+        Ok(ok_turn(Vendor::Claude, "sid_turns", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let merge_req = || RoomMergeRequest { no_ff: true, delete_branch: true };
+
+    // Room A: two turns, merged oldest first.
+    let (rid, cards) = isolated_write_turns(&h.engine, &repo_dir, 2).await;
+    for (i, id) in cards.iter().enumerate() {
+        let diff = h.engine.get_room_message_diff(&rid, *id).unwrap();
+        assert_eq!(diff.total_files, 1, "card {i} shows its own turn only");
+        assert_eq!(diff.files[0].path, format!("step{i}.txt"));
+        assert_eq!(card_of(&h.engine, &rid, *id).total_files, 1);
+    }
+    let first = h.engine.merge_room_message(&rid, cards[0], merge_req()).await.unwrap();
+    assert!(first.merged);
+    assert!(!first.branch_deleted, "the later turn is still on the branch");
+    assert!(repo_dir.join("step0.txt").is_file());
+    assert!(!repo_dir.join("step1.txt").exists(), "merging card 1 must not merge turn 2");
+    assert!(!card_of(&h.engine, &rid, cards[1]).merged);
+    assert!(h.engine.preview_room_merge(&rid, cards[1]).await.unwrap().can_merge);
+    let second = h.engine.merge_room_message(&rid, cards[1], merge_req()).await.unwrap();
+    assert!(second.branch_deleted);
+    assert!(repo_dir.join("step1.txt").is_file());
+
+    // Room B: two turns, newest merged first -> covers the older card too.
+    let (rid_b, cards_b) = isolated_write_turns(&h.engine, &repo_dir, 2).await;
+    let r = h.engine.merge_room_message(&rid_b, cards_b[1], merge_req()).await.unwrap();
+    assert!(r.branch_deleted);
+    assert!(repo_dir.join("step2.txt").is_file() && repo_dir.join("step3.txt").is_file());
+    assert!(card_of(&h.engine, &rid_b, cards_b[0]).merged, "the covered older card is merged too");
+    assert!(h.engine.merge_room_message(&rid_b, cards_b[0], merge_req()).await.is_err());
+    h.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_room_safety_block_and_manual_unblock_apply_patch() {
     let tmp = TempDir::new().unwrap();
