@@ -25,12 +25,12 @@ use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "parley",
+    name = "parley-cli",
     version,
     about = "Parley native multi-agent coding workbench CLI"
 )]
 struct Cli {
-    /// Override Parley data home (default: PARLEY_HOME or D:\agent\parley)
+    /// Override Parley data home (default: PARLEY_HOME or %LOCALAPPDATA%\Parley)
     #[arg(long, global = true)]
     parley_home: Option<PathBuf>,
 
@@ -449,7 +449,7 @@ impl Backend {
             match self {
                 Backend::Ipc(client) => client.call(method, params).await.map_err(|e| {
                     format!(
-                        "{e}\nHint: Launch parley-desktop first, or pass --standalone for direct in-process execution."
+                        "{e}\nHint: Launch Parley.exe first, or pass --standalone for direct in-process execution."
                     )
                 }),
                 Backend::Standalone(engine) => dispatch_standalone(engine, method, params).await,

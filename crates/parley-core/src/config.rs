@@ -16,9 +16,25 @@ pub fn default_parley_home() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    // Optional custom/portable data-dir pointer placed next to the executable (`parley-home.txt`).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let marker = dir.join("parley-home.txt");
+            if let Ok(raw) = std::fs::read_to_string(&marker) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    return if p.is_absolute() { p } else { dir.join(p) };
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     {
-        PathBuf::from(r"D:\agent\parley")
+        dirs::data_local_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Parley")
     }
     #[cfg(not(windows))]
     {

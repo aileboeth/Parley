@@ -1,17 +1,26 @@
 # Parley (Native Rust + GPUI)
 
-Local-first native Windows desktop workbench for multi-native-agent coding collaboration (**Claude Code**, **Codex CLI**, **Antigravity `agy.exe`**).
+Minimal, local-first native Windows 11 multi-AI group chat coding workbench for **Claude Code**, **Codex CLI**, and **Antigravity (`agy.exe`)** — built with official **GPUI 0.3** on DirectX 11 (zero WebView2).
 
-> **Architecture Pivot (`v0.2.0`)**: Replaced the early Python FastAPI + Tauri/WebView2 prototype (archived on branch `archive/python-v0.1` / tag `v0.1.1-python-prototype`) with a **single-executable, zero-WebView2, in-process native Rust + GPUI workbench**.
+---
+
+## Download & Install (Windows x64)
+
+Download directly from [GitHub Releases](https://github.com/aileboeth/Parley/releases):
+
+- **`Parley-<ver>-x64-setup.exe`** — Standard Windows installer (choose your install folder, desktop/Start Menu shortcuts, optional `parley-cli.exe` on `PATH`, clean uninstall).
+- **`Parley-<ver>-x64-portable.exe`** — Standalone single-file desktop app (double-click to run, no installation needed).
+- **`parley-cli-<ver>-x64.exe`** *(optional)* — Standalone CLI binary for terminal/automation use.
 
 ---
 
 ## Product Red Lines
 
 1. **Zero reverse proxy, zero OAuth token extraction, zero custom model wrapper.**
-2. Every official CLI stays in its own native client harness, preserving subscriptions and prompt caches.
-3. All runtime data lives cleanly under `PARLEY_HOME` (default `D:\agent\parley`).
-4. Global hotkeys default to **unbound** (user-configurable in settings).
+2. Every official CLI stays inside its own native client harness, preserving subscriptions and prompt caches.
+3. All runtime data lives cleanly under `PARLEY_HOME` (default `%LOCALAPPDATA%\Parley` on Windows; override via `PARLEY_HOME` env var or a `parley-home.txt` file placed next to `Parley.exe`).
+4. Global hotkeys default to **unbound** (user-configurable in Settings).
+5. Notifications never contain prompt, message, or code content.
 
 ---
 
@@ -19,13 +28,17 @@ Local-first native Windows desktop workbench for multi-native-agent coding colla
 
 ```text
 crates/
-├── parley-core/   # Zero-UI in-process engine (SQLite WAL, multi-AI group rooms, incremental sync,
-│                  # Git worktrees, safety guard, Win32 Job Objects, Claude/Codex/agy runners, ConPTY)
+├── parley-core/   # Zero-UI in-process engine (SQLite WAL + FTS5, multi-AI group rooms, incremental
+│                  # cache-preserving sync, deterministic context budgeting, Git worktrees & safety guard,
+│                  # Win32 Job Objects, Claude/Codex/agy runners, ConPTY terminal)
 ├── parley-ipc/    # Windows Named Pipe NDJSON IPC server & client (immune to HTTP_PROXY)
-├── parley-cli/    # Native `parley.exe` CLI (rooms + delegate/consult/review via Pipe or --standalone)
-└── parley-app/    # GPUI 0.3 desktop workbench (`parley-desktop.exe`) + tray/hotkey/folder picker
+├── parley-cli/    # Native `parley-cli.exe` CLI (rooms + gc + delegate/consult/review via Pipe or --standalone)
+└── parley-app/    # GPUI 0.3 desktop workbench (`Parley.exe`) + tray/hotkey/folder picker
+tools/
+├── installer/parley.nsi  # NSIS Windows installer script (custom path, shortcuts, optional PATH, uninstall)
+└── build-release.ps1     # Builds release binaries, NSIS setup installer, portable exe, and SHA256SUMS
 docs/
-├── CLAUDE_CHAT_HANDOFF.md   # Multi-AI Group Chat frontend contract & API handoff (Phase 2)
+├── CLAUDE_CHAT_HANDOFF.md   # Multi-AI Group Chat frontend contract & API handoff
 └── CLAUDE_GPUI_HANDOFF.md   # Archived classic workbench handoff (baseline tag v0.3.0-workbench-gpui)
 ```
 
@@ -33,15 +46,20 @@ docs/
 
 ## Build & Test (Windows)
 
-If direct `crates.io` TLS fails behind local proxy, pass the `rsproxy` mirror flags inline (do not commit `.cargo/config.toml`):
+```powershell
+# Build desktop app (Parley.exe) + CLI (parley-cli.exe)
+cargo build --workspace
+
+# Run full automated test suite (isolated in TempDir, never touches your live PARLEY_HOME)
+cargo test --workspace
+
+# Build release installer + portable exe (requires NSIS makensis.exe)
+powershell -ExecutionPolicy Bypass -File tools\build-release.ps1
+```
+
+If direct `crates.io` TLS is blocked behind a local proxy, pass the `rsproxy` mirror flags inline (do not commit `.cargo/config.toml`):
 
 ```powershell
-# Build desktop app + CLI
-cargo build --workspace `
-  --config "source.crates-io.replace-with='rsproxy'" `
-  --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
-
-# Run full automated test suite (isolated in TempDir, never touches D:\agent\parley)
 cargo test --workspace `
   --config "source.crates-io.replace-with='rsproxy'" `
   --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
@@ -52,53 +70,30 @@ cargo test --workspace `
 ## Quick Start
 
 ### 1. Launch desktop workbench (binds Named Pipe IPC automatically)
-```powershell
-.\target\debug\parley-desktop.exe
-```
+Double-click `Parley.exe` (or run `.\target\release\Parley.exe`).
 
 ### 2. Inspect environment, official CLIs & isolated Claude login
 ```powershell
-.\target\debug\parley.exe health
-.\target\debug\parley.exe doctor
-.\target\debug\parley.exe usage
-
-# One-time isolated Claude seat login (or trigger inside Parley's embedded ConPTY terminal):
-$env:CLAUDE_CONFIG_DIR = "D:\agent\parley\claude-home"
-claude /login
+parley-cli health
+parley-cli doctor
+parley-cli usage
+parley-cli gc --dry-run
 ```
+For Claude Code's isolated Parley seat, click **"在内置终端登录 / Sign in"** in Parley Settings to run `claude /login` in the embedded ConPTY terminal.
 
-### 3. Group Chat Rooms CLI (`parley room`)
+### 3. Group Chat Rooms CLI (`parley-cli room`)
 ```powershell
 # Create a topic room (bound to a git repo, or omit --repo for pure discussion)
-.\target\debug\parley.exe room create --title "Auth Refactor" --repo D:\path\to\repo --auto-chat
+parley-cli room create --title "Auth Refactor" --repo C:\path\to\repo --auto-chat
 
 # Send a message (no @ => all enabled members in parallel; @Claude => targeted)
-"@Claude @Codex compare locking options" | .\target\debug\parley.exe room send rm_1234abcd -
+"@Claude @Codex compare locking options" | parley-cli room send rm_1234abcd -
 
 # Opt-in one-shot code edit turn, inspect diff card, preview/merge or direct revert
-"@Claude implement the chosen lock design" | .\target\debug\parley.exe room send rm_1234abcd --write -
-.\target\debug\parley.exe room diff rm_1234abcd 4
-.\target\debug\parley.exe room merge rm_1234abcd 4 --preview
-```
-
-### 4. Legacy Task CLI commands (via Named Pipe to desktop, or `--standalone` without desktop)
-```powershell
-# Register a git repository
-.\target\debug\parley.exe repos --add D:\path\to\repo
-
-# Parallel blind read-only consultation BEFORE big changes
-"Should we split this crate or keep it in-process?" | .\target\debug\parley.exe consult codex,agy --repo D:\path\to\repo -
-
-# Delegate coding task (or follow up on same native session with --job)
-"Implement parser edge-case unit tests." | .\target\debug\parley.exe delegate codex --repo D:\path\to\repo -
-
-# Blocking wait (run in background inside an agent for auto-wakeup)
-.\target\debug\parley.exe wait --all j_1234abcd
-
-# Cross-vendor read-only review
-.\target\debug\parley.exe review j_1234abcd claude
-
-# Dry-run conflict preview (zero pollution) and merge with session cleanup
-.\target\debug\parley.exe merge j_1234abcd --preview
-.\target\debug\parley.exe merge j_1234abcd --cleanup
+"@Claude implement the chosen lock design" | parley-cli room send rm_1234abcd --write -
+parley-cli room diff rm_1234abcd 4
+parley-cli room merge rm_1234abcd 4 --preview
+parley-cli room search "lock"
+parley-cli room fork rm_1234abcd --title "Follow-up"
+parley-cli room clear rm_1234abcd
 ```
