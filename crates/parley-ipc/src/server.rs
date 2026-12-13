@@ -647,6 +647,16 @@ async fn dispatch_request(
                 engine.unblock_room_message(room_id, msg_id, action).await?,
             )?)
         }
+        "rooms.discard" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            Ok(serde_json::to_value(
+                engine.discard_room_message(room_id, msg_id).await?,
+            )?)
+        }
         "rooms.revert" => {
             let room_id = require_str(&params, "room_id")?;
             let msg_id = params

@@ -369,6 +369,8 @@ enum RoomCommands {
         #[arg(long)]
         keep_branch: bool,
     },
+    /// Discard an isolated-branch change card (and the member's later turns stacked on it)
+    Discard { room_id: String, msg_id: i64 },
     /// Revert a direct-edit change card back to its pre-turn snapshot
     Revert {
         room_id: String,
@@ -912,6 +914,17 @@ fn dispatch_standalone<'a>(
             serde_json::to_value(
                 engine
                     .unblock_room_message(rid, msg_id, act)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }),
+        "rooms.discard" => Box::pin(async move {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            serde_json::to_value(
+                engine
+                    .discard_room_message(rid, msg_id)
                     .await
                     .map_err(map_err)?,
             )
@@ -2119,6 +2132,16 @@ fn run_room_command<'a>(
                     )
                     .await?
             };
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Discard { room_id, msg_id } => {
+            let res = backend
+                .call(
+                    "rooms.discard",
+                    json!({ "room_id": room_id, "msg_id": msg_id }),
+                )
+                .await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }

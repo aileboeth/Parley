@@ -240,7 +240,8 @@ impl Workbench {
 
         match att.kind.as_str() {
             "code_change" if att.edit_mode == RoomEditMode::Isolated => {
-                if let (Some(a), false) = (author, archived || att.merged) {
+                let discarded = att.unblocked_action == "discard";
+                if let (Some(a), false) = (author, archived || att.merged || discarded) {
                     for other in rv.enabled_members().into_iter().filter(|v| *v != a) {
                         row = row.child(
                             small_btn(("review", other as usize), false)
@@ -259,11 +260,40 @@ impl Workbench {
                 }
                 row = row.child(div().flex_1());
                 // A held patch you applied ("apply_patch") is still waiting to be merged.
-                let settled = att.merged || att.unblocked_action == "discard";
+                let settled = att.merged || discarded;
                 if let (true, Some(s)) = (settled, state) {
                     row = row.child(s);
                 } else if !archived && !settled {
-                    row = row.child(self.merge_controls(id, att, cx));
+                    let confirming = self.confirm == Some((id, "discard_change"));
+                    row = row
+                        .when(confirming, |d| {
+                            d.child(div().text_color(c(theme::p().MUTED)).child(l.t(
+                                "丢弃这一轮的改动？之后叠在它上面的轮次也会一起丢弃。",
+                                "Discard this turn's change? Later turns stacked on it go too.",
+                            )))
+                        })
+                        .child(
+                            (if confirming { small_solid("discard-change", true) } else { small_btn("discard-change", true).text_color(c(theme::p().RED_TEXT)) })
+                                .tooltip(tip(l.t("不要这次改动：把这家的分支退回到这一轮之前", "Reject this change: move the member's branch back to before this turn")))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.confirm == Some((id, "discard_change")) {
+                                        wb.confirm = None;
+                                        wb.discard_change(id, cx);
+                                    } else {
+                                        wb.confirm = Some((id, "discard_change"));
+                                    }
+                                    wb.remeasure_msg(id);
+                                    cx.notify();
+                                }))
+                                .child(if busy("discard") {
+                                    l.t("正在丢弃…", "Discarding…")
+                                } else if confirming {
+                                    l.t("确认丢弃", "Confirm discard")
+                                } else {
+                                    l.t("丢弃", "Discard")
+                                }),
+                        )
+                        .when(!confirming, |d| d.child(self.merge_controls(id, att, cx)));
                 }
             }
             // Direct-edit turns, and direct read-only turns that left changes behind (never
@@ -545,6 +575,38 @@ impl Workbench {
                 }
             },
         );
+    }
+
+    fn discard_change(&mut self, id: i64, cx: &mut Context<Self>) {
+        let l = self.lang;
+        if self.busy.contains(&(id, "discard")) {
+            return;
+        }
+        let Some((room, engine)) = self.room_and_engine(cx) else { return };
+        let room_check = room.clone();
+        self.busy.insert((id, "discard"));
+        self.run_async(cx, async move { engine.discard_room_message(&room, id).await }, move |wb, res, _| {
+            wb.busy.remove(&(id, "discard"));
+            match res {
+                Ok(r) => {
+                    let mut text = match l {
+                        Lang::Zh => format!("已丢弃 {} 条改动。", r.discarded_msg_ids.len().max(1)),
+                        Lang::En => format!("Discarded {} change(s).", r.discarded_msg_ids.len().max(1)),
+                    };
+                    if !r.warnings.is_empty() {
+                        text.push(' ');
+                        text.push_str(&r.warnings.join(" "));
+                    }
+                    wb.notify_user(if r.warnings.is_empty() { Tone::Success } else { Tone::Warn }, text);
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            }
+            if wb.current_room_id() == Some(room_check.as_str()) {
+                wb.previews.remove(&id);
+                wb.remeasure_msg(id);
+            }
+        });
+        cx.notify();
     }
 
     fn unblock(&mut self, id: i64, action: UnblockAction, cx: &mut Context<Self>) {

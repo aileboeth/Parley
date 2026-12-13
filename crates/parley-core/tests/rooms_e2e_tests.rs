@@ -899,6 +899,66 @@ async fn isolated_cards_diff_and_merge_their_own_turn_only() {
     h.engine.shutdown().await;
 }
 
+/// Regression (review 2026-12-13): an isolated change could only be merged, never rejected;
+/// an unwanted change stayed on the member's branch, later turns built on it, and its read-only
+/// turns stopped seeing the user's uncommitted work (the overlay needs an un-ahead branch).
+#[tokio::test]
+async fn isolated_change_can_be_discarded_with_later_turns_and_overlay_returns() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let saw_user_edit = Arc::new(AtomicBool::new(false));
+    let saw_c = saw_user_edit.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        if req.readonly {
+            let s = std::fs::read_to_string(req.cwd.join("user_work.txt")).unwrap_or_default();
+            saw_c.store(s.contains("wip"), Ordering::SeqCst);
+        } else {
+            std::fs::write(req.cwd.join(format!("step{idx}.txt")), "x\n")?;
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_discard", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let (rid, cards) = isolated_write_turns(&h.engine, &repo_dir, 3).await;
+    let branch = card_of(&h.engine, &rid, cards[0]).branch_name;
+
+    // Discard the middle turn: it and the turn stacked on it go, the first one stays.
+    let r = h.engine.discard_room_message(&rid, cards[1]).await.unwrap();
+    assert_eq!(r.discarded_msg_ids, vec![cards[1], cards[2]]);
+    assert!(!r.branch_deleted);
+    assert_eq!(
+        r.branch_tip,
+        card_of(&h.engine, &rid, cards[0]).commit_sha,
+        "branch is back at the end of turn 1"
+    );
+    assert_eq!(card_of(&h.engine, &rid, cards[2]).unblocked_action, "discard");
+    assert!(h.engine.merge_room_message(&rid, cards[1], RoomMergeRequest { no_ff: true, delete_branch: true }).await.is_err());
+    assert!(h.engine.preview_room_merge(&rid, cards[0]).await.unwrap().can_merge);
+
+    // Discard the first turn too: nothing is left, so the branch goes away.
+    let r = h.engine.discard_room_message(&rid, cards[0]).await.unwrap();
+    assert!(r.branch_deleted);
+    assert!(!parley_core::git_ops::branch_exists(&repo_dir, &branch));
+    let detail = h.engine.get_room_detail(&rid, 50, None).unwrap();
+    let notes = detail
+        .messages
+        .iter()
+        .filter(|m| m.attachment.as_ref().map(|a| a.kind == "change_discarded").unwrap_or(false))
+        .count();
+    assert_eq!(notes, 2, "each discard leaves a timeline note");
+
+    // With the branch gone, read-only turns see the user's uncommitted work again, and the
+    // member is told its edits no longer exist.
+    std::fs::write(repo_dir.join("user_work.txt"), "base user file\nwip\n").unwrap();
+    send_and_wait(&h.engine, &rid, "@Claude 再看一眼").await;
+    assert!(saw_user_edit.load(Ordering::SeqCst));
+    let last_prompt = h.recorded.lock().unwrap().last().unwrap().prompt.clone();
+    assert!(last_prompt.contains("discarded"), "prompt: {last_prompt}");
+    h.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_room_safety_block_and_manual_unblock_apply_patch() {
     let tmp = TempDir::new().unwrap();

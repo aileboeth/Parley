@@ -30,7 +30,8 @@ use crate::models::{
 use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason};
 use crate::rooms::models::{
     CompactMemberResult, CreateRoomRequest, ForkRoomRequest, ForkRoomResult, ReadRoomFileRequest,
-    RoomAttachment, RoomClearResult, RoomDeleteResult, RoomDetail, RoomEditMode, RoomFilePreview,
+    RoomAttachment, RoomClearResult, RoomDeleteResult, RoomDetail, RoomDiscardResult,
+    RoomEditMode, RoomFilePreview,
     RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus, RoomRecord,
     RoomResetResult, RoomRevertResult, RoomSearchRequest, RoomSearchResult, RoomSender,
     RoomTurnMode, RoomWaitRequest, RoomWaitResult, SendRoomMessageRequest, SendRoomMessageResult,
@@ -4010,6 +4011,202 @@ impl ParleyEngine {
             room_id,
         );
         Ok(updated)
+    }
+
+    /// Throw away an isolated change card: move the member's branch back to before that turn
+    /// (delete it when nothing is left), mark this card and the member's later turns stacked
+    /// on it discarded, and leave a timeline note so every member knows the edits are gone.
+    pub async fn discard_room_message(&self, room_id: &str, msg_id: i64) -> Result<RoomDiscardResult> {
+        let Some(msg) = self.inner.storage.get_room_message(msg_id)? else {
+            return Err(ParleyError::NotFound(format!("Message `{msg_id}` not found")));
+        };
+        if msg.room_id != room_id {
+            return Err(ParleyError::NotFound(format!(
+                "Message `{msg_id}` does not belong to room `{room_id}`"
+            )));
+        }
+        let Some(att) = msg.attachment.clone() else {
+            return Err(ParleyError::InvalidInput(
+                "This message has no change card".to_string(),
+            ));
+        };
+        if att.kind != "code_change" || att.edit_mode != RoomEditMode::Isolated || att.branch_name.is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "Only isolated-branch change cards can be discarded (direct edits use revert)".to_string(),
+            ));
+        }
+        if att.merged {
+            return Err(ParleyError::InvalidInput(
+                "This change is already merged; revert it with git instead".to_string(),
+            ));
+        }
+        let Some(vendor) = msg.sender.as_vendor() else {
+            return Err(ParleyError::InvalidInput(
+                "Change card is not owned by a vendor".to_string(),
+            ));
+        };
+        if att.unblocked_action == "discard" {
+            return Ok(RoomDiscardResult {
+                room_id: room_id.to_string(),
+                msg_id,
+                branch_name: att.branch_name.clone(),
+                branch_deleted: false,
+                branch_tip: String::new(),
+                discarded_msg_ids: Vec::new(),
+                warnings: vec!["Already discarded".to_string()],
+            });
+        }
+
+        // Same lock order as a turn: member, then its worktree slot. A running write turn of
+        // this member finishes (and commits) before the branch moves.
+        let member_lock = self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
+        let _member_guard = member_lock.lock().await;
+        let rp = PathBuf::from(&att.repo_path);
+        let slot_lock = self.resource_lock(&format!("slot:{}:{}", repo_slug(&rp), vendor.as_str()));
+        let _slot_guard = slot_lock.lock().await;
+
+        let cfg = self.config_snapshot();
+        let wt = WorktreeManager::worktree_path_for(&cfg, &rp, vendor.as_str());
+        let att_c = att.clone();
+        let rp_c = rp.clone();
+        // -> (branch moved?, branch deleted?, new tip, warnings)
+        let (moved, branch_deleted, branch_tip, mut warnings) =
+            tokio::task::spawn_blocking(move || -> Result<(bool, bool, String, Vec<String>)> {
+                let br = att_c.branch_name.as_str();
+                let mut warns = Vec::new();
+                if !branch_exists(&rp_c, br) {
+                    warns.push(format!("`{br}` no longer exists; nothing to move."));
+                    return Ok((false, true, String::new(), warns));
+                }
+                if !att_c.commit_sha.is_empty() && !is_ancestor(&rp_c, &att_c.commit_sha, br) {
+                    warns.push(format!("This turn's commit is no longer on `{br}`; nothing to move."));
+                    let tip = resolve_commit(&rp_c, br).unwrap_or_default();
+                    return Ok((false, false, tip, warns));
+                }
+                let target = if !att_c.turn_base_sha.is_empty() {
+                    att_c.turn_base_sha.clone()
+                } else if !att_c.commit_sha.is_empty() {
+                    resolve_commit(&rp_c, &format!("{}^", att_c.commit_sha)).ok_or_else(|| {
+                        ParleyError::Git("Cannot find the commit before this turn".to_string())
+                    })?
+                } else {
+                    return Err(ParleyError::Git(
+                        "This card has no recorded commit; discard the branch with git".to_string(),
+                    ));
+                };
+                // The member's slot usually has the branch checked out; git refuses to move or
+                // delete a checked-out branch. The next turn switches back to it.
+                detach_worktree_from_branch(&wt, br)?;
+                let base = if att_c.base_branch.is_empty() {
+                    get_current_branch(&rp_c)?
+                } else {
+                    att_c.base_branch.clone()
+                };
+                if branch_ahead_count(&rp_c, &base, &target) == 0 {
+                    run_git(&rp_c, &["branch", "-D", br], true)?;
+                    Ok((true, true, String::new(), warns))
+                } else {
+                    run_git(&rp_c, &["branch", "-f", br, &target], true)?;
+                    Ok((true, false, target, warns))
+                }
+            })
+            .await
+            .map_err(|e| ParleyError::Git(format!("discard join error: {e}")))??;
+
+        // This card, plus the member's later turns stacked on it (no longer on the branch).
+        let mut discarded = Vec::new();
+        for rec in self.inner.storage.list_room_attachment_messages(room_id)? {
+            let Some(mut other) = rec.attachment else { continue };
+            let same_branch = other.kind == "code_change"
+                && other.edit_mode == RoomEditMode::Isolated
+                && other.repo_path == att.repo_path
+                && other.branch_name == att.branch_name
+                && !other.merged
+                && other.unblocked_action != "discard";
+            let gone = rec.msg_id == msg_id
+                || (rec.msg_id > msg_id
+                    && same_branch
+                    && (branch_deleted
+                        || other.commit_sha.is_empty()
+                        || !is_ancestor(&rp, &other.commit_sha, &att.branch_name)));
+            if !same_branch || !gone {
+                continue;
+            }
+            other.unblocked_action = "discard".to_string();
+            other.warnings.push(if rec.msg_id == msg_id {
+                "已丢弃这一轮的改动。".to_string()
+            } else {
+                format!("它叠在第 {msg_id} 条的改动之上，已一起丢弃。")
+            });
+            let updated = self
+                .inner
+                .storage
+                .update_room_message_attachment(rec.msg_id, &other)?;
+            self.inner.events.emit(
+                "room.message.updated",
+                json!({ "room_id": room_id, "message": updated }),
+                room_id,
+            );
+            discarded.push(rec.msg_id);
+        }
+
+        // Tell every member (the author's session still remembers making those edits).
+        if moved {
+            let where_now = if branch_deleted {
+                "the branch was deleted, so the next write turn starts fresh from the base branch".to_string()
+            } else {
+                format!("the branch is back at {}", &branch_tip[..branch_tip.len().min(10)])
+            };
+            let note = format!(
+                "[Parley] The user discarded {}'s code change from message #{msg_id} on `{}`{}; {where_now}. Those edits no longer exist.",
+                vendor.display_name(),
+                att.branch_name,
+                if discarded.len() > 1 { " together with the later turns stacked on it" } else { "" },
+            );
+            let summary = format!(
+                "已丢弃 {} 在 {} 上的改动（第 {msg_id} 条{}）",
+                vendor.display_name(),
+                att.branch_name,
+                if discarded.len() > 1 { "及之后叠在上面的轮次" } else { "" }
+            );
+            match self.inner.storage.insert_room_message(&NewRoomMessage {
+                room_id: room_id.to_string(),
+                sender: RoomSender::System,
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: note,
+                mentions: Vec::new(),
+                reply_to_msg_id: Some(msg_id),
+                auto_round: 0,
+                attachment: Some(RoomAttachment {
+                    kind: "change_discarded".to_string(),
+                    edit_mode: RoomEditMode::Isolated,
+                    repo_path: att.repo_path.clone(),
+                    branch_name: att.branch_name.clone(),
+                    summary,
+                    ..Default::default()
+                }),
+            }) {
+                Ok(note_msg) => {
+                    self.inner.events.emit(
+                        "room.message.created",
+                        json!({ "room_id": room_id, "message": note_msg }),
+                        room_id,
+                    );
+                }
+                Err(e) => warnings.push(format!("Could not add the timeline note: {e}")),
+            }
+        }
+
+        Ok(RoomDiscardResult {
+            room_id: room_id.to_string(),
+            msg_id,
+            branch_name: att.branch_name.clone(),
+            branch_deleted,
+            branch_tip,
+            discarded_msg_ids: discarded,
+            warnings,
+        })
     }
 
     pub async fn revert_room_message(

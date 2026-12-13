@@ -487,6 +487,23 @@ pub struct RoomRevertResult {
     pub warnings: Vec<String>,
 }
 
+/// Result of discarding an isolated change card: the member's branch is moved back to before
+/// that turn (or deleted when nothing is left on it), and this card plus the member's later
+/// turns stacked on it are marked discarded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomDiscardResult {
+    pub room_id: String,
+    pub msg_id: i64,
+    pub branch_name: String,
+    /// The branch no longer exists (nothing of the member's work was left on it).
+    pub branch_deleted: bool,
+    /// Where the branch points now (empty when deleted or untouched).
+    pub branch_tip: String,
+    /// Cards marked discarded: this one first, then later turns that were stacked on it.
+    pub discarded_msg_ids: Vec<i64>,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomDeleteResult {
     pub room_id: String,

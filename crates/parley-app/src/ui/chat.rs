@@ -683,10 +683,11 @@ impl Workbench {
         let vendor = m.vendor();
         let active = rec.status.is_active();
 
-        // Compact visual dividers for `/clear` and collapsible system cards for `fork_summary`.
+        // Compact visual dividers for `/clear` and discarded changes, and collapsible system
+        // cards for `fork_summary`.
         if rec.sender == RoomSender::System {
             if let Some(att) = rec.attachment.as_ref() {
-                if att.kind == "context_clear" {
+                if att.kind == "context_clear" || att.kind == "change_discarded" {
                     let label = if !att.summary.is_empty() {
                         att.summary.clone()
                     } else {
