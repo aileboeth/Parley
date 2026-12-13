@@ -237,7 +237,7 @@ impl Workbench {
         match att.kind.as_str() {
             "code_change" if att.edit_mode == RoomEditMode::Isolated => {
                 if let (Some(a), false) = (author, archived || att.merged) {
-                    for other in rv.enabled_members().into_iter().filter(|v| *v != a).take(1) {
+                    for other in rv.enabled_members().into_iter().filter(|v| *v != a) {
                         row = row.child(
                             small_btn(("review", other as usize), false)
                                 .tooltip(tip(match l {
@@ -266,23 +266,36 @@ impl Workbench {
                     row = row.child(s);
                 } else if !archived {
                     let confirming = self.confirm == Some((id, "revert"));
+                    let forcing = self.confirm == Some((id, "force_revert"));
+                    let conflicts = self.conflict_revert_files.get(&id).cloned().unwrap_or_default();
+                    let force_hint = match l {
+                        Lang::Zh => format!("{} 在本轮后又有新改动；确认强制覆盖撤回？", conflicts.join("、")),
+                        Lang::En => format!("{} changed after this turn; force overwrite revert?", conflicts.join(", ")),
+                    };
                     row = row
                         .when(confirming, |d| d.child(div().text_color(c(theme::p().MUTED)).child(l.t("把这一轮改过的文件恢复原样？你自己的改动不受影响。", "Restore the files this turn touched? Your own edits stay."))))
+                        .when(forcing, |d| d.child(div().text_color(c(theme::p().AMBER_INK)).child(force_hint)))
                         .child(
-                            (if confirming { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::p().RED_TEXT)) })
+                            (if confirming || forcing { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::p().RED_TEXT)) })
                                 .on_click(cx.listener(move |wb, _, _, cx| {
-                                    if wb.confirm == Some((id, "revert")) {
+                                    if wb.confirm == Some((id, "force_revert")) {
                                         wb.confirm = None;
-                                        wb.revert_turn(id, cx);
+                                        wb.conflict_revert_files.remove(&id);
+                                        wb.revert_turn(id, true, cx);
+                                    } else if wb.confirm == Some((id, "revert")) {
+                                        wb.confirm = None;
+                                        wb.revert_turn(id, false, cx);
                                     } else {
                                         wb.confirm = Some((id, "revert"));
                                     }
                                     wb.remeasure_msg(id);
                                     cx.notify();
                                 }))
-                                .child(icon("rotate-ccw", 12., if confirming { theme::p().ON_INK } else { theme::p().RED_TEXT }))
+                                .child(icon("rotate-ccw", 12., if confirming || forcing { theme::p().ON_INK } else { theme::p().RED_TEXT }))
                                 .child(if busy("revert") {
                                     l.t("正在撤回…", "Reverting…")
+                                } else if forcing {
+                                    l.t("仍然强制撤回", "Force revert")
                                 } else if confirming {
                                     l.t("确认撤回", "Confirm revert")
                                 } else {
@@ -468,25 +481,46 @@ impl Workbench {
         cx.notify();
     }
 
-    fn revert_turn(&mut self, id: i64, cx: &mut Context<Self>) {
+    fn revert_turn(&mut self, id: i64, force: bool, cx: &mut Context<Self>) {
         let l = self.lang;
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
         let room_check = room.clone();
         self.busy.insert((id, "revert"));
-        self.run_async(cx, async move { engine.revert_room_message(&room, id).await }, move |wb, res, _| {
-            wb.busy.remove(&(id, "revert"));
-            match res {
-                Ok(r) if r.warnings.is_empty() => wb.notify_user(Tone::Success, match l {
-                    Lang::Zh => format!("已撤回：恢复 {} 个文件，删除 {} 个新文件。", r.restored_files.len(), r.deleted_files.len()),
-                    Lang::En => format!("Reverted: {} files restored, {} new files removed.", r.restored_files.len(), r.deleted_files.len()),
-                }),
-                Ok(r) => wb.notify_user(Tone::Warn, r.warnings.join(" ")),
-                Err(e) => wb.notify_user(Tone::Danger, e),
-            }
-            if wb.current_room_id() == Some(room_check.as_str()) {
-                wb.remeasure_msg(id);
-            }
-        });
+        self.run_async(
+            cx,
+            async move { engine.revert_room_message_with_options(&room, id, force).await },
+            move |wb, res, _| {
+                wb.busy.remove(&(id, "revert"));
+                match res {
+                    Ok(r) if !r.reverted && !r.conflict_files.is_empty() => {
+                        wb.conflict_revert_files.insert(id, r.conflict_files.clone());
+                        wb.confirm = Some((id, "force_revert"));
+                        wb.notify_user(
+                            Tone::Warn,
+                            match l {
+                                Lang::Zh => format!("检测到后续改动冲突（{}），未覆盖；再次点击「仍然强制撤回」可强制恢复。", r.conflict_files.join("、")),
+                                Lang::En => format!("Newer edits detected ({}); click \"Force revert\" to overwrite anyway.", r.conflict_files.join(", ")),
+                            },
+                        );
+                    }
+                    Ok(r) if r.warnings.is_empty() => {
+                        wb.conflict_revert_files.remove(&id);
+                        wb.notify_user(Tone::Success, match l {
+                            Lang::Zh => format!("已撤回：恢复 {} 个文件，删除 {} 个新文件。", r.restored_files.len(), r.deleted_files.len()),
+                            Lang::En => format!("Reverted: {} files restored, {} new files removed.", r.restored_files.len(), r.deleted_files.len()),
+                        });
+                    }
+                    Ok(r) => {
+                        wb.conflict_revert_files.remove(&id);
+                        wb.notify_user(Tone::Warn, r.warnings.join(" "));
+                    }
+                    Err(e) => wb.notify_user(Tone::Danger, e),
+                }
+                if wb.current_room_id() == Some(room_check.as_str()) {
+                    wb.remeasure_msg(id);
+                }
+            },
+        );
     }
 
     fn unblock(&mut self, id: i64, action: UnblockAction, cx: &mut Context<Self>) {

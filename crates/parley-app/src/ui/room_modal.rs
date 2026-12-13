@@ -5,9 +5,16 @@ use gpui::{
     div, prelude::*, px, relative, AnyElement, Context, Entity, Focusable, FontWeight, SharedString,
     Subscription, Window,
 };
-use parley_core::{CreateRoomRequest, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor};
+use parley_core::{
+    CreateRoomRequest, ForkRoomRequest, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest,
+    Vendor,
+};
 
-use super::components::{brand, button, button_disabled, button_icon, check_box, field_label, icon, icon_button, segment, segmented, BtnKind, Tone};
+use super::chat::small_btn;
+use super::components::{
+    brand, button, button_disabled, button_icon, check_box, field_label, icon, icon_button,
+    segment, segmented, tip, BtnKind, Tone,
+};
 use super::format;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, c};
@@ -18,10 +25,14 @@ pub struct RoomForm {
     /// The room being edited; `None` while creating one.
     pub editing: Option<String>,
     pub title: Entity<TextInput>,
+    /// Optional room-specific instructions appended to the L1 protocol (<= 4,000 chars).
+    pub custom_prompt: Entity<TextInput>,
     /// Repository to bind; `None` = discussion only.
     pub repo: Option<String>,
     pub edit_mode: RoomEditMode,
     pub members: [bool; 3],
+    pub member_models: [Entity<TextInput>; 3],
+    pub member_efforts: [String; 3],
     pub auto_chat: bool,
     pub max_rounds: u8,
     pub archived: bool,
@@ -55,14 +66,29 @@ impl Workbench {
             }
             _ => {}
         });
+        let custom_prompt = cx.new(|cx| {
+            TextInput::multi(
+                cx,
+                l.t("可选：例如「优先写单元测试」「避免引入新依赖」", "Optional: e.g. \"Prefer unit tests\", \"Avoid adding new crates\""),
+                3,
+            )
+            .auto_grow(6)
+        });
+        let mk_model = |cx: &mut Context<Self>| {
+            cx.new(|cx| TextInput::single(cx, l.t("默认模型", "default model")).mono())
+        };
+        let member_models = [mk_model(cx), mk_model(cx), mk_model(cx)];
         let fh = input.focus_handle(cx);
         window.focus(&fh, cx);
         RoomForm {
             editing,
             title: input,
+            custom_prompt,
             repo: None,
             edit_mode: RoomEditMode::Isolated,
             members: [true; 3],
+            member_models,
+            member_efforts: [String::new(), String::new(), String::new()],
             auto_chat: false,
             max_rounds: 3,
             archived: false,
@@ -86,10 +112,21 @@ impl Workbench {
         let Some(rv) = self.room.as_ref() else { return };
         let room = rv.room.clone();
         let mut members = [false; 3];
+        let mut efforts = [String::new(), String::new(), String::new()];
+        let mut models = [String::new(), String::new(), String::new()];
         for m in &rv.members {
-            members[member_ix(m.vendor)] = m.enabled;
+            let ix = member_ix(m.vendor);
+            members[ix] = m.enabled;
+            models[ix] = m.model.clone();
+            efforts[ix] = m.effort.clone();
         }
         let mut form = self.new_form(Some(room.room_id.clone()), room.title.clone(), window, cx);
+        form.custom_prompt.update(cx, |t, cx| t.set_text(room.custom_system_prompt.clone(), cx));
+        for ix in 0..3 {
+            let val = models[ix].clone();
+            form.member_models[ix].update(cx, |t, cx| t.set_text(val, cx));
+        }
+        form.member_efforts = efforts;
         form.repo = (!room.repo_path.is_empty()).then(|| room.repo_path.clone());
         form.edit_mode = room.edit_mode;
         form.members = members;
@@ -127,6 +164,18 @@ impl Workbench {
                 None => l.t("新的讨论", "New discussion").to_string(),
             };
         }
+        let custom_prompt_text = form.custom_prompt.read(cx).text().trim().to_string();
+        if custom_prompt_text.chars().count() > 4_000 {
+            form.error = Some(l.t("补充系统提示词不能超过 4,000 字。", "Room system instructions must be 4,000 characters or fewer.").into());
+            cx.notify();
+            return;
+        }
+        let member_models: [String; 3] = [
+            form.member_models[0].read(cx).text().trim().to_string(),
+            form.member_models[1].read(cx).text().trim().to_string(),
+            form.member_models[2].read(cx).text().trim().to_string(),
+        ];
+        let member_efforts = form.member_efforts.clone();
         form.saving = true;
         form.error = None;
         let repo = form.repo.clone().unwrap_or_default();
@@ -145,22 +194,43 @@ impl Workbench {
                     auto_chat_enabled: auto,
                     auto_chat_max_rounds: Some(rounds),
                     write_lock_sticky: false,
-                    custom_system_prompt: None,
+                    custom_system_prompt: (!custom_prompt_text.is_empty()).then_some(custom_prompt_text),
                 };
-                self.run_blocking(cx, move |eng| eng.create_room(req), |wb, res, cx| match res {
-                    Ok(detail) => {
-                        wb.modal = None;
-                        wb.reload_rooms(cx);
-                        wb.open_room(detail.room.room_id, cx);
-                        wb.pending_focus = true;
-                    }
-                    Err(e) => {
-                        if let Some(f) = wb.form_mut() {
-                            f.saving = false;
-                            f.error = Some(e.into());
+                self.run_blocking(
+                    cx,
+                    move |eng| {
+                        let detail = eng.create_room(req)?;
+                        for v in Vendor::ALL {
+                            let ix = member_ix(v);
+                            if !member_models[ix].is_empty() || !member_efforts[ix].is_empty() {
+                                let _ = eng.update_room_member(
+                                    &detail.room.room_id,
+                                    v,
+                                    UpdateRoomMemberRequest {
+                                        enabled: None,
+                                        model: Some(member_models[ix].clone()),
+                                        effort: Some(member_efforts[ix].clone()),
+                                    },
+                                );
+                            }
                         }
-                    }
-                });
+                        Ok(detail)
+                    },
+                    |wb, res, cx| match res {
+                        Ok(detail) => {
+                            wb.modal = None;
+                            wb.reload_rooms(cx);
+                            wb.open_room(detail.room.room_id, cx);
+                            wb.pending_focus = true;
+                        }
+                        Err(e) => {
+                            if let Some(f) = wb.form_mut() {
+                                f.saving = false;
+                                f.error = Some(e.into());
+                            }
+                        }
+                    },
+                );
             }
             Some(room_id) => {
                 let current = self.room.as_ref().filter(|r| r.room.room_id == room_id).map(|r| (r.room.clone(), r.members.clone()));
@@ -171,14 +241,33 @@ impl Workbench {
                     edit_mode: (mode != room.edit_mode && !repo.is_empty()).then_some(mode),
                     auto_chat_enabled: (auto != room.auto_chat_enabled).then_some(auto),
                     auto_chat_max_rounds: (rounds != room.auto_chat_max_rounds).then_some(rounds),
+                    custom_system_prompt: (custom_prompt_text != room.custom_system_prompt).then_some(custom_prompt_text),
                     ..Default::default()
                 };
-                let changes: Vec<(Vendor, bool)> = Vendor::ALL
+                let member_patches: Vec<(Vendor, UpdateRoomMemberRequest)> = Vendor::ALL
                     .into_iter()
                     .filter_map(|v| {
-                        let want = members[member_ix(v)];
-                        let had = old_members.iter().find(|m| m.vendor == v).map(|m| m.enabled).unwrap_or(false);
-                        (want != had).then_some((v, want))
+                        let ix = member_ix(v);
+                        let old = old_members.iter().find(|m| m.vendor == v);
+                        let want_en = members[ix];
+                        let had_en = old.map(|m| m.enabled).unwrap_or(false);
+                        let had_model = old.map(|m| m.model.as_str()).unwrap_or("");
+                        let had_effort = old.map(|m| m.effort.as_str()).unwrap_or("");
+                        let en_diff = (want_en != had_en).then_some(want_en);
+                        let model_diff = (member_models[ix] != had_model).then(|| member_models[ix].clone());
+                        let effort_diff = (member_efforts[ix] != had_effort).then(|| member_efforts[ix].clone());
+                        if en_diff.is_some() || model_diff.is_some() || effort_diff.is_some() {
+                            Some((
+                                v,
+                                UpdateRoomMemberRequest {
+                                    enabled: en_diff,
+                                    model: model_diff,
+                                    effort: effort_diff,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 let id = room_id.clone();
@@ -186,8 +275,8 @@ impl Workbench {
                     cx,
                     move |eng| {
                         let room = eng.update_room(&id, req)?;
-                        for (v, on) in changes {
-                            eng.update_room_member(&id, v, UpdateRoomMemberRequest { enabled: Some(on), ..Default::default() })?;
+                        for (v, patch) in member_patches {
+                            eng.update_room_member(&id, v, patch)?;
                         }
                         Ok(room)
                     },
@@ -255,14 +344,66 @@ impl Workbench {
         });
     }
 
-    fn reset_sessions(&mut self, cx: &mut Context<Self>) {
+    fn reset_sessions(&mut self, vendor: Option<Vendor>, cx: &mut Context<Self>) {
         let l = self.lang;
         let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        let id_done = id.clone();
         let engine = Self::engine(cx);
-        self.run_async(cx, async move { engine.reset_room_sessions(&id, None).await }, move |wb, res, _| match res {
+        self.run_async(cx, async move { engine.reset_room_sessions(&id, vendor).await }, move |wb, res, cx| match res {
             Ok(_) => {
+                if vendor.is_none() {
+                    wb.modal = None;
+                }
+                wb.refresh_room_members(&id_done, cx);
+                let msg = match (l, vendor) {
+                    (super::i18n::Lang::Zh, Some(v)) => format!("已重置 {} 的会话，其他成员缓存不受影响。", format::member_name(v)),
+                    (super::i18n::Lang::En, Some(v)) => format!("Reset {}'s session; sibling caches stay warm.", format::member_name(v)),
+                    (super::i18n::Lang::Zh, None) => "已重置三家在这个群的会话；聊天记录保留，下一轮会带上最近的上下文重新开始。".to_string(),
+                    (super::i18n::Lang::En, None) => "Sessions reset for this room; the transcript stays and the next turn starts fresh with recent context.".to_string(),
+                };
+                wb.notify_user(Tone::Neutral, msg);
+            }
+            Err(e) => wb.notify_user(Tone::Danger, e),
+        });
+    }
+
+    fn compact_member(&mut self, vendor: Vendor, cx: &mut Context<Self>) {
+        let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        let id_done = id.clone();
+        let engine = Self::engine(cx);
+        self.run_async(cx, async move { engine.compact_room_member(&id, vendor, false).await }, move |wb, res, cx| match res {
+            Ok(r) => {
+                wb.refresh_room_members(&id_done, cx);
+                wb.notify_user(Tone::Neutral, r.message);
+            }
+            Err(e) => wb.notify_user(Tone::Danger, e),
+        });
+    }
+
+    fn fork_editing_room(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        let req = ForkRoomRequest {
+            source_room_id: id,
+            title: None,
+            up_to_msg_id: None,
+            include_summary: true,
+            edit_mode: None,
+            members: None,
+        };
+        self.run_blocking(cx, move |eng| eng.fork_room(req), move |wb, res, cx| match res {
+            Ok(forked) => {
                 wb.modal = None;
-                wb.notify_user(Tone::Neutral, l.t("已重置三家在这个群的会话；聊天记录保留，下一轮会带上最近的上下文重新开始。", "Sessions reset for this room; the transcript stays and the next turn starts fresh with recent context."));
+                wb.reload_rooms(cx);
+                wb.open_room(forked.room.room_id, cx);
+                wb.pending_focus = true;
+                wb.notify_user(
+                    Tone::Success,
+                    match l {
+                        super::i18n::Lang::Zh => format!("已带 {} 条记录的预算摘要开新群。", forked.carried_message_count),
+                        super::i18n::Lang::En => format!("Forked new room with budgeted summary of {} messages.", forked.carried_message_count),
+                    },
+                );
             }
             Err(e) => wb.notify_user(Tone::Danger, e),
         });
@@ -313,8 +454,8 @@ impl Workbench {
                     })))
                     .into_any_element(),
             ),
-            Modal::NewRoom(_) => (l.t("新建群", "New room").into(), 560., self.render_room_form(cx), self.room_form_footer(false, cx)),
-            Modal::EditRoom(_) => (l.t("群设置", "Room settings").into(), 560., self.render_room_form(cx), self.room_form_footer(true, cx)),
+            Modal::NewRoom(_) => (l.t("新建群", "New room").into(), 620., self.render_room_form(cx), self.room_form_footer(false, cx)),
+            Modal::EditRoom(_) => (l.t("群设置", "Room settings").into(), 620., self.render_room_form(cx), self.room_form_footer(true, cx)),
         };
 
         let card = div()
@@ -527,21 +668,124 @@ impl Workbench {
             }))
             .when(editing, |d| d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(l.t("切换后三家会带着最近的聊天记录重新开始会话。", "Switching restarts the members' sessions with the recent transcript."))));
 
-        let mut members = div().flex().gap(px(18.));
+        let mut members = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(8.))
+            .rounded(px(theme::p().R_CARD))
+            .border_1()
+            .border_color(c(theme::p().BORDER));
         for v in Vendor::ALL {
-            let on = form.members[member_ix(v)];
+            let ix = member_ix(v);
+            let on = form.members[ix];
+            let effort = form.member_efforts[ix].clone();
+            let live_member = editing
+                .then(|| self.room.as_ref().and_then(|rv| rv.member(v)))
+                .flatten();
+            let ctx_badge = live_member
+                .filter(|m| m.last_turn_context_tokens > 0 || m.turn_count > 0)
+                .map(|m| match l {
+                    super::i18n::Lang::Zh => format!("{} · {}轮", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
+                    super::i18n::Lang::En => format!("{} · {}t", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
+                });
+            let has_session = live_member.map(|m| !m.native_session_id.is_empty()).unwrap_or(false);
+            let effort_label = if effort.is_empty() {
+                l.t("默认强度", "default").to_string()
+            } else {
+                effort.clone()
+            };
             members = members.child(
-                check_box(("member-check", v as usize), on, "")
-                    .on_click(cx.listener(move |wb, _, _, cx| {
-                        if let Some(f) = wb.form_mut() {
-                            f.members[member_ix(v)] = !f.members[member_ix(v)];
-                        }
-                        cx.notify();
-                    }))
-                    .child(brand(v, 16.))
-                    .child(format::member_name(v)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(ix > 0, |d| d.pt(px(6.)).border_t_1().border_color(c(theme::p().BORDER)))
+                    .child(
+                        check_box(("member-check", v as usize), on, "")
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if let Some(f) = wb.form_mut() {
+                                    f.members[ix] = !f.members[ix];
+                                }
+                                cx.notify();
+                            }))
+                            .child(brand(v, 16.))
+                            .child(div().w(px(76.)).child(format::member_name(v))),
+                    )
+                    .child(div().w(px(145.)).child(form.member_models[ix].clone()))
+                    .child(
+                        small_btn(("member-effort", v as usize), false)
+                            .tooltip(tip(l.t("点击切换推理强度（默认 / low / medium / high）", "Click to cycle reasoning effort (default / low / medium / high)")))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if let Some(f) = wb.form_mut() {
+                                    f.member_efforts[ix] = match f.member_efforts[ix].as_str() {
+                                        "" => "low".to_string(),
+                                        "low" => "medium".to_string(),
+                                        "medium" => "high".to_string(),
+                                        _ => String::new(),
+                                    };
+                                }
+                                cx.notify();
+                            }))
+                            .child(effort_label),
+                    )
+                    .child(div().flex_1())
+                    .when_some(ctx_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::p().FONT_MONO)
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().FAINT))
+                                .child(badge),
+                        )
+                    })
+                    .when(editing && has_session, |d| {
+                        d.child(
+                            small_btn(("member-compact", v as usize), true)
+                                .tooltip(tip(l.t("单独压缩或平滑续新该成员会话（不动其他成员）", "Compact or roll over only this member's session")))
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.compact_member(v, cx)))
+                                .child(icon("repeat", 12., theme::p().ICON)),
+                        )
+                        .child(
+                            small_btn(("member-reset", v as usize), true)
+                                .tooltip(tip(l.t("单独重置该成员会话", "Reset only this member's session")))
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.reset_sessions(Some(v), cx)))
+                                .child(icon("refresh", 12., theme::p().ICON)),
+                        )
+                    }),
             );
         }
+
+        let prompt_len = form.custom_prompt.read(cx).text().trim().chars().count();
+        let prompt_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(field_label(l.t("房间补充系统提示词（可选）", "Room system instructions (optional)")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .font_family(theme::p().FONT_MONO)
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(if prompt_len > 4_000 { theme::p().RED_INK } else { theme::p().FAINT }))
+                            .child(format!("{prompt_len} / 4000")),
+                    ),
+            )
+            .child(form.custom_prompt.clone())
+            .child(
+                div()
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().FAINT))
+                    .child(l.t(
+                        "附加在精简群聊协议之后。修改后对新会话生效（Claude 默认快照首轮系统提示词，压缩或重置后即刻生效）。",
+                        "Appended to the lean room protocol. Mid-session edits take effect on fresh sessions (after compact/reset).",
+                    )),
+            );
 
         let auto = form.auto_chat;
         let rounds = form.max_rounds;
@@ -581,12 +825,14 @@ impl Workbench {
             .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("群名", "Name"))).child(form.title.clone()))
             .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("仓库", "Repository"))).child(repo_list))
             .when(chosen.is_some(), |d| d.child(mode_block))
-            .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("成员", "Members"))).child(members))
+            .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("成员、模型与会话", "Members, models & sessions"))).child(members))
+            .child(prompt_block)
             .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("自动互聊", "Auto-chat"))).child(auto_block));
 
         if editing {
             let archived = form.archived;
             let confirm = form.confirm_delete;
+            let editing_id = form.editing.clone().unwrap_or_default();
             col = col.child(
                 div()
                     .flex()
@@ -601,7 +847,12 @@ impl Workbench {
                             .flex()
                             .flex_wrap()
                             .gap(px(8.))
-                            .child(button_icon("reset-sessions", "refresh", l.t("重置会话", "Reset sessions"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| wb.reset_sessions(cx))))
+                            .child(button_icon("clear-context", "rotate-ccw", l.t("清空上下文 (/clear)", "Clear context (/clear)"), BtnKind::Secondary).on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.modal = None;
+                                wb.clear_context_for_room(editing_id.clone(), None, cx);
+                            })))
+                            .child(button_icon("fork-room", "git-branch", l.t("带摘要开新群", "Fork with summary"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| wb.fork_editing_room(cx))))
+                            .child(button_icon("reset-sessions", "refresh", l.t("重置全部会话", "Reset all"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| wb.reset_sessions(None, cx))))
                             .child(
                                 button_icon("archive", "archive", if archived { l.t("恢复这个群", "Restore room") } else { l.t("归档", "Archive") }, BtnKind::Secondary)
                                     .on_click(cx.listener(move |wb, _, _, cx| wb.archive_room(!archived, cx))),
@@ -621,9 +872,9 @@ impl Workbench {
                             ),
                     )
                     .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if confirm {
-                        l.t("删除会停掉进行中的回复，清掉三家在这个群的会话和工作目录，聊天记录也一起删除。", "Deleting stops running replies and removes the members' sessions, room workspace and the transcript.")
+                        l.t("删除会停掉进行中的回复，清掉三家在这个群的会话、未合并分支和工作目录，聊天记录也一起删除。", "Deleting stops running replies and removes the members' sessions, unmerged branches, room workspace and the transcript.")
                     } else {
-                        l.t("重置会话：三家各自开新会话，聊天记录保留。", "Reset sessions: each member starts a new session; the transcript stays.")
+                        l.t("归档会自动释放三家底层原生会话；恢复后发送消息会自动携带摘要续聊。", "Archiving releases all native CLI sessions immediately; restoring and messaging rebuilds context via summary handoff.")
                     })),
             );
         }

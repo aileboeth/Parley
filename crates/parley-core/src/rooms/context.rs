@@ -529,6 +529,7 @@ pub enum HandoffReason {
     SessionRecovered,
     AgyAutoRollover,
     ManualCompact,
+    RoomFork,
 }
 
 impl HandoffReason {
@@ -538,6 +539,7 @@ impl HandoffReason {
             HandoffReason::SessionRecovered => "session_recovered",
             HandoffReason::AgyAutoRollover => "agy_auto_rollover",
             HandoffReason::ManualCompact => "manual_compact",
+            HandoffReason::RoomFork => "room_fork",
         }
     }
 
@@ -553,6 +555,7 @@ impl HandoffReason {
                 "fresh Antigravity session rolled over to keep context window healthy"
             }
             HandoffReason::ManualCompact => "fresh native session after manual room compaction",
+            HandoffReason::RoomFork => "new topic room forked with a budgeted summary of prior context",
         }
     }
 }

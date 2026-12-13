@@ -1292,7 +1292,50 @@ fn migrate_room_columns(conn: &Connection) -> Result<()> {
         "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_column(conn, "room_members", "last_active_at", "TEXT")?;
+    ensure_room_messages_fts(conn);
     Ok(())
+}
+
+/// Create and backfill a trigram FTS5 index over `room_messages.content_md` with sync triggers.
+/// Fails softly if FTS5/trigram is ever unavailable (search falls back to parameterized `LIKE`).
+fn ensure_room_messages_fts(conn: &Connection) {
+    let existed: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_messages_fts'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+
+    let ddl = r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS room_messages_fts
+            USING fts5(content_md, content='room_messages', content_rowid='msg_id', tokenize='trigram');
+
+        CREATE TRIGGER IF NOT EXISTS trg_room_messages_fts_ai AFTER INSERT ON room_messages BEGIN
+            INSERT INTO room_messages_fts(rowid, content_md) VALUES (new.msg_id, new.content_md);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_room_messages_fts_ad AFTER DELETE ON room_messages BEGIN
+            INSERT INTO room_messages_fts(room_messages_fts, rowid, content_md)
+            VALUES ('delete', old.msg_id, old.content_md);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_room_messages_fts_au AFTER UPDATE OF content_md ON room_messages BEGIN
+            INSERT INTO room_messages_fts(room_messages_fts, rowid, content_md)
+            VALUES ('delete', old.msg_id, old.content_md);
+            INSERT INTO room_messages_fts(rowid, content_md) VALUES (new.msg_id, new.content_md);
+        END;
+    "#;
+
+    if conn.execute_batch(ddl).is_ok() && !existed {
+        let _ = conn.execute(
+            "INSERT INTO room_messages_fts(room_messages_fts) VALUES('rebuild')",
+            [],
+        );
+    }
 }
 
 const JOB_COLUMNS: &str = "job_id, group_id, kind, vendor, repo_path, base_branch, branch_name, \

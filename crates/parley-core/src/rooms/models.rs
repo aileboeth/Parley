@@ -324,6 +324,8 @@ pub struct RoomAttachment {
     pub test_exit_code: Option<i32>,
     #[serde(default)]
     pub test_output: String,
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +476,10 @@ pub struct RoomRevertResult {
     pub reverted: bool,
     pub restored_files: Vec<String>,
     pub deleted_files: Vec<String>,
+    /// Files modified after this turn finished; when non-empty and `force == false`,
+    /// revert is aborted (`reverted == false`) so newer edits are never silently overwritten.
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -534,4 +540,90 @@ pub struct RoomGcReport {
     pub deleted_branches: Vec<String>,
     pub cleaned_orphan_dirs: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+/// Result of soft-clearing native context (`/clear`) with a visible timeline divider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomClearResult {
+    pub room_id: String,
+    pub vendor: Option<Vendor>,
+    pub divider_message: RoomMessageRecord,
+    pub cleanups: Vec<CleanupResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkRoomRequest {
+    pub source_room_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional upper bound message ID (inclusive) to carry from the source room.
+    #[serde(default)]
+    pub up_to_msg_id: Option<i64>,
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
+    #[serde(default)]
+    pub edit_mode: Option<RoomEditMode>,
+    #[serde(default)]
+    pub members: Option<Vec<Vendor>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkRoomResult {
+    pub source_room_id: String,
+    pub room: RoomRecord,
+    pub members: Vec<RoomMemberRecord>,
+    pub seed_message: Option<RoomMessageRecord>,
+    pub carried_message_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadRoomFileRequest {
+    pub room_id: String,
+    pub rel_path: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomFilePreview {
+    pub room_id: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    pub total_lines: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub truncated: bool,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomSearchRequest {
+    pub query: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSearchHit {
+    pub room_id: String,
+    pub room_title: String,
+    pub msg_id: i64,
+    pub sender: RoomSender,
+    pub status: RoomMessageStatus,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomSearchResult {
+    pub query: String,
+    pub total: usize,
+    pub hits: Vec<RoomSearchHit>,
 }

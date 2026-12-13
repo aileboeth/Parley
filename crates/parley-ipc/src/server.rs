@@ -10,10 +10,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use parley_core::{
-    ConsultRequest, CreateRoomRequest, DelegateRequest, GlobalSettingsUpdate, JobFilter,
-    MergeRequest, ParleyEngine, ParleyError, RepoConfig, ReviewRequest, RoomGcRequest,
-    RoomMergeRequest, RoomWaitRequest, SendRoomMessageRequest, UnblockAction,
-    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitRequest,
+    ConsultRequest, CreateRoomRequest, DelegateRequest, ForkRoomRequest, GlobalSettingsUpdate,
+    JobFilter, MergeRequest, ParleyEngine, ParleyError, ReadRoomFileRequest, RepoConfig,
+    ReviewRequest, RoomGcRequest, RoomMergeRequest, RoomSearchRequest, RoomWaitRequest,
+    SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
+    WaitRequest,
 };
 
 #[cfg(not(windows))]
@@ -623,9 +624,55 @@ async fn dispatch_request(
                 .get("msg_id")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok(serde_json::to_value(
-                engine.revert_room_message(room_id, msg_id).await?,
+                engine
+                    .revert_room_message_with_options(room_id, msg_id, force)
+                    .await?,
             )?)
+        }
+        "rooms.retry" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            Ok(serde_json::to_value(
+                engine.retry_room_message(room_id, msg_id).await?,
+            )?)
+        }
+        "rooms.clear" => {
+            let room_id = require_str(&params, "room_id")?;
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s)?),
+                _ => None,
+            };
+            Ok(serde_json::to_value(
+                engine.clear_room_context(room_id, vendor).await?,
+            )?)
+        }
+        "rooms.fork" => {
+            let req: ForkRoomRequest = serde_json::from_value(params)?;
+            let eng = engine.clone();
+            let res = tokio::task::spawn_blocking(move || eng.fork_room(req))
+                .await
+                .map_err(|e| ParleyError::Git(e.to_string()))??;
+            Ok(serde_json::to_value(res)?)
+        }
+        "rooms.search" => {
+            let req: RoomSearchRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.search_room_messages(req)?)?)
+        }
+        "rooms.file" => {
+            let req: ReadRoomFileRequest = serde_json::from_value(params)?;
+            let eng = engine.clone();
+            let res = tokio::task::spawn_blocking(move || eng.read_room_file(req))
+                .await
+                .map_err(|e| ParleyError::Git(e.to_string()))??;
+            Ok(serde_json::to_value(res)?)
         }
         other => Err(ParleyError::InvalidInput(format!(
             "Unknown IPC method: {other}"

@@ -562,6 +562,26 @@ impl ParleyEngine {
             if let Some(min_tray) = req.minimize_to_tray {
                 cfg.minimize_to_tray = min_tray;
             }
+            if let Some(notify) = req.notify_on_complete {
+                cfg.notify_on_complete = notify;
+            }
+            if let Some(iso) = req.isolate_codex_home {
+                cfg.isolate_codex_home = iso;
+            }
+            if let Some(win) = req.agy_context_window_tokens {
+                cfg.agy_context_window_tokens = win.clamp(16_000, 2_000_000);
+            }
+            if let Some(ratio) = req.agy_auto_rollover_ratio {
+                if ratio.is_finite() {
+                    cfg.agy_auto_rollover_ratio = ratio.clamp(0.30, 0.95);
+                }
+            }
+            if let Some(max_rows) = req.events_max_rows {
+                cfg.events_max_rows = max_rows.clamp(1_000, 500_000);
+            }
+            if let Some(ttl) = req.spill_ttl_days {
+                cfg.spill_ttl_days = ttl.clamp(1, 365);
+            }
             cfg.save_global_overrides()?;
             cfg.settings_snapshot()
         };

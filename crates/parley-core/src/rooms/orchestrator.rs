@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -25,13 +26,14 @@ use crate::git_ops::{
 use crate::models::{
     CleanupResult, JobKind, MergePreview, MergeResult, StructuredDiff, UnblockAction, Vendor,
 };
-use crate::rooms::context::HandoffReason;
+use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason};
 use crate::rooms::models::{
-    CompactMemberResult, CreateRoomRequest, RoomAttachment, RoomDeleteResult, RoomDetail,
-    RoomEditMode, RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus,
-    RoomRecord, RoomResetResult, RoomRevertResult, RoomSender, RoomTurnMode, RoomWaitRequest,
-    RoomWaitResult, SendRoomMessageRequest, SendRoomMessageResult, UpdateRoomMemberRequest,
-    UpdateRoomRequest,
+    CompactMemberResult, CreateRoomRequest, ForkRoomRequest, ForkRoomResult, ReadRoomFileRequest,
+    RoomAttachment, RoomClearResult, RoomDeleteResult, RoomDetail, RoomEditMode, RoomFilePreview,
+    RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus, RoomRecord,
+    RoomResetResult, RoomRevertResult, RoomSearchRequest, RoomSearchResult, RoomSender,
+    RoomTurnMode, RoomWaitRequest, RoomWaitResult, SendRoomMessageRequest, SendRoomMessageResult,
+    UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
     build_room_turn_prompt_v2, resolve_auto_chat_targets, resolve_user_targets,
@@ -156,6 +158,10 @@ struct DirectRevertEntry {
     /// from `HEAD` (that would clobber the user's own uncommitted edits).
     #[serde(default)]
     was_dirty_before: bool,
+    /// Post-turn SHA-256 hex (or `"<missing>"` if deleted by this turn) used to detect
+    /// subsequent user/turn edits before reverting an older turn.
+    #[serde(default)]
+    after_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +174,191 @@ struct DirectRevertManifest {
 fn short_room_id() -> String {
     let hex = Uuid::new_v4().simple().to_string();
     format!("rm_{}", &hex[..8])
+}
+
+/// Return messages strictly after the latest `context_clear` divider that applies to `vendor`
+/// (global dividers have empty `mentions`; single-vendor dividers list that vendor).
+fn slice_after_context_clear(
+    msgs: Vec<RoomMessageRecord>,
+    vendor: Option<Vendor>,
+) -> Vec<RoomMessageRecord> {
+    let last_clear_id = msgs
+        .iter()
+        .rev()
+        .find(|m| {
+            m.sender == RoomSender::System
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.kind == "context_clear")
+                && match vendor {
+                    Some(v) => m.mentions.is_empty() || m.mentions.contains(&v),
+                    None => m.mentions.is_empty(),
+                }
+        })
+        .map(|m| m.msg_id);
+
+    match last_clear_id {
+        Some(clear_id) => msgs.into_iter().filter(|m| m.msg_id > clear_id).collect(),
+        None => msgs,
+    }
+}
+
+fn is_sensitive_preview_path(rel_posix: &str) -> bool {
+    let lower = rel_posix.to_ascii_lowercase();
+    for seg in lower.split('/') {
+        if seg == ".git" {
+            return true;
+        }
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    if file_name == ".env"
+        || (file_name.starts_with(".env.")
+            && !matches!(
+                file_name,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+            ))
+    {
+        return true;
+    }
+    if matches!(
+        file_name,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "credentials.json"
+            | "auth.json"
+            | ".npmrc"
+            | ".netrc"
+            | ".pypirc"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secrets.toml"
+    ) {
+        return true;
+    }
+    matches!(
+        file_name.rsplit('.').next(),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx") if file_name.contains('.')
+    )
+}
+
+fn read_jailed_file_blocking(
+    room_id: &str,
+    root: &Path,
+    rel_path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<RoomFilePreview> {
+    const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_LINES_PER_READ: usize = 500;
+
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ParleyError::InvalidInput("File path cannot be empty".to_string()));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let raw_p = Path::new(&normalized);
+    if raw_p.is_absolute()
+        || normalized.starts_with('/')
+        || normalized.starts_with("//")
+        || (normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
+    {
+        return Err(ParleyError::InvalidInput(
+            "File preview path must be relative to the room workspace".to_string(),
+        ));
+    }
+    for comp in raw_p.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(ParleyError::InvalidInput(
+                    "Path traversal is not allowed in file preview".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if is_sensitive_preview_path(&normalized) {
+        return Err(ParleyError::InvalidInput(format!(
+            "Refusing to preview sensitive path `{normalized}`"
+        )));
+    }
+
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| ParleyError::NotFound(format!("Room workspace root unavailable: {e}")))?;
+    let candidate = root.join(raw_p);
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|_| ParleyError::NotFound(format!("File `{normalized}` not found")))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(ParleyError::InvalidInput(
+            "Refusing to read file outside room workspace".to_string(),
+        ));
+    }
+    let rel_from_canon = canon_target
+        .strip_prefix(&canon_root)
+        .map(to_posix_string)
+        .unwrap_or_else(|_| normalized.clone());
+    if is_sensitive_preview_path(&rel_from_canon) {
+        return Err(ParleyError::InvalidInput(format!(
+            "Refusing to preview sensitive path `{rel_from_canon}`"
+        )));
+    }
+
+    let meta = std::fs::metadata(&canon_target)?;
+    if !meta.is_file() {
+        return Err(ParleyError::InvalidInput(format!(
+            "`{normalized}` is not a regular file"
+        )));
+    }
+    let size_bytes = meta.len();
+    if size_bytes > MAX_PREVIEW_BYTES {
+        return Err(ParleyError::InvalidInput(format!(
+            "File `{normalized}` is too large for preview ({size_bytes} bytes > {MAX_PREVIEW_BYTES} bytes)"
+        )));
+    }
+    let bytes = std::fs::read(&canon_target)?;
+    let probe_len = bytes.len().min(8192);
+    if bytes[..probe_len].contains(&0u8) {
+        return Err(ParleyError::InvalidInput(format!(
+            "Binary file `{normalized}` cannot be previewed as text"
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        ParleyError::InvalidInput(format!(
+            "File `{normalized}` is not valid UTF-8 text"
+        ))
+    })?;
+
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
+    let req_start = start_line.unwrap_or(1).max(1);
+    let req_end = end_line
+        .unwrap_or_else(|| req_start.saturating_add(199))
+        .max(req_start)
+        .min(req_start.saturating_add(MAX_LINES_PER_READ - 1));
+
+    let (slice_start, slice_end, content, truncated) = if total_lines == 0 || req_start > total_lines {
+        (req_start.min(total_lines.max(1)), total_lines, String::new(), false)
+    } else {
+        let clamped_end = req_end.min(total_lines);
+        let joined = all_lines[(req_start - 1)..clamped_end].join("\n");
+        (req_start, clamped_end, joined, clamped_end < total_lines)
+    };
+
+    Ok(RoomFilePreview {
+        room_id: room_id.to_string(),
+        rel_path: rel_from_canon,
+        abs_path: canon_target.to_string_lossy().to_string(),
+        total_lines,
+        start_line: slice_start,
+        end_line: slice_end,
+        truncated,
+        size_bytes,
+        content,
+    })
 }
 
 /// Agy auto-rollover threshold (`agy_context_window_tokens * agy_auto_rollover_ratio`); 0 disables.
@@ -296,7 +487,48 @@ fn record_direct_ro_reverts(repo_key: &str, rels: &[String]) {
     }
 }
 
+const MAX_REVERT_HASH_BYTES: u64 = 50 * 1024 * 1024;
+
+fn disk_file_hash_or_missing(path: &Path) -> Option<String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("<missing>".to_string()),
+        Err(_) => None,
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_REVERT_HASH_BYTES {
+                return None;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            Some(format!("{:x}", hasher.finalize()))
+        }
+    }
+}
+
+fn check_direct_revert_conflicts(manifest: &DirectRevertManifest) -> Vec<String> {
+    let repo = Path::new(&manifest.repo_path);
+    let mut conflicts = Vec::new();
+    for entry in &manifest.entries {
+        let Some(expected) = entry.after_hash.as_deref() else {
+            continue;
+        };
+        if expected.is_empty() {
+            continue;
+        }
+        let target = repo.join(&entry.rel);
+        if let Some(current) = disk_file_hash_or_missing(&target) {
+            if current != expected {
+                conflicts.push(entry.rel.clone());
+            }
+        }
+    }
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
 fn build_direct_revert_entries(
+    repo_path: &Path,
     touched: &[String],
     baseline: &std::collections::BTreeMap<String, String>,
     pre_tracked: &BTreeSet<String>,
@@ -311,12 +543,14 @@ fn build_direct_revert_entries(
                 .get(rel)
                 .map(|h| h != "<missing>")
                 .unwrap_or(was_tracked);
+            let after_hash = disk_file_hash_or_missing(&repo_path.join(rel));
             DirectRevertEntry {
                 rel: rel.clone(),
                 existed_before,
                 was_tracked,
                 pre_backup_path: pre_backups.get(rel).cloned().unwrap_or_default(),
                 was_dirty_before: baseline.contains_key(rel),
+                after_hash,
             }
         })
         .collect()
@@ -1476,6 +1710,363 @@ impl ParleyEngine {
         })
     }
 
+    /// Retry a failed, cancelled, or finished vendor reply in-place without inserting a duplicate
+    /// user message into the room timeline.
+    pub async fn retry_room_message(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+    ) -> Result<SendRoomMessageResult> {
+        let room_id = room_id.trim().to_string();
+        let Some(room) = self.inner.storage.get_room(&room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        let Some(orig) = self.inner.storage.get_room_message(msg_id)? else {
+            return Err(ParleyError::NotFound(format!("Message `{msg_id}` not found")));
+        };
+        if orig.room_id != room_id {
+            return Err(ParleyError::NotFound(format!(
+                "Message `{msg_id}` does not belong to room `{room_id}`"
+            )));
+        }
+        let Some(vendor) = orig.sender.as_vendor() else {
+            return Err(ParleyError::InvalidInput(
+                "Only AI member replies can be retried".to_string(),
+            ));
+        };
+        if matches!(
+            orig.status,
+            RoomMessageStatus::Queued | RoomMessageStatus::Streaming
+        ) {
+            return Err(ParleyError::InvalidInput(
+                "Message is still running; stop it before retrying".to_string(),
+            ));
+        }
+        let Some(member) = self.inner.storage.get_room_member(&room_id, vendor)? else {
+            return Err(ParleyError::NotFound(format!(
+                "Member `{vendor}` missing in room `{room_id}`"
+            )));
+        };
+        if !member.enabled {
+            return Err(ParleyError::InvalidInput(format!(
+                "Member `{}` is currently disabled in this room",
+                vendor.display_name()
+            )));
+        }
+        let mode = orig.mode;
+        if mode == RoomTurnMode::Write && room.repo_path.is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "Pure discussion room has no bound repository; cannot retry a write turn."
+                    .to_string(),
+            ));
+        }
+
+        // Locate the triggering user message (walk reply chain, else latest user msg before `orig`).
+        let mut cursor = orig.reply_to_msg_id;
+        let mut trigger_user: Option<RoomMessageRecord> = None;
+        for _ in 0..8 {
+            let Some(cid) = cursor else {
+                break;
+            };
+            let Some(candidate) = self.inner.storage.get_room_message(cid)? else {
+                break;
+            };
+            if candidate.room_id != room_id {
+                break;
+            }
+            if candidate.sender == RoomSender::User {
+                trigger_user = Some(candidate);
+                break;
+            }
+            cursor = candidate.reply_to_msg_id;
+        }
+        let user_msg = match trigger_user {
+            Some(m) => m,
+            None => {
+                let prior = self
+                    .inner
+                    .storage
+                    .list_room_delta_messages(&room_id, 0, orig.msg_id.saturating_sub(1))?;
+                prior
+                    .into_iter()
+                    .rev()
+                    .find(|m| m.sender == RoomSender::User)
+                    .ok_or_else(|| {
+                        ParleyError::NotFound(
+                            "Could not locate the triggering user message to retry".to_string(),
+                        )
+                    })?
+            }
+        };
+
+        // If the member's incremental cursor already advanced past `user_msg.msg_id` (e.g. retrying
+        // a completed reply), rewind it just before `user_msg.msg_id` so the prompt includes it.
+        if member.last_seen_msg_id >= user_msg.msg_id {
+            let _ = self.inner.storage.update_room_member(
+                &room_id,
+                vendor,
+                &RoomMemberUpdateFields {
+                    last_seen_msg_id: Some(user_msg.msg_id.saturating_sub(1)),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let ctrl = self.room_control(&room_id);
+        let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        ctrl.auto_chat_round.store(0, Ordering::SeqCst);
+
+        let placeholder = self.inner.storage.insert_room_message(&NewRoomMessage {
+            room_id: room_id.clone(),
+            sender: RoomSender::Vendor(vendor),
+            status: RoomMessageStatus::Queued,
+            mode,
+            content_md: String::new(),
+            mentions: Vec::new(),
+            reply_to_msg_id: Some(user_msg.msg_id),
+            auto_round: 0,
+            attachment: None,
+        })?;
+        self.inner.events.emit(
+            "room.message.created",
+            json!({ "room_id": room_id, "message": placeholder }),
+            &room_id,
+        );
+
+        ctrl.active_orchestrations.fetch_add(1, Ordering::SeqCst);
+        let eng = self.clone();
+        let ctrl_bg = ctrl.clone();
+        let room_id_bg = room_id.clone();
+        let ceiling_id = user_msg.msg_id;
+        let initial_pairs = vec![(vendor, placeholder.msg_id)];
+
+        let handle = tokio::spawn(async move {
+            eng.run_room_orchestration(
+                room_id_bg,
+                ctrl_bg,
+                my_generation,
+                ceiling_id,
+                initial_pairs,
+                mode,
+                Vec::new(),
+                None,
+            )
+            .await;
+        });
+        ctrl.push_task(handle);
+
+        Ok(SendRoomMessageResult {
+            room_id,
+            user_message: user_msg,
+            triggered_messages: vec![placeholder],
+            targets: vec![vendor],
+            mode,
+        })
+    }
+
+    /// Soft-clear native context (`/clear`): cleans underlying CLI sessions and records a visible
+    /// timeline divider so future turns start completely fresh without deleting visible chat history.
+    pub async fn clear_room_context(
+        &self,
+        room_id: &str,
+        vendor: Option<Vendor>,
+    ) -> Result<RoomClearResult> {
+        let reset = self.reset_room_sessions(room_id, vendor).await?;
+        let summary = match vendor {
+            Some(v) => format!("已清空 {} 上下文 — 新会话开始", v.display_name()),
+            None => "已清空全部成员上下文 — 新会话开始".to_string(),
+        };
+        let divider = self.inner.storage.insert_room_message(&NewRoomMessage {
+            room_id: room_id.to_string(),
+            sender: RoomSender::System,
+            status: RoomMessageStatus::Done,
+            mode: RoomTurnMode::Readonly,
+            content_md: summary.clone(),
+            mentions: vendor.into_iter().collect(),
+            reply_to_msg_id: None,
+            auto_round: 0,
+            attachment: Some(RoomAttachment {
+                kind: "context_clear".to_string(),
+                summary,
+                ..Default::default()
+            }),
+        })?;
+        self.inner.events.emit(
+            "room.message.created",
+            json!({ "room_id": room_id, "message": divider }),
+            room_id,
+        );
+        Ok(RoomClearResult {
+            room_id: room_id.to_string(),
+            vendor,
+            divider_message: divider,
+            cleanups: reset.cleanups,
+        })
+    }
+
+    /// Fork an existing room into a clean new topic room, optionally carrying a deterministic
+    /// budgeted `<parley-history>` summary of prior messages as the opening system card.
+    pub fn fork_room(&self, req: ForkRoomRequest) -> Result<ForkRoomResult> {
+        let source_id = req.source_room_id.trim();
+        let Some(source) = self.inner.storage.get_room(source_id)? else {
+            return Err(ParleyError::NotFound(format!(
+                "Source room `{source_id}` not found"
+            )));
+        };
+        let source_members = self.inner.storage.list_room_members(source_id)?;
+        let enabled_source: Vec<Vendor> = source_members
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.vendor)
+            .collect();
+        let new_members = req
+            .members
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| {
+                if enabled_source.is_empty() {
+                    Vendor::ALL.to_vec()
+                } else {
+                    enabled_source.clone()
+                }
+            });
+        let title = req
+            .title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{} (Fork)", source.title));
+
+        let detail = self.create_room(CreateRoomRequest {
+            title,
+            repo_path: source.repo_path.clone(),
+            base_branch: source.base_branch.clone(),
+            edit_mode: req.edit_mode.unwrap_or(source.edit_mode),
+            members: new_members.clone(),
+            auto_chat_enabled: source.auto_chat_enabled,
+            auto_chat_max_rounds: Some(source.auto_chat_max_rounds),
+            write_lock_sticky: source.write_lock_sticky,
+            custom_system_prompt: if source.custom_system_prompt.is_empty() {
+                None
+            } else {
+                Some(source.custom_system_prompt.clone())
+            },
+        })?;
+
+        // Carry per-member model / effort overrides from source room.
+        for sm in &source_members {
+            if !sm.model.is_empty() || !sm.effort.is_empty() {
+                let _ = self.inner.storage.update_room_member(
+                    &detail.room.room_id,
+                    sm.vendor,
+                    &RoomMemberUpdateFields {
+                        model: Some(sm.model.clone()),
+                        effort: Some(sm.effort.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let members = self.inner.storage.list_room_members(&detail.room.room_id)?;
+
+        let ceiling = req
+            .up_to_msg_id
+            .unwrap_or_else(|| self.inner.storage.max_room_msg_id(source_id).unwrap_or(0));
+        let history = if ceiling > 0 {
+            slice_after_context_clear(
+                self.inner
+                    .storage
+                    .list_room_delta_messages(source_id, 0, ceiling)?,
+                None,
+            )
+        } else {
+            Vec::new()
+        };
+        let carried_message_count = history.len();
+
+        let seed_message = if req.include_summary && !history.is_empty() {
+            let cfg = self.config_snapshot();
+            let spill_dir = cfg.spills_dir().join(&detail.room.room_id);
+            let latest_diff = if !source.repo_path.is_empty() {
+                self.latest_room_diff(&source, Path::new(&source.repo_path), "", &history)
+            } else {
+                None
+            };
+            // Target Agy's compact budget so all 3 vendors (including short-context Agy) digest
+            // the forked room cleanly on Turn 1.
+            let handoff = build_recovery_handoff(&HandoffInput {
+                room: &source,
+                enabled_members: &new_members,
+                messages: &history,
+                latest_diff: latest_diff.as_deref(),
+                spill_dir: Some(spill_dir.as_path()),
+                target_can_read_files: !source.repo_path.is_empty(),
+                target_vendor: Vendor::Agy,
+                reason: HandoffReason::RoomFork,
+            });
+            let summary_line = format!(
+                "Forked from `{}` ({} messages, ~{} tokens)",
+                source.title, carried_message_count, handoff.estimated_tokens
+            );
+            let msg = self.inner.storage.insert_room_message(&NewRoomMessage {
+                room_id: detail.room.room_id.clone(),
+                sender: RoomSender::System,
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: handoff.text,
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                auto_round: 0,
+                attachment: Some(RoomAttachment {
+                    kind: "fork_summary".to_string(),
+                    summary: summary_line,
+                    ..Default::default()
+                }),
+            })?;
+            self.inner.events.emit(
+                "room.message.created",
+                json!({ "room_id": detail.room.room_id, "message": msg }),
+                &detail.room.room_id,
+            );
+            Some(msg)
+        } else {
+            None
+        };
+
+        let room = self
+            .inner
+            .storage
+            .get_room(&detail.room.room_id)?
+            .unwrap_or(detail.room);
+
+        Ok(ForkRoomResult {
+            source_room_id: source_id.to_string(),
+            room,
+            members,
+            seed_message,
+            carried_message_count,
+        })
+    }
+
+    /// Jailed read-only file preview for a room's bound repository (or pure-chat workspace).
+    /// Blocks path traversal, symlinks/junctions escaping root, sensitive secrets (`.env`, `.git`,
+    /// keys/certs), oversized (>2 MiB) and binary files.
+    pub fn read_room_file(&self, req: ReadRoomFileRequest) -> Result<RoomFilePreview> {
+        let room_id = req.room_id.trim();
+        let Some(room) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        let cfg = self.config_snapshot();
+        let root = if room.repo_path.is_empty() {
+            cfg.rooms_dir().join(room_id).join("workspace")
+        } else {
+            PathBuf::from(&room.repo_path)
+        };
+        read_jailed_file_blocking(room_id, &root, &req.rel_path, req.start_line, req.end_line)
+    }
+
+    pub fn search_room_messages(&self, req: RoomSearchRequest) -> Result<RoomSearchResult> {
+        self.inner.storage.search_room_messages(&req)
+    }
+
     pub async fn wait_for_room(&self, req: RoomWaitRequest) -> Result<RoomWaitResult> {
         if self.inner.storage.get_room(&req.room_id)?.is_none() {
             return Err(ParleyError::NotFound(format!(
@@ -2107,10 +2698,14 @@ impl ParleyEngine {
 
         // Room history up to the ceiling: incremental delta source, reply-to diff lookup, and
         // recovery handoff source (Parley's own SQLite transcript is the source of truth).
-        let mut all_prior = self
-            .inner
-            .storage
-            .list_room_delta_messages(room_id, 0, ceiling_msg_id)?;
+        // Respect the latest `/clear` context divider matching this vendor so pre-clear clutter
+        // is never re-injected into fresh sessions.
+        let mut all_prior = slice_after_context_clear(
+            self.inner
+                .storage
+                .list_room_delta_messages(room_id, 0, ceiling_msg_id)?,
+            Some(vendor),
+        );
         let diff_scan_after = if member.native_session_id.is_empty() {
             0
         } else {
@@ -2609,6 +3204,7 @@ impl ParleyEngine {
                             repo_path: room.repo_path.clone(),
                             msg_id,
                             entries: build_direct_revert_entries(
+                                &repo_path,
                                 &all_touched,
                                 &baseline,
                                 &direct_pre_tracked,
@@ -2643,6 +3239,7 @@ impl ParleyEngine {
                     );
                 } else if !all_touched.is_empty() {
                     let entries: Vec<DirectRevertEntry> = build_direct_revert_entries(
+                        &repo_path,
                         &all_touched,
                         &baseline,
                         &direct_pre_tracked,
@@ -3252,6 +3849,16 @@ impl ParleyEngine {
         room_id: &str,
         msg_id: i64,
     ) -> Result<RoomRevertResult> {
+        self.revert_room_message_with_options(room_id, msg_id, false)
+            .await
+    }
+
+    pub async fn revert_room_message_with_options(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+        force: bool,
+    ) -> Result<RoomRevertResult> {
         let Some(msg) = self.inner.storage.get_room_message(msg_id)? else {
             return Err(ParleyError::NotFound(format!("Message `{msg_id}` not found")));
         };
@@ -3277,6 +3884,7 @@ impl ParleyEngine {
                 reverted: true,
                 restored_files: Vec::new(),
                 deleted_files: Vec::new(),
+                conflict_files: Vec::new(),
                 warnings: vec!["Already reverted".to_string()],
             });
         }
@@ -3291,6 +3899,29 @@ impl ParleyEngine {
         let rp = PathBuf::from(&manifest.repo_path);
         let rw = self.direct_repo_rwlock(&rp);
         let _guard = rw.write().await;
+
+        if !force {
+            let manifest_check = manifest.clone();
+            let conflict_files =
+                tokio::task::spawn_blocking(move || check_direct_revert_conflicts(&manifest_check))
+                    .await
+                    .map_err(|e| ParleyError::Git(format!("revert conflict check join error: {e}")))?;
+            if !conflict_files.is_empty() {
+                return Ok(RoomRevertResult {
+                    room_id: room_id.to_string(),
+                    msg_id,
+                    reverted: false,
+                    restored_files: Vec::new(),
+                    deleted_files: Vec::new(),
+                    warnings: vec![format!(
+                        "Revert aborted: {} file(s) changed since this turn finished ({}). Pass force=true to overwrite newer edits.",
+                        conflict_files.len(),
+                        conflict_files.join(", ")
+                    )],
+                    conflict_files,
+                });
+            }
+        }
 
         let (restored_files, deleted_files, warnings) =
             tokio::task::spawn_blocking(move || apply_direct_revert_manifest(&manifest))
@@ -3314,6 +3945,7 @@ impl ParleyEngine {
             reverted: true,
             restored_files,
             deleted_files,
+            conflict_files: Vec::new(),
             warnings,
         })
     }

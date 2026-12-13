@@ -52,6 +52,60 @@ impl Workbench {
                     .child(if q { l.t("没有匹配的群。", "No matching rooms.") } else { l.t("还没有群。点上面的「新建群」开始。", "No rooms yet. Click \"New room\" above.") }),
             );
         }
+        if !self.search_hits.is_empty() {
+            let hits = self.search_hits.clone();
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(theme::p().FAINT))
+                    .child(match l {
+                        Lang::Zh => format!("历史消息命中 {}", hits.len()),
+                        Lang::En => format!("Message matches {}", hits.len()),
+                    }),
+            );
+            for h in hits {
+                let rid = h.room_id.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("hit-{}", h.msg_id)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::p().R_CARD))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(theme::p().HOVER)))
+                        .on_click(cx.listener(move |wb, _, window, cx| {
+                            wb.open_room(rid.clone(), cx);
+                            let fh = gpui::Focusable::focus_handle(wb.composer.read(cx), cx);
+                            window.focus(&fh, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().MUTED))
+                                .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::MEDIUM).child(h.room_title))
+                                .child(div().flex_none().text_color(c(theme::p().FAINT)).child(h.sender.display_label())),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(theme::p().TEXT_SM))
+                                .text_color(c(theme::p().TEXT_2))
+                                .child(h.snippet),
+                        ),
+                );
+            }
+        }
         if !archived.is_empty() {
             let open = self.show_archived;
             list = list.child(
@@ -173,6 +227,7 @@ impl Workbench {
     fn room_row(&self, r: &RoomRecord, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
         let on = self.current_room_id() == Some(r.room_id.as_str());
+        let unread = !on && self.unread_rooms.contains(&r.room_id);
         let replying = self.replying_in(&r.room_id);
         let pure = r.repo_path.is_empty();
         let id = r.room_id.clone();
@@ -247,6 +302,9 @@ impl Workbench {
                         )
                     })
                     .child(div().flex_1())
+                    .when(unread, |d| {
+                        d.child(div().size(px(7.)).flex_none().rounded_full().bg(c(theme::p().BLUE)))
+                    })
                     .child(div().flex_none().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(format::when_short(&r.last_message_at, l))),
             )
             .child(div().pl(px(16.)).flex().min_w(px(0.)).text_size(px(theme::p().TEXT_SM)).line_height(px(18.)).text_color(c(theme::p().MUTED)).child(second))

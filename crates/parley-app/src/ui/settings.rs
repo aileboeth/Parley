@@ -2,9 +2,9 @@
 //! and the isolated Claude login.
 
 use gpui::{div, prelude::*, px, Context, Entity, FontWeight, SharedString, Subscription, Window};
-use parley_core::{GlobalSettingsUpdate, Vendor};
+use parley_core::{GlobalSettingsUpdate, RoomGcReport, RoomGcRequest, Vendor};
 
-use super::components::{brand, button, check_box, glyph, grow, segment, segmented, BtnKind, Tone};
+use super::components::{brand, button, button_disabled, check_box, glyph, grow, segment, segmented, BtnKind, Tone};
 // Settings render as the body of the Settings dialog (see room_modal.rs).
 use super::format;
 use super::i18n::Lang;
@@ -16,6 +16,8 @@ use crate::host::ParleyHost;
 pub struct SettingsState {
     pub hotkey: Entity<TextInput>,
     pub hotkey_status: Option<(bool, SharedString)>,
+    pub gc_busy: bool,
+    pub gc_report: Option<RoomGcReport>,
     _sub: Subscription,
 }
 
@@ -33,7 +35,7 @@ impl SettingsState {
                 wb.apply_hotkey(spec, cx);
             }
         });
-        Self { hotkey, hotkey_status: None, _sub: sub }
+        Self { hotkey, hotkey_status: None, gc_busy: false, gc_report: None, _sub: sub }
     }
 }
 
@@ -53,6 +55,26 @@ impl Workbench {
             Err(e) => (false, format!("{} {e}", l.t("没有保存：", "Not saved:")).into()),
         };
         self.settings.hotkey_status = Some(status);
+        cx.notify();
+    }
+
+    fn run_storage_gc(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+        if self.settings.gc_busy {
+            return;
+        }
+        self.settings.gc_busy = true;
+        let engine = Self::engine(cx);
+        let req = RoomGcRequest {
+            dry_run,
+            ..RoomGcRequest::default()
+        };
+        self.run_async(cx, async move { engine.gc_storage(req).await }, |wb, res, _| {
+            wb.settings.gc_busy = false;
+            match res {
+                Ok(report) => wb.settings.gc_report = Some(report),
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            }
+        });
         cx.notify();
     }
 
@@ -121,17 +143,107 @@ impl Workbench {
             });
 
         let tray = settings.minimize_to_tray;
-        let tray_row = check_box("tray", tray, l.t(
-            "关闭窗口时留在托盘：任务继续跑，parley 命令行也能连上",
-            "Keep running in the tray when the window closes: jobs continue and the parley CLI still connects",
-        ))
-        .on_click(cx.listener(move |wb, _, _, cx| {
-            let update = GlobalSettingsUpdate { minimize_to_tray: Some(!tray), ..Default::default() };
-            if let Err(e) = Self::engine(cx).update_settings(update) {
-                wb.notify_user(Tone::Danger, e.to_string());
-            }
-            cx.notify();
-        }));
+        let notify_done = settings.notify_on_complete;
+        let tray_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                check_box("tray", tray, l.t(
+                    "关闭窗口时留在托盘：任务继续跑，parley 命令行也能连上",
+                    "Keep running in the tray when the window closes: jobs continue and the parley CLI still connects",
+                ))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    let update = GlobalSettingsUpdate { minimize_to_tray: Some(!tray), ..Default::default() };
+                    if let Err(e) = Self::engine(cx).update_settings(update) {
+                        wb.notify_user(Tone::Danger, e.to_string());
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                check_box("notify-done", notify_done, l.t(
+                    "后台回复完成时在托盘与侧边栏轻提醒（绝不显示消息正文或代码）",
+                    "Show quiet tray & sidebar indicator when background replies finish (never leaks message or code content)",
+                ))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    let update = GlobalSettingsUpdate { notify_on_complete: Some(!notify_done), ..Default::default() };
+                    if let Err(e) = Self::engine(cx).update_settings(update) {
+                        wb.notify_user(Tone::Danger, e.to_string());
+                    }
+                    cx.notify();
+                })),
+            );
+
+        let isolate_codex = settings.isolate_codex_home;
+        let gc_busy = self.settings.gc_busy;
+        let gc_report = self.settings.gc_report.clone();
+        let hygiene_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                check_box("isolate-codex", isolate_codex, l.t(
+                    "隔离 Codex 会话目录（同步认证与配置，会话留在 Parley 内部，不污染个人 ~/.codex 与 TokenPulse）",
+                    "Isolate Codex sessions inside Parley (syncs auth & config, keeps personal ~/.codex and TokenPulse clean)",
+                ))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    let update = GlobalSettingsUpdate { isolate_codex_home: Some(!isolate_codex), ..Default::default() };
+                    if let Err(e) = Self::engine(cx).update_settings(update) {
+                        wb.notify_user(Tone::Danger, e.to_string());
+                    } else {
+                        wb.load_doctor(cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(if gc_busy {
+                        button_disabled("gc-preview", l.t("扫描中…", "Scanning…"))
+                    } else {
+                        button("gc-preview", l.t("扫描可清理项", "Preview GC"), BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.run_storage_gc(true, cx)))
+                    })
+                    .child(if gc_busy {
+                        button_disabled("gc-apply", l.t("清理中…", "Cleaning…"))
+                    } else {
+                        button("gc-apply", l.t("立即清理", "Clean now"), BtnKind::Primary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.run_storage_gc(false, cx)))
+                    }),
+            )
+            .when_some(gc_report, |d, rep| {
+                let prefix = if rep.dry_run {
+                    l.t("可清理：", "Reclaimable: ")
+                } else {
+                    l.t("已清理：", "Cleaned: ")
+                };
+                let summary = match l {
+                    Lang::Zh => format!(
+                        "{prefix}事件 {} 条 · 溢出文件 {} 个 · 孤儿分支 {} 个 · 残留目录 {} 个",
+                        rep.pruned_events,
+                        rep.pruned_spill_files,
+                        rep.deleted_branches.len(),
+                        rep.cleaned_orphan_dirs.len()
+                    ),
+                    Lang::En => format!(
+                        "{prefix}{} events · {} spill files · {} orphan branches · {} leftover dirs",
+                        rep.pruned_events,
+                        rep.pruned_spill_files,
+                        rep.deleted_branches.len(),
+                        rep.cleaned_orphan_dirs.len()
+                    ),
+                };
+                d.child(
+                    div()
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().TEXT_2))
+                        .child(summary),
+                )
+            });
 
         let mut vendors = div().flex().flex_col().rounded(px(theme::p().R_CARD)).border_1().border_color(c(theme::p().BORDER)).overflow_hidden();
         match &self.doctor {
@@ -226,7 +338,12 @@ impl Workbench {
                 Some(l.t("默认不绑定。设置后在任何地方按下都会把 Parley 叫到前台；被别的程序占用时不会保存。", "Unbound by default. Once set it brings Parley forward from anywhere; a combination another app already uses is not saved.")),
                 hotkey_row,
             ))
-            .child(section(l.t("关闭窗口时", "When the window closes"), None, tray_row))
+            .child(section(l.t("关闭窗口与提醒", "Window & alerts"), None, tray_row))
+            .child(section(
+                l.t("会话隔离与存储清理", "Session hygiene & GC"),
+                Some(l.t("管理 Codex 隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Codex session isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),
+                hygiene_row,
+            ))
             .child(section(
                 l.t("三家代理", "Vendors"),
                 Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),

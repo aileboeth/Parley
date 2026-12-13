@@ -9,7 +9,8 @@ use crate::error::{ParleyError, Result};
 use crate::models::Vendor;
 use crate::rooms::models::{
     RoomAttachment, RoomEditMode, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
-    RoomRecord, RoomSender, RoomStepRecord, RoomTurnMode,
+    RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSearchResult, RoomSender, RoomStepRecord,
+    RoomTurnMode,
 };
 use crate::storage::{utc_now_iso, Storage};
 
@@ -888,4 +889,224 @@ impl Storage {
         )?;
         Ok(n)
     }
+
+    /// Full-text search across room message history using FTS5 trigram for >=3-char tokens and
+    /// parameterized case-insensitive `LIKE` fallback for short 1–2 char CJK/ASCII queries.
+    pub fn search_room_messages(&self, req: &RoomSearchRequest) -> Result<RoomSearchResult> {
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Ok(RoomSearchResult {
+                query: String::new(),
+                total: 0,
+                hits: Vec::new(),
+            });
+        }
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .map(str::to_string)
+            .collect();
+        if tokens.is_empty() {
+            return Ok(RoomSearchResult {
+                query: query.to_string(),
+                total: 0,
+                hits: Vec::new(),
+            });
+        }
+        let limit = req.limit.unwrap_or(30).clamp(1, 200) as i64;
+        let room_filter = req
+            .room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let use_fts = tokens.iter().all(|t| t.chars().count() >= 3);
+
+        let conn = self.conn_lock();
+        let rows: Vec<(String, String, i64, String, String, String, String)> = if use_fts {
+            let fts_query = tokens
+                .iter()
+                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut sql = String::from(
+                "SELECT m.room_id, r.title, m.msg_id, m.sender_type, m.status, m.content_md, m.created_at \
+                 FROM room_messages_fts f \
+                 INNER JOIN room_messages m ON m.msg_id = f.rowid \
+                 INNER JOIN rooms r ON r.room_id = m.room_id \
+                 WHERE room_messages_fts MATCH ?1 AND m.content_md != ''",
+            );
+            let mut vals: Vec<rusqlite::types::Value> = vec![fts_query.into()];
+            if let Some(ref rid) = room_filter {
+                vals.push(rid.clone().into());
+                sql.push_str(&format!(" AND m.room_id = ?{}", vals.len()));
+            }
+            if !req.include_archived {
+                sql.push_str(" AND r.archived = 0");
+            }
+            vals.push(limit.into());
+            sql.push_str(&format!(" ORDER BY m.msg_id DESC LIMIT ?{}", vals.len()));
+
+            match conn.prepare(&sql).and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()
+            }) {
+                Ok(found) => found,
+                Err(_) => search_room_messages_like(
+                    &conn,
+                    &tokens,
+                    room_filter.as_deref(),
+                    req.include_archived,
+                    limit,
+                )?,
+            }
+        } else {
+            search_room_messages_like(
+                &conn,
+                &tokens,
+                room_filter.as_deref(),
+                req.include_archived,
+                limit,
+            )?
+        };
+
+        let hits: Vec<RoomSearchHit> = rows
+            .into_iter()
+            .map(
+                |(room_id, room_title, msg_id, sender_s, status_s, content_md, created_at)| {
+                    let snippet = build_search_snippet(&content_md, &tokens, 64);
+                    RoomSearchHit {
+                        room_id,
+                        room_title,
+                        msg_id,
+                        sender: RoomSender::from_str(&sender_s).unwrap_or(RoomSender::System),
+                        status: RoomMessageStatus::from_str(&status_s)
+                            .unwrap_or(RoomMessageStatus::Done),
+                        snippet,
+                        created_at,
+                    }
+                },
+            )
+            .collect();
+        let total = hits.len();
+        Ok(RoomSearchResult {
+            query: query.to_string(),
+            total,
+            hits,
+        })
+    }
+}
+
+fn escape_like_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn search_room_messages_like(
+    conn: &rusqlite::Connection,
+    tokens: &[String],
+    room_id: Option<&str>,
+    include_archived: bool,
+    limit: i64,
+) -> Result<Vec<(String, String, i64, String, String, String, String)>> {
+    let mut sql = String::from(
+        "SELECT m.room_id, r.title, m.msg_id, m.sender_type, m.status, m.content_md, m.created_at \
+         FROM room_messages m \
+         INNER JOIN rooms r ON r.room_id = m.room_id \
+         WHERE m.content_md != ''",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+    for tok in tokens {
+        let pattern = format!("%{}%", escape_like_literal(tok));
+        vals.push(pattern.into());
+        sql.push_str(&format!(
+            " AND lower(m.content_md) LIKE lower(?{}) ESCAPE '\\'",
+            vals.len()
+        ));
+    }
+    if let Some(rid) = room_id {
+        vals.push(rid.to_string().into());
+        sql.push_str(&format!(" AND m.room_id = ?{}", vals.len()));
+    }
+    if !include_archived {
+        sql.push_str(" AND r.archived = 0");
+    }
+    vals.push(limit.into());
+    sql.push_str(&format!(" ORDER BY m.msg_id DESC LIMIT ?{}", vals.len()));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn build_search_snippet(content: &str, tokens: &[String], radius_chars: usize) -> String {
+    let collapsed: String = content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let lowered_chars: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut match_char_idx: Option<usize> = None;
+    for tok in tokens {
+        let needle: Vec<char> = tok.to_lowercase().chars().collect();
+        if needle.is_empty() || needle.len() > lowered_chars.len() {
+            continue;
+        }
+        if let Some(pos) = lowered_chars
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+        {
+            match_char_idx = Some(match_char_idx.map_or(pos, |prev| prev.min(pos)));
+        }
+    }
+    let center = match_char_idx.unwrap_or(0);
+    let start = center.saturating_sub(radius_chars);
+    let end = (center + radius_chars * 2).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }

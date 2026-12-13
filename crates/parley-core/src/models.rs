@@ -238,6 +238,34 @@ pub struct SettingsSnapshot {
     pub routing_table: Vec<RoutingRule>,
     pub global_hotkey: String,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub isolate_codex_home: bool,
+    #[serde(default = "default_agy_window")]
+    pub agy_context_window_tokens: u64,
+    #[serde(default = "default_agy_ratio")]
+    pub agy_auto_rollover_ratio: f32,
+    #[serde(default = "default_events_cap")]
+    pub events_max_rows: usize,
+    #[serde(default = "default_spill_days")]
+    pub spill_ttl_days: u64,
+}
+
+fn default_agy_window() -> u64 {
+    128_000
+}
+
+fn default_agy_ratio() -> f32 {
+    0.70
+}
+
+fn default_events_cap() -> usize {
+    20_000
+}
+
+fn default_spill_days() -> u64 {
+    14
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -247,6 +275,18 @@ pub struct GlobalSettingsUpdate {
     pub routing_table: Option<Vec<RoutingRule>>,
     pub global_hotkey: Option<String>,
     pub minimize_to_tray: Option<bool>,
+    #[serde(default)]
+    pub notify_on_complete: Option<bool>,
+    #[serde(default)]
+    pub isolate_codex_home: Option<bool>,
+    #[serde(default)]
+    pub agy_context_window_tokens: Option<u64>,
+    #[serde(default)]
+    pub agy_auto_rollover_ratio: Option<f32>,
+    #[serde(default)]
+    pub events_max_rows: Option<usize>,
+    #[serde(default)]
+    pub spill_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

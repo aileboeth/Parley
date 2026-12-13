@@ -337,6 +337,10 @@ pub fn default_spill_ttl_days() -> u64 {
     14
 }
 
+pub fn default_notify_on_complete() -> bool {
+    true
+}
+
 /// Global Parley runtime configuration rooted at `PARLEY_HOME`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -347,6 +351,8 @@ pub struct ParleyConfig {
     pub routing_table: Vec<RoutingRule>,
     pub global_hotkey: String,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_notify_on_complete")]
+    pub notify_on_complete: bool,
     #[serde(default = "default_isolate_codex_home")]
     pub isolate_codex_home: bool,
     #[serde(default = "default_agy_context_window_tokens")]
@@ -368,6 +374,7 @@ impl Default for ParleyConfig {
             routing_table: default_routing_table(),
             global_hotkey: String::new(),
             minimize_to_tray: true,
+            notify_on_complete: default_notify_on_complete(),
             isolate_codex_home: default_isolate_codex_home(),
             agy_context_window_tokens: default_agy_context_window_tokens(),
             agy_auto_rollover_ratio: default_agy_auto_rollover_ratio(),
@@ -395,6 +402,7 @@ struct GlobalConfigFile {
 struct DesktopConfigSection {
     global_hotkey: Option<String>,
     minimize_to_tray: Option<bool>,
+    notify_on_complete: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -548,6 +556,9 @@ impl ParleyConfig {
             if let Some(min_tray) = desktop.minimize_to_tray {
                 self.minimize_to_tray = min_tray;
             }
+            if let Some(notify) = desktop.notify_on_complete {
+                self.notify_on_complete = notify;
+            }
         }
         if let Some(v) = parsed
             .runtime
@@ -600,6 +611,7 @@ impl ParleyConfig {
         lines.push("[desktop]".to_string());
         lines.push(format!("global_hotkey = {}", toml_str(&self.global_hotkey)));
         lines.push(format!("minimize_to_tray = {}", self.minimize_to_tray));
+        lines.push(format!("notify_on_complete = {}", self.notify_on_complete));
         lines.push(String::new());
 
         lines.push("[runtime]".to_string());
@@ -656,6 +668,12 @@ impl ParleyConfig {
             routing_table: self.routing_table.clone(),
             global_hotkey: self.global_hotkey.clone(),
             minimize_to_tray: self.minimize_to_tray,
+            notify_on_complete: self.notify_on_complete,
+            isolate_codex_home: self.isolate_codex_home,
+            agy_context_window_tokens: self.agy_context_window_tokens,
+            agy_auto_rollover_ratio: self.agy_auto_rollover_ratio,
+            events_max_rows: self.events_max_rows,
+            spill_ttl_days: self.spill_ttl_days,
         }
     }
 

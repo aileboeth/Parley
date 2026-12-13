@@ -33,8 +33,9 @@ use gpui::{
 };
 use parley_core::{
     DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview, ParleyEngine, ParleyEvent,
-    RepoDetail, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord, RoomSender,
-    RoomStepRecord, SendRoomMessageRequest, StructuredDiff, UsageSnapshot, Vendor,
+    RepoDetail, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord,
+    RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, SendRoomMessageRequest,
+    StructuredDiff, UsageSnapshot, Vendor,
 };
 use serde_json::Value;
 
@@ -258,9 +259,13 @@ pub struct Workbench {
     // message & card state
     pub(crate) expanded_steps: HashSet<i64>,
     pub(crate) expanded_tests: HashSet<i64>,
+    pub(crate) expanded_forks: HashSet<i64>,
     pub(crate) previews: HashMap<i64, Load<MergePreview>>,
     pub(crate) busy: HashSet<(i64, &'static str)>,
     pub(crate) confirm: Option<(i64, &'static str)>,
+    pub(crate) conflict_revert_files: HashMap<i64, Vec<String>>,
+    pub(crate) unread_rooms: HashSet<String>,
+    pub(crate) search_hits: Vec<RoomSearchHit>,
 
     // overlays
     pub(crate) drawer: Option<DiffDrawer>,
@@ -300,10 +305,19 @@ impl Workbench {
             InputEvent::Submit => {
                 if let Some(id) = wb.visible_rooms(cx).first().map(|r| r.room_id.clone()) {
                     wb.open_room(id, cx);
+                } else if let Some(hit) = wb.search_hits.first().cloned() {
+                    wb.open_room(hit.room_id, cx);
                 }
             }
-            InputEvent::Cancel => input.update(cx, |t, cx| t.set_text("", cx)),
-            _ => cx.notify(),
+            InputEvent::Cancel => {
+                input.update(cx, |t, cx| t.set_text("", cx));
+                wb.search_hits.clear();
+                cx.notify();
+            }
+            _ => {
+                wb.refresh_search_hits(cx);
+                cx.notify();
+            }
         });
 
         let composer = cx.new(|cx| TextInput::multi(cx, "", 2).auto_grow(10).text_px(14., 22.).bare());
@@ -333,9 +347,13 @@ impl Workbench {
             repo_files: HashMap::new(),
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
+            expanded_forks: HashSet::new(),
             previews: HashMap::new(),
             busy: HashSet::new(),
             confirm: None,
+            conflict_revert_files: HashMap::new(),
+            unread_rooms: HashSet::new(),
+            search_hits: Vec::new(),
             drawer: None,
             terminal_open: false,
             terminals,
@@ -549,6 +567,23 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn refresh_search_hits(&mut self, cx: &mut Context<Self>) {
+        let q = self.search.read(cx).text().trim().to_string();
+        if q.is_empty() {
+            self.search_hits.clear();
+            return;
+        }
+        let req = RoomSearchRequest {
+            query: q,
+            room_id: None,
+            include_archived: self.show_archived,
+            limit: Some(12),
+        };
+        if let Ok(res) = Self::engine(cx).search_room_messages(req) {
+            self.search_hits = res.hits;
+        }
+    }
+
     pub(crate) fn visible_rooms(&self, cx: &App) -> Vec<RoomRecord> {
         let q = self.search.read(cx).text().trim().to_lowercase();
         self.rooms
@@ -563,7 +598,12 @@ impl Workbench {
     }
 
     pub(crate) fn open_room(&mut self, id: String, cx: &mut Context<Self>) {
+        self.unread_rooms.remove(&id);
+        if self.unread_rooms.is_empty() {
+            crate::desktop::update_tray_tooltip(cx, "Parley Workbench");
+        }
         if self.current_room_id() == Some(id.as_str()) {
+            cx.notify();
             return;
         }
         // Keep the half-written message of the room being left.
@@ -806,6 +846,8 @@ impl Workbench {
                         self.open_diff(id, cx);
                     }
                 }
+                let finished_vendor = rec.sender.as_vendor();
+                let finished_status = rec.status;
                 if here {
                     if let Some(rv) = self.room.as_mut() {
                         rv.upsert(rec);
@@ -816,6 +858,62 @@ impl Workbench {
                 }
                 if kind == "room.message.finished" {
                     self.reload_jobs(cx);
+                    if let Some(v) = finished_vendor {
+                        let unfocused = cx.active_window().is_none();
+                        if !here {
+                            self.unread_rooms.insert(room_id.clone());
+                        }
+                        if (!here || unfocused) && Self::engine(cx).settings().notify_on_complete {
+                            let room_title = self
+                                .rooms
+                                .iter()
+                                .find(|r| r.room_id == room_id)
+                                .map(|r| r.title.as_str())
+                                .unwrap_or("Parley");
+                            // Privacy rule: tray tooltip NEVER contains prompt, message body, or code.
+                            let status_word = match (self.lang, finished_status) {
+                                (Lang::Zh, RoomMessageStatus::Error) => "出错",
+                                (Lang::Zh, RoomMessageStatus::Cancelled) => "已停止",
+                                (Lang::Zh, _) => "已回复",
+                                (Lang::En, RoomMessageStatus::Error) => "errored",
+                                (Lang::En, RoomMessageStatus::Cancelled) => "stopped",
+                                (Lang::En, _) => "replied",
+                            };
+                            let tip_text = format!(
+                                "Parley · {} · {} {}",
+                                room_title,
+                                format::member_name(v),
+                                status_word
+                            );
+                            crate::desktop::update_tray_tooltip(cx, &tip_text);
+                        }
+                    }
+                }
+            }
+            "room.session.recovered" => {
+                let vendor = p.get("vendor").and_then(Value::as_str).and_then(|s| s.parse::<Vendor>().ok());
+                if here {
+                    self.refresh_room_members(&room_id, cx);
+                    if let Some(v) = vendor {
+                        let msg = match self.lang {
+                            Lang::Zh => format!("检测到外部清理了 {} 底层会话，已携带上下文自动重建。", format::member_name(v)),
+                            Lang::En => format!("{}'s native session was cleared externally; rebuilt automatically with room context.", format::member_name(v)),
+                        };
+                        self.notify_user(Tone::Neutral, msg);
+                    }
+                }
+            }
+            "room.session.rolled_over" => {
+                let vendor = p.get("vendor").and_then(Value::as_str).and_then(|s| s.parse::<Vendor>().ok());
+                if here {
+                    self.refresh_room_members(&room_id, cx);
+                    if let Some(v) = vendor {
+                        let msg = match self.lang {
+                            Lang::Zh => format!("{} 上下文接近上限，已平滑续接到新会话。", format::member_name(v)),
+                            Lang::En => format!("{} reached its context threshold; rolled over seamlessly to a fresh session.", format::member_name(v)),
+                        };
+                        self.notify_user(Tone::Neutral, msg);
+                    }
                 }
             }
             "room.auto_chat.state" => {
@@ -833,12 +931,23 @@ impl Workbench {
             }
             "room.member.updated" => {
                 let Some(member) = p.get("member").cloned().and_then(|m| serde_json::from_value::<RoomMemberRecord>(m).ok()) else { return };
+                let compacted = p.get("compacted").and_then(Value::as_str);
+                let v = member.vendor;
                 if here {
                     if let Some(rv) = self.room.as_mut() {
                         match rv.members.iter_mut().find(|m| m.vendor == member.vendor) {
                             Some(slot) => *slot = member,
                             None => rv.members.push(member),
                         }
+                    }
+                    if let Some(mode) = compacted {
+                        let msg = match (self.lang, mode) {
+                            (Lang::Zh, "native") => format!("已原地压缩 {} 会话。", format::member_name(v)),
+                            (Lang::Zh, _) => format!("已为 {} 开启新会话，下轮自动带摘要接力。", format::member_name(v)),
+                            (Lang::En, "native") => format!("Compacted {} session in place.", format::member_name(v)),
+                            (Lang::En, _) => format!("Rolled over {} to a fresh session with summary handoff.", format::member_name(v)),
+                        };
+                        self.notify_user(Tone::Neutral, msg);
                     }
                 }
             }
@@ -1058,6 +1167,32 @@ impl Workbench {
             self.close_mention(cx);
         }
         let Some(rv) = self.room.as_ref() else { return };
+        // Handle `/clear` (or `/clear @vendor`) locally to insert a clean context divider.
+        if text.eq_ignore_ascii_case("/clear") || text.to_ascii_lowercase().starts_with("/clear ") {
+            let arg = text[6..].trim().trim_start_matches('@');
+            let vendor = if arg.is_empty() {
+                None
+            } else {
+                match arg.to_ascii_lowercase().as_str() {
+                    "claude" => Some(Vendor::Claude),
+                    "codex" => Some(Vendor::Codex),
+                    "agy" | "antigravity" => Some(Vendor::Agy),
+                    _ => {
+                        self.notify_user(
+                            Tone::Warn,
+                            l.t("用法：/clear 或 /clear @Claude / @Codex / @Antigravity", "Usage: /clear or /clear @Claude / @Codex / @Antigravity"),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                }
+            };
+            let room_id = rv.room.room_id.clone();
+            self.composer.update(cx, |t, cx| t.set_text("", cx));
+            self.attach_files.clear();
+            self.clear_context_for_room(room_id, vendor, cx);
+            return;
+        }
         let files: Vec<String> = self.attach_files.iter().filter(|f| text.contains(f.as_str())).cloned().collect();
         let req = SendRoomMessageRequest {
             room_id: rv.room.room_id.clone(),
@@ -1158,6 +1293,61 @@ impl Workbench {
             if let Err(e) = res {
                 wb.notify_user(Tone::Danger, e);
             }
+        });
+    }
+
+    pub(crate) fn refresh_room_members(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        if let Ok(detail) = Self::engine(cx).get_room_detail(room_id, 1, None) {
+            if let Some(rv) = self.room.as_mut().filter(|rv| rv.room.room_id == room_id) {
+                rv.members = detail.members;
+            }
+        }
+    }
+
+    pub(crate) fn retry_message(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
+        let room_check = room_id.clone();
+        let engine = Self::engine(cx);
+        self.busy.insert((msg_id, "retry"));
+        self.run_async(cx, async move { engine.retry_room_message(&room_id, msg_id).await }, move |wb, res, _| {
+            wb.busy.remove(&(msg_id, "retry"));
+            match res {
+                Ok(result) => {
+                    if wb.current_room_id() == Some(room_check.as_str()) {
+                        if let Some(rv) = wb.room.as_mut() {
+                            for m in result.triggered_messages {
+                                if rv.index_of(m.msg_id).is_none() {
+                                    rv.upsert(m);
+                                }
+                            }
+                            rv.list.scroll_to_end();
+                        }
+                    }
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn clear_context_for_room(&mut self, room_id: String, vendor: Option<Vendor>, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let room_check = room_id.clone();
+        let engine = Self::engine(cx);
+        self.run_async(cx, async move { engine.clear_room_context(&room_id, vendor).await }, move |wb, res, cx| match res {
+            Ok(cleared) => {
+                if wb.current_room_id() == Some(room_check.as_str()) {
+                    wb.refresh_room_members(&room_check, cx);
+                    if let Some(rv) = wb.room.as_mut() {
+                        if rv.index_of(cleared.divider_message.msg_id).is_none() {
+                            rv.upsert(cleared.divider_message);
+                        }
+                        rv.list.scroll_to_end();
+                    }
+                }
+                wb.notify_user(Tone::Neutral, l.t("上下文已清空，新会话已就绪。", "Context cleared; ready for a fresh session."));
+            }
+            Err(e) => wb.notify_user(Tone::Danger, e),
         });
     }
 

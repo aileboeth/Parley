@@ -159,6 +159,13 @@ mod win_desktop {
         pub fn subscribe(&self) -> broadcast::Receiver<DesktopCommand> {
             self.cmd_tx.subscribe()
         }
+
+        /// Update the tray tooltip with privacy-safe status metadata (never message or code content).
+        pub fn set_tray_tooltip(&self, text: &str) {
+            if let Some(tray) = self._tray.as_ref() {
+                let _ = tray.set_tooltip(Some(text));
+            }
+        }
     }
 }
 
@@ -182,6 +189,7 @@ mod win_desktop {
         pub fn subscribe(&self) -> broadcast::Receiver<DesktopCommand> {
             self.cmd_tx.subscribe()
         }
+        pub fn set_tray_tooltip(&self, _text: &str) {}
     }
 }
 
@@ -198,6 +206,13 @@ pub fn apply_global_hotkey(cx: &mut gpui::App, spec: &str) -> Result<(), String>
         return Err("Desktop integration is not initialised".to_string());
     }
     cx.global_mut::<DesktopIntegration>().set_hotkey(spec)
+}
+
+/// Update tray icon tooltip with privacy-safe metadata (room/vendor status only, never content).
+pub fn update_tray_tooltip(cx: &mut gpui::App, text: &str) {
+    if cx.has_global::<DesktopIntegration>() {
+        cx.global::<DesktopIntegration>().set_tray_tooltip(text);
+    }
 }
 
 pub fn create_desktop_channel() -> broadcast::Sender<DesktopCommand> {

@@ -489,3 +489,91 @@ async fn named_pipe_ipc_system_gc_dry_run_and_apply() {
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_phase_b_clear_fork_search_file_and_settings() {
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("phase-b-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "PhaseB"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "phaseb@parley.local"], true).unwrap();
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    std::fs::write(repo_dir.join(".env"), "SECRET=1\n").unwrap();
+    run_git(&repo_dir, &["add", "main.rs"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "init"], true).unwrap();
+
+    let cfg = ParleyConfig::new(parley_home.clone());
+    let engine = ParleyEngine::open(cfg).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // Runtime settings round-trip
+    let updated_cfg = client
+        .call(
+            "settings.update",
+            json!({ "isolate_codex_home": false, "notify_on_complete": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_cfg["isolate_codex_home"], false);
+    assert_eq!(updated_cfg["notify_on_complete"], false);
+
+    // Create room + clear + fork + search + jailed file preview
+    let created = client
+        .call(
+            "rooms.create",
+            json!({
+                "title": "Phase B Room",
+                "repo_path": repo_dir.to_string_lossy(),
+                "members": ["claude", "codex"]
+            }),
+        )
+        .await
+        .unwrap();
+    let rid = created["room"]["room_id"].as_str().unwrap().to_string();
+
+    let cleared = client
+        .call("rooms.clear", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    assert_eq!(cleared["divider_message"]["attachment"]["kind"], "context_clear");
+
+    let searched = client
+        .call("rooms.search", json!({ "query": "新会话开始", "room_id": rid }))
+        .await
+        .unwrap();
+    assert_eq!(searched["total"], 1);
+
+    let forked = client
+        .call(
+            "rooms.fork",
+            json!({ "source_room_id": rid, "title": "Phase B Fork", "include_summary": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forked["room"]["title"], "Phase B Fork");
+
+    let preview = client
+        .call(
+            "rooms.file",
+            json!({ "room_id": rid, "rel_path": "main.rs", "start_line": 1, "end_line": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["total_lines"], 3);
+    assert_eq!(preview["truncated"], true);
+
+    assert!(
+        client
+            .call("rooms.file", json!({ "room_id": rid, "rel_path": ".env" }))
+            .await
+            .is_err(),
+        ".env must be blocked over IPC"
+    );
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

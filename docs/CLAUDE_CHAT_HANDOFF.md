@@ -278,3 +278,29 @@ All room events set `ParleyEvent.job_id = room_id`; `storage.gc` uses `job_id = 
 6. **P2 · Diff Inline Review Comments & Privacy-Safe Tray Notifications** (`diff_view.rs`, `desktop.rs`):
    - Allow clicking a line/hunk in the Diff drawer to insert a `@file:line` comment directly into the composer with `reply_to_msg_id` pre-set.
    - Add optional desktop tray completion alerts when a background room finishes while unfocused — **privacy-safe by default** (show only room title + vendor name, never leak message body or code content into OS notification banners).
+
+---
+
+## 9. Phase B Backend + Core UI Completion (2026-12-12)
+
+Phase B core capabilities are now implemented across `parley-core`, `parley-ipc`, `parley-cli`, and `parley-app` (workspace version stays `0.1.0`):
+
+### 9.1 New Backend, IPC & CLI Capabilities
+- **Extended Runtime Settings Hot-Update** (`models.rs`, `config.rs`, `engine.rs`, `settings.get` / `settings.update`): `SettingsSnapshot` & `GlobalSettingsUpdate` now expose and persist `notify_on_complete`, `isolate_codex_home`, `agy_context_window_tokens`, `agy_auto_rollover_ratio`, `events_max_rows`, and `spill_ttl_days` under `[desktop]` / `[runtime]` in `config.toml`.
+- **Direct-Edit Revert Conflict Guard** (`rooms/orchestrator.rs`, `rooms.revert`, `parley room revert --force`): `DirectRevertEntry` captures post-turn SHA-256 (`after_hash`); `revert_room_message_with_options(room_id, msg_id, force)` aborts cleanly (`reverted: false`, populating `RoomRevertResult.conflict_files`) if subsequent user/agent edits touched those files unless `force: true` is passed.
+- **In-Place Retry (`retry_room_message` / `rooms.retry` / `parley room retry`)**: Retries a failed, cancelled, or finished vendor reply without inserting a duplicate user bubble, rewinding `last_seen_msg_id` if needed.
+- **Soft Context Clear (`clear_room_context` / `rooms.clear` / `parley room clear` & composer `/clear`)**: Resets underlying CLI sessions and persists a `RoomSender::System` divider (`attachment.kind == "context_clear"`). Subsequent turns & handoffs automatically slice history strictly after the latest matching divider while keeping full visible transcript history.
+- **Budgeted Room Fork (`fork_room` / `rooms.fork` / `parley room fork`)**: Creates a fresh topic room inheriting repo/mode/members/model overrides/custom prompt, carrying an optional budgeted `fork_summary` system card (`HandoffReason::RoomFork`, sized for Agy's compact budget so all 3 vendors digest it cleanly).
+- **SQLite FTS5 Room Message Search (`search_room_messages` / `rooms.search` / `parley room search`)**: Trigram FTS5 virtual table (`room_messages_fts`) with automatic insert/update/delete triggers and backfill on upgrade, plus parameterized `LIKE` fallback for 1–2 char CJK/ASCII queries and UTF-8-safe snippets.
+- **Jailed Read-Only File Preview (`read_room_file` / `rooms.file` / `parley room file`)**: Canonicalized workspace jail blocking `..` traversal, symlinks/junctions escaping root, sensitive secrets (`.git/`, `.env` except templates, keys/certs/`auth.json`/`credentials.json`), binary files, and >2 MiB files.
+
+### 9.2 Wired GPUI Frontend (`crates/parley-app/src/`)
+- **Session Recovery / Rollover / Compaction UX** (`ui/mod.rs`, `ui/chat.rs`, `ui/room_modal.rs`): Subscribes to `room.session.recovered`, `room.session.rolled_over`, and `room.member.updated` (`compacted`); header avatars display model/effort + `last_turn_context_tokens` / `turn_count` tooltips and a subtle amber dot when approaching context threshold; room settings modal exposes per-member model/effort overrides, single-member compact & reset buttons, optional 4,000-char custom room instructions, `/clear`, and Fork-with-summary.
+- **Chat Ergonomics & Cards** (`ui/chat.rs`, `ui/cards.rs`, `ui/rail.rs`): Renders centered `/clear` dividers and collapsible `fork_summary` cards; surfaces a persistent **Retry** button on `Error` / `Cancelled` replies; removes `.take(1)` on isolated peer-review cards so all 3 vendors are reachable; upgrades direct revert to two-step conflict confirmation (`force_revert`); adds FTS5 historical message hits under sidebar `Ctrl+K` search and quiet unread dots for background rooms.
+- **Settings & Privacy-Safe Alerts** (`ui/settings.rs`, `desktop.rs`): Adds `notify_on_complete` (updates tray tooltip with room title + vendor status only — zero message/code leakage), `isolate_codex_home` live toggle, and Storage GC Preview / Clean buttons with live `RoomGcReport` counts.
+
+### 9.3 Remaining Optional Polish (Phase C / Claude Code)
+- Diff drawer click-line → inline `@file:line` review comment chip into composer;
+- Clickable Markdown `[file.rs:42]` links opening a read-only file-preview drawer backed by `engine.read_room_file`;
+- Selectable message text, composer `ArrowUp` recall & >32 KiB paste-to-attachment, and `.parley.toml` editor tab in Settings;
+- Spring motion polish and live 3-vendor streaming verification.

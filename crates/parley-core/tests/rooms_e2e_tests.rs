@@ -10,10 +10,13 @@ use tempfile::TempDir;
 use parley_core::config::ParleyConfig;
 use parley_core::engine::ParleyEngine;
 use parley_core::git_ops::{get_dirty_files, run_git};
-use parley_core::models::{CleanupResult, UnblockAction, Vendor, VendorDiagnostic};
+use parley_core::models::{
+    CleanupResult, GlobalSettingsUpdate, UnblockAction, Vendor, VendorDiagnostic,
+};
 use parley_core::rooms::{
     parse_mentions, resolve_auto_chat_targets, resolve_user_targets, CreateRoomRequest,
-    RoomEditMode, RoomGcRequest, RoomMergeRequest, RoomMessageStatus, RoomTurnMode, RoomWaitRequest,
+    ForkRoomRequest, ReadRoomFileRequest, RoomEditMode, RoomGcRequest, RoomMergeRequest,
+    RoomMessageStatus, RoomSearchRequest, RoomSender, RoomTurnMode, RoomWaitRequest,
     SendRoomMessageRequest, UpdateRoomRequest,
 };
 use parley_core::runners::claude::ClaudeRunner;
@@ -2081,5 +2084,372 @@ async fn direct_readonly_revert_respects_user_deleted_tracked_file() {
         !repo_dir.join("hello.txt").exists(),
         "user's pending deletion must be preserved, not restored from HEAD"
     );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_room_message_reuses_user_turn_without_duplicate_bubble() {
+    let tmp = TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, _| {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            let mut r = ok_turn(Vendor::Claude, "", "");
+            r.ok = false;
+            r.exit_code = 1;
+            r.error = "transient network error".to_string();
+            Ok(r)
+        } else {
+            Ok(ok_turn(Vendor::Claude, "sid_retry_ok", "recovered reply"))
+        }
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let first = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "explain borrow checker".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let failed_id = first.triggered_messages[0].msg_id;
+
+    let retried = h.engine.retry_room_message(&rid, failed_id).await.unwrap();
+    assert_eq!(retried.user_message.msg_id, first.user_message.msg_id);
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let detail = h.engine.get_room_detail(&rid, 50, None).unwrap();
+    let user_msgs: Vec<_> = detail
+        .messages
+        .iter()
+        .filter(|m| m.sender == RoomSender::User)
+        .collect();
+    assert_eq!(user_msgs.len(), 1, "retry must NOT insert duplicate user bubble");
+    let done_reply = detail
+        .messages
+        .iter()
+        .find(|m| m.msg_id == retried.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(done_reply.status, RoomMessageStatus::Done);
+    assert_eq!(done_reply.content_md, "recovered reply");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn clear_room_context_inserts_divider_and_excludes_pre_clear_history() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn(Vendor::Claude, "sid_cl", "ok")));
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    send_and_wait(&h.engine, &rid, "OLD_SECRET_TOPIC_XYZ").await;
+    let cleared = h.engine.clear_room_context(&rid, None).await.unwrap();
+    assert_eq!(cleared.divider_message.sender, RoomSender::System);
+    assert_eq!(
+        cleared.divider_message.attachment.as_ref().unwrap().kind,
+        "context_clear"
+    );
+
+    send_and_wait(&h.engine, &rid, "BRAND_NEW_TOPIC_123").await;
+    let turns = h.recorded.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    assert!(turns[1].session_id.is_empty(), "must start fresh session after /clear");
+    assert!(
+        !turns[1].prompt.contains("OLD_SECRET_TOPIC_XYZ"),
+        "pre-/clear history must not leak into fresh post-clear prompt: {}",
+        turns[1].prompt
+    );
+    assert!(turns[1].prompt.contains("BRAND_NEW_TOPIC_123"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_room_carries_budgeted_summary_and_member_settings() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_fk",
+            "Design decision: use SQLite FTS5 trigram.",
+        ))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Original Arch".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            custom_system_prompt: "Keep answers crisp.".to_string().into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude How should we index search?").await;
+
+    let forked = h
+        .engine
+        .fork_room(ForkRoomRequest {
+            source_room_id: rid.clone(),
+            title: Some("Search Implementation".to_string()),
+            up_to_msg_id: None,
+            include_summary: true,
+            edit_mode: None,
+            members: None,
+        })
+        .unwrap();
+    assert_eq!(forked.room.title, "Search Implementation");
+    assert_eq!(forked.room.custom_system_prompt, "Keep answers crisp.");
+    assert!(forked.carried_message_count >= 2);
+    let seed = forked.seed_message.expect("fork should emit summary card");
+    assert_eq!(seed.sender, RoomSender::System);
+    assert_eq!(seed.attachment.as_ref().unwrap().kind, "fork_summary");
+    assert!(seed.content_md.contains("SQLite FTS5 trigram"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_revert_detects_subsequent_conflict_unless_forced() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("hello.txt"), "turn 1 edit\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_dr1", "edited hello.txt"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let sent = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "edit hello.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let msg_id = sent.triggered_messages[0].msg_id;
+
+    // Simulate a later user edit to hello.txt before reverting turn 1.
+    std::fs::write(repo_dir.join("hello.txt"), "user newer edit\n").unwrap();
+
+    // Safe revert must refuse and report conflict without overwriting.
+    let blocked = h.engine.revert_room_message(&rid, msg_id).await.unwrap();
+    assert!(!blocked.reverted);
+    assert_eq!(blocked.conflict_files, vec!["hello.txt".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "user newer edit\n"
+    );
+
+    // Explicit force=true proceeds and restores original content.
+    let forced = h
+        .engine
+        .revert_room_message_with_options(&rid, msg_id, true)
+        .await
+        .unwrap();
+    assert!(forced.reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\n"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn fts5_search_handles_long_terms_and_short_cjk_terms() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_fts",
+            "我们为 Antigravity 实现了缓存自愈和 TokenPulse 共存机制。",
+        ))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Search Room".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "请说明 TokenPulse 清理后的恢复逻辑").await;
+
+    // >=3-char token uses FTS5 trigram index
+    let res_fts = h
+        .engine
+        .search_room_messages(RoomSearchRequest {
+            query: "TokenPulse".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(res_fts.total >= 2);
+    assert!(res_fts.hits.iter().all(|hit| hit.room_id == rid));
+
+    // 2-char CJK token falls back cleanly to parameterized LIKE
+    let res_short = h
+        .engine
+        .search_room_messages(RoomSearchRequest {
+            query: "缓存".to_string(),
+            room_id: Some(rid.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(res_short.total, 1);
+    assert!(res_short.hits[0].snippet.contains("缓存"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_room_file_enforces_jail_and_sensitive_blocklist() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    std::fs::write(repo_dir.join("src_sample.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+    std::fs::write(repo_dir.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(repo_dir.join(".env.example"), "API_KEY=placeholder\n").unwrap();
+    std::fs::write(repo_dir.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let ok = h
+        .engine
+        .read_room_file(ReadRoomFileRequest {
+            room_id: rid.clone(),
+            rel_path: "src_sample.rs".to_string(),
+            start_line: Some(2),
+            end_line: Some(3),
+        })
+        .unwrap();
+    assert_eq!(ok.total_lines, 4);
+    assert_eq!(ok.start_line, 2);
+    assert_eq!(ok.end_line, 3);
+    assert!(ok.truncated);
+    assert_eq!(ok.content, "line2\nline3");
+
+    // .env.example allowed, .env / .git / traversal / binary blocked
+    assert!(h
+        .engine
+        .read_room_file(ReadRoomFileRequest {
+            room_id: rid.clone(),
+            rel_path: ".env.example".to_string(),
+            start_line: None,
+            end_line: None,
+        })
+        .is_ok());
+    for bad in [".env", ".git/HEAD", "../outside.txt", "bin.dat"] {
+        assert!(
+            h.engine
+                .read_room_file(ReadRoomFileRequest {
+                    room_id: rid.clone(),
+                    rel_path: bad.to_string(),
+                    start_line: None,
+                    end_line: None,
+                })
+                .is_err(),
+            "expected `{bad}` to be blocked"
+        );
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_settings_persists_phase_a_and_b_runtime_flags() {
+    let tmp = TempDir::new().unwrap();
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let updated = h
+        .engine
+        .update_settings(GlobalSettingsUpdate {
+            notify_on_complete: Some(false),
+            isolate_codex_home: Some(false),
+            agy_context_window_tokens: Some(64_000),
+            agy_auto_rollover_ratio: Some(0.65),
+            events_max_rows: Some(5_000),
+            spill_ttl_days: Some(7),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!updated.notify_on_complete);
+    assert!(!updated.isolate_codex_home);
+    assert_eq!(updated.agy_context_window_tokens, 64_000);
+    assert!((updated.agy_auto_rollover_ratio - 0.65).abs() < 0.01);
+    assert_eq!(updated.events_max_rows, 5_000);
+    assert_eq!(updated.spill_ttl_days, 7);
+
+    // Reload config from disk and confirm persistence.
+    let reloaded = ParleyConfig::new(h.engine.config_snapshot().parley_home.clone());
+    assert!(!reloaded.notify_on_complete);
+    assert!(!reloaded.isolate_codex_home);
+    assert_eq!(reloaded.agy_context_window_tokens, 64_000);
+    assert_eq!(reloaded.events_max_rows, 5_000);
+    assert_eq!(reloaded.spill_ttl_days, 7);
     h.engine.shutdown().await;
 }

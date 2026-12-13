@@ -314,17 +314,42 @@ impl Workbench {
             );
         }
 
-        // Members: click toggles them in this room.
+        // Members: click toggles them in this room; tooltip shows model/effort + context occupancy.
+        let cfg_snap = Self::engine(cx).config_snapshot();
+        let agy_warn_at = ((cfg_snap.agy_context_window_tokens as f64)
+            * ((cfg_snap.agy_auto_rollover_ratio as f64) * 0.85).clamp(0.40, 0.90)) as u64;
         let mut members = div().flex().flex_none().items_center().gap(px(4.));
         for v in Vendor::ALL {
             let Some(m) = rv.member(v) else { continue };
             let enabled = m.enabled;
             let busy = replying.contains(&v);
-            let tooltip = match (l, enabled) {
+            let ctx_high = enabled
+                && m.last_turn_context_tokens > 0
+                && ((v == Vendor::Agy && agy_warn_at > 0 && m.last_turn_context_tokens >= agy_warn_at)
+                    || m.last_turn_context_tokens >= 120_000);
+            let mut details = Vec::new();
+            if !m.model.trim().is_empty() {
+                details.push(m.model.trim().to_string());
+            }
+            if !m.effort.trim().is_empty() {
+                details.push(m.effort.trim().to_string());
+            }
+            if m.last_turn_context_tokens > 0 {
+                details.push(match l {
+                    super::i18n::Lang::Zh => format!("上下文 {} · {} 轮", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
+                    super::i18n::Lang::En => format!("ctx {} · {} turns", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
+                });
+            }
+            let base_tip = match (l, enabled) {
                 (super::i18n::Lang::Zh, true) => format!("{} · 点击在本群停用", format::member_name(v)),
                 (super::i18n::Lang::Zh, false) => format!("{} · 已停用，点击启用", format::member_name(v)),
                 (super::i18n::Lang::En, true) => format!("{} · click to mute in this room", format::member_name(v)),
                 (super::i18n::Lang::En, false) => format!("{} · muted, click to enable", format::member_name(v)),
+            };
+            let tooltip = if details.is_empty() {
+                base_tip
+            } else {
+                format!("{base_tip}\n{}", details.join(" · "))
             };
             members = members.child(
                 div()
@@ -334,6 +359,19 @@ impl Workbench {
                     .tooltip(tip(tooltip))
                     .on_click(cx.listener(move |wb, _, _, cx| wb.toggle_member(v, cx)))
                     .child(avatar(v, 26.).when(!enabled, |d| d.opacity(0.38)).hover(|s| s.border_color(c(theme::p().BORDER_CONTROL))))
+                    .when(ctx_high && !busy, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(-2.))
+                                .top(px(-2.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(c(theme::p().AMBER_INK))
+                                .border_2()
+                                .border_color(c(theme::p().BG)),
+                        )
+                    })
                     .when(busy, |d| {
                         d.child(
                             div()
@@ -645,6 +683,87 @@ impl Workbench {
         let vendor = m.vendor();
         let active = rec.status.is_active();
 
+        // Compact visual dividers for `/clear` and collapsible system cards for `fork_summary`.
+        if rec.sender == RoomSender::System {
+            if let Some(att) = rec.attachment.as_ref() {
+                if att.kind == "context_clear" {
+                    let label = if !att.summary.is_empty() {
+                        att.summary.clone()
+                    } else {
+                        rec.content_md.clone()
+                    };
+                    return div()
+                        .id(("msg", id as usize))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .py(px(14.))
+                        .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().FAINT))
+                                .child(label),
+                        )
+                        .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)))
+                        .into_any_element();
+                }
+                if att.kind == "fork_summary" {
+                    let open = self.expanded_forks.contains(&id);
+                    let summary = if !att.summary.is_empty() {
+                        att.summary.clone()
+                    } else {
+                        l.t("从其他群分叉带入的上下文摘要", "Context summary carried from forked room").to_string()
+                    };
+                    return div()
+                        .id(("msg", id as usize))
+                        .my(px(8.))
+                        .rounded(px(theme::p().R_CARD))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER))
+                        .bg(c(theme::p().SUBTLE))
+                        .child(
+                            div()
+                                .id("fork-toggle")
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .cursor_pointer()
+                                .text_size(px(theme::p().TEXT_SM))
+                                .text_color(c(theme::p().TEXT_2))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if !wb.expanded_forks.remove(&id) {
+                                        wb.expanded_forks.insert(id);
+                                    }
+                                    wb.remeasure_msg(id);
+                                    cx.notify();
+                                }))
+                                .child(icon("git-branch", 13., theme::p().ICON))
+                                .child(div().flex_1().child(summary))
+                                .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT)),
+                        )
+                        .when(open, |d| {
+                            d.child(
+                                div()
+                                    .px(px(12.))
+                                    .pb(px(10.))
+                                    .pt(px(4.))
+                                    .border_t_1()
+                                    .border_color(c(theme::p().BORDER))
+                                    .text_size(px(theme::p().TEXT_SM))
+                                    .line_height(px(20.))
+                                    .text_color(c(theme::p().TEXT_2))
+                                    .child(markdown::render(&m.blocks(), l)),
+                            )
+                        })
+                        .into_any_element();
+                }
+            }
+        }
+
         let face = match rec.sender {
             RoomSender::Vendor(v) => avatar(v, 28.),
             RoomSender::User => user_avatar(28.),
@@ -839,6 +958,20 @@ impl Workbench {
         }
         if !parts.is_empty() {
             row = row.child(div().flex_none().child(parts.join(" · ")));
+        }
+
+        let can_retry = matches!(rec.status, RoomMessageStatus::Error | RoomMessageStatus::Cancelled)
+            && !rv.room.archived
+            && m.vendor().is_some();
+        if can_retry {
+            let retrying = self.busy.contains(&(id, "retry"));
+            row = row.child(
+                small_btn("retry-msg", false)
+                    .tooltip(tip(l.t("原地重试这条回复（不会重复发出你的提问）", "Retry this reply in place (no duplicate user message)")))
+                    .on_click(cx.listener(move |wb, _, _, cx| wb.retry_message(id, cx)))
+                    .child(icon("refresh", 12., theme::p().ICON))
+                    .child(if retrying { l.t("重试中…", "Retrying…") } else { l.t("重试", "Retry") }),
+            );
         }
 
         let copy_text = m.text().to_string();

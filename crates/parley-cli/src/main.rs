@@ -15,10 +15,11 @@ use serde_json::{json, Value};
 
 use parley_core::{
     default_parley_home, normalize_path, CompactMemberResult, ConsultRequest, CreateRoomRequest,
-    DelegateRequest, JobFilter, JobKind, JobRecord, MergeRequest, ParleyConfig, ParleyEngine,
-    ParleyError, ReviewRequest, RoomDetail, RoomEditMode, RoomGcReport, RoomGcRequest,
-    RoomMemberRecord, RoomMergeRequest, RoomRecord, RoomWaitRequest, SendRoomMessageRequest,
-    UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
+    DelegateRequest, ForkRoomRequest, JobFilter, JobKind, JobRecord, MergeRequest, ParleyConfig,
+    ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest, RoomDetail, RoomEditMode,
+    RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord, RoomMergeRequest, RoomRecord,
+    RoomSearchRequest, RoomSearchResult, RoomWaitRequest, SendRoomMessageRequest, UnblockAction,
+    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -356,7 +357,67 @@ enum RoomCommands {
         keep_branch: bool,
     },
     /// Revert a direct-edit change card back to its pre-turn snapshot
-    Revert { room_id: String, msg_id: i64 },
+    Revert {
+        room_id: String,
+        msg_id: i64,
+        /// Overwrite files even if modified after the turn finished
+        #[arg(long)]
+        force: bool,
+    },
+    /// Retry a failed, cancelled, or finished AI reply without duplicating the user message
+    Retry {
+        room_id: String,
+        msg_id: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Soft-clear native context (/clear) with a visible timeline divider
+    Clear {
+        room_id: String,
+        #[arg(long)]
+        vendor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a room into a new topic room carrying a budgeted context summary
+    Fork {
+        source_room_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        up_to_msg_id: Option<i64>,
+        #[arg(long)]
+        no_summary: bool,
+        #[arg(long)]
+        edit_mode: Option<String>,
+        #[arg(long, default_value = "")]
+        members: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Full-text search across room messages (SQLite FTS5 trigram + short-token fallback)
+    Search {
+        query: String,
+        #[arg(long)]
+        room_id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only jailed preview of a file inside a room's workspace/repository
+    File {
+        room_id: String,
+        rel_path: String,
+        #[arg(long)]
+        start_line: Option<usize>,
+        #[arg(long)]
+        end_line: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Resolve a safety-blocked room message card (discard or apply_patch)
     Unblock {
         room_id: String,
@@ -817,14 +878,64 @@ fn dispatch_standalone<'a>(
         "rooms.revert" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             serde_json::to_value(
                 engine
-                    .revert_room_message(rid, msg_id)
+                    .revert_room_message_with_options(rid, msg_id, force)
                     .await
                     .map_err(map_err)?,
             )
             .map_err(json_err)
         }),
+        "rooms.retry" => Box::pin(async move {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
+            serde_json::to_value(
+                engine
+                    .retry_room_message(rid, msg_id)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }),
+        "rooms.clear" => Box::pin(async move {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s).map_err(map_err)?),
+                _ => None,
+            };
+            serde_json::to_value(
+                engine
+                    .clear_room_context(rid, vendor)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }),
+        "rooms.fork" => {
+            let res = serde_json::from_value::<ForkRoomRequest>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.fork_room(req).map_err(map_err))
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "rooms.search" => {
+            let res = serde_json::from_value::<RoomSearchRequest>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.search_room_messages(req).map_err(map_err))
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "rooms.file" => {
+            let res = serde_json::from_value::<ReadRoomFileRequest>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.read_room_file(req).map_err(map_err))
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
         other => Box::pin(std::future::ready(Err(format!(
             "Unsupported standalone method: {other}"
         )))),
@@ -1952,14 +2063,206 @@ fn run_room_command<'a>(
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
-        RoomCommands::Revert { room_id, msg_id } => {
+        RoomCommands::Revert {
+            room_id,
+            msg_id,
+            force,
+        } => {
             let res = backend
                 .call(
                     "rooms.revert",
-                    json!({ "room_id": room_id, "msg_id": msg_id }),
+                    json!({ "room_id": room_id, "msg_id": msg_id, "force": force }),
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::Retry {
+            room_id,
+            msg_id,
+            json: as_json,
+        } => {
+            let res = backend
+                .call(
+                    "rooms.retry",
+                    json!({ "room_id": room_id, "msg_id": msg_id }),
+                )
+                .await?;
+            if let Some(engine) = backend.standalone_engine() {
+                if !as_json {
+                    eprintln!("[parley] --standalone: waiting for retried reply in `{room_id}`...");
+                }
+                let settled = engine
+                    .wait_for_room(RoomWaitRequest {
+                        room_id: room_id.clone(),
+                        timeout_sec: 0.0,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&settled).unwrap());
+                } else {
+                    for m in settled.latest_messages.into_iter().rev().take(3).rev() {
+                        println!(
+                            "\n[#{id} {sender} · {status}]\n{body}",
+                            id = m.msg_id,
+                            sender = m.sender.display_label(),
+                            status = m.status,
+                            body = m.content_md
+                        );
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
+            Ok(0)
+        }
+        RoomCommands::Clear {
+            room_id,
+            vendor,
+            json: as_json,
+        } => {
+            let res = backend
+                .call(
+                    "rooms.clear",
+                    json!({ "room_id": room_id, "vendor": vendor }),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let id = res
+                    .get("divider_message")
+                    .and_then(|m| m.get("msg_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                println!("room_id={room_id} context_cleared divider_msg_id={id}");
+            }
+            Ok(0)
+        }
+        RoomCommands::Fork {
+            source_room_id,
+            title,
+            up_to_msg_id,
+            no_summary,
+            edit_mode,
+            members,
+            json: as_json,
+        } => {
+            let parsed_mode = match edit_mode {
+                Some(ref m) => Some(RoomEditMode::from_str(m).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let parsed_members: Vec<Vendor> = members
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Vendor::from_str(s).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let req = ForkRoomRequest {
+                source_room_id,
+                title,
+                up_to_msg_id,
+                include_summary: !no_summary,
+                edit_mode: parsed_mode,
+                members: if parsed_members.is_empty() {
+                    None
+                } else {
+                    Some(parsed_members)
+                },
+            };
+            let res = backend
+                .call("rooms.fork", serde_json::to_value(&req).unwrap())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let new_id = res
+                    .get("room")
+                    .and_then(|r| r.get("room_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let new_title = res
+                    .get("room")
+                    .and_then(|r| r.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let carried = res
+                    .get("carried_message_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!("forked room_id={new_id} title={new_title:?} carried_messages={carried}");
+            }
+            Ok(0)
+        }
+        RoomCommands::Search {
+            query,
+            room_id,
+            all,
+            limit,
+            json: as_json,
+        } => {
+            let req = RoomSearchRequest {
+                query,
+                room_id,
+                include_archived: all,
+                limit: Some(limit),
+            };
+            let res = backend
+                .call("rooms.search", serde_json::to_value(&req).unwrap())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let parsed: RoomSearchResult =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!("Found {} hit(s) for {:?}:", parsed.total, parsed.query);
+                for h in parsed.hits {
+                    println!(
+                        "  [{} #{} · {} · {}] {}",
+                        h.room_id,
+                        h.msg_id,
+                        h.room_title,
+                        h.sender.display_label(),
+                        h.snippet
+                    );
+                }
+            }
+            Ok(0)
+        }
+        RoomCommands::File {
+            room_id,
+            rel_path,
+            start_line,
+            end_line,
+            json: as_json,
+        } => {
+            let req = ReadRoomFileRequest {
+                room_id,
+                rel_path,
+                start_line,
+                end_line,
+            };
+            let res = backend
+                .call("rooms.file", serde_json::to_value(&req).unwrap())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let preview: RoomFilePreview =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "# {} (lines {}-{} of {}, {} bytes)",
+                    preview.rel_path,
+                    preview.start_line,
+                    preview.end_line,
+                    preview.total_lines,
+                    preview.size_bytes
+                );
+                for (idx, line) in preview.content.lines().enumerate() {
+                    println!("{:>5} | {}", preview.start_line + idx, line);
+                }
+            }
             Ok(0)
         }
         RoomCommands::Unblock {
@@ -2293,5 +2596,107 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_phase_b_room_subcommands() {
+        let retry = parse(&["parley", "room", "retry", "rm_1234", "42", "--json"]).unwrap();
+        assert!(matches!(
+            retry.command,
+            Commands::Room {
+                action: RoomCommands::Retry {
+                    ref room_id,
+                    msg_id: 42,
+                    json: true
+                }
+            } if room_id == "rm_1234"
+        ));
+
+        let clear = parse(&["parley", "room", "clear", "rm_1234", "--vendor", "agy"]).unwrap();
+        assert!(matches!(
+            clear.command,
+            Commands::Room {
+                action: RoomCommands::Clear {
+                    ref room_id,
+                    vendor: Some(ref v),
+                    json: false
+                }
+            } if room_id == "rm_1234" && v == "agy"
+        ));
+
+        let fork = parse(&[
+            "parley",
+            "room",
+            "fork",
+            "rm_1234",
+            "--title",
+            "New Branch",
+            "--up-to-msg-id",
+            "99",
+            "--no-summary",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fork.command,
+            Commands::Room {
+                action: RoomCommands::Fork {
+                    ref source_room_id,
+                    title: Some(ref t),
+                    up_to_msg_id: Some(99),
+                    no_summary: true,
+                    ..
+                }
+            } if source_room_id == "rm_1234" && t == "New Branch"
+        ));
+
+        let search = parse(&["parley", "room", "search", "TokenPulse", "--all", "--limit", "15"]).unwrap();
+        assert!(matches!(
+            search.command,
+            Commands::Room {
+                action: RoomCommands::Search {
+                    ref query,
+                    all: true,
+                    limit: 15,
+                    ..
+                }
+            } if query == "TokenPulse"
+        ));
+
+        let file = parse(&[
+            "parley",
+            "room",
+            "file",
+            "rm_1234",
+            "src/lib.rs",
+            "--start-line",
+            "10",
+            "--end-line",
+            "50",
+        ])
+        .unwrap();
+        assert!(matches!(
+            file.command,
+            Commands::Room {
+                action: RoomCommands::File {
+                    ref room_id,
+                    ref rel_path,
+                    start_line: Some(10),
+                    end_line: Some(50),
+                    ..
+                }
+            } if room_id == "rm_1234" && rel_path == "src/lib.rs"
+        ));
+
+        let revert = parse(&["parley", "room", "revert", "rm_1234", "7", "--force"]).unwrap();
+        assert!(matches!(
+            revert.command,
+            Commands::Room {
+                action: RoomCommands::Revert {
+                    ref room_id,
+                    msg_id: 7,
+                    force: true
+                }
+            } if room_id == "rm_1234"
+        ));
     }
 }
