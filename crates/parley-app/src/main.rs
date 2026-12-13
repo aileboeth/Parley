@@ -38,7 +38,7 @@ fn fatal(message: &str, headless: bool) -> ! {
     std::process::exit(1);
 }
 
-fn open_main_window(cx: &mut App, ipc_online: bool) {
+fn open_main_window_with_room(cx: &mut App, ipc_online: bool, focus_room: Option<String>) {
     // A large workbench window, but never larger than the work area of the primary display.
     let (mut w, mut h) = (px(1440.0), px(900.0));
     if let Some(display) = cx.primary_display() {
@@ -54,13 +54,29 @@ fn open_main_window(cx: &mut App, ipc_online: bool) {
                 title: Some("Parley".into()),
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(1100.0), px(640.0))),
+            window_min_size: Some(size(px(900.0), px(580.0))),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| ui::Workbench::new(window, cx, ipc_online)),
+        move |window, cx| {
+            cx.new(|cx| {
+                cx.observe_window_activation(window, |_, window, cx| {
+                    crate::desktop::note_window_activation(cx, window.is_window_active());
+                })
+                .detach();
+                let mut wb = ui::Workbench::new(window, cx, ipc_online);
+                if let Some(rid) = focus_room {
+                    wb.focus_room_from_notification(rid, window, cx);
+                }
+                wb
+            })
+        },
     )
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+fn open_main_window(cx: &mut App, ipc_online: bool) {
+    open_main_window_with_room(cx, ipc_online, None);
 }
 
 /// Bring the existing workbench window to the foreground (tray click, hotkey, second launch).
@@ -71,6 +87,42 @@ fn show_main_window(cx: &mut App, ipc_online: bool) {
             cx.activate(true);
         }
         None => open_main_window(cx, ipc_online),
+    }
+}
+
+/// Toggle the workbench window: minimize if currently visible & focused, else show & focus.
+fn toggle_main_window(cx: &mut App, ipc_online: bool) {
+    match cx.windows().first().copied() {
+        Some(handle) => {
+            let gpui_active = handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false);
+            if crate::desktop::should_minimize_on_toggle(cx, gpui_active) {
+                let _ = handle.update(cx, |_, window, _| window.minimize_window());
+            } else {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                cx.activate(true);
+            }
+        }
+        None => open_main_window(cx, ipc_online),
+    }
+}
+
+/// Show & focus the workbench window and jump directly to the notified room.
+fn focus_room_in_main_window(cx: &mut App, ipc_online: bool, room_id: String) {
+    match cx.windows().first().copied() {
+        Some(handle) => {
+            if let Some(wb_handle) = handle.downcast::<ui::Workbench>() {
+                let _ = wb_handle.update(cx, |wb, window, cx| {
+                    window.activate_window();
+                    wb.focus_room_from_notification(room_id, window, cx);
+                });
+            } else {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            cx.activate(true);
+        }
+        None => open_main_window_with_room(cx, ipc_online, Some(room_id)),
     }
 }
 
@@ -200,8 +252,14 @@ fn main() {
         cx.spawn(async move |cx| {
             loop {
                 match desktop_rx.recv().await {
-                    Ok(DesktopCommand::ShowOrFocus | DesktopCommand::ToggleWindow) => {
+                    Ok(DesktopCommand::ShowOrFocus) => {
                         let _ = cx.update(|cx| show_main_window(cx, ipc_online));
+                    }
+                    Ok(DesktopCommand::ToggleWindow) => {
+                        let _ = cx.update(|cx| toggle_main_window(cx, ipc_online));
+                    }
+                    Ok(DesktopCommand::FocusRoom(room_id)) => {
+                        let _ = cx.update(|cx| focus_room_in_main_window(cx, ipc_online, room_id));
                     }
                     Ok(DesktopCommand::UpdateHotkey(spec)) => {
                         let _ = cx.update(|cx| {

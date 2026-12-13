@@ -27,4 +27,4 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 global-hotkey.workspace = true
-tray-icon.workspace = true
+windows.workspace = true

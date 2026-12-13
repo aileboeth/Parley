@@ -1,12 +1,13 @@
-//! Settings: language, look, global hotkey (unbound by default), close-to-tray,
-//! session hygiene & storage GC, vendor diagnostics, isolated Claude login, and
-//! GitHub Releases auto-update + repository links.
+//! Settings: four calm tabs (General, Agents & login, Permissions & timeouts, Storage & updates),
+//! language, look, global hotkey (unbound by default), close-to-tray + native notifications,
+//! session hygiene & storage GC, vendor diagnostics + 3-vendor terminal login, model catalog
+//! status, and GitHub Releases auto-update + repository links.
 
 use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use parley_core::{
-    detect_install_kind, open_external_url, ClaudeWritePermission, GlobalSettingsUpdate,
-    InstallKind, RoomGcReport, RoomGcRequest, StagedUpdate, UpdateCheckResult,
-    UpdateDownloadProgress, Vendor, ENGINE_VERSION, RELEASES_URL, REPO_URL,
+    detect_install_kind, open_external_url, CatalogSource, ClaudeWritePermission,
+    GlobalSettingsUpdate, InstallKind, RoomGcReport, RoomGcRequest, StagedUpdate,
+    UpdateCheckResult, UpdateDownloadProgress, Vendor, ENGINE_VERSION, RELEASES_URL, REPO_URL,
 };
 
 use super::components::{
@@ -20,6 +21,15 @@ use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, c, ThemeKind};
 use super::{Load, Workbench};
 use crate::host::ParleyHost;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Agents,
+    Permissions,
+    StorageUpdates,
+}
 
 #[derive(Clone, Debug)]
 pub enum UpdatePhase {
@@ -81,6 +91,7 @@ impl UpdatePhase {
 }
 
 pub struct SettingsState {
+    pub tab: SettingsTab,
     pub hotkey: Entity<TextInput>,
     pub hotkey_status: Option<(bool, SharedString)>,
     pub gc_busy: bool,
@@ -113,6 +124,7 @@ impl SettingsState {
             _ => {}
         });
         Self {
+            tab: SettingsTab::General,
             hotkey,
             hotkey_status: None,
             gc_busy: false,
@@ -125,26 +137,57 @@ impl SettingsState {
 }
 
 impl Workbench {
+    /// Persist a `GlobalSettingsUpdate` off the UI thread so `config.toml` disk writes never stall GPUI.
+    fn update_global_settings(
+        &mut self,
+        update: GlobalSettingsUpdate,
+        reload_doctor: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_blocking(
+            cx,
+            move |eng| eng.update_settings(update).map(|_| ()),
+            move |wb, res, cx| match res {
+                Ok(()) => {
+                    if reload_doctor {
+                        wb.load_doctor(cx);
+                        wb.refresh_models(None, true, cx);
+                    }
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            },
+        );
+    }
+
     /// Register with the OS first; persist only what the OS accepted.
     fn apply_hotkey(&mut self, spec: String, cx: &mut Context<Self>) {
         let l = self.lang;
-        let status = match crate::desktop::apply_global_hotkey(cx, &spec) {
+        match crate::desktop::apply_global_hotkey(cx, &spec) {
             Ok(()) => {
+                let spec_for_msg = spec.clone();
                 let update = GlobalSettingsUpdate {
-                    global_hotkey: Some(spec.clone()),
+                    global_hotkey: Some(spec),
                     ..Default::default()
                 };
-                match Self::engine(cx).update_settings(update) {
-                    Ok(_) if spec.is_empty() => {
-                        (true, l.t("已解除全局快捷键。", "Global hotkey unbound.").into())
-                    }
-                    Ok(_) => (true, format!("{} {spec}", l.t("已绑定：", "Bound:")).into()),
-                    Err(e) => (false, e.to_string().into()),
-                }
+                self.run_blocking(
+                    cx,
+                    move |eng| eng.update_settings(update).map(|_| ()),
+                    move |wb, res, _| {
+                        wb.settings.hotkey_status = Some(match res {
+                            Ok(()) if spec_for_msg.is_empty() => {
+                                (true, l.t("已解除全局快捷键。", "Global hotkey unbound.").into())
+                            }
+                            Ok(()) => (true, format!("{} {spec_for_msg}", l.t("已绑定：", "Bound:")).into()),
+                            Err(e) => (false, e.into()),
+                        });
+                    },
+                );
             }
-            Err(e) => (false, format!("{} {e}", l.t("没有保存：", "Not saved:")).into()),
-        };
-        self.settings.hotkey_status = Some(status);
+            Err(e) => {
+                self.settings.hotkey_status =
+                    Some((false, format!("{} {e}", l.t("没有保存：", "Not saved:")).into()));
+            }
+        }
         cx.notify();
     }
 
@@ -169,10 +212,16 @@ impl Workbench {
     }
 
     pub(crate) fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
-        if let Err(e) = open_external_url(url) {
-            self.notify_user(Tone::Danger, e.to_string());
-            cx.notify();
-        }
+        let url = url.to_string();
+        self.run_blocking(
+            cx,
+            move |_| open_external_url(&url),
+            |wb, res, _| {
+                if let Err(e) = res {
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+        );
     }
 
     pub(crate) fn check_for_updates(&mut self, force: bool, silent: bool, cx: &mut Context<Self>) {
@@ -281,25 +330,29 @@ impl Workbench {
 
         let l = self.lang;
         let pid = std::process::id();
-        match Self::engine(cx).apply_staged_update(&staged, pid) {
-            Ok(res) => {
-                if res.should_quit {
-                    self.settings.update = UpdatePhase::Applying(
-                        l.t(
-                            "正在退出并启动更新程序，稍后将自动重新打开 Parley…",
-                            "Closing Parley to apply the verified update and relaunch…",
-                        )
-                        .to_string(),
-                    );
-                    cx.global::<ParleyHost>().quit_app();
-                } else {
-                    self.notify_user(Tone::Success, res.message);
+        self.run_blocking(
+            cx,
+            move |eng| eng.apply_staged_update(&staged, pid),
+            move |wb, res, cx| match res {
+                Ok(res) => {
+                    if res.should_quit {
+                        wb.settings.update = UpdatePhase::Applying(
+                            l.t(
+                                "正在退出并启动更新程序，稍后将自动重新打开 Parley…",
+                                "Closing Parley to apply the verified update and relaunch…",
+                            )
+                            .to_string(),
+                        );
+                        cx.global::<ParleyHost>().quit_app();
+                    } else {
+                        wb.notify_user(Tone::Success, res.message);
+                    }
                 }
-            }
-            Err(e) => {
-                self.settings.update = UpdatePhase::Failed(e.to_string());
-            }
-        }
+                Err(e) => {
+                    wb.settings.update = UpdatePhase::Failed(e);
+                }
+            },
+        );
         cx.notify();
     }
 
@@ -614,11 +667,82 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let l = self.lang;
-        let host = cx.global::<ParleyHost>();
-        let settings = host.engine.settings();
-        let pipe = host.pipe_name.clone();
+        let tab = self.settings.tab;
+        let has_update_dot = self.settings.update.has_attention();
+        let has_agent_attention = self.doctor.ready().map(|rep| {
+            Vendor::ALL.into_iter().any(|v| {
+                rep.vendors
+                    .get(v.as_str())
+                    .map(|d| !d.available || d.auth_initialized == Some(false))
+                    .unwrap_or(false)
+            })
+        }).unwrap_or(false);
 
-        let update_banner = self.render_update_banner(cx);
+        let tab_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .pb(px(4.))
+            .child(
+                segmented()
+                    .child(
+                        segment("set-tab-general", l.t("常规", "General"), tab == SettingsTab::General)
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.settings.tab = SettingsTab::General;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        segment("set-tab-agents", l.t("代理与登录", "Agents & login"), tab == SettingsTab::Agents)
+                            .when(has_agent_attention && tab != SettingsTab::Agents, |d| {
+                                d.gap(px(5.)).child(div().size(px(5.)).rounded_full().bg(c(theme::p().AMBER_INK)))
+                            })
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.settings.tab = SettingsTab::Agents;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        segment("set-tab-perms", l.t("权限与超时", "Permissions & timeouts"), tab == SettingsTab::Permissions)
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.settings.tab = SettingsTab::Permissions;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        segment("set-tab-storage", l.t("存储与更新", "Storage & updates"), tab == SettingsTab::StorageUpdates)
+                            .when(has_update_dot && tab != SettingsTab::StorageUpdates, |d| {
+                                d.gap(px(5.)).child(div().size(px(5.)).rounded_full().bg(c(theme::p().BLUE)))
+                            })
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.settings.tab = SettingsTab::StorageUpdates;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let content = match tab {
+            SettingsTab::General => self.render_settings_general(cx),
+            SettingsTab::Agents => self.render_settings_agents(cx),
+            SettingsTab::Permissions => self.render_settings_permissions(cx),
+            SettingsTab::StorageUpdates => self.render_settings_storage_updates(cx),
+        };
+
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .px(px(24.))
+            .py(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .child(tab_bar)
+            .child(content)
+    }
+
+    fn render_settings_general(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let l = self.lang;
+        let settings = cx.global::<ParleyHost>().engine.settings();
 
         let lang_row = div().flex().child(
             segmented()
@@ -629,6 +753,8 @@ impl Workbench {
         let look = theme::kind();
         let serif = self.prefs.serif_ai;
         let look_row = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -654,9 +780,10 @@ impl Workbench {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().w(px(330.)).child(self.settings.hotkey.clone()))
+                    .child(div().w(px(300.)).min_w(px(180.)).child(self.settings.hotkey.clone()))
                     .child(button("hotkey-apply", l.t("应用", "Apply"), BtnKind::Primary).on_click(cx.listener(|wb, _, _, cx| {
                         let spec = wb.settings.hotkey.read(cx).text().trim().to_string();
                         wb.apply_hotkey(spec, cx);
@@ -681,6 +808,8 @@ impl Workbench {
         let tray = settings.minimize_to_tray;
         let notify_done = settings.notify_on_complete;
         let tray_row = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -690,26 +819,217 @@ impl Workbench {
                     "Keep running in the tray when the window closes: jobs continue and the parley CLI still connects",
                 ))
                 .on_click(cx.listener(move |wb, _, _, cx| {
-                    let update = GlobalSettingsUpdate { minimize_to_tray: Some(!tray), ..Default::default() };
-                    if let Err(e) = Self::engine(cx).update_settings(update) {
-                        wb.notify_user(Tone::Danger, e.to_string());
-                    }
-                    cx.notify();
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate { minimize_to_tray: Some(!tray), ..Default::default() },
+                        false,
+                        cx,
+                    );
                 })),
             )
             .child(
                 check_box("notify-done", notify_done, l.t(
-                    "后台回复完成时在托盘与侧边栏轻提醒（绝不显示消息正文或代码）",
-                    "Show quiet tray & sidebar indicator when background replies finish (never leaks message or code content)",
+                    "窗口在后台时弹出系统通知与侧边栏提醒（仅显示群名与状态，绝不泄露消息正文或代码）",
+                    "Send Windows notification & sidebar dot when background replies finish (room & status only, never message or code)",
                 ))
                 .on_click(cx.listener(move |wb, _, _, cx| {
-                    let update = GlobalSettingsUpdate { notify_on_complete: Some(!notify_done), ..Default::default() };
-                    if let Err(e) = Self::engine(cx).update_settings(update) {
-                        wb.notify_user(Tone::Danger, e.to_string());
-                    }
-                    cx.notify();
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate { notify_on_complete: Some(!notify_done), ..Default::default() },
+                        false,
+                        cx,
+                    );
                 })),
             );
+
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(section(l.t("界面语言", "Language"), None, lang_row))
+            .child(section(
+                l.t("界面风格", "Look"),
+                Some(l.t("清爽工具：冷白、细线，像 Linear / Raycast。米白：米白底、墨黑字、陶土橙点缀、衬线标题，像 anthropic.com。切换马上生效。", "Crisp: cool white and hairlines, like Linear / Raycast. Ivory: ivory ground, ink text, a clay accent and serif titles, like anthropic.com. Applies at once.")),
+                look_row,
+            ))
+            .child(section(
+                l.t("全局快捷键", "Global hotkey"),
+                Some(l.t("默认不绑定。设置后在任何地方按下即可呼出或收起 Parley；被别的程序占用时不会保存。", "Unbound by default. Once set, pressing it toggles Parley forward or hidden from anywhere; taken shortcuts are not saved.")),
+                hotkey_row,
+            ))
+            .child(section(l.t("关闭窗口与提醒", "Window & alerts"), None, tray_row))
+    }
+
+    fn render_settings_agents(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let l = self.lang;
+        let refreshing_models = self.is_refreshing_models();
+
+        let mut vendors = div()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::p().R_CARD))
+            .border_1()
+            .border_color(c(theme::p().BORDER))
+            .overflow_hidden();
+
+        match &self.doctor {
+            Load::Ready(report) => {
+                for (ix, v) in Vendor::ALL.into_iter().enumerate() {
+                    let Some(d) = report.vendors.get(v.as_str()) else { continue };
+                    let cat = self.model_catalog.vendors.get(v.as_str());
+                    let mut facts: Vec<String> = Vec::new();
+                    let effective_model = d
+                        .configured_model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| cat.map(|c| c.default_model.as_str()).filter(|s| !s.is_empty()));
+                    if let Some(m) = effective_model {
+                        facts.push(format!("{} {m}", l.t("默认模型", "default")));
+                    }
+                    if let Some(cat) = cat {
+                        let src = match cat.source {
+                            CatalogSource::LiveCli => l.t("实时检测", "live"),
+                            CatalogSource::LocalCache => l.t("本地缓存", "cached"),
+                            CatalogSource::Fallback => l.t("内置列表", "fallback"),
+                        };
+                        facts.push(match l {
+                            Lang::Zh => format!("{} 个可选模型（{src}）", cat.models.len()),
+                            Lang::En => format!("{} models ({src})", cat.models.len()),
+                        });
+                    }
+                    if let Some(p) = &d.model_provider {
+                        if !p.is_empty() {
+                            facts.push(format!("{} {p}", l.t("提供方", "provider")));
+                        }
+                    }
+                    if let Some(e) = &d.model_reasoning_effort {
+                        if !e.is_empty() {
+                            facts.push(format!("{} {e}", l.t("推理强度", "effort")));
+                        }
+                    }
+                    if let Some(am) = &d.auth_method {
+                        if !am.is_empty() {
+                            match &d.plan_tier {
+                                Some(tier) if !tier.is_empty() => facts.push(format!("{am} ({tier})")),
+                                _ => facts.push(am.clone()),
+                            }
+                        }
+                    }
+                    if d.isolated_from_ide == Some(true) {
+                        facts.push(l.t("独立目录隔离", "isolated home").into());
+                    } else if v == Vendor::Claude && d.available {
+                        facts.push(l.t("复用本机 Claude 登录", "system default login").into());
+                    }
+                    let (glyph_name, state) = if !d.available {
+                        ("failed", l.t("没找到", "Not found"))
+                    } else if d.auth_initialized == Some(false) {
+                        ("review", l.t("还没登录", "Not signed in"))
+                    } else {
+                        ("ok", l.t("可用", "Ready"))
+                    };
+                    let needs_login = d.available && d.auth_initialized == Some(false);
+                    let claude_isolated = d.isolated_from_ide == Some(true);
+                    let login_cmd = d.login_command.clone().unwrap_or_else(|| default_login_cmd(v).to_string());
+                    let login_hint = if v == Vendor::Claude && claude_isolated {
+                        l.t(
+                            "当前已开启 Claude 独立目录隔离，需在这里运行一次 `claude auth login`；关闭隔离即可直接复用本机登录。",
+                            "Isolated Claude home is enabled; run `claude auth login` once here, or disable isolation to reuse your system login.",
+                        )
+                        .to_string()
+                    } else {
+                        match l {
+                            Lang::Zh => format!("未检测到登录态；点击右侧按钮在内置终端运行 `{login_cmd}` 即可。"),
+                            Lang::En => format!("Not signed in; click Sign in to run `{login_cmd}` in the built-in terminal."),
+                        }
+                    };
+                    vendors = vendors.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(12.))
+                            .px(px(14.))
+                            .py(px(12.))
+                            .when(ix > 0, |el| el.border_t_1().border_color(c(theme::p().BORDER)))
+                            .child(div().pt(px(1.)).child(brand(v, 20.)))
+                            .child(
+                                grow()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format::vendor_name(v)))
+                                            .child(glyph(glyph_name, 13.))
+                                            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(state)),
+                                    )
+                                    .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).truncate().child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
+                                    .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
+                                    .when(needs_login, |el| {
+                                        el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(login_hint))
+                                    })
+                                    .when(!d.available && !d.hint.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().RED_INK)).child(d.hint.clone()))),
+                            )
+                            .when(needs_login, |el| {
+                                el.child(
+                                    button(("vendor-login", v as usize), l.t("在内置终端登录", "Sign in"), BtnKind::Primary)
+                                        .on_click(cx.listener(move |wb, _, window, cx| wb.open_vendor_login(v, window, cx))),
+                                )
+                            }),
+                    );
+                }
+            }
+            Load::Failed(e) => {
+                vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().RED_INK)).child(e.clone()))
+            }
+            _ => {
+                vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().MUTED)).child(l.t("正在检测三家 CLI…", "Checking the three CLIs…")))
+            }
+        }
+
+        let actions = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(if refreshing_models {
+                button_disabled("refresh-models-btn", l.t("正在刷新模型…", "Refreshing models…"))
+            } else {
+                button_icon("refresh-models-btn", "refresh", l.t("刷新模型列表", "Refresh models"), BtnKind::Secondary)
+                    .on_click(cx.listener(|wb, _, _, cx| wb.refresh_models(None, true, cx)))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().MUTED))
+                    .child(l.t(
+                        "自动从本地配置与官方 CLI 读取可用模型和推理强度，不消耗任何额度。",
+                        "Auto-discovers available models and reasoning efforts from official CLIs using zero tokens.",
+                    )),
+            );
+
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(section(
+                l.t("三家代理与模型检测", "Vendors & model discovery"),
+                Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),
+                div().flex().flex_col().gap(px(12.)).child(vendors).child(actions),
+            ))
+    }
+
+    fn render_settings_permissions(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let l = self.lang;
+        let settings = cx.global::<ParleyHost>().engine.settings();
 
         let auto_undo = settings.direct_auto_undo_commits;
         let set_auto_undo = |on: bool| {
@@ -717,14 +1037,16 @@ impl Workbench {
                 if on == auto_undo {
                     return;
                 }
-                let update = GlobalSettingsUpdate { direct_auto_undo_commits: Some(on), ..Default::default() };
-                if let Err(e) = Self::engine(cx).update_settings(update) {
-                    wb.notify_user(Tone::Danger, e.to_string());
-                }
-                cx.notify();
+                wb.update_global_settings(
+                    GlobalSettingsUpdate { direct_auto_undo_commits: Some(on), ..Default::default() },
+                    false,
+                    cx,
+                );
             }
         };
         let direct_row = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -754,21 +1076,22 @@ impl Workbench {
                 if perm == claude_perm {
                     return;
                 }
-                let update = GlobalSettingsUpdate {
-                    claude_write_permission: Some(perm),
-                    ..Default::default()
-                };
-                if let Err(e) = Self::engine(cx).update_settings(update) {
-                    wb.notify_user(Tone::Danger, e.to_string());
-                }
-                cx.notify();
+                wb.update_global_settings(
+                    GlobalSettingsUpdate {
+                        claude_write_permission: Some(perm),
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
             }
         };
         let claude_row = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(10.))
-            .min_w(px(0.))
             .child(
                 div()
                     .flex()
@@ -822,14 +1145,14 @@ impl Workbench {
                 )
                 .min_w(px(0.))
                 .on_click(cx.listener(move |wb, _, _, cx| {
-                    let update = GlobalSettingsUpdate {
-                        claude_load_project_instructions: Some(!claude_instructions),
-                        ..Default::default()
-                    };
-                    if let Err(e) = Self::engine(cx).update_settings(update) {
-                        wb.notify_user(Tone::Danger, e.to_string());
-                    }
-                    cx.notify();
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate {
+                            claude_load_project_instructions: Some(!claude_instructions),
+                            ..Default::default()
+                        },
+                        false,
+                        cx,
+                    );
                 })),
             );
 
@@ -840,14 +1163,14 @@ impl Workbench {
                 if sec == idle_sec {
                     return;
                 }
-                let update = GlobalSettingsUpdate {
-                    idle_timeout_sec: Some(sec),
-                    ..Default::default()
-                };
-                if let Err(e) = Self::engine(cx).update_settings(update) {
-                    wb.notify_user(Tone::Danger, e.to_string());
-                }
-                cx.notify();
+                wb.update_global_settings(
+                    GlobalSettingsUpdate {
+                        idle_timeout_sec: Some(sec),
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
             }
         };
         let set_max_turn_timeout = |sec: u64| {
@@ -855,14 +1178,14 @@ impl Workbench {
                 if sec == max_turn_sec {
                     return;
                 }
-                let update = GlobalSettingsUpdate {
-                    max_turn_timeout_sec: Some(sec),
-                    ..Default::default()
-                };
-                if let Err(e) = Self::engine(cx).update_settings(update) {
-                    wb.notify_user(Tone::Danger, e.to_string());
-                }
-                cx.notify();
+                wb.update_global_settings(
+                    GlobalSettingsUpdate {
+                        max_turn_timeout_sec: Some(sec),
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
             }
         };
         let timeout_row = div()
@@ -965,11 +1288,52 @@ impl Workbench {
                     )),
             );
 
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(section(
+                l.t("直接改模式：改代码期间出现的提交", "Direct edit: commits made during a turn"),
+                Some(l.t(
+                    "直接改模式下，AI 改代码的这一轮里仓库要是多了新提交，Parley 分不出是 AI 做的还是你做的。",
+                    "In a direct-edit room Parley cannot tell whether a commit made during a write turn came from the AI or from you.",
+                )),
+                direct_row,
+            ))
+            .child(section(
+                l.t("Claude Code 权限与项目指令", "Claude Code permissions & instructions"),
+                Some(l.t(
+                    "控制写轮次里 Claude Code 的命令放行等级，以及是否向提示词注入项目规范文件。",
+                    "Control Claude Code command permissions during write turns and whether project instruction files are injected.",
+                )),
+                claude_row,
+            ))
+            .child(section(
+                l.t("单轮超时", "Turn timeouts"),
+                Some(l.t(
+                    "适用于所有群聊（包含纯讨论群）。",
+                    "Applies to all rooms, including discussion-only rooms.",
+                )),
+                timeout_row,
+            ))
+    }
+
+    fn render_settings_storage_updates(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let l = self.lang;
+        let host = cx.global::<ParleyHost>();
+        let settings = host.engine.settings();
+        let pipe = host.pipe_name.clone();
+        let update_banner = self.render_update_banner(cx);
+
         let isolate_codex = settings.isolate_codex_home;
         let isolate_claude = settings.isolate_claude_home;
         let gc_busy = self.settings.gc_busy;
         let gc_report = self.settings.gc_report.clone();
         let hygiene_row = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -979,13 +1343,11 @@ impl Workbench {
                     "Isolate Claude account directory (off by default to reuse your existing Claude Code login; when on, sign in separately)",
                 ))
                 .on_click(cx.listener(move |wb, _, _, cx| {
-                    let update = GlobalSettingsUpdate { isolate_claude_home: Some(!isolate_claude), ..Default::default() };
-                    if let Err(e) = Self::engine(cx).update_settings(update) {
-                        wb.notify_user(Tone::Danger, e.to_string());
-                    } else {
-                        wb.load_doctor(cx);
-                    }
-                    cx.notify();
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate { isolate_claude_home: Some(!isolate_claude), ..Default::default() },
+                        true,
+                        cx,
+                    );
                 })),
             )
             .child(
@@ -994,13 +1356,11 @@ impl Workbench {
                     "Isolate Codex sessions inside Parley (syncs auth & config, keeps personal ~/.codex and TokenPulse clean)",
                 ))
                 .on_click(cx.listener(move |wb, _, _, cx| {
-                    let update = GlobalSettingsUpdate { isolate_codex_home: Some(!isolate_codex), ..Default::default() };
-                    if let Err(e) = Self::engine(cx).update_settings(update) {
-                        wb.notify_user(Tone::Danger, e.to_string());
-                    } else {
-                        wb.load_doctor(cx);
-                    }
-                    cx.notify();
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate { isolate_codex_home: Some(!isolate_codex), ..Default::default() },
+                        true,
+                        cx,
+                    );
                 })),
             )
             .child(
@@ -1050,109 +1410,6 @@ impl Workbench {
                         .child(summary),
                 )
             });
-
-        let mut vendors = div()
-            .flex()
-            .flex_col()
-            .rounded(px(theme::p().R_CARD))
-            .border_1()
-            .border_color(c(theme::p().BORDER))
-            .overflow_hidden();
-        match &self.doctor {
-            Load::Ready(report) => {
-                for (ix, v) in Vendor::ALL.into_iter().enumerate() {
-                    let Some(d) = report.vendors.get(v.as_str()) else { continue };
-                    let mut facts: Vec<String> = Vec::new();
-                    if let Some(m) = &d.configured_model {
-                        if !m.is_empty() {
-                            facts.push(format!("{} {m}", l.t("模型", "model")));
-                        }
-                    }
-                    if let Some(p) = &d.model_provider {
-                        if !p.is_empty() {
-                            facts.push(format!("{} {p}", l.t("提供方", "provider")));
-                        }
-                    }
-                    if let Some(e) = &d.model_reasoning_effort {
-                        if !e.is_empty() {
-                            facts.push(format!("{} {e}", l.t("推理强度", "effort")));
-                        }
-                    }
-                    if let Some(am) = &d.auth_method {
-                        if !am.is_empty() {
-                            match &d.plan_tier {
-                                Some(tier) if !tier.is_empty() => facts.push(format!("{am} ({tier})")),
-                                _ => facts.push(am.clone()),
-                            }
-                        }
-                    }
-                    if d.isolated_from_ide == Some(true) {
-                        facts.push(l.t("独立目录隔离", "isolated home").into());
-                    } else if v == Vendor::Claude && d.available {
-                        facts.push(l.t("复用本机 Claude 登录", "system default login").into());
-                    }
-                    let (glyph_name, state) = if !d.available {
-                        ("failed", l.t("没找到", "Not found"))
-                    } else if d.auth_initialized == Some(false) {
-                        ("review", l.t("还没登录", "Not signed in"))
-                    } else {
-                        ("ok", l.t("可用", "Ready"))
-                    };
-                    let needs_login =
-                        v == Vendor::Claude && d.available && d.auth_initialized == Some(false);
-                    let claude_isolated = d.isolated_from_ide == Some(true);
-                    vendors = vendors.child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .px(px(14.))
-                            .py(px(12.))
-                            .when(ix > 0, |el| el.border_t_1().border_color(c(theme::p().BORDER)))
-                            .child(div().pt(px(1.)).child(brand(v, 20.)))
-                            .child(
-                                grow()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format::vendor_name(v)))
-                                            .child(glyph(glyph_name, 13.))
-                                            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(state)),
-                                    )
-                                    .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
-                                    .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
-                                    .when(needs_login, |el| {
-                                        el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if claude_isolated {
-                                            l.t(
-                                                "当前已开启 Claude 独立目录隔离，需在这里运行一次 `claude auth login`；关闭隔离即可直接复用本机登录。",
-                                                "Isolated Claude home is enabled; run `claude auth login` once here, or disable isolation to reuse your system login.",
-                                            )
-                                        } else {
-                                            l.t(
-                                                "未检测到本机 Claude Code 登录态；点击右侧按钮在内置终端运行 `claude auth login` 即可。",
-                                                "No active Claude Code login found; click Sign in to run `claude auth login` in the built-in terminal.",
-                                            )
-                                        }))
-                                    })
-                                    .when(!d.available && !d.hint.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().RED_INK)).child(d.hint.clone()))),
-                            )
-                            .when(needs_login, |el| {
-                                el.child(button("claude-login", l.t("在内置终端登录", "Sign in"), BtnKind::Primary).on_click(cx.listener(|wb, _, window, cx| wb.open_claude_login(window, cx))))
-                            }),
-                    );
-                }
-            }
-            Load::Failed(e) => {
-                vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().RED_INK)).child(e.clone()))
-            }
-            _ => {
-                vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().MUTED)).child(l.t("正在检测三家 CLI…", "Checking the three CLIs…")))
-            }
-        }
 
         let auto_update = settings.auto_check_updates;
         let kind_label = match self.settings.install_kind {
@@ -1207,6 +1464,8 @@ impl Workbench {
         };
 
         let about_row = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -1243,14 +1502,14 @@ impl Workbench {
                     ),
                 )
                 .on_click(cx.listener(move |wb, _, _, cx| {
-                    let update = GlobalSettingsUpdate {
-                        auto_check_updates: Some(!auto_update),
-                        ..Default::default()
-                    };
-                    if let Err(e) = Self::engine(cx).update_settings(update) {
-                        wb.notify_user(Tone::Danger, e.to_string());
-                    }
-                    cx.notify();
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate {
+                            auto_check_updates: Some(!auto_update),
+                            ..Default::default()
+                        },
+                        false,
+                        cx,
+                    );
                 })),
             )
             .child(
@@ -1278,64 +1537,31 @@ impl Workbench {
             .when_some(self.doctor.ready().map(|d| d.proxy_env.https_proxy.clone()).filter(|p| !p.is_empty()), |d, p| d.child(kv("HTTPS_PROXY", p)));
 
         div()
-            .px(px(24.))
-            .py(px(20.))
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
-            .gap(px(26.))
+            .gap(px(24.))
             .when_some(update_banner, |d, banner| d.child(banner))
-            .child(section(l.t("界面语言", "Language"), None, lang_row))
             .child(section(
-                l.t("界面风格", "Look"),
-                Some(l.t("清爽工具：冷白、细线，像 Linear / Raycast。米白：米白底、墨黑字、陶土橙点缀、衬线标题，像 anthropic.com。切换马上生效。", "Crisp: cool white and hairlines, like Linear / Raycast. Ivory: ivory ground, ink text, a clay accent and serif titles, like anthropic.com. Applies at once.")),
-                look_row,
-            ))
-            .child(section(
-                l.t("全局快捷键", "Global hotkey"),
-                Some(l.t("默认不绑定。设置后在任何地方按下都会把 Parley 叫到前台；被别的程序占用时不会保存。", "Unbound by default. Once set it brings Parley forward from anywhere; a combination another app already uses is not saved.")),
-                hotkey_row,
-            ))
-            .child(section(l.t("关闭窗口与提醒", "Window & alerts"), None, tray_row))
-            .child(section(
-                l.t("直接改模式：改代码期间出现的提交", "Direct edit: commits made during a turn"),
-                Some(l.t(
-                    "直接改模式下，AI 改代码的这一轮里仓库要是多了新提交，Parley 分不出是 AI 做的还是你做的。",
-                    "In a direct-edit room Parley cannot tell whether a commit made during a write turn came from the AI or from you.",
-                )),
-                direct_row,
-            ))
-            .child(section(
-                l.t("Claude Code 权限与项目指令", "Claude Code permissions & instructions"),
-                Some(l.t(
-                    "控制写轮次里 Claude Code 的命令放行等级，以及是否向提示词注入项目规范文件。",
-                    "Control Claude Code command permissions during write turns and whether project instruction files are injected.",
-                )),
-                claude_row,
-            ))
-            .child(section(
-                l.t("单轮超时", "Turn timeouts"),
-                Some(l.t(
-                    "适用于所有群聊（包含纯讨论群）。",
-                    "Applies to all rooms, including discussion-only rooms.",
-                )),
-                timeout_row,
+                l.t("关于与更新", "About & updates"),
+                Some(l.t("从官方 GitHub Releases 检测更新，自动匹配当前安装版或便携版资产并强制校验 SHA-256。", "Checks official GitHub Releases, matches your installed or portable build, and enforces SHA-256 verification.")),
+                about_row,
             ))
             .child(section(
                 l.t("会话隔离与存储清理", "Session hygiene & GC"),
                 Some(l.t("管理 Claude / Codex 目录隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Claude / Codex home isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),
                 hygiene_row,
             ))
-            .child(section(
-                l.t("三家代理", "Vendors"),
-                Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),
-                vendors,
-            ))
-            .child(section(
-                l.t("关于与更新", "About & updates"),
-                Some(l.t("从官方 GitHub Releases 检测更新，自动匹配当前安装版或便携版资产并强制校验 SHA-256。", "Checks official GitHub Releases, matches your installed or portable build, and enforces SHA-256 verification.")),
-                about_row,
-            ))
             .child(section(l.t("运行环境", "Environment"), None, env))
+    }
+}
+
+pub(crate) fn default_login_cmd(v: Vendor) -> &'static str {
+    match v {
+        Vendor::Claude => "claude auth login",
+        Vendor::Codex => "codex login",
+        Vendor::Agy => "agy login",
     }
 }
 
@@ -1354,11 +1580,15 @@ fn preview_notes(raw: &str, max_lines: usize) -> String {
 
 fn section(title: &'static str, note: Option<&'static str>, body: impl IntoElement) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -1421,6 +1651,14 @@ fn custom_max_turn_timeout_hint(sec: u64, l: Lang) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_tabs_default_and_login_commands() {
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
+        assert_eq!(default_login_cmd(Vendor::Claude), "claude auth login");
+        assert_eq!(default_login_cmd(Vendor::Codex), "codex login");
+        assert_eq!(default_login_cmd(Vendor::Agy), "agy login");
+    }
 
     #[test]
     fn custom_idle_timeout_hint_only_for_non_presets() {

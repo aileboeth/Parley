@@ -10,11 +10,14 @@ use gpui::{
     CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    ShapedLine, SharedString, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    ShapedLine, SharedString, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window,
 };
-use parley_core::{TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest};
+use parley_core::{
+    ParleyConfig, TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest, Vendor,
+};
 
-use super::components::{button, icon, BtnKind};
+use super::components::{button, button_icon, icon, tip, BtnKind};
 use super::i18n::Lang;
 use super::theme::{self, c};
 use crate::host::ParleyHost;
@@ -60,6 +63,8 @@ pub struct TerminalView {
     marked: String,
     cursor_bounds: Option<Bounds<Pixels>>,
 }
+
+impl EventEmitter<TerminalCloseRequested> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -173,6 +178,15 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        // Bare Escape requests closing the terminal drawer (use Shift+Escape or Ctrl+[ to send
+        // raw ESC `\x1b` to the shell).
+        if key == "escape" && !m.shift && !m.control && !m.alt {
+            self.anchor = None;
+            self.head = None;
+            cx.emit(TerminalCloseRequested);
+            cx.stop_propagation();
+            return;
+        }
         // Ctrl+C with a selection copies (like Windows Terminal) instead of interrupting.
         if m.control && !m.shift && !m.alt && key == "c" && self.selection().is_some() {
             self.copy_selection(cx);
@@ -206,12 +220,11 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Right click: copy the selection, or paste when there is none (Windows console habit).
+    /// Right click copies the active selection, if any. Never silently pastes & executes
+    /// clipboard text when nothing is selected (use Ctrl+Shift+V or Shift+Insert to paste).
     fn on_right_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        if !self.copy_selection(cx) {
-            self.paste(cx);
-        }
+        self.copy_selection(cx);
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -621,15 +634,44 @@ fn readable_on(fg: u32, bg: u32) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalExited;
 
+/// Emitted when the user presses Escape inside the terminal panel to dismiss the drawer.
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalCloseRequested;
+
+struct TerminalTab {
+    view: Entity<TerminalView>,
+    _sub: Subscription,
+}
+
+fn default_shell_cwd(cfg: &ParleyConfig) -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    if let Some(dir) = home {
+        return dir;
+    }
+    let _ = std::fs::create_dir_all(&cfg.parley_home);
+    cfg.parley_home.clone()
+}
+
 pub struct TerminalPanel {
     lang: Lang,
-    tabs: Vec<Entity<TerminalView>>,
+    focus_handle: FocusHandle,
+    tabs: Vec<TerminalTab>,
     active: usize,
     error: Option<SharedString>,
     _events: Task<()>,
 }
 
 impl EventEmitter<TerminalExited> for TerminalPanel {}
+impl EventEmitter<TerminalCloseRequested> for TerminalPanel {}
+
+impl Focusable for TerminalPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl TerminalPanel {
     pub fn new(cx: &mut Context<Self>, lang: Lang) -> Self {
@@ -655,13 +697,22 @@ impl TerminalPanel {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         });
-        Self { lang, tabs: Vec::new(), active: 0, error: None, _events: events }
+        Self {
+            lang,
+            focus_handle: cx.focus_handle(),
+            tabs: Vec::new(),
+            active: 0,
+            error: None,
+            _events: events,
+        }
     }
 
-    /// Give keyboard focus to the visible tab, if any.
+    /// Give keyboard focus to the visible tab, or the panel container if no tab is open yet.
     pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active) {
-            window.focus(&view.focus_handle(cx), cx);
+        if let Some(tab) = self.tabs.get(self.active) {
+            window.focus(&tab.view.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -674,12 +725,29 @@ impl TerminalPanel {
         self.spawn(TerminalSpawnRequest::shell(cwd, label), window, cx);
     }
 
-    pub fn open_claude_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open a generic interactive shell (works even in pure-discussion rooms with no bound repo).
+    pub fn open_default_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = cx.global::<ParleyHost>().engine.config_snapshot();
-        let bin = parley_core::runners::claude::find_claude_binary();
-        let isolated = cfg.isolate_claude_home.then(|| cfg.claude_home());
-        let req = TerminalSpawnRequest::claude_login(isolated.as_deref(), bin.as_deref());
+        let cwd = default_shell_cwd(&cfg);
+        let label = self.lang.t("终端", "Shell").to_string();
+        self.open_shell(cwd, label, window, cx);
+    }
+
+    /// Spawn an interactive CLI sign-in terminal for any supported vendor (Claude, Codex, Agy).
+    pub fn open_vendor_login(&mut self, vendor: Vendor, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = cx.global::<ParleyHost>().engine.config_snapshot();
+        let bin = match vendor {
+            Vendor::Claude => parley_core::runners::claude::find_claude_binary(),
+            Vendor::Codex => parley_core::runners::codex::find_codex_binary(),
+            Vendor::Agy => parley_core::runners::agy::find_agy_binary(),
+        };
+        let req = TerminalSpawnRequest::vendor_login(vendor, &cfg, bin.as_deref());
         self.spawn(req, window, cx);
+    }
+
+    #[allow(dead_code)]
+    pub fn open_claude_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_vendor_login(Vendor::Claude, window, cx);
     }
 
     fn spawn(&mut self, req: TerminalSpawnRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -687,8 +755,11 @@ impl TerminalPanel {
         match terms.spawn(req.clone()) {
             Ok(info) => {
                 let view = cx.new(|cx| TerminalView::new(cx, info.session_id.clone(), info.label.clone().into(), req));
+                let sub = cx.subscribe(&view, |_, _, _: &TerminalCloseRequested, cx| {
+                    cx.emit(TerminalCloseRequested);
+                });
                 window.focus(&view.focus_handle(cx), cx);
-                self.tabs.push(view);
+                self.tabs.push(TerminalTab { view, _sub: sub });
                 self.active = self.tabs.len() - 1;
                 self.error = None;
             }
@@ -701,8 +772,8 @@ impl TerminalPanel {
         if ix >= self.tabs.len() {
             return;
         }
-        let view = self.tabs.remove(ix);
-        let id = view.read(cx).session_id.clone();
+        let tab = self.tabs.remove(ix);
+        let id = tab.view.read(cx).session_id.clone();
         let _ = cx.global::<ParleyHost>().terminals().kill(&id);
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
@@ -711,24 +782,24 @@ impl TerminalPanel {
     }
 
     fn reopen(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.tabs.get(ix) else { return };
-        let req = view.read(cx).request.clone();
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let req = tab.view.read(cx).request.clone();
         self.close(ix, cx);
         self.spawn(req, window, cx);
     }
 
     fn on_screen(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active) {
-            if view.read(cx).session_id == session_id {
-                view.update(cx, |_, cx| cx.notify());
+        if let Some(tab) = self.tabs.get(self.active) {
+            if tab.view.read(cx).session_id == session_id {
+                tab.view.update(cx, |_, cx| cx.notify());
             }
         }
     }
 
     fn on_exit(&mut self, session_id: &str, code: Option<i32>, cx: &mut Context<Self>) {
-        for view in &self.tabs {
-            if view.read(cx).session_id == session_id {
-                view.update(cx, |v, cx| {
+        for tab in &self.tabs {
+            if tab.view.read(cx).session_id == session_id {
+                tab.view.update(cx, |v, cx| {
                     v.exited = Some(code);
                     cx.notify();
                 });
@@ -739,8 +810,16 @@ impl TerminalPanel {
     }
 
     fn repaint_all(&mut self, cx: &mut Context<Self>) {
-        for view in &self.tabs {
-            view.update(cx, |_, cx| cx.notify());
+        for tab in &self.tabs {
+            tab.view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn on_panel_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") && !m.shift && !m.control && !m.alt {
+            cx.emit(TerminalCloseRequested);
+            cx.stop_propagation();
         }
     }
 }
@@ -748,9 +827,16 @@ impl TerminalPanel {
 impl Render for TerminalPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
-        let mut tabs = div().flex().flex_none().items_end().gap(px(18.)).px(px(2.)).border_b_1().border_color(c(theme::p().BORDER));
-        for (ix, view) in self.tabs.iter().enumerate() {
-            let v = view.read(cx);
+        let mut tabs = div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .gap(px(18.))
+            .px(px(2.))
+            .border_b_1()
+            .border_color(c(theme::p().BORDER));
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let v = tab.view.read(cx);
             let on = ix == self.active;
             let exited = v.exited.is_some();
             tabs = tabs.child(
@@ -765,8 +851,8 @@ impl Render for TerminalPanel {
                     .when(!on, |d| d.text_color(c(theme::p().MUTED)).hover(|s| s.text_color(c(theme::p().TEXT))))
                     .on_click(cx.listener(move |p, _, window, cx| {
                         p.active = ix;
-                        if let Some(view) = p.tabs.get(ix) {
-                            window.focus(&view.focus_handle(cx), cx);
+                        if let Some(t) = p.tabs.get(ix) {
+                            window.focus(&t.view.focus_handle(cx), cx);
                         }
                         cx.notify();
                     }))
@@ -789,8 +875,27 @@ impl Render for TerminalPanel {
                     ),
             );
         }
+        tabs = tabs.child(
+            div()
+                .id("term-new-shell-tab")
+                .mb(px(5.))
+                .px(px(6.))
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(theme::p().TEXT_XS))
+                .text_color(c(theme::p().MUTED))
+                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
+                .tooltip(tip(l.t("新建终端", "New shell")))
+                .on_click(cx.listener(|p, _, window, cx| p.open_default_shell(window, cx)))
+                .child(icon("plus", 12., theme::p().ICON))
+                .child(l.t("新建终端", "New shell")),
+        );
 
-        let body = match self.tabs.get(self.active).cloned() {
+        let body = match self.tabs.get(self.active).map(|t| t.view.clone()) {
             Some(view) => {
                 let exited = view.read(cx).exited;
                 let active = self.active;
@@ -838,7 +943,7 @@ impl Render for TerminalPanel {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .rounded(px(theme::p().R_CARD))
                 .bg(c(theme::p().SUBTLE))
                 .border_1()
@@ -846,13 +951,22 @@ impl Render for TerminalPanel {
                 .child(icon("terminal", 20., theme::p().ICON))
                 .child(div().font_weight(FontWeight::MEDIUM).child(l.t("还没有打开终端", "No terminal open")))
                 .child(div().max_w(px(460.)).text_center().text_color(c(theme::p().MUTED)).child(l.t(
-                    "用上面的按钮在仓库里开一个 PowerShell，或在内置终端运行 Claude 登录。",
-                    "Use the buttons above to open PowerShell in the repository, or sign in to Claude in the built-in terminal.",
+                    "可新建一个通用终端，或在内置终端登录 Claude / Codex / Antigravity（按 Esc 收起）。",
+                    "Open a new shell, or sign in to Claude, Codex, or Antigravity in the built-in terminal (press Esc to hide).",
                 )))
+                .child(
+                    div().pt(px(4.)).flex().items_center().gap(px(8.)).child(
+                        button_icon("term-empty-new-shell", "plus", l.t("新建终端", "New shell"), BtnKind::Secondary)
+                            .on_click(cx.listener(|p, _, window, cx| p.open_default_shell(window, cx))),
+                    ),
+                )
                 .into_any_element(),
         };
 
         div()
+            .key_context("TerminalPanel")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_panel_key_down))
             .flex()
             .flex_col()
             .size_full()

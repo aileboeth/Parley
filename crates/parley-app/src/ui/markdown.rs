@@ -1,19 +1,37 @@
 //! Block Markdown for chat messages: pulldown-cmark events folded into a small block model,
 //! then drawn with GPUI primitives (paragraphs, headings, lists, quotes, inline code, fenced
-//! code with a copy button, tables, rules). `@Claude` / `@Codex` / `@Antigravity` / `@agy`
-//! mentions are tinted wherever they appear outside code.
+//! code with a copy button, scrollable tables, rules). `@Claude` / `@Codex` / `@Antigravity` /
+//! `@agy` mentions are tinted wherever they appear outside code, and Markdown links, bare URLs,
+//! and repo `file:line` / `#L10-L20` references are interactive via GPUI `InteractiveText`.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, Hsla,
-    SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
+    div, prelude::*, px, AnyElement, App, ClipboardItem, FontStyle, FontWeight, HighlightStyle,
+    Hsla, InteractiveText, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::components::icon;
+use super::components::{icon, tip};
 use super::i18n::Lang;
 use super::theme::{self, c};
+
+#[derive(Clone, Default)]
+pub struct MarkdownCallbacks {
+    pub on_open_url: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    pub on_open_file: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    Url(String),
+    File(String),
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -31,30 +49,84 @@ impl Style {
     }
 }
 
-/// A run of text with non-overlapping, ordered style spans.
+/// A run of text with non-overlapping, ordered style spans and clickable link/file ranges.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inline {
     pub text: String,
     pub spans: Vec<(Range<usize>, Style)>,
+    pub links: Vec<(Range<usize>, LinkTarget)>,
 }
 
 impl Inline {
-    fn push(&mut self, text: &str, style: Style) {
+    fn push(&mut self, text: &str, style: Style, active_link: Option<&LinkTarget>) {
         if text.is_empty() {
             return;
         }
-        if style.code {
-            self.push_raw(text, style);
+        if let Some(target) = active_link {
+            let link_start = self.text.len();
+            let linked_style = Style { link: true, ..style };
+            if style.code {
+                self.push_raw(text, linked_style);
+            } else {
+                // Keep @mentions tinted even inside a link label.
+                let mut rest = text;
+                while let Some((start, end)) = find_mention(rest) {
+                    self.push_raw(&rest[..start], linked_style);
+                    self.push_raw(&rest[start..end], Style { mention: true, ..linked_style });
+                    rest = &rest[end..];
+                }
+                self.push_raw(rest, linked_style);
+            }
+            let link_end = self.text.len();
+            self.push_link(link_start..link_end, target.clone());
             return;
         }
-        // Split out @mentions so they can be tinted.
-        let mut rest = text;
-        while let Some((start, end)) = find_mention(rest) {
-            self.push_raw(&rest[..start], style);
-            self.push_raw(&rest[start..end], Style { mention: true, ..style });
-            rest = &rest[end..];
+
+        if style.code {
+            if let Some((start, end, spec)) = find_inline_code_file_ref(text) {
+                self.push_raw(&text[..start], style);
+                let link_start = self.text.len();
+                self.push_raw(&text[start..end], Style { link: true, ..style });
+                let link_end = self.text.len();
+                self.push_link(link_start..link_end, LinkTarget::File(spec));
+                self.push_raw(&text[end..], style);
+            } else {
+                self.push_raw(text, style);
+            }
+            return;
         }
-        self.push_raw(rest, style);
+
+        // Split out bare URLs, @mentions, and bare repo file:line references in earliest-match order.
+        let mut rest = text;
+        while !rest.is_empty() {
+            match next_auto_token(rest) {
+                Some((start, end, AutoToken::Url(url))) => {
+                    self.push_raw(&rest[..start], style);
+                    let link_start = self.text.len();
+                    self.push_raw(&rest[start..end], Style { link: true, ..style });
+                    let link_end = self.text.len();
+                    self.push_link(link_start..link_end, LinkTarget::Url(url));
+                    rest = &rest[end..];
+                }
+                Some((start, end, AutoToken::Mention)) => {
+                    self.push_raw(&rest[..start], style);
+                    self.push_raw(&rest[start..end], Style { mention: true, ..style });
+                    rest = &rest[end..];
+                }
+                Some((start, end, AutoToken::File(spec))) => {
+                    self.push_raw(&rest[..start], style);
+                    let link_start = self.text.len();
+                    self.push_raw(&rest[start..end], Style { link: true, ..style });
+                    let link_end = self.text.len();
+                    self.push_link(link_start..link_end, LinkTarget::File(spec));
+                    rest = &rest[end..];
+                }
+                None => {
+                    self.push_raw(rest, style);
+                    break;
+                }
+            }
+        }
     }
 
     fn push_raw(&mut self, text: &str, style: Style) {
@@ -76,10 +148,27 @@ impl Inline {
         self.spans.push((start..end, style));
     }
 
+    fn push_link(&mut self, range: Range<usize>, target: LinkTarget) {
+        if range.start >= range.end {
+            return;
+        }
+        if let Some((last_r, last_t)) = self.links.last_mut() {
+            if last_r.end == range.start && *last_t == target {
+                last_r.end = range.end;
+                return;
+            }
+        }
+        self.links.push((range, target));
+    }
+
     fn trim_end(&mut self) {
         let trimmed = self.text.trim_end().len();
         self.text.truncate(trimmed);
         self.spans.retain_mut(|(r, _)| {
+            r.end = r.end.min(trimmed);
+            r.start < r.end
+        });
+        self.links.retain_mut(|(r, _)| {
             r.end = r.end.min(trimmed);
             r.start < r.end
         });
@@ -88,6 +177,29 @@ impl Inline {
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
     }
+}
+
+enum AutoToken {
+    Url(String),
+    Mention,
+    File(String),
+}
+
+fn next_auto_token(s: &str) -> Option<(usize, usize, AutoToken)> {
+    let url = find_bare_url(s).map(|(a, b)| (a, b, 0u8, AutoToken::Url(s[a..b].to_string())));
+    let mention = find_mention(s).map(|(a, b)| (a, b, 1u8, AutoToken::Mention));
+    let file = find_bare_file_ref(s).map(|(a, b)| (a, b, 2u8, AutoToken::File(s[a..b].to_string())));
+    let mut best: Option<(usize, usize, u8, AutoToken)> = None;
+    for cand in [url, mention, file].into_iter().flatten() {
+        let replace = match &best {
+            None => true,
+            Some(cur) => (cand.0, cand.2) < (cur.0, cur.2),
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    best.map(|(a, b, _, tok)| (a, b, tok))
 }
 
 const MENTIONS: [&str; 5] = ["antigravity", "claude-code", "claude", "codex", "agy"];
@@ -131,6 +243,285 @@ pub fn find_mention(s: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Byte range of the first bare `http://` or `https://` URL in `s`.
+pub fn find_bare_url(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest_bytes = &bytes[i..];
+        let scheme_len = if rest_bytes.len() >= 8
+            && rest_bytes[..8].eq_ignore_ascii_case(b"https://")
+        {
+            8
+        } else if rest_bytes.len() >= 7 && rest_bytes[..7].eq_ignore_ascii_case(b"http://") {
+            7
+        } else {
+            // Advance by one UTF-8 char.
+            let ch = s[i..].chars().next()?;
+            i += ch.len_utf8();
+            continue;
+        };
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !prev_ok {
+            i += scheme_len;
+            continue;
+        }
+        let body_start = i + scheme_len;
+        let mut end = body_start;
+        for (off, ch) in s[body_start..].char_indices() {
+            if !ch.is_ascii()
+                || ch.is_ascii_whitespace()
+                || ch.is_ascii_control()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`')
+            {
+                break;
+            }
+            end = body_start + off + ch.len_utf8();
+        }
+        // Trim trailing sentence punctuation while preserving balanced parentheses/brackets inside URLs.
+        while end > body_start {
+            let last = s.as_bytes()[end - 1];
+            let trim = match last {
+                b'.' | b',' | b';' | b':' | b'!' | b'?' => true,
+                b')' => {
+                    let slice = &s[i..end];
+                    slice.bytes().filter(|&b| b == b')').count()
+                        > slice.bytes().filter(|&b| b == b'(').count()
+                }
+                b']' => {
+                    let slice = &s[i..end];
+                    slice.bytes().filter(|&b| b == b']').count()
+                        > slice.bytes().filter(|&b| b == b'[').count()
+                }
+                b'}' => {
+                    let slice = &s[i..end];
+                    slice.bytes().filter(|&b| b == b'}').count()
+                        > slice.bytes().filter(|&b| b == b'{').count()
+                }
+                _ => false,
+            };
+            if trim {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        if end > body_start {
+            return Some((i, end));
+        }
+        i = body_start;
+    }
+    None
+}
+
+const KNOWN_FILE_EXTS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "kts", "c", "cc",
+    "cpp", "cxx", "h", "hpp", "cs", "rb", "php", "swift", "scala", "sh", "bash", "zsh", "ps1",
+    "bat", "cmd", "toml", "yaml", "yml", "json", "jsonc", "xml", "html", "htm", "css", "scss",
+    "less", "md", "mdx", "txt", "sql", "graphql", "proto", "gradle", "cmake", "ini", "cfg",
+    "conf", "env", "lock", "svg", "vue", "svelte", "astro", "lua", "zig", "nim", "ex", "exs",
+    "erl", "hs", "ml", "clj", "r", "dart", "tf", "hcl", "nix", "patch", "diff", "rc", "iss",
+];
+
+fn is_known_file_ext(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    KNOWN_FILE_EXTS.contains(&lower.as_str())
+}
+
+fn is_path_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'\\')
+}
+
+/// Parse an optional `:line`, `:line:col`, `:line-endline`, `#L10`, or `#L10-L20` suffix starting
+/// at `rest`. Returns the byte length of the suffix if present and valid.
+fn parse_line_anchor_suffix(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    if bytes[0] == b':' {
+        let mut p = 1usize;
+        let line_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == line_start {
+            return 0;
+        }
+        // Optional `:col` or `-endline`
+        if p < bytes.len() && (bytes[p] == b':' || bytes[p] == b'-') {
+            let mut q = p + 1;
+            let num_start = q;
+            while q < bytes.len() && bytes[q].is_ascii_digit() {
+                q += 1;
+            }
+            if q > num_start {
+                p = q;
+            }
+        }
+        return p;
+    }
+    if bytes.len() >= 3 && bytes[0] == b'#' && matches!(bytes[1], b'L' | b'l') && bytes[2].is_ascii_digit() {
+        let mut p = 2usize;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        // Optional `-L20` or `-20`
+        if p < bytes.len() && bytes[p] == b'-' {
+            let mut q = p + 1;
+            if q < bytes.len() && matches!(bytes[q], b'L' | b'l') {
+                q += 1;
+            }
+            let num_start = q;
+            while q < bytes.len() && bytes[q].is_ascii_digit() {
+                q += 1;
+            }
+            if q > num_start {
+                p = q;
+            }
+        }
+        return p;
+    }
+    0
+}
+
+/// Validate a candidate file path portion (without line/col anchor).
+fn is_valid_repo_file_path(path: &str, has_line_anchor: bool, inside_code: bool) -> bool {
+    if path.is_empty() || path.contains("..") || path.contains("://") {
+        return false;
+    }
+    if path.starts_with('/') || path.starts_with('\\') || path.ends_with('/') || path.ends_with('\\') {
+        return false;
+    }
+    let has_sep = path.contains('/') || path.contains('\\');
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || !stem.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !is_known_file_ext(ext) {
+        return false;
+    }
+    if has_line_anchor || has_sep {
+        return true;
+    }
+    // Bare filename with no `/` and no `:line`: only match inside inline code when the extension
+    // is at least 2 characters (so struct fields like `rect.h` or `color.r` never false-trigger).
+    inside_code && ext.len() >= 2
+}
+
+/// Byte range of the first bare repo `file:line(:col)` / `#L10-L20` / `dir/file.ext` reference
+/// in prose `s`.
+pub fn find_bare_file_ref(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next()?;
+        if !ch.is_ascii() || !is_path_char(bytes[i]) {
+            i += ch.len_utf8();
+            continue;
+        }
+        // Check left boundary: start, whitespace, opener, CJK, or standalone `@path` (not `user@host`).
+        let left_ok = if i == 0 {
+            true
+        } else {
+            let prev_ch = s[..i].chars().next_back().unwrap_or(' ');
+            if prev_ch == '@' || prev_ch == '＠' {
+                let before_at = i - prev_ch.len_utf8();
+                before_at == 0
+                    || !s[..before_at]
+                        .chars()
+                        .next_back()
+                        .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                        .unwrap_or(false)
+            } else {
+                !prev_ch.is_ascii_alphanumeric() && !matches!(prev_ch, '_' | '/' | '\\' | ':' | '.')
+            }
+        };
+        if !left_ok {
+            i += 1;
+            continue;
+        }
+        // Consume candidate path bytes.
+        let mut p = i;
+        while p < bytes.len() && is_path_char(bytes[p]) {
+            p += 1;
+        }
+        // Strip trailing dots/hyphens that belong to surrounding punctuation.
+        let mut path_end = p;
+        while path_end > i && matches!(bytes[path_end - 1], b'.' | b'-') {
+            path_end -= 1;
+        }
+        if path_end > i {
+            let path = &s[i..path_end];
+            // Reject URLs if someone starts scanning inside `http://...`
+            let followed_by_scheme = s[path_end..].starts_with("://");
+            if !followed_by_scheme {
+                let anchor_len = parse_line_anchor_suffix(&s[path_end..]);
+                let total_end = path_end + anchor_len;
+                let right_ok = total_end >= bytes.len()
+                    || !s[total_end..]
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/')
+                        .unwrap_or(false);
+                if right_ok && is_valid_repo_file_path(path, anchor_len > 0, false) {
+                    return Some((i, total_end));
+                }
+            }
+        }
+        i = p.max(i + 1);
+    }
+    None
+}
+
+/// Detect whether an inline code span (e.g. `` `src/main.rs:42` `` or
+/// `` `crates/parley-core/src/engine.rs:120` ``) represents a repo file reference.
+pub fn find_inline_code_file_ref(code: &str) -> Option<(usize, usize, String)> {
+    let trimmed_start = code.len() - code.trim_start().len();
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let clean = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let prefix_shift = trimmed.len() - clean.len();
+    let bytes = clean.as_bytes();
+    let mut path_end = 0usize;
+    while path_end < bytes.len() && is_path_char(bytes[path_end]) {
+        path_end += 1;
+    }
+    let path = &clean[..path_end];
+    let anchor_len = parse_line_anchor_suffix(&clean[path_end..]);
+    if path_end + anchor_len != clean.len() {
+        return None;
+    }
+    if !is_valid_repo_file_path(path, anchor_len > 0, true) {
+        return None;
+    }
+    let start = trimmed_start + prefix_shift;
+    let end = start + clean.len();
+    Some((start, end, clean.to_string()))
+}
+
+fn classify_link_dest(dest: &str) -> Option<LinkTarget> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        Some(LinkTarget::Url(trimmed.to_string()))
+    } else if lower.starts_with("file://") {
+        Some(LinkTarget::File(trimmed.to_string()))
+    } else if !trimmed.contains("://") && !trimmed.starts_with('#') {
+        Some(LinkTarget::File(trimmed.to_string()))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Para(Inline),
@@ -165,12 +556,13 @@ struct TableBuild {
 struct Builder {
     stack: Vec<Frame>,
     inline: Option<(InlineKind, Inline)>,
+    pending_text: String,
     code: Option<(String, String)>,
     table: Option<TableBuild>,
     bold: u32,
     italic: u32,
     strike: u32,
-    link: u32,
+    link_stack: Vec<Option<LinkTarget>>,
 }
 
 impl Builder {
@@ -179,9 +571,28 @@ impl Builder {
             bold: self.bold > 0,
             italic: self.italic > 0,
             strike: self.strike > 0,
-            link: self.link > 0,
+            link: !self.link_stack.is_empty(),
             code,
             mention: false,
+        }
+    }
+
+    fn active_link(&self) -> Option<&LinkTarget> {
+        self.link_stack.iter().rev().find_map(|entry| entry.as_ref())
+    }
+
+    /// Flush coalesced non-code text so tokens spanning pulldown-cmark's punctuation chunks
+    /// (such as `_` in `room_modal.rs:42` or `(` / `)` in Wikipedia URLs) are scanned intact.
+    fn flush_pending_text(&mut self) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        self.ensure_inline();
+        let text = std::mem::take(&mut self.pending_text);
+        let style = self.style(false);
+        let active_link = self.active_link().cloned();
+        if let Some((_, inline)) = self.inline.as_mut() {
+            inline.push(&text, style, active_link.as_ref());
         }
     }
 
@@ -204,6 +615,7 @@ impl Builder {
     }
 
     fn flush_inline(&mut self) {
+        self.flush_pending_text();
         let Some((kind, mut inline)) = self.inline.take() else { return };
         inline.trim_end();
         match kind {
@@ -226,14 +638,21 @@ impl Builder {
             buf.push_str(text);
             return;
         }
+        if !code {
+            self.pending_text.push_str(text);
+            return;
+        }
+        self.flush_pending_text();
         self.ensure_inline();
-        let style = self.style(code);
+        let style = self.style(true);
+        let active_link = self.active_link().cloned();
         if let Some((_, inline)) = self.inline.as_mut() {
-            inline.push(text, style);
+            inline.push(text, style, active_link.as_ref());
         }
     }
 
     fn start(&mut self, tag: Tag) {
+        self.flush_pending_text();
         match tag {
             Tag::Paragraph => {
                 self.flush_inline();
@@ -284,12 +703,15 @@ impl Builder {
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
-            Tag::Link { .. } => self.link += 1,
+            Tag::Link { dest_url, .. } => {
+                self.link_stack.push(classify_link_dest(&dest_url));
+            }
             _ => {}
         }
     }
 
     fn end(&mut self, tag: TagEnd) {
+        self.flush_pending_text();
         match tag {
             TagEnd::Paragraph | TagEnd::Heading(_) => self.flush_inline(),
             TagEnd::BlockQuote(_) => {
@@ -345,7 +767,9 @@ impl Builder {
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
-            TagEnd::Link => self.link = self.link.saturating_sub(1),
+            TagEnd::Link => {
+                self.link_stack.pop();
+            }
             _ => {}
         }
     }
@@ -359,12 +783,13 @@ pub fn parse(md: &str) -> Vec<Block> {
     let mut b = Builder {
         stack: vec![Frame::Root(Vec::new())],
         inline: None,
+        pending_text: String::new(),
         code: None,
         table: None,
         bold: 0,
         italic: 0,
         strike: 0,
-        link: 0,
+        link_stack: Vec::new(),
     };
     for ev in Parser::new_ext(md, opts) {
         match ev {
@@ -457,6 +882,27 @@ pub fn plain_text(md: &str) -> String {
     out.trim().to_string()
 }
 
+// --- copy feedback state (UI thread only) ---
+
+struct CopyFlashState {
+    active_hash: Option<u64>,
+    seq: u64,
+}
+
+thread_local! {
+    static CODE_COPY_FLASH: RefCell<CopyFlashState> = const {
+        RefCell::new(CopyFlashState { active_hash: None, seq: 0 })
+    };
+}
+
+fn code_block_hash(lang: &str, text: &str, counter: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    lang.hash(&mut h);
+    text.hash(&mut h);
+    counter.hash(&mut h);
+    h.finish()
+}
+
 // --- rendering ---
 
 fn highlight(style: Style) -> HighlightStyle {
@@ -504,23 +950,114 @@ pub fn render_inline(inline: &Inline) -> StyledText {
     st
 }
 
-/// Draw a parsed document. `key` scopes element ids (copy buttons) inside the caller's id.
-pub fn render(blocks: &[Block], l: Lang) -> AnyElement {
-    let mut counter = 0usize;
-    render_blocks(blocks, l, &mut counter, 0).into_any_element()
+fn render_inline_with_callbacks(
+    inline: &Inline,
+    counter: &mut usize,
+    l: Lang,
+    callbacks: &MarkdownCallbacks,
+) -> AnyElement {
+    let styled = render_inline(inline);
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut targets: Vec<LinkTarget> = Vec::new();
+    for (r, t) in &inline.links {
+        let handled = match t {
+            LinkTarget::Url(_) => callbacks.on_open_url.is_some(),
+            LinkTarget::File(_) => callbacks.on_open_file.is_some(),
+        };
+        if handled {
+            ranges.push(r.clone());
+            targets.push(t.clone());
+        }
+    }
+    if ranges.is_empty() {
+        return styled.into_any_element();
+    }
+
+    *counter += 1;
+    let id = ("md-text", *counter);
+    let click_targets = targets.clone();
+    let on_open_url = callbacks.on_open_url.clone();
+    let on_open_file = callbacks.on_open_file.clone();
+
+    let tip_ranges = ranges.clone();
+    let tip_targets = targets;
+
+    InteractiveText::new(id, styled)
+        .on_click(ranges, move |ix, window, cx| {
+            let Some(target) = click_targets.get(ix) else { return };
+            match target {
+                LinkTarget::Url(url) => {
+                    if let Some(cb) = &on_open_url {
+                        cb(url.clone(), window, cx);
+                    }
+                }
+                LinkTarget::File(spec) => {
+                    if let Some(cb) = &on_open_file {
+                        cb(spec.clone(), window, cx);
+                    }
+                }
+            }
+        })
+        .tooltip(move |char_ix, window, cx| {
+            for (r, target) in tip_ranges.iter().zip(tip_targets.iter()) {
+                if r.contains(&char_ix) {
+                    let label = match target {
+                        LinkTarget::Url(u) => u.clone(),
+                        LinkTarget::File(f) => match l {
+                            Lang::Zh => format!("预览文件：{f}"),
+                            Lang::En => format!("Preview file: {f}"),
+                        },
+                    };
+                    return Some(tip(label)(window, cx));
+                }
+            }
+            None
+        })
+        .into_any_element()
 }
 
-fn render_blocks(blocks: &[Block], l: Lang, counter: &mut usize, depth: usize) -> gpui::Div {
+/// Draw a parsed document without interactive link/file callbacks.
+#[allow(dead_code)]
+pub fn render(blocks: &[Block], l: Lang) -> AnyElement {
+    render_markdown_with_callbacks(blocks, l, MarkdownCallbacks::default())
+}
+
+/// Draw a parsed document with interactive URL and `file:line` callbacks.
+pub fn render_markdown_with_callbacks(
+    blocks: &[Block],
+    l: Lang,
+    callbacks: MarkdownCallbacks,
+) -> AnyElement {
+    let mut counter = 0usize;
+    render_blocks(blocks, l, &callbacks, &mut counter, 0).into_any_element()
+}
+
+fn render_blocks(
+    blocks: &[Block],
+    l: Lang,
+    callbacks: &MarkdownCallbacks,
+    counter: &mut usize,
+    depth: usize,
+) -> gpui::Div {
     let mut col = div().flex().flex_col().gap(px(8.)).min_w(px(0.));
     for b in blocks {
-        col = col.child(render_block(b, l, counter, depth));
+        col = col.child(render_block(b, l, callbacks, counter, depth));
     }
     col
 }
 
-fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> AnyElement {
+fn render_block(
+    block: &Block,
+    l: Lang,
+    callbacks: &MarkdownCallbacks,
+    counter: &mut usize,
+    depth: usize,
+) -> AnyElement {
     match block {
-        Block::Para(inline) => div().min_w(px(0.)).child(render_inline(inline)).into_any_element(),
+        Block::Para(inline) => div()
+            .min_w(px(0.))
+            .child(render_inline_with_callbacks(inline, counter, l, callbacks))
+            .into_any_element(),
         Block::Heading(level, inline) => {
             let (size, lh) = match level {
                 1 => (18., 26.),
@@ -533,7 +1070,7 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                 .text_size(px(size))
                 .line_height(px(lh))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(render_inline(inline))
+                .child(render_inline_with_callbacks(inline, counter, l, callbacks))
                 .into_any_element()
         }
         Block::List { ordered, start, items } => {
@@ -551,7 +1088,7 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                         .flex()
                         .items_start()
                         .child(div().w(px(22.)).flex_none().text_color(c(theme::p().MUTED)).child(marker))
-                        .child(render_blocks(item, l, counter, depth + 1).flex_1().gap(px(4.))),
+                        .child(render_blocks(item, l, callbacks, counter, depth + 1).flex_1().gap(px(4.))),
                 );
             }
             list.into_any_element()
@@ -561,11 +1098,14 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
             .border_l_2()
             .border_color(c(theme::p().BORDER_CONTROL))
             .text_color(c(theme::p().MUTED))
-            .child(render_blocks(inner, l, counter, depth))
+            .child(render_blocks(inner, l, callbacks, counter, depth))
             .into_any_element(),
         Block::Code { lang, text } => {
             *counter += 1;
+            let block_id = *counter;
             let copy_text = text.clone();
+            let hash = code_block_hash(lang, text, block_id);
+            let copied = CODE_COPY_FLASH.with(|s| s.borrow().active_hash == Some(hash));
             div()
                 .flex()
                 .flex_col()
@@ -588,7 +1128,7 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                         .child(div().flex_1().child(if lang.is_empty() { SharedString::from("") } else { SharedString::from(lang.clone()) }))
                         .child(
                             div()
-                                .id(("md-copy", *counter))
+                                .id(("md-copy", block_id))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
@@ -596,15 +1136,51 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
                                 .px(px(6.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
+                                .when(copied, |d| d.text_color(c(theme::p().GREEN_INK)))
                                 .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
-                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))
-                                .child(icon("copy", 12., theme::p().ICON))
-                                .child(l.t("复制", "Copy")),
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                    let seq = CODE_COPY_FLASH.with(|s| {
+                                        let mut st = s.borrow_mut();
+                                        st.seq = st.seq.wrapping_add(1);
+                                        st.active_hash = Some(hash);
+                                        st.seq
+                                    });
+                                    cx.refresh_windows();
+                                    cx.spawn(async move |cx| {
+                                        cx.background_executor().timer(Duration::from_millis(1500)).await;
+                                        let _ = cx.update(|cx| {
+                                            let cleared = CODE_COPY_FLASH.with(|s| {
+                                                let mut st = s.borrow_mut();
+                                                if st.seq == seq {
+                                                    st.active_hash = None;
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            });
+                                            if cleared {
+                                                cx.refresh_windows();
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                })
+                                .child(icon(
+                                    if copied { "check" } else { "copy" },
+                                    12.,
+                                    if copied { theme::p().GREEN_INK } else { theme::p().ICON },
+                                ))
+                                .child(if copied {
+                                    l.t("已复制 ✓", "Copied ✓")
+                                } else {
+                                    l.t("复制", "Copy")
+                                }),
                         ),
                 )
                 .child(
                     div()
-                        .id(("md-code", *counter))
+                        .id(("md-code", block_id))
                         .overflow_x_scroll()
                         .px(px(14.))
                         .py(px(10.))
@@ -619,38 +1195,52 @@ fn render_block(block: &Block, l: Lang, counter: &mut usize, depth: usize) -> An
         }
         Block::Rule => div().h(px(1.)).my(px(4.)).bg(c(theme::p().BORDER)).into_any_element(),
         Block::Table { head, rows } => {
-            let cell = |inline: &Inline, head: bool| {
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .when(head, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(render_inline(inline))
-            };
+            *counter += 1;
+            let table_id = *counter;
             let mut table = div()
                 .flex()
                 .flex_col()
-                .rounded(px(theme::p().R_CARD))
-                .border_1()
-                .border_color(c(theme::p().BORDER))
-                .overflow_hidden()
+                .min_w_full()
                 .text_size(px(13.));
             if !head.is_empty() {
                 let mut row = div().flex().bg(c(theme::p().SUBTLE));
                 for h in head {
-                    row = row.child(cell(h, true));
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(96.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(render_inline_with_callbacks(h, counter, l, callbacks)),
+                    );
                 }
                 table = table.child(row);
             }
             for r in rows {
                 let mut row = div().flex().border_t_1().border_color(c(theme::p().BORDER_SOFT));
                 for x in r {
-                    row = row.child(cell(x, false));
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(96.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .child(render_inline_with_callbacks(x, counter, l, callbacks)),
+                    );
                 }
                 table = table.child(row);
             }
-            table.into_any_element()
+            div()
+                .id(("md-table", table_id))
+                .w_full()
+                .min_w(px(0.))
+                .overflow_x_scroll()
+                .rounded(px(theme::p().R_CARD))
+                .border_1()
+                .border_color(c(theme::p().BORDER))
+                .child(table)
+                .into_any_element()
         }
     }
 }
@@ -679,6 +1269,7 @@ mod tests {
                 let Block::Para(first) = &items[0][0] else { panic!() };
                 assert_eq!(first.text, "第一点 cols");
                 assert!(first.spans.iter().any(|(r, s)| s.code && &first.text[r.clone()] == "cols"));
+                assert!(first.links.is_empty());
             }
             other => panic!("expected list, got {other:?}"),
         }
@@ -750,5 +1341,74 @@ mod tests {
         let Block::Para(i) = &blocks[0] else { panic!() };
         let mentions: Vec<&str> = i.spans.iter().filter(|(_, s)| s.mention).map(|(r, _)| &i.text[r.clone()]).collect();
         assert_eq!(mentions, vec!["＠Claude", "@claude-code"]);
+    }
+
+    #[test]
+    fn preserves_markdown_link_dest_urls_and_file_links() {
+        let blocks = parse("看 [**Parley** 仓库](https://github.com/aileboeth/Parley) 和 [主入口](crates/parley-app/src/main.rs#L42-L60)");
+        let Block::Para(i) = &blocks[0] else { panic!() };
+        assert_eq!(i.links.len(), 2);
+        assert_eq!(&i.text[i.links[0].0.clone()], "Parley 仓库");
+        assert_eq!(i.links[0].1, LinkTarget::Url("https://github.com/aileboeth/Parley".into()));
+        assert_eq!(&i.text[i.links[1].0.clone()], "主入口");
+        assert_eq!(i.links[1].1, LinkTarget::File("crates/parley-app/src/main.rs#L42-L60".into()));
+    }
+
+    #[test]
+    fn detects_bare_urls_with_punctuation_and_cjk_boundaries() {
+        let blocks = parse("参考 (https://en.wikipedia.org/wiki/Rust_(language))，以及 https://example.com/foo_bar/a.rs。");
+        let Block::Para(i) = &blocks[0] else { panic!() };
+        let urls: Vec<(&str, &LinkTarget)> = i
+            .links
+            .iter()
+            .map(|(r, t)| (&i.text[r.clone()], t))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                (
+                    "https://en.wikipedia.org/wiki/Rust_(language)",
+                    &LinkTarget::Url("https://en.wikipedia.org/wiki/Rust_(language)".into())
+                ),
+                (
+                    "https://example.com/foo_bar/a.rs",
+                    &LinkTarget::Url("https://example.com/foo_bar/a.rs".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_bare_and_inline_code_file_refs_without_false_positives() {
+        let blocks = parse(
+            "检查 src/main.rs:42:5 和 crates/parley-app/src/ui/room_modal.rs#L10-L20，还有 `crates/parley-app/src/desktop.rs:88` 和 diff_view.rs:12，忽略 `v0.1.1`、`rect.h`、12:30。",
+        );
+        let Block::Para(i) = &blocks[0] else { panic!() };
+        let files: Vec<(&str, &LinkTarget)> = i
+            .links
+            .iter()
+            .map(|(r, t)| (&i.text[r.clone()], t))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("src/main.rs:42:5", &LinkTarget::File("src/main.rs:42:5".into())),
+                (
+                    "crates/parley-app/src/ui/room_modal.rs#L10-L20",
+                    &LinkTarget::File("crates/parley-app/src/ui/room_modal.rs#L10-L20".into())
+                ),
+                (
+                    "crates/parley-app/src/desktop.rs:88",
+                    &LinkTarget::File("crates/parley-app/src/desktop.rs:88".into())
+                ),
+                ("diff_view.rs:12", &LinkTarget::File("diff_view.rs:12".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn fenced_code_does_not_extract_links_or_file_refs() {
+        let blocks = parse("```\nhttps://example.com\nsrc/main.rs:42\n```\n");
+        assert!(matches!(&blocks[0], Block::Code { .. }));
     }
 }

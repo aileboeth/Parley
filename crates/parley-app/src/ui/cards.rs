@@ -2,7 +2,7 @@
 //! direct edit), safety blocks, read-only violations and test results, with their actions
 //! (diff, merge preview + merge, revert this turn, discard / apply a held patch, ask a peer).
 
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString};
 use parley_core::{RoomAttachment, RoomEditMode, RoomMergeRequest, UnblockAction};
 
 use super::chat::{small_btn, small_solid};
@@ -120,26 +120,50 @@ impl Workbench {
             .shadow_xs()
             .child(head);
 
-        // Files.
+        // Files (click any file to jump directly to it inside the Diff drawer).
         if !att.changed_files.is_empty() {
+            let clickable = card_has_diff(att);
             let mut list = div().flex().flex_col().py(px(5.));
-            for f in att.changed_files.iter().take(MAX_FILES) {
+            for (fix, f) in att.changed_files.iter().take(MAX_FILES).enumerate() {
+                let path = f.clone();
                 list = list.child(
                     div()
+                        .id(("card-file", fix))
                         .px(px(12.))
                         .py(px(2.))
                         .font_family(theme::p().FONT_MONO)
                         .text_size(px(theme::p().TEXT_SM))
                         .text_color(c(theme::p().TEXT_2))
                         .truncate()
+                        .when(clickable, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
+                                .tooltip(tip(l.t("点击查看该文件的 Diff", "Click to view this file in Diff")))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.open_diff_at_file(id, path.clone(), cx);
+                                }))
+                        })
                         .child(f.clone()),
                 );
             }
             if att.changed_files.len() > MAX_FILES {
-                list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(match l {
-                    Lang::Zh => format!("还有 {} 个文件，看 Diff", att.changed_files.len() - MAX_FILES),
-                    Lang::En => format!("{} more files in the diff", att.changed_files.len() - MAX_FILES),
-                }));
+                list = list.child(
+                    div()
+                        .id("card-files-more")
+                        .px(px(12.))
+                        .py(px(2.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().FAINT))
+                        .when(clickable, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(c(theme::p().TEXT)))
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.open_diff(id, cx)))
+                        })
+                        .child(match l {
+                            Lang::Zh => format!("还有 {} 个文件，看 Diff", att.changed_files.len() - MAX_FILES),
+                            Lang::En => format!("{} more files in the diff", att.changed_files.len() - MAX_FILES),
+                        }),
+                );
             }
             card = card.child(list);
         }
@@ -166,32 +190,53 @@ impl Workbench {
         // Test output on demand.
         if att.test_exit_code.is_some() && !att.test_output.trim().is_empty() {
             let open = self.expanded_tests.contains(&id);
+            let copy_key = format!("test-{id}");
+            let copied = self.is_copied(&copy_key);
+            let full_output = att.test_output.clone();
             card = card.child(
                 div()
                     .border_t_1()
                     .border_color(c(theme::p().BORDER_SOFT))
                     .child(
                         div()
-                            .id("tests-toggle")
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .px(px(12.))
-                            .h(px(30.))
-                            .cursor_pointer()
-                            .text_size(px(theme::p().TEXT_SM))
-                            .text_color(c(theme::p().MUTED))
-                            .hover(|s| s.text_color(c(theme::p().TEXT)))
-                            .on_click(cx.listener(move |wb, _, _, cx| {
-                                if !wb.expanded_tests.remove(&id) {
-                                    wb.expanded_tests.insert(id);
-                                }
-                                wb.remeasure_msg(id);
-                                cx.notify();
-                            }))
-                            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT))
-                            .child(icon("flask", 13., theme::p().ICON))
-                            .child(l.t("测试输出", "Test output")),
+                            .pr(px(8.))
+                            .child(
+                                div()
+                                    .id("tests-toggle")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(12.))
+                                    .h(px(30.))
+                                    .cursor_pointer()
+                                    .text_size(px(theme::p().TEXT_SM))
+                                    .text_color(c(theme::p().MUTED))
+                                    .hover(|s| s.text_color(c(theme::p().TEXT)))
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        if !wb.expanded_tests.remove(&id) {
+                                            wb.expanded_tests.insert(id);
+                                        }
+                                        wb.remeasure_msg(id);
+                                        cx.notify();
+                                    }))
+                                    .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT))
+                                    .child(icon("flask", 13., theme::p().ICON))
+                                    .child(l.t("测试输出", "Test output")),
+                            )
+                            .when(open, |d| {
+                                d.child(
+                                    small_btn("copy-test-output", true)
+                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(full_output.clone()));
+                                            wb.mark_copied(copy_key.clone(), cx);
+                                        }))
+                                        .child(icon(if copied { "check" } else { "copy" }, 12., if copied { theme::p().GREEN_INK } else { theme::p().ICON }))
+                                        .child(if copied { l.t("已复制", "Copied") } else { l.t("复制输出", "Copy output") }),
+                                )
+                            }),
                     )
                     .when(open, |d| {
                         let tail: Vec<&str> = att.test_output.lines().collect();
@@ -402,8 +447,9 @@ impl Workbench {
                     let applying = busy("unblock_apply");
                     let any_unblock = discarding || applying;
                     let can_apply = !att.blocked_patch_path.is_empty();
-                    let confirming = can_apply && self.confirm == Some((id, "apply"));
-                    if confirming {
+                    let confirming_apply = can_apply && self.confirm == Some((id, "apply"));
+                    let confirming_discard = self.confirm == Some((id, "unblock_discard"));
+                    if confirming_apply {
                         confirm_bar = Some((
                             theme::p().RED_INK,
                             l.t(
@@ -412,19 +458,49 @@ impl Workbench {
                             )
                             .to_string(),
                         ));
+                    } else if confirming_discard {
+                        confirm_bar = Some((
+                            theme::p().MUTED,
+                            l.t(
+                                "确认丢弃这份被拦下的补丁？丢弃后无法恢复。",
+                                "Discard this held patch permanently?",
+                            )
+                            .to_string(),
+                        ));
                     }
                     row = row
-                        .when(!confirming, |d| {
+                        .when((confirming_apply || confirming_discard) && !any_unblock, |d| d.child(cancel_confirm_btn(cx)))
+                        .when(!confirming_apply, |d| {
                             d.child(
-                                small_btn("discard", true)
-                                    .on_click(cx.listener(move |wb, _, _, cx| wb.unblock(id, UnblockAction::Discard, cx)))
-                                    .child(if discarding { l.t("处理中…", "Working…") } else { l.t("丢弃", "Discard") }),
+                                (if confirming_discard {
+                                    small_solid("discard", true)
+                                } else {
+                                    small_btn("discard", true).text_color(c(theme::p().RED_TEXT))
+                                })
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.busy.contains(&(id, "unblock_discard")) || wb.busy.contains(&(id, "unblock_apply")) {
+                                        return;
+                                    }
+                                    if wb.confirm == Some((id, "unblock_discard")) {
+                                        wb.set_confirm(None);
+                                        wb.unblock(id, UnblockAction::Discard, cx);
+                                    } else {
+                                        wb.set_confirm(Some((id, "unblock_discard")));
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if discarding {
+                                    l.t("处理中…", "Working…")
+                                } else if confirming_discard {
+                                    l.t("确认丢弃", "Confirm discard")
+                                } else {
+                                    l.t("丢弃", "Discard")
+                                }),
                             )
                         })
-                        .when(confirming && !any_unblock, |d| d.child(cancel_confirm_btn(cx)))
-                        .when(can_apply, |d| {
+                        .when(can_apply && !confirming_discard, |d| {
                             d.child(
-                                (if confirming { small_solid("apply", true) } else { small_btn("apply", false) })
+                                (if confirming_apply { small_solid("apply", true) } else { small_btn("apply", false) })
                                     .tooltip(tip(l.t("人工放行：把被拦下的补丁照原样应用", "Apply the held patch as it is")))
                                     .on_click(cx.listener(move |wb, _, _, cx| {
                                         if wb.busy.contains(&(id, "unblock_discard")) || wb.busy.contains(&(id, "unblock_apply")) {
@@ -440,7 +516,7 @@ impl Workbench {
                                     }))
                                     .child(if applying {
                                         l.t("放行中…", "Applying…")
-                                    } else if confirming {
+                                    } else if confirming_apply {
                                         l.t("确认放行", "Confirm apply")
                                     } else {
                                         l.t("人工放行", "Apply anyway")

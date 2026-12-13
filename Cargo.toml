@@ -50,7 +50,6 @@ windows = { version = "0.62", features = [
 # Desktop shell & GPUI (used only by parley-app)
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
-tray-icon = "0.21"
 global-hotkey = "0.7"
 rfd = "0.15"
 tempfile = "3"

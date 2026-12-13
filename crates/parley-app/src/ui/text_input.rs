@@ -1,6 +1,7 @@
 //! Single-line and soft-wrapping multi-line text input for GPUI 0.3, with IME support
 //! (Chinese input methods), selection, clipboard and keyboard navigation.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use gpui::{
@@ -17,29 +18,45 @@ use super::theme::{self, c};
 actions!(
     parley_input,
     [
-        Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectAll, Home, End, Paste, Cut, Copy, Newline, Submit, Cancel, Tab
+        Backspace, Delete, DeleteWordLeft, DeleteWordRight,
+        Left, Right, Up, Down, WordLeft, WordRight,
+        SelectLeft, SelectRight, SelectUp, SelectDown, SelectWordLeft, SelectWordRight,
+        SelectAll, Home, End, SelectHome, SelectEnd,
+        Undo, Redo,
+        Paste, Cut, Copy, Newline, Submit, Cancel, Tab
     ]
 );
 
 const CONTEXT: &str = "TextInput";
+const MAX_UNDO_HISTORY: usize = 100;
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
         KeyBinding::new("left", Left, ctx),
         KeyBinding::new("right", Right, ctx),
         KeyBinding::new("up", Up, ctx),
         KeyBinding::new("down", Down, ctx),
+        KeyBinding::new("ctrl-left", WordLeft, ctx),
+        KeyBinding::new("ctrl-right", WordRight, ctx),
         KeyBinding::new("shift-left", SelectLeft, ctx),
         KeyBinding::new("shift-right", SelectRight, ctx),
         KeyBinding::new("shift-up", SelectUp, ctx),
         KeyBinding::new("shift-down", SelectDown, ctx),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
         KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
+        KeyBinding::new("shift-home", SelectHome, ctx),
+        KeyBinding::new("shift-end", SelectEnd, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("ctrl-y", Redo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("shift-insert", Paste, ctx),
         KeyBinding::new("ctrl-x", Cut, ctx),
@@ -62,6 +79,58 @@ pub enum InputEvent {
     NavUp,
     NavDown,
     Accept,
+    /// Up / Down when the input is empty and not capturing completion navigation (composer history).
+    HistoryUp,
+    HistoryDown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditSnapshot {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo: VecDeque<EditSnapshot>,
+    redo: VecDeque<EditSnapshot>,
+}
+
+impl EditHistory {
+    fn push(&mut self, snap: EditSnapshot) {
+        if self.undo.back() == Some(&snap) {
+            return;
+        }
+        if self.undo.len() >= MAX_UNDO_HISTORY {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(snap);
+        self.redo.clear();
+    }
+
+    fn undo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        let prev = self.undo.pop_back()?;
+        if self.redo.len() >= MAX_UNDO_HISTORY {
+            self.redo.pop_front();
+        }
+        self.redo.push_back(current);
+        Some(prev)
+    }
+
+    fn redo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        let next = self.redo.pop_back()?;
+        if self.undo.len() >= MAX_UNDO_HISTORY {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(current);
+        Some(next)
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
 }
 
 struct LaidLine {
@@ -90,6 +159,7 @@ pub struct TextInput {
     /// Rows the content occupied at the last paint (wrapped lines included).
     visual_rows: usize,
     capture_nav: bool,
+    history_active: bool,
     font_px: f32,
     line_px: f32,
     mono: bool,
@@ -97,6 +167,8 @@ pub struct TextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    history: EditHistory,
+    pre_mark_snapshot: Option<EditSnapshot>,
     layout: Option<InputLayout>,
     scroll: Point<Pixels>,
     is_selecting: bool,
@@ -129,6 +201,7 @@ impl TextInput {
             max_rows: rows,
             visual_rows: 1,
             capture_nav: false,
+            history_active: false,
             font_px: theme::p().TEXT_MD,
             line_px: 20.,
             mono: false,
@@ -136,6 +209,8 @@ impl TextInput {
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
+            history: EditHistory::default(),
+            pre_mark_snapshot: None,
             layout: None,
             scroll: Point::default(),
             is_selecting: false,
@@ -179,15 +254,40 @@ impl TextInput {
         self.cursor_offset()
     }
 
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: EditSnapshot) {
+        self.content = snap.content;
+        let len = self.content.len();
+        let s = clamp_char_boundary(&self.content, snap.selected_range.start.min(len));
+        let e = clamp_char_boundary(&self.content, snap.selected_range.end.min(len)).max(s);
+        self.selected_range = s..e;
+        self.selection_reversed = snap.selection_reversed;
+        self.marked_range = None;
+        self.pre_mark_snapshot = None;
+    }
+
     /// Replace a byte range (e.g. a half-typed `@co`) and put the caret after the new text.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         let start = clamp_char_boundary(&self.content, range.start);
         let end = clamp_char_boundary(&self.content, range.end).max(start);
-        self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]);
+        let before = self.pre_mark_snapshot.take().unwrap_or_else(|| self.snapshot());
+        let next_content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]);
+        if next_content != before.content {
+            self.history.push(before);
+        }
+        self.content = next_content;
         let caret = start + text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.history_active = false;
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -197,12 +297,21 @@ impl TextInput {
         self.capture_nav = on;
     }
 
+    /// Keep Up / Down emitting `HistoryUp` / `HistoryDown` while cycling recalled prompts
+    /// (call after `set_text`; automatically cleared on the next user edit).
+    pub fn set_history_active(&mut self, active: bool) {
+        self.history_active = active;
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.content = text.into();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.pre_mark_snapshot = None;
+        self.history_active = false;
+        self.history.clear();
         self.scroll = Point::default();
         cx.emit(InputEvent::Changed);
         cx.notify();
@@ -232,8 +341,8 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
-        if self.capture_nav {
-            cx.emit(InputEvent::NavUp);
+        if let Some(ev) = vertical_key_event(self.capture_nav, self.content.is_empty(), self.history_active, true) {
+            cx.emit(ev);
             return;
         }
         let target = self.vertical_target(-1.0);
@@ -241,12 +350,32 @@ impl TextInput {
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
-        if self.capture_nav {
-            cx.emit(InputEvent::NavDown);
+        if let Some(ev) = vertical_key_event(self.capture_nav, self.content.is_empty(), self.history_active, false) {
+            cx.emit(ev);
             return;
         }
         let target = self.vertical_target(1.0);
         self.move_to(target, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let target = prev_word_boundary(&self.content, self.cursor_offset());
+        self.move_to(target, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let target = next_word_boundary(&self.content, self.cursor_offset());
+        self.move_to(target, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let target = prev_word_boundary(&self.content, self.cursor_offset());
+        self.select_to(target, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let target = next_word_boundary(&self.content, self.cursor_offset());
+        self.select_to(target, cx);
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
@@ -281,19 +410,79 @@ impl TextInput {
         cx.notify();
     }
 
+    fn line_start(&self, offset: usize) -> usize {
+        let cur = clamp_char_boundary(&self.content, offset);
+        self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0)
+    }
+
+    fn line_end(&self, offset: usize) -> usize {
+        let cur = clamp_char_boundary(&self.content, offset);
+        self.content[cur..]
+            .find('\n')
+            .map(|i| cur + i)
+            .unwrap_or(self.content.len())
+    }
+
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.cursor_offset();
-        let line_start = self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_start = self.line_start(self.cursor_offset());
         self.move_to(line_start, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.cursor_offset();
-        let line_end = self.content[cur..]
-            .find('\n')
-            .map(|i| cur + i)
-            .unwrap_or(self.content.len());
+        let line_end = self.line_end(self.cursor_offset());
         self.move_to(line_end, cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        let line_start = self.line_start(self.cursor_offset());
+        self.select_to(line_start, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let line_end = self.line_end(self.cursor_offset());
+        self.select_to(line_end, cx);
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        let current = self.snapshot();
+        if let Some(prev) = self.history.undo(current) {
+            self.apply_snapshot(prev);
+            self.history_active = false;
+            cx.emit(InputEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        let current = self.snapshot();
+        if let Some(next) = self.history.redo(current) {
+            self.apply_snapshot(next);
+            self.history_active = false;
+            cx.emit(InputEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let prev = prev_word_boundary(&self.content, self.cursor_offset());
+            if prev == self.cursor_offset() {
+                return;
+            }
+            self.select_to(prev, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let next = next_word_boundary(&self.content, self.cursor_offset());
+            if next == self.cursor_offset() {
+                return;
+            }
+            self.select_to(next, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -599,6 +788,7 @@ impl EntityInputHandler for TextInput {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.pre_mark_snapshot = None;
         cx.notify();
     }
 
@@ -619,11 +809,17 @@ impl EntityInputHandler for TextInput {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.content = format!("{}{}{}", &self.content[..range.start], new_text, &self.content[range.end..]);
+        let before = self.pre_mark_snapshot.take().unwrap_or_else(|| self.snapshot());
+        let next_content = format!("{}{}{}", &self.content[..range.start], new_text, &self.content[range.end..]);
+        if next_content != before.content {
+            self.history.push(before);
+        }
+        self.content = next_content;
         let caret = range.start + new_text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.history_active = false;
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -636,6 +832,10 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.history_active = false;
+        if self.marked_range.is_none() && self.pre_mark_snapshot.is_none() {
+            self.pre_mark_snapshot = Some(self.snapshot());
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -933,17 +1133,27 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -975,6 +1185,22 @@ impl Render for TextInput {
     }
 }
 
+fn vertical_key_event(
+    capture_nav: bool,
+    is_empty: bool,
+    history_active: bool,
+    is_up: bool,
+) -> Option<InputEvent> {
+    if capture_nav {
+        return Some(if is_up { InputEvent::NavUp } else { InputEvent::NavDown });
+    }
+    if is_up {
+        (is_empty || history_active).then_some(InputEvent::HistoryUp)
+    } else {
+        history_active.then_some(InputEvent::HistoryDown)
+    }
+}
+
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
@@ -983,9 +1209,135 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharKind {
+    Newline,
+    Space,
+    AsciiWord,
+    OtherWord,
+    Punct,
+}
+
+fn char_kind(ch: char) -> CharKind {
+    if ch == '\n' || ch == '\r' {
+        CharKind::Newline
+    } else if ch.is_whitespace() {
+        CharKind::Space
+    } else if ch.is_ascii_alphanumeric() || ch == '_' {
+        CharKind::AsciiWord
+    } else if ch.is_alphanumeric() {
+        CharKind::OtherWord
+    } else {
+        CharKind::Punct
+    }
+}
+
+/// Move left to the previous word boundary (`Ctrl+Left`, `Ctrl+Backspace`).
+pub(crate) fn prev_word_boundary(s: &str, offset: usize) -> usize {
+    let mut i = clamp_char_boundary(s, offset);
+    if i == 0 {
+        return 0;
+    }
+    // 1. Skip horizontal spaces immediately before the caret.
+    let mut skipped_space = false;
+    while i > 0 {
+        let Some((idx, ch)) = s[..i].char_indices().next_back() else { break };
+        if char_kind(ch) == CharKind::Space {
+            i = idx;
+            skipped_space = true;
+        } else {
+            break;
+        }
+    }
+    if i == 0 {
+        return 0;
+    }
+    let Some((last_idx, last_ch)) = s[..i].char_indices().next_back() else {
+        return 0;
+    };
+    let kind = char_kind(last_ch);
+    if kind == CharKind::Newline {
+        return if skipped_space { i } else { last_idx };
+    }
+    // 2. Step across the contiguous run of the same non-space kind.
+    i = last_idx;
+    while i > 0 {
+        let Some((idx, ch)) = s[..i].char_indices().next_back() else { break };
+        if char_kind(ch) == kind {
+            i = idx;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Move right to the next word boundary (`Ctrl+Right`, `Ctrl+Delete`).
+pub(crate) fn next_word_boundary(s: &str, offset: usize) -> usize {
+    let len = s.len();
+    let mut i = clamp_char_boundary(s, offset);
+    if i >= len {
+        return len;
+    }
+    // 1. Skip horizontal spaces immediately at the caret.
+    let mut skipped_space = false;
+    while i < len {
+        let Some(ch) = s[i..].chars().next() else { break };
+        if char_kind(ch) == CharKind::Space {
+            i += ch.len_utf8();
+            skipped_space = true;
+        } else {
+            break;
+        }
+    }
+    if i >= len {
+        return len;
+    }
+    let Some(first_ch) = s[i..].chars().next() else {
+        return len;
+    };
+    let kind = char_kind(first_ch);
+    if kind == CharKind::Newline {
+        return if skipped_space { i } else { i + first_ch.len_utf8() };
+    }
+    // 2. Step across the contiguous run of the same non-space kind.
+    i += first_ch.len_utf8();
+    while i < len {
+        let Some(ch) = s[i..].chars().next() else { break };
+        if char_kind(ch) == kind {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clamp_char_boundary;
+    use super::{
+        clamp_char_boundary, next_word_boundary, prev_word_boundary, vertical_key_event,
+        EditHistory, EditSnapshot, InputEvent, MAX_UNDO_HISTORY,
+    };
+
+    #[test]
+    fn vertical_key_event_supports_multi_step_history_and_completion_priority() {
+        // Completion nav always takes precedence.
+        assert_eq!(vertical_key_event(true, true, true, true), Some(InputEvent::NavUp));
+        assert_eq!(vertical_key_event(true, false, true, false), Some(InputEvent::NavDown));
+
+        // Empty composer starts history on Up; Down does nothing when not browsing history.
+        assert_eq!(vertical_key_event(false, true, false, true), Some(InputEvent::HistoryUp));
+        assert_eq!(vertical_key_event(false, true, false, false), None);
+
+        // Once history_active is true, non-empty recalled prompts continue cycling both ways.
+        assert_eq!(vertical_key_event(false, false, true, true), Some(InputEvent::HistoryUp));
+        assert_eq!(vertical_key_event(false, false, true, false), Some(InputEvent::HistoryDown));
+
+        // Once user edits (history_active cleared), Up/Down revert to normal caret movement.
+        assert_eq!(vertical_key_event(false, false, false, true), None);
+        assert_eq!(vertical_key_event(false, false, false, false), None);
+    }
 
     #[test]
     fn clamp_char_boundary_never_splits_multibyte_utf8() {
@@ -996,5 +1348,94 @@ mod tests {
         assert_eq!(clamp_char_boundary(s, 3), 3);
         assert_eq!(clamp_char_boundary(s, 4), 3);
         assert_eq!(clamp_char_boundary(s, 99), s.len());
+    }
+
+    #[test]
+    fn word_boundaries_ascii_paths_and_newlines() {
+        let s = "hello world";
+        assert_eq!(prev_word_boundary(s, 11), 6);
+        assert_eq!(prev_word_boundary(s, 6), 0);
+        assert_eq!(prev_word_boundary(s, 0), 0);
+        assert_eq!(next_word_boundary(s, 0), 5);
+        assert_eq!(next_word_boundary(s, 5), 11);
+        assert_eq!(next_word_boundary(s, 11), 11);
+
+        let path = "src/main.rs";
+        assert_eq!(prev_word_boundary(path, 11), 9); // "rs"
+        assert_eq!(prev_word_boundary(path, 9), 8); // "."
+        assert_eq!(prev_word_boundary(path, 8), 4); // "main"
+        assert_eq!(prev_word_boundary(path, 4), 3); // "/"
+        assert_eq!(prev_word_boundary(path, 3), 0); // "src"
+
+        let ml = "foo  \nbar";
+        assert_eq!(prev_word_boundary(ml, 6), 5); // across '\n' only
+        assert_eq!(prev_word_boundary(ml, 5), 0); // skip spaces + "foo"
+        assert_eq!(next_word_boundary(ml, 3), 5); // skip spaces, stop before '\n'
+        assert_eq!(next_word_boundary(ml, 5), 6); // step across '\n'
+        assert_eq!(next_word_boundary(ml, 6), 9); // "bar"
+    }
+
+    #[test]
+    fn word_boundaries_cjk_and_mixed_bilingual() {
+        let s = "修改main.rs，添加测试";
+        let end = s.len();
+        let p1 = prev_word_boundary(s, end);
+        assert_eq!(&s[p1..end], "添加测试");
+        let p2 = prev_word_boundary(s, p1);
+        assert_eq!(&s[p2..p1], "，");
+        let p3 = prev_word_boundary(s, p2);
+        assert_eq!(&s[p3..p2], "rs");
+        let p4 = prev_word_boundary(s, p3);
+        assert_eq!(&s[p4..p3], ".");
+        let p5 = prev_word_boundary(s, p4);
+        assert_eq!(&s[p5..p4], "main");
+        let p6 = prev_word_boundary(s, p5);
+        assert_eq!(&s[p6..p5], "修改");
+        assert_eq!(p6, 0);
+
+        let n1 = next_word_boundary(s, 0);
+        assert_eq!(&s[..n1], "修改");
+        let n2 = next_word_boundary(s, n1);
+        assert_eq!(&s[n1..n2], "main");
+    }
+
+    #[test]
+    fn edit_history_undo_redo_cap_and_clear() {
+        let snap = |text: &str| EditSnapshot {
+            content: text.to_string(),
+            selected_range: text.len()..text.len(),
+            selection_reversed: false,
+        };
+        let mut h = EditHistory::default();
+        h.push(snap(""));
+        h.push(snap("a"));
+        h.push(snap("ab"));
+
+        let cur = snap("abc");
+        let u1 = h.undo(cur).unwrap();
+        assert_eq!(u1.content, "ab");
+        let u2 = h.undo(u1).unwrap();
+        assert_eq!(u2.content, "a");
+
+        // Redo walks forward again.
+        let r1 = h.redo(u2).unwrap();
+        assert_eq!(r1.content, "ab");
+
+        // Pushing a new edit clears redo stack.
+        h.push(r1);
+        assert!(h.redo(snap("abX")).is_none());
+
+        // Cap at MAX_UNDO_HISTORY.
+        h.clear();
+        for i in 0..(MAX_UNDO_HISTORY + 25) {
+            h.push(snap(&format!("v{i}")));
+        }
+        assert_eq!(h.undo.len(), MAX_UNDO_HISTORY);
+        assert_eq!(h.undo.front().unwrap().content, "v25");
+
+        // Clear wipes both stacks.
+        h.clear();
+        assert!(h.undo(snap("x")).is_none());
+        assert!(h.redo(snap("x")).is_none());
     }
 }

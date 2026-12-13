@@ -1,13 +1,14 @@
-//! Dialogs: create a room, edit a room (binding, edit mode, members, auto-chat, archive,
-//! reset sessions, delete) and the Settings dialog frame.
+//! Dialogs: create a room, edit a room (binding, edit mode, auto-detected model/effort pickers,
+//! auto-chat, archive, reset sessions, delete) and the Settings dialog frame.
 
 use gpui::{
     div, prelude::*, px, relative, AnyElement, Context, Entity, Focusable, FontWeight, SharedString,
     Subscription, Window,
 };
 use parley_core::{
-    CreateRoomRequest, ForkRoomRequest, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest,
-    Vendor,
+    resolve_model_effort_selection, split_saved_model_effort, CatalogSource, CreateRoomRequest,
+    ForkRoomRequest, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
+    VendorModelCatalog, VendorModelOption,
 };
 
 use super::chat::small_btn;
@@ -16,10 +17,18 @@ use super::components::{
     segment, segmented, tip, BtnKind, Tone,
 };
 use super::format;
+use super::i18n::Lang;
+use super::settings::default_login_cmd;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, c};
 use super::{Load, Modal, Workbench};
 use crate::host::ParleyHost;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalDropdown {
+    Model,
+    Effort,
+}
 
 pub struct RoomForm {
     /// The room being edited; `None` while creating one.
@@ -31,8 +40,17 @@ pub struct RoomForm {
     pub repo: Option<String>,
     pub edit_mode: RoomEditMode,
     pub members: [bool; 3],
-    pub member_models: [Entity<TextInput>; 3],
+    /// Selected catalog option ID (`""` = CLI/config default) or custom ID.
+    pub member_models: [String; 3],
+    /// Selected UI reasoning effort (`""` = model/CLI default).
     pub member_efforts: [String; 3],
+    /// When true, vendor `ix` shows the inline custom model ID text box.
+    pub custom_model_mode: [bool; 3],
+    pub custom_model_inputs: [Entity<TextInput>; 3],
+    /// Expanded model or effort dropdown inside the Members card.
+    pub open_dropdown: Option<(usize, ModalDropdown)>,
+    /// Whether the collapsible "More models" overflow section is expanded per vendor.
+    pub show_overflow: [bool; 3],
     pub auto_chat: bool,
     pub max_rounds: u8,
     pub archived: bool,
@@ -42,7 +60,7 @@ pub struct RoomForm {
     _subs: Vec<Subscription>,
 }
 
-fn member_ix(v: Vendor) -> usize {
+pub(crate) fn member_ix(v: Vendor) -> usize {
     match v {
         Vendor::Claude => 0,
         Vendor::Codex => 1,
@@ -50,11 +68,225 @@ fn member_ix(v: Vendor) -> usize {
     }
 }
 
+/// Find the catalog option matching `model_id` (case-insensitive).
+pub(crate) fn find_model_option<'a>(
+    cat: Option<&'a VendorModelCatalog>,
+    model_id: &str,
+) -> Option<&'a VendorModelOption> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    cat?.models
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+}
+
+/// Effective default model label for a vendor (e.g. `"Opus 5.5"` or `"gpt-6-luna"`).
+pub(crate) fn default_model_hint(cat: Option<&VendorModelCatalog>) -> Option<String> {
+    let cat = cat?;
+    if let Some(opt) = cat.models.iter().find(|m| m.is_default) {
+        return Some(opt.label.clone());
+    }
+    let dm = cat.default_model.trim();
+    if !dm.is_empty() {
+        if let Some(opt) = cat.models.iter().find(|m| m.id.eq_ignore_ascii_case(dm)) {
+            return Some(opt.label.clone());
+        }
+        return Some(dm.to_string());
+    }
+    None
+}
+
+/// Supported reasoning efforts for the chosen model (falls back to the catalog's default model's
+/// efforts when `model_id` is empty, or generic levels when using an unrecognized custom model).
+pub(crate) fn supported_efforts_for_model(
+    cat: Option<&VendorModelCatalog>,
+    model_id: &str,
+    custom_mode: bool,
+) -> Vec<String> {
+    if custom_mode {
+        return vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+            "max".to_string(),
+        ];
+    }
+    let Some(cat) = cat else {
+        return vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+    };
+    if let Some(opt) = find_model_option(Some(cat), model_id) {
+        return opt.efforts.clone();
+    }
+    // `model_id == ""` (default): use the default model's efforts if known.
+    if let Some(opt) = cat.models.iter().find(|m| m.is_default) {
+        return opt.efforts.clone();
+    }
+    if !cat.default_model.trim().is_empty() {
+        if let Some(opt) = find_model_option(Some(cat), &cat.default_model) {
+            return opt.efforts.clone();
+        }
+    }
+    vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+}
+
+/// Effective default effort hint for display inside `"默认 (<effort>)"`.
+pub(crate) fn default_effort_hint(
+    cat: Option<&VendorModelCatalog>,
+    model_id: &str,
+) -> Option<String> {
+    let cat = cat?;
+    if let Some(opt) = find_model_option(Some(cat), model_id) {
+        if let Some(de) = opt.default_effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Some(de.trim().to_string());
+        }
+    }
+    let de = cat.default_effort.trim();
+    (!de.is_empty()).then(|| de.to_string())
+}
+
+/// Display label for a model trigger button.
+pub(crate) fn model_button_label(
+    cat: Option<&VendorModelCatalog>,
+    model_id: &str,
+    l: Lang,
+) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        match default_model_hint(cat) {
+            Some(hint) => match l {
+                Lang::Zh => format!("默认 · {hint}"),
+                Lang::En => format!("Default · {hint}"),
+            },
+            None => l.t("默认模型", "Default").to_string(),
+        }
+    } else if let Some(opt) = find_model_option(cat, trimmed) {
+        opt.label.clone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Display label for an effort trigger button.
+pub(crate) fn effort_button_label(
+    cat: Option<&VendorModelCatalog>,
+    model_id: &str,
+    effort: &str,
+    l: Lang,
+) -> String {
+    let eff = effort.trim();
+    if !eff.is_empty() {
+        return eff.to_string();
+    }
+    match default_effort_hint(cat, model_id) {
+        Some(hint) => match l {
+            Lang::Zh => format!("默认 · {hint}"),
+            Lang::En => format!("default · {hint}"),
+        },
+        None => l.t("默认强度", "default").to_string(),
+    }
+}
+
+/// Resolve UI selection into exact `(model, effort)` persisted on `RoomMemberRecord`.
+pub(crate) fn resolve_member_model_effort(
+    cat: Option<&VendorModelCatalog>,
+    selected_model: &str,
+    selected_effort: &str,
+    custom_mode: bool,
+    custom_text: &str,
+) -> (String, String) {
+    if custom_mode {
+        return (custom_text.trim().to_string(), selected_effort.trim().to_string());
+    }
+    let m = selected_model.trim();
+    let e = selected_effort.trim();
+    if m.is_empty() {
+        // Default model: keep effort only if supported by default model (or unrestricted).
+        let supported = supported_efforts_for_model(cat, "", false);
+        let eff = if e.is_empty() {
+            String::new()
+        } else if let Some(canon) = supported.iter().find(|s| s.eq_ignore_ascii_case(e)) {
+            canon.clone()
+        } else if supported.is_empty() {
+            String::new()
+        } else {
+            e.to_string()
+        };
+        return (String::new(), eff);
+    }
+    if let Some(opt) = find_model_option(cat, m) {
+        resolve_model_effort_selection(opt, e)
+    } else {
+        (m.to_string(), e.to_string())
+    }
+}
+
+/// When switching to `next_model_id`, drop `current_effort` if unsupported by the new model.
+pub(crate) fn sanitize_effort_for_model(
+    cat: Option<&VendorModelCatalog>,
+    next_model_id: &str,
+    current_effort: &str,
+    custom_mode: bool,
+) -> String {
+    let eff = current_effort.trim();
+    if eff.is_empty() {
+        return String::new();
+    }
+    let supported = supported_efforts_for_model(cat, next_model_id, custom_mode);
+    supported
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case(eff))
+        .cloned()
+        .unwrap_or_default()
+}
+
 impl Workbench {
-    fn new_form(&mut self, editing: Option<String>, title: String, window: &mut Window, cx: &mut Context<Self>) -> RoomForm {
+    pub(crate) fn model_catalog_for(&self, v: Vendor) -> Option<&VendorModelCatalog> {
+        self.model_catalog.vendors.get(v.as_str())
+    }
+
+    pub(crate) fn agy_model_quota_pct(&self, opt: &VendorModelOption) -> Option<f64> {
+        let agy = &self.usage.ready()?.agy;
+        if !agy.available {
+            return None;
+        }
+        let id_low = opt.id.to_ascii_lowercase();
+        let label_low = opt.label.to_ascii_lowercase();
+        agy.quotas.iter().find_map(|q| {
+            let group_low = q.group.to_ascii_lowercase();
+            let metric_low = q.metric.to_ascii_lowercase();
+            let hit = (!group_low.is_empty()
+                && (group_low == id_low
+                    || group_low == label_low
+                    || group_low.contains(&label_low)
+                    || label_low.contains(&group_low)))
+                || (!metric_low.is_empty()
+                    && (metric_low == id_low
+                        || metric_low == label_low
+                        || metric_low.contains(&label_low)
+                        || label_low.contains(&metric_low)))
+                || opt.effort_model_ids.values().any(|vid| {
+                    vid.eq_ignore_ascii_case(&q.group) || vid.eq_ignore_ascii_case(&q.metric)
+                });
+            hit.then_some(q.remaining_pct).flatten()
+        })
+    }
+
+    fn new_form(
+        &mut self,
+        editing: Option<String>,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> RoomForm {
         let l = self.lang;
         let input = cx.new(|cx| {
-            let mut t = TextInput::single(cx, l.t("例如：终端拖选复制、发布流程", "e.g. Terminal selection, release process"));
+            let mut t = TextInput::single(
+                cx,
+                l.t("留空将根据首条消息自动命名", "Leave blank to auto-title from first message"),
+            );
             t.set_text(title, cx);
             t
         });
@@ -62,32 +294,43 @@ impl Workbench {
         subs.push(cx.subscribe(&input, |wb, _, ev: &InputEvent, cx| match ev {
             InputEvent::Submit => wb.save_room_form(cx),
             InputEvent::Cancel => {
-                wb.try_close_modal(cx);
+                if !wb.close_modal_dropdown(cx) {
+                    wb.try_close_modal(cx);
+                }
             }
             _ => {}
         }));
         let custom_prompt = cx.new(|cx| {
             TextInput::multi(
                 cx,
-                l.t("可选：例如「优先写单元测试」「避免引入新依赖」", "Optional: e.g. \"Prefer unit tests\", \"Avoid adding new crates\""),
+                l.t(
+                    "可选：例如「优先写单元测试」「避免引入新依赖」",
+                    "Optional: e.g. \"Prefer unit tests\", \"Avoid adding new crates\"",
+                ),
                 3,
             )
             .auto_grow(6)
         });
         subs.push(cx.subscribe(&custom_prompt, |wb, _, ev: &InputEvent, cx| {
-            if *ev == InputEvent::Cancel {
+            if *ev == InputEvent::Cancel && !wb.close_modal_dropdown(cx) {
                 wb.try_close_modal(cx);
             }
         }));
-        let mk_model = |cx: &mut Context<Self>| {
-            cx.new(|cx| TextInput::single(cx, l.t("默认模型", "default model")).mono())
+        let mk_custom_model = |cx: &mut Context<Self>| {
+            cx.new(|cx| TextInput::single(cx, l.t("输入模型 ID", "Enter model ID")).mono())
         };
-        let member_models = [mk_model(cx), mk_model(cx), mk_model(cx)];
-        for model_input in &member_models {
+        let custom_model_inputs = [
+            mk_custom_model(cx),
+            mk_custom_model(cx),
+            mk_custom_model(cx),
+        ];
+        for model_input in &custom_model_inputs {
             subs.push(cx.subscribe(model_input, |wb, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Submit => wb.save_room_form(cx),
                 InputEvent::Cancel => {
-                    wb.try_close_modal(cx);
+                    if !wb.close_modal_dropdown(cx) {
+                        wb.try_close_modal(cx);
+                    }
                 }
                 _ => {}
             }));
@@ -101,8 +344,12 @@ impl Workbench {
             repo: None,
             edit_mode: RoomEditMode::Isolated,
             members: [true; 3],
-            member_models,
+            member_models: [String::new(), String::new(), String::new()],
             member_efforts: [String::new(), String::new(), String::new()],
+            custom_model_mode: [false; 3],
+            custom_model_inputs,
+            open_dropdown: None,
+            show_overflow: [false; 3],
             auto_chat: false,
             max_rounds: 3,
             archived: false,
@@ -111,6 +358,16 @@ impl Workbench {
             confirm_delete: false,
             _subs: subs,
         }
+    }
+
+    pub(crate) fn close_modal_dropdown(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(f) = self.form_mut() {
+            if f.open_dropdown.take().is_some() {
+                cx.notify();
+                return true;
+            }
+        }
+        false
     }
 
     /// Close the active modal unless a room save/delete is currently in flight.
@@ -132,8 +389,6 @@ impl Workbench {
         if clear_error {
             self.repo_trust_error.remove(&repo);
         }
-        // Keep any already-loaded trust entry visible while refreshing after a conflict so the
-        // block never vanishes mid-refresh.
         if clear_error || !matches!(self.repo_trust.get(&repo), Some(Load::Ready(_))) {
             self.repo_trust.insert(repo.clone(), Load::Loading);
         }
@@ -165,7 +420,6 @@ impl Workbench {
                 }
                 Err(e) => {
                     wb.repo_trust_error.insert(repo.clone(), e.into());
-                    // Reload fresh .parley.toml commands + fingerprint so the user can inspect and re-trust.
                     wb.load_repo_trust(Some(repo), false, cx);
                 }
             }
@@ -211,34 +465,68 @@ impl Workbench {
     }
 
     pub(crate) fn open_new_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.room_menu = None;
+        self.member_popover = None;
         let mut form = self.new_form(None, String::new(), window, cx);
-        // Start from the repository of the room in view, if it has one.
+        // Pre-check ONLY installed & signed-in vendors when diagnostics are ready.
+        if let Some(report) = self.doctor.ready() {
+            let mut ready_flags = [false; 3];
+            for v in Vendor::ALL {
+                let ix = member_ix(v);
+                ready_flags[ix] = report
+                    .vendors
+                    .get(v.as_str())
+                    .map(|d| d.available && d.auth_initialized != Some(false))
+                    .unwrap_or(false);
+            }
+            form.members = ready_flags;
+        }
         form.repo = self.room.as_ref().filter(|r| r.is_bound()).map(|r| r.room.repo_path.clone());
         self.load_repo_trust(form.repo.clone(), true, cx);
         self.modal = Some(Modal::NewRoom(form));
         self.load_repos(cx);
+        if matches!(self.doctor, Load::Failed(_)) {
+            self.load_doctor(cx);
+        }
+        if self.model_catalog.vendors.values().any(|c| c.source == CatalogSource::Fallback) {
+            self.refresh_models(None, false, cx);
+        }
         cx.notify();
     }
 
     pub(crate) fn open_edit_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rv) = self.room.as_ref() else { return };
+        self.room_menu = None;
+        self.member_popover = None;
         let room = rv.room.clone();
         let mut members = [false; 3];
-        let mut efforts = [String::new(), String::new(), String::new()];
         let mut models = [String::new(), String::new(), String::new()];
+        let mut efforts = [String::new(), String::new(), String::new()];
+        let mut custom_modes = [false; 3];
         for m in &rv.members {
             let ix = member_ix(m.vendor);
             members[ix] = m.enabled;
-            models[ix] = m.model.clone();
-            efforts[ix] = m.effort.clone();
+            let cat = self.model_catalog_for(m.vendor);
+            let (ui_model, ui_effort) = match cat {
+                Some(c) => split_saved_model_effort(c, &m.model, &m.effort),
+                None => (m.model.trim().to_string(), m.effort.trim().to_string()),
+            };
+            let is_custom = !ui_model.is_empty() && find_model_option(cat, &ui_model).is_none();
+            models[ix] = ui_model;
+            efforts[ix] = ui_effort;
+            custom_modes[ix] = is_custom;
         }
         let mut form = self.new_form(Some(room.room_id.clone()), room.title.clone(), window, cx);
         form.custom_prompt.update(cx, |t, cx| t.set_text(room.custom_system_prompt.clone(), cx));
         for ix in 0..3 {
-            let val = models[ix].clone();
-            form.member_models[ix].update(cx, |t, cx| t.set_text(val, cx));
+            if custom_modes[ix] {
+                let val = models[ix].clone();
+                form.custom_model_inputs[ix].update(cx, |t, cx| t.set_text(val, cx));
+            }
         }
+        form.member_models = models;
         form.member_efforts = efforts;
+        form.custom_model_mode = custom_modes;
         form.repo = (!room.repo_path.is_empty()).then(|| room.repo_path.clone());
         form.edit_mode = room.edit_mode;
         form.members = members;
@@ -251,7 +539,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn form_mut(&mut self) -> Option<&mut RoomForm> {
+    pub(crate) fn form_mut(&mut self) -> Option<&mut RoomForm> {
         match self.modal.as_mut()? {
             Modal::NewRoom(f) | Modal::EditRoom(f) => Some(f),
             Modal::Settings => None,
@@ -260,43 +548,72 @@ impl Workbench {
 
     fn save_room_form(&mut self, cx: &mut Context<Self>) {
         let l = self.lang;
+        // Read catalog clones first before mutating form.
+        let catalogs: [Option<VendorModelCatalog>; 3] = [
+            self.model_catalog_for(Vendor::Claude).cloned(),
+            self.model_catalog_for(Vendor::Codex).cloned(),
+            self.model_catalog_for(Vendor::Agy).cloned(),
+        ];
         let Some(form) = self.form_mut() else { return };
         if form.saving {
             return;
         }
-        let enabled: Vec<Vendor> = Vendor::ALL.into_iter().filter(|v| form.members[member_ix(*v)]).collect();
+        let enabled: Vec<Vendor> = Vendor::ALL
+            .into_iter()
+            .filter(|v| form.members[member_ix(*v)])
+            .collect();
         if enabled.is_empty() {
             form.error = Some(l.t("至少选一位成员。", "Pick at least one member.").into());
             cx.notify();
             return;
         }
-        let mut title = form.title.read(cx).text().trim().to_string();
-        if title.is_empty() {
-            title = match &form.repo {
-                Some(r) => format!("{} · {}", format::repo_name(r), l.t("讨论", "talk")),
-                None => l.t("新的讨论", "New discussion").to_string(),
-            };
-        }
+        let raw_title = form.title.read(cx).text().trim().to_string();
         let custom_prompt_text = form.custom_prompt.read(cx).text().trim().to_string();
         if custom_prompt_text.chars().count() > 4_000 {
-            form.error = Some(l.t("补充系统提示词不能超过 4,000 字。", "Room system instructions must be 4,000 characters or fewer.").into());
+            form.error = Some(
+                l.t(
+                    "补充系统提示词不能超过 4,000 字。",
+                    "Room system instructions must be 4,000 characters or fewer.",
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
-        let member_models: [String; 3] = [
-            form.member_models[0].read(cx).text().trim().to_string(),
-            form.member_models[1].read(cx).text().trim().to_string(),
-            form.member_models[2].read(cx).text().trim().to_string(),
-        ];
-        let member_efforts = form.member_efforts.clone();
+        let mut resolved_models: [String; 3] = [String::new(), String::new(), String::new()];
+        let mut resolved_efforts: [String; 3] = [String::new(), String::new(), String::new()];
+        for ix in 0..3 {
+            let custom_txt = form.custom_model_inputs[ix].read(cx).text().to_string();
+            let (m, e) = resolve_member_model_effort(
+                catalogs[ix].as_ref(),
+                &form.member_models[ix],
+                &form.member_efforts[ix],
+                form.custom_model_mode[ix],
+                &custom_txt,
+            );
+            resolved_models[ix] = m;
+            resolved_efforts[ix] = e;
+        }
         let repo = form.repo.clone().unwrap_or_default();
         let mode = form.edit_mode;
         let auto = form.auto_chat;
         let rounds = form.max_rounds;
         let members = form.members;
         let editing = form.editing.clone();
+
         match editing {
             None => {
+                // Leave title empty when blank so backend marks `title_is_default = true` and
+                // auto-titles cleanly from the first user message!
+                let title = if raw_title.is_empty() {
+                    if repo.is_empty() {
+                        l.t("新的讨论", "New discussion").to_string()
+                    } else {
+                        format!("{} · {}", format::repo_name(&repo), l.t("讨论", "talk"))
+                    }
+                } else {
+                    raw_title
+                };
                 if let Some(f) = self.form_mut() {
                     f.saving = true;
                     f.error = None;
@@ -316,28 +633,40 @@ impl Workbench {
                     cx,
                     move |eng| {
                         let detail = eng.create_room(req)?;
+                        let mut member_warnings: Vec<String> = Vec::new();
                         for v in Vendor::ALL {
                             let ix = member_ix(v);
-                            if !member_models[ix].is_empty() || !member_efforts[ix].is_empty() {
-                                let _ = eng.update_room_member(
+                            if !resolved_models[ix].is_empty() || !resolved_efforts[ix].is_empty() {
+                                if let Err(e) = eng.update_room_member(
                                     &detail.room.room_id,
                                     v,
                                     UpdateRoomMemberRequest {
                                         enabled: None,
-                                        model: Some(member_models[ix].clone()),
-                                        effort: Some(member_efforts[ix].clone()),
+                                        model: Some(resolved_models[ix].clone()),
+                                        effort: Some(resolved_efforts[ix].clone()),
                                     },
-                                );
+                                ) {
+                                    member_warnings.push(format!("{}: {e}", format::member_name(v)));
+                                }
                             }
                         }
-                        Ok(detail)
+                        Ok((detail, member_warnings))
                     },
-                    |wb, res, cx| match res {
-                        Ok(detail) => {
+                    move |wb, res, cx| match res {
+                        Ok((detail, warnings)) => {
                             wb.modal = None;
                             wb.reload_rooms(cx);
                             wb.open_room(detail.room.room_id, cx);
                             wb.pending_focus = true;
+                            if !warnings.is_empty() {
+                                wb.notify_user(
+                                    Tone::Warn,
+                                    match l {
+                                        Lang::Zh => format!("群已创建，但部分成员模型配置未生效：{}", warnings.join("；")),
+                                        Lang::En => format!("Room created, but some member settings failed: {}", warnings.join("; ")),
+                                    },
+                                );
+                            }
                         }
                         Err(e) => {
                             if let Some(f) = wb.form_mut() {
@@ -351,7 +680,11 @@ impl Workbench {
                 );
             }
             Some(room_id) => {
-                let current = self.room.as_ref().filter(|r| r.room.room_id == room_id).map(|r| (r.room.clone(), r.members.clone()));
+                let current = self
+                    .room
+                    .as_ref()
+                    .filter(|r| r.room.room_id == room_id)
+                    .map(|r| (r.room.clone(), r.members.clone()));
                 let Some((room, old_members)) = current else {
                     if let Some(f) = self.form_mut() {
                         f.error = Some(l.t("这个群已不存在。", "This room no longer exists.").into());
@@ -359,19 +692,28 @@ impl Workbench {
                     cx.notify();
                     return;
                 };
+                // Preserve existing title if left blank in Edit Room instead of clobbering it.
+                let title = if raw_title.is_empty() {
+                    room.title.clone()
+                } else {
+                    raw_title
+                };
                 if let Some(f) = self.form_mut() {
                     f.saving = true;
                     f.error = None;
                 }
-                let mode_or_repo_changed = repo != room.repo_path || (mode != room.edit_mode && !repo.is_empty());
+                let mode_or_repo_changed =
+                    repo != room.repo_path || (mode != room.edit_mode && !repo.is_empty());
                 let req = UpdateRoomRequest {
                     title: (title != room.title).then_some(title),
                     repo_path: (repo != room.repo_path).then(|| repo.clone()),
                     edit_mode: (mode != room.edit_mode && !repo.is_empty()).then_some(mode),
                     auto_chat_enabled: (auto != room.auto_chat_enabled).then_some(auto),
                     auto_chat_max_rounds: (rounds != room.auto_chat_max_rounds).then_some(rounds),
-                    write_lock_sticky: (mode_or_repo_changed && room.write_lock_sticky).then_some(false),
-                    custom_system_prompt: (custom_prompt_text != room.custom_system_prompt).then_some(custom_prompt_text),
+                    write_lock_sticky: (mode_or_repo_changed && room.write_lock_sticky)
+                        .then_some(false),
+                    custom_system_prompt: (custom_prompt_text != room.custom_system_prompt)
+                        .then_some(custom_prompt_text),
                     ..Default::default()
                 };
                 let member_patches: Vec<(Vendor, UpdateRoomMemberRequest)> = Vendor::ALL
@@ -384,8 +726,10 @@ impl Workbench {
                         let had_model = old.map(|m| m.model.as_str()).unwrap_or("");
                         let had_effort = old.map(|m| m.effort.as_str()).unwrap_or("");
                         let en_diff = (want_en != had_en).then_some(want_en);
-                        let model_diff = (member_models[ix] != had_model).then(|| member_models[ix].clone());
-                        let effort_diff = (member_efforts[ix] != had_effort).then(|| member_efforts[ix].clone());
+                        let model_diff =
+                            (resolved_models[ix] != had_model).then(|| resolved_models[ix].clone());
+                        let effort_diff = (resolved_efforts[ix] != had_effort)
+                            .then(|| resolved_efforts[ix].clone());
                         if en_diff.is_some() || model_diff.is_some() || effort_diff.is_some() {
                             Some((
                                 v,
@@ -437,7 +781,9 @@ impl Workbench {
 
     fn pick_repo_for_form(&mut self, cx: &mut Context<Self>) {
         let l = self.lang;
-        let pick = cx.global::<ParleyHost>().pick_repo_folder(l.t("选择 git 仓库", "Select a git repository"));
+        let pick = cx
+            .global::<ParleyHost>()
+            .pick_repo_folder(l.t("选择 git 仓库", "Select a git repository"));
         cx.spawn(async move |this, cx| {
             let Ok(Some(path)) = pick.await else { return };
             let path_str = path.to_string_lossy().to_string();
@@ -461,39 +807,63 @@ impl Workbench {
         .detach();
     }
 
-    fn archive_room(&mut self, archived: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
-        self.run_blocking(cx, move |eng| eng.update_room(&id, UpdateRoomRequest { archived: Some(archived), ..Default::default() }), move |wb, res, cx| match res {
-            Ok(room) => {
-                wb.modal = None;
-                wb.reload_rooms(cx);
-                if archived {
-                    wb.show_archived = true;
+    pub(crate) fn archive_room_by_id(&mut self, id: String, archived: bool, cx: &mut Context<Self>) {
+        self.run_blocking(
+            cx,
+            move |eng| {
+                eng.update_room(
+                    &id,
+                    UpdateRoomRequest {
+                        archived: Some(archived),
+                        ..Default::default()
+                    },
+                )
+            },
+            move |wb, res, cx| match res {
+                Ok(room) => {
+                    if matches!(wb.modal, Some(Modal::EditRoom(_))) {
+                        wb.modal = None;
+                    }
+                    wb.room_menu = None;
+                    wb.reload_rooms(cx);
+                    if archived {
+                        wb.show_archived = true;
+                    }
+                    if wb.current_room_id() == Some(room.room_id.as_str()) {
+                        wb.load_room(room.room_id, false, cx);
+                    }
                 }
-                if wb.current_room_id() == Some(room.room_id.as_str()) {
-                    wb.load_room(room.room_id, false, cx);
-                }
-            }
-            Err(e) => wb.notify_user(Tone::Danger, e),
-        });
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            },
+        );
     }
 
-    fn reset_sessions(&mut self, vendor: Option<Vendor>, cx: &mut Context<Self>) {
-        let l = self.lang;
+    fn archive_room(&mut self, archived: bool, cx: &mut Context<Self>) {
         let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        self.archive_room_by_id(id, archived, cx);
+    }
+
+    pub(crate) fn reset_sessions_for_room(
+        &mut self,
+        id: String,
+        vendor: Option<Vendor>,
+        close_modal_on_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let l = self.lang;
         let id_done = id.clone();
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.reset_room_sessions(&id, vendor).await }, move |wb, res, cx| match res {
             Ok(_) => {
-                if vendor.is_none() {
+                if vendor.is_none() && close_modal_on_all {
                     wb.modal = None;
                 }
                 wb.refresh_room_members(&id_done, cx);
                 let msg = match (l, vendor) {
-                    (super::i18n::Lang::Zh, Some(v)) => format!("已重置 {} 的会话，其他成员缓存不受影响。", format::member_name(v)),
-                    (super::i18n::Lang::En, Some(v)) => format!("Reset {}'s session; sibling caches stay warm.", format::member_name(v)),
-                    (super::i18n::Lang::Zh, None) => "已重置三家在这个群的会话；聊天记录保留，下一轮会带上最近的上下文重新开始。".to_string(),
-                    (super::i18n::Lang::En, None) => "Sessions reset for this room; the transcript stays and the next turn starts fresh with recent context.".to_string(),
+                    (Lang::Zh, Some(v)) => format!("已重置 {} 的会话，其他成员缓存不受影响。", format::member_name(v)),
+                    (Lang::En, Some(v)) => format!("Reset {}'s session; sibling caches stay warm.", format::member_name(v)),
+                    (Lang::Zh, None) => "已重置三家在这个群的会话；聊天记录保留，下一轮会带上最近的上下文重新开始。".to_string(),
+                    (Lang::En, None) => "Sessions reset for this room; the transcript stays and the next turn starts fresh with recent context.".to_string(),
                 };
                 wb.notify_user(Tone::Neutral, msg);
             }
@@ -501,8 +871,17 @@ impl Workbench {
         });
     }
 
-    fn compact_member(&mut self, vendor: Vendor, cx: &mut Context<Self>) {
+    fn reset_sessions(&mut self, vendor: Option<Vendor>, cx: &mut Context<Self>) {
         let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        self.reset_sessions_for_room(id, vendor, true, cx);
+    }
+
+    pub(crate) fn compact_member_in_room(
+        &mut self,
+        id: String,
+        vendor: Vendor,
+        cx: &mut Context<Self>,
+    ) {
         let id_done = id.clone();
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.compact_room_member(&id, vendor, false).await }, move |wb, res, cx| match res {
@@ -514,28 +893,40 @@ impl Workbench {
         });
     }
 
-    fn fork_editing_room(&mut self, cx: &mut Context<Self>) {
-        let l = self.lang;
+    fn compact_member(&mut self, vendor: Vendor, cx: &mut Context<Self>) {
         let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        self.compact_member_in_room(id, vendor, cx);
+    }
+
+    pub(crate) fn fork_room_by_id(
+        &mut self,
+        id: String,
+        up_to_msg_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let l = self.lang;
         let req = ForkRoomRequest {
             source_room_id: id,
             title: None,
-            up_to_msg_id: None,
+            up_to_msg_id,
             include_summary: true,
             edit_mode: None,
             members: None,
         };
         self.run_blocking(cx, move |eng| eng.fork_room(req), move |wb, res, cx| match res {
             Ok(forked) => {
-                wb.modal = None;
+                if matches!(wb.modal, Some(Modal::EditRoom(_))) {
+                    wb.modal = None;
+                }
+                wb.room_menu = None;
                 wb.reload_rooms(cx);
                 wb.open_room(forked.room.room_id, cx);
                 wb.pending_focus = true;
                 wb.notify_user(
                     Tone::Success,
                     match l {
-                        super::i18n::Lang::Zh => format!("已带 {} 条记录的预算摘要开新群。", forked.carried_message_count),
-                        super::i18n::Lang::En => format!("Forked new room with budgeted summary of {} messages.", forked.carried_message_count),
+                        Lang::Zh => format!("已带 {} 条记录的预算摘要开新群。", forked.carried_message_count),
+                        Lang::En => format!("Forked new room with budgeted summary of {} messages.", forked.carried_message_count),
                     },
                 );
             }
@@ -543,19 +934,39 @@ impl Workbench {
         });
     }
 
-    fn delete_room(&mut self, cx: &mut Context<Self>) {
+    fn fork_editing_room(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        self.fork_room_by_id(id, None, cx);
+    }
+
+    pub(crate) fn delete_room_by_id(&mut self, id: String, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
-        if let Some(f) = self.form_mut() {
+        if let Some(f) = self.form_mut().filter(|f| f.editing.as_deref() == Some(id.as_str())) {
             f.saving = true;
         }
-        self.run_async(cx, async move { engine.delete_room(&id).await }, |wb, res, cx| match res {
+        if let Some(m) = self.room_menu.as_mut().filter(|m| m.room_id == id) {
+            m.deleting = true;
+        }
+        let id_done = id.clone();
+        self.run_async(cx, async move { engine.delete_room(&id).await }, move |wb, res, cx| match res {
             Ok(_) => {
-                wb.modal = None;
+                if wb
+                    .form_mut()
+                    .and_then(|f| f.editing.as_deref())
+                    == Some(id_done.as_str())
+                {
+                    wb.modal = None;
+                }
+                if wb.room_menu.as_ref().map(|m| m.room_id.as_str()) == Some(id_done.as_str()) {
+                    wb.room_menu = None;
+                }
                 wb.reload_rooms(cx);
             }
             Err(e) => {
-                if let Some(f) = wb.form_mut() {
+                if let Some(m) = wb.room_menu.as_mut().filter(|m| m.room_id == id_done) {
+                    m.deleting = false;
+                }
+                if let Some(f) = wb.form_mut().filter(|f| f.editing.as_deref() == Some(id_done.as_str())) {
                     f.saving = false;
                     f.error = Some(e.into());
                 } else {
@@ -563,12 +974,22 @@ impl Workbench {
                 }
             }
         });
+        cx.notify();
+    }
+
+    fn delete_room(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.form_mut().and_then(|f| f.editing.clone()) else { return };
+        self.delete_room_by_id(id, cx);
     }
 
     // --- rendering ---
 
     pub(crate) fn render_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.lang;
+        let form_error = match self.modal.as_ref()? {
+            Modal::NewRoom(f) | Modal::EditRoom(f) => f.error.clone(),
+            Modal::Settings => None,
+        };
         let (title, width, body, footer): (SharedString, f32, AnyElement, AnyElement) = match self.modal.as_ref()? {
             Modal::Settings => (
                 l.t("设置", "Settings").into(),
@@ -581,6 +1002,7 @@ impl Workbench {
                         wb.doctor = Load::Loading;
                         wb.load_doctor(cx);
                         wb.load_usage(true, cx);
+                        wb.refresh_models(None, true, cx);
                         cx.notify();
                     })))
                     .child(button("settings-done", l.t("完成", "Done"), BtnKind::Primary).on_click(cx.listener(|wb, _, _, cx| {
@@ -590,13 +1012,24 @@ impl Workbench {
                     })))
                     .into_any_element(),
             ),
-            Modal::NewRoom(_) => (l.t("新建群", "New room").into(), 620., self.render_room_form(cx), self.room_form_footer(false, cx)),
-            Modal::EditRoom(_) => (l.t("群设置", "Room settings").into(), 620., self.render_room_form(cx), self.room_form_footer(true, cx)),
+            Modal::NewRoom(_) => (
+                l.t("新建群", "New room").into(),
+                640.,
+                self.render_room_form(cx),
+                self.room_form_footer(false, cx),
+            ),
+            Modal::EditRoom(_) => (
+                l.t("群设置", "Room settings").into(),
+                640.,
+                self.render_room_form(cx),
+                self.room_form_footer(true, cx),
+            ),
         };
 
         let card = div()
             .id("modal-card")
             .w(px(width))
+            .max_w(relative(0.94))
             .max_h(relative(0.88))
             .flex()
             .flex_col()
@@ -606,7 +1039,6 @@ impl Workbench {
             .border_color(c(theme::p().BORDER_CONTROL))
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
-                // Clicking the backdrop closes the dialog (not while a save is running).
                 wb.try_close_modal(cx);
             }))
             .child(
@@ -619,12 +1051,35 @@ impl Workbench {
                     .pr(px(10.))
                     .border_b_1()
                     .border_color(c(theme::p().BORDER))
-                    .child(div().flex_1().font_family(theme::p().FONT_DISPLAY).text_size(px(theme::p().TITLE_SIZE.max(15.))).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_family(theme::p().FONT_DISPLAY)
+                            .text_size(px(theme::p().TITLE_SIZE.max(15.)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
                     .child(icon_button("modal-close", "x", false).on_click(cx.listener(|wb, _, _, cx| {
                         wb.try_close_modal(cx);
                     }))),
             )
-            .child(div().id("modal-body").flex_1().min_h(px(0.)).overflow_y_scroll().child(body))
+            .child(div().id("modal-body").flex_1().w_full().min_w(px(0.)).min_h(px(0.)).overflow_y_scroll().child(body))
+            // Pinned error strip directly above the footer so validation/save errors are never hidden below the scroll fold.
+            .when_some(form_error, |d, err| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(18.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .border_t_1()
+                        .border_color(c(theme::p().BORDER_SOFT))
+                        .child(super::components::callout(
+                            Tone::Danger,
+                            div().text_size(px(theme::p().TEXT_SM)).child(err),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex_none()
@@ -658,7 +1113,6 @@ impl Workbench {
 
     fn render_room_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
-        // Registered repositories, then any other repository an existing room is bound to.
         let mut repos: Vec<(String, String, String)> = self
             .repos
             .ready()
@@ -677,8 +1131,14 @@ impl Workbench {
         };
         let editing = form.editing.is_some();
         let chosen = form.repo.clone();
+        let open_dropdown = form.open_dropdown;
+        let show_overflow = form.show_overflow;
+        let members_checked = form.members;
+        let member_models = form.member_models.clone();
+        let member_efforts = form.member_efforts.clone();
+        let custom_model_mode = form.custom_model_mode;
+        let custom_model_inputs = form.custom_model_inputs.clone();
 
-        // Repository choice: discussion only, a registered repository, or another folder.
         let row = |id: SharedString, on: bool| {
             div()
                 .id(id)
@@ -710,7 +1170,7 @@ impl Workbench {
             .flex_col()
             .gap(px(1.))
             .p(px(4.))
-            .max_h(px(220.))
+            .max_h(px(200.))
             .overflow_y_scroll()
             .rounded(px(theme::p().R_CARD))
             .border_1()
@@ -742,7 +1202,16 @@ impl Workbench {
                     }))
                     .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(name))))
                     .child(div().flex_none().child(name.clone()))
-                    .child(div().flex_1().min_w(px(0.)).truncate().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(path.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(theme::p().FONT_MONO)
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().FAINT))
+                            .child(path.clone()),
+                    ),
             );
         }
         if let (Some(p), false) = (&chosen, listed_chosen) {
@@ -750,7 +1219,16 @@ impl Workbench {
                 row("repo-current".into(), true)
                     .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(&format::repo_name(p)))))
                     .child(div().flex_none().child(format::repo_name(p)))
-                    .child(div().flex_1().min_w(px(0.)).truncate().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(p.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(theme::p().FONT_MONO)
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().FAINT))
+                            .child(p.clone()),
+                    ),
             );
         }
         repo_list = repo_list.child(
@@ -800,6 +1278,19 @@ impl Workbench {
             }))
             .when(editing, |d| d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(l.t("切换后三家会带着最近的聊天记录重新开始会话。", "Switching restarts the members' sessions with the recent transcript."))));
 
+        // --- Members, auto-detected models & effort pickers ---
+        let doctor = self.doctor.ready();
+        let any_ready_vendor = doctor
+            .map(|rep| {
+                Vendor::ALL.into_iter().any(|v| {
+                    rep.vendors
+                        .get(v.as_str())
+                        .map(|d| d.available && d.auth_initialized != Some(false))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(true);
+
         let mut members = div()
             .flex()
             .flex_col()
@@ -808,86 +1299,290 @@ impl Workbench {
             .rounded(px(theme::p().R_CARD))
             .border_1()
             .border_color(c(theme::p().BORDER));
+
+        if !editing && doctor.is_some() && !any_ready_vendor {
+            members = members.child(super::components::callout(
+                Tone::Warn,
+                div().text_size(px(theme::p().TEXT_SM)).child(l.t(
+                    "尚未检测到已安装且已登录的 AI 客户端。点下方「登录」完成登录，或勾选后稍后再登录。",
+                    "No installed & signed-in AI CLI detected yet. Click Sign in below to authenticate first.",
+                )),
+            ));
+        }
+
         for v in Vendor::ALL {
             let ix = member_ix(v);
-            let on = form.members[ix];
-            let effort = form.member_efforts[ix].clone();
+            let on = members_checked[ix];
+            let diag = doctor.and_then(|rep| rep.vendors.get(v.as_str()));
+            let missing = diag.map(|d| !d.available).unwrap_or(false);
+            let signed_out = diag.map(|d| d.available && d.auth_initialized == Some(false)).unwrap_or(false);
+            let cat = self.model_catalog_for(v).cloned();
+            let model_id = member_models[ix].clone();
+            let effort = member_efforts[ix].clone();
+            let custom_mode = custom_model_mode[ix];
+            let supported_efforts = supported_efforts_for_model(cat.as_ref(), &model_id, custom_mode);
+
             let live_member = editing
                 .then(|| self.room.as_ref().and_then(|rv| rv.member(v)))
                 .flatten();
             let ctx_badge = live_member
                 .filter(|m| m.last_turn_context_tokens > 0 || m.turn_count > 0)
                 .map(|m| match l {
-                    super::i18n::Lang::Zh => format!("{} · {}轮", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
-                    super::i18n::Lang::En => format!("{} · {}t", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
+                    Lang::Zh => format!("{} · {}轮", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
+                    Lang::En => format!("{} · {}t", format::tokens(m.last_turn_context_tokens as i64), m.turn_count),
                 });
             let has_session = live_member.map(|m| !m.native_session_id.is_empty()).unwrap_or(false);
-            let effort_label = if effort.is_empty() {
-                l.t("默认强度", "default").to_string()
-            } else {
-                effort.clone()
-            };
-            members = members.child(
+
+            let model_open = open_dropdown == Some((ix, ModalDropdown::Model));
+            let effort_open = open_dropdown == Some((ix, ModalDropdown::Effort));
+            let model_label = model_button_label(cat.as_ref(), &model_id, l);
+            let effort_label = effort_button_label(cat.as_ref(), &model_id, &effort, l);
+
+            let model_control: AnyElement = if custom_mode {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .when(ix > 0, |d| d.pt(px(6.)).border_t_1().border_color(c(theme::p().BORDER)))
+                    .gap(px(4.))
+                    .w(px(196.))
+                    .when(!on, |d| d.opacity(0.45))
+                    .child(div().flex_1().min_w(px(0.)).child(custom_model_inputs[ix].clone()))
                     .child(
-                        check_box(("member-check", v as usize), on, "")
+                        small_btn(("member-model-list", ix), true)
+                            .tooltip(tip(l.t("切回自动检测模型列表", "Back to detected models")))
                             .on_click(cx.listener(move |wb, _, _, cx| {
                                 if let Some(f) = wb.form_mut() {
-                                    f.members[ix] = !f.members[ix];
+                                    f.custom_model_mode[ix] = false;
+                                    f.member_models[ix].clear();
+                                    f.open_dropdown = Some((ix, ModalDropdown::Model));
                                 }
                                 cx.notify();
                             }))
-                            .child(brand(v, 16.))
-                            .child(div().w(px(76.)).child(format::member_name(v))),
+                            .child(icon("list", 12., theme::p().ICON)),
                     )
-                    .child(div().w(px(145.)).child(form.member_models[ix].clone()))
-                    .child(
-                        small_btn(("member-effort", v as usize), false)
-                            .tooltip(tip(l.t("点击切换推理强度（默认 / low / medium / high）", "Click to cycle reasoning effort (default / low / medium / high)")))
-                            .on_click(cx.listener(move |wb, _, _, cx| {
-                                if let Some(f) = wb.form_mut() {
-                                    f.member_efforts[ix] = match f.member_efforts[ix].as_str() {
-                                        "" => "low".to_string(),
-                                        "low" => "medium".to_string(),
-                                        "medium" => "high".to_string(),
-                                        _ => String::new(),
-                                    };
-                                }
-                                cx.notify();
-                            }))
-                            .child(effort_label),
-                    )
-                    .child(div().flex_1())
-                    .when_some(ctx_badge, |d, badge| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .font_family(theme::p().FONT_MONO)
-                                .text_size(px(theme::p().TEXT_XS))
-                                .text_color(c(theme::p().FAINT))
-                                .child(badge),
-                        )
+                    .into_any_element()
+            } else {
+                small_btn(("member-model-btn", ix), false)
+                    .w(px(196.))
+                    .justify_between()
+                    .when(model_open, |d| d.border_color(c(theme::p().BLUE)))
+                    .when(!on, |d| d.opacity(0.45))
+                    .when(open_dropdown.is_none(), |d| d.tooltip(tip(model_label.clone())))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        if let Some(f) = wb.form_mut() {
+                            f.open_dropdown = if f.open_dropdown == Some((ix, ModalDropdown::Model)) {
+                                None
+                            } else {
+                                Some((ix, ModalDropdown::Model))
+                            };
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(model_label))
+                    .child(icon(if model_open { "chevron-down" } else { "chev-updown" }, 12., theme::p().FAINT))
+                    .into_any_element()
+            };
+
+            let effort_control: AnyElement = if supported_efforts.is_empty() {
+                div()
+                    .id(("member-effort-na", ix))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(theme::p().SUBTLE))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().DISABLED))
+                    .when(!on, |d| d.opacity(0.45))
+                    .when(open_dropdown.is_none(), |d| {
+                        d.tooltip(tip(l.t(
+                            "该模型不支持单独调节推理强度",
+                            "This model does not expose reasoning effort",
+                        )))
                     })
-                    .when(editing && has_session, |d| {
-                        d.child(
-                            small_btn(("member-compact", v as usize), true)
-                                .tooltip(tip(l.t("单独压缩或平滑续新该成员会话（不动其他成员）", "Compact or roll over only this member's session")))
-                                .on_click(cx.listener(move |wb, _, _, cx| wb.compact_member(v, cx)))
-                                .child(icon("repeat", 12., theme::p().ICON)),
+                    .child("—")
+                    .into_any_element()
+            } else {
+                small_btn(("member-effort", ix), false)
+                    .min_w(px(96.))
+                    .max_w(px(156.))
+                    .justify_between()
+                    .when(effort_open, |d| d.border_color(c(theme::p().BLUE)))
+                    .when(!on, |d| d.opacity(0.45))
+                    .when(open_dropdown.is_none(), |d| {
+                        d.tooltip(tip(l.t("选择推理强度", "Choose reasoning effort")))
+                    })
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        if let Some(f) = wb.form_mut() {
+                            f.open_dropdown = if f.open_dropdown == Some((ix, ModalDropdown::Effort)) {
+                                None
+                            } else {
+                                Some((ix, ModalDropdown::Effort))
+                            };
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().min_w(px(0.)).truncate().child(effort_label))
+                    .child(icon("chevron-down", 11., theme::p().FAINT))
+                    .into_any_element()
+            };
+
+            let status_el: Option<AnyElement> = if missing {
+                let hint = diag.map(|d| d.hint.clone()).unwrap_or_default();
+                Some(
+                    div()
+                        .id(("member-missing", ix))
+                        .flex_none()
+                        .px(px(6.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(c(theme::p().RED_TINT))
+                        .text_size(px(theme::p().TEXT_XS))
+                        .text_color(c(theme::p().RED_INK))
+                        .when(!hint.is_empty(), |d| d.tooltip(tip(hint)))
+                        .child(l.t("未安装", "Missing"))
+                        .into_any_element(),
+                )
+            } else if signed_out {
+                let cmd = diag
+                    .and_then(|d| d.login_command.clone())
+                    .unwrap_or_else(|| default_login_cmd(v).to_string());
+                Some(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .h(px(20.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(c(theme::p().AMBER_TINT))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().AMBER_INK))
+                                .child(l.t("未登录", "Signed out")),
                         )
                         .child(
-                            small_btn(("member-reset", v as usize), true)
-                                .tooltip(tip(l.t("单独重置该成员会话", "Reset only this member's session")))
-                                .on_click(cx.listener(move |wb, _, _, cx| wb.reset_sessions(Some(v), cx)))
-                                .child(icon("refresh", 12., theme::p().ICON)),
+                            small_btn(("member-login-btn", ix), false)
+                                .h(px(22.))
+                                .tooltip(tip(match l {
+                                    Lang::Zh => format!("在内置终端运行 `{cmd}`"),
+                                    Lang::En => format!("Run `{cmd}` in built-in terminal"),
+                                }))
+                                .on_click(cx.listener(move |wb, _, window, cx| {
+                                    wb.open_vendor_login(v, window, cx);
+                                }))
+                                .child(l.t("登录", "Sign in")),
                         )
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let mut row_wrap = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .when(ix > 0, |d| d.pt(px(6.)).border_t_1().border_color(c(theme::p().BORDER)));
+
+            let top_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    check_box(("member-check", v as usize), on, "")
+                        .when(missing || signed_out, |d| d.opacity(if on { 1. } else { 0.7 }))
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            if let Some(f) = wb.form_mut() {
+                                f.members[ix] = !f.members[ix];
+                            }
+                            cx.notify();
+                        }))
+                        .child(brand(v, 16.))
+                        .child(div().w(px(74.)).child(format::member_name(v))),
+                )
+                .when_some(status_el, |d, el| d.child(el))
+                .when(!missing && !signed_out, |d| {
+                    d.child(model_control).child(effort_control)
+                })
+                .child(div().flex_1())
+                .when_some(ctx_badge, |d, badge| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::p().FONT_MONO)
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().FAINT))
+                            .child(badge),
+                    )
+                })
+                .when(editing && has_session, |d| {
+                    d.child(
+                        small_btn(("member-compact", v as usize), true)
+                            .tooltip(tip(l.t("单独压缩或平滑续新该成员会话（不动其他成员）", "Compact or roll over only this member's session")))
+                            .on_click(cx.listener(move |wb, _, _, cx| wb.compact_member(v, cx)))
+                            .child(icon("repeat", 12., theme::p().ICON)),
+                    )
+                    .child(
+                        small_btn(("member-reset", v as usize), true)
+                            .tooltip(tip(l.t("单独重置该成员会话", "Reset only this member's session")))
+                            .on_click(cx.listener(move |wb, _, _, cx| wb.reset_sessions(Some(v), cx)))
+                            .child(icon("refresh", 12., theme::p().ICON)),
+                    )
+                });
+
+            row_wrap = row_wrap.child(top_row);
+
+            if model_open {
+                row_wrap = row_wrap.child(self.render_modal_model_picker(
+                    v,
+                    ix,
+                    cat.as_ref(),
+                    &model_id,
+                    show_overflow[ix],
+                    cx,
+                ));
+            } else if effort_open {
+                row_wrap = row_wrap.child(self.render_modal_effort_picker(
+                    ix,
+                    cat.as_ref(),
+                    &model_id,
+                    &effort,
+                    &supported_efforts,
+                    cx,
+                ));
+            }
+
+            members = members.child(row_wrap);
+        }
+
+        let refreshing_models = self.is_refreshing_models();
+        let members_header = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(field_label(l.t("成员、模型与会话", "Members, models & sessions")))
+            .child(div().flex_1())
+            .child(
+                small_btn("modal-refresh-models", true)
+                    .h(px(22.))
+                    .tooltip(tip(l.t("刷新本地及 CLI 自动检测的模型列表", "Refresh auto-detected model catalogs")))
+                    .on_click(cx.listener(|wb, _, _, cx| wb.refresh_models(None, true, cx)))
+                    .child(icon("refresh", 12., theme::p().ICON))
+                    .child(if refreshing_models {
+                        l.t("刷新中…", "Refreshing…")
+                    } else {
+                        l.t("刷新模型", "Refresh models")
                     }),
             );
-        }
 
         let prompt_len = form.custom_prompt.read(cx).text().trim().chars().count();
         let prompt_block = div()
@@ -923,6 +1618,7 @@ impl Workbench {
         let rounds = form.max_rounds;
         let auto_block = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(12.))
             .child(
@@ -948,10 +1644,6 @@ impl Workbench {
                 .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t("轮", "rounds")))
             });
 
-        // Commands the repository's .parley.toml asks Parley to run (tests, installs) run
-        // outside the agents' sandboxes, so they run only once the user trusted that content.
-        // Off-repo local overrides live under Parley's data directory and take precedence over
-        // `.parley.toml` (matching `RepoConfig::load_for_run`) while keeping the repo clean.
         let trust_block = chosen.as_ref().and_then(|repo| {
             let trust_err = self.repo_trust_error.get(repo).cloned();
             let trust_busy = self.repo_trust_busy.contains(repo);
@@ -964,15 +1656,10 @@ impl Workbench {
                     }
                     let t = t.clone();
                     let label = match display {
-                        RepoConfigDisplay::LocalOverride { .. } => {
-                            l.t("仓库配置", "Repository config")
-                        }
+                        RepoConfigDisplay::LocalOverride { .. } => l.t("仓库配置", "Repository config"),
                         RepoConfigDisplay::RepoCommands
                         | RepoConfigDisplay::RepoParseError
-                        | RepoConfigDisplay::Hidden => l.t(
-                            "仓库里的命令（.parley.toml）",
-                            "Repository commands (.parley.toml)",
-                        ),
+                        | RepoConfigDisplay::Hidden => l.t("仓库里的命令（.parley.toml）", "Repository commands (.parley.toml)"),
                     };
                     let mut block = div()
                         .flex()
@@ -983,31 +1670,17 @@ impl Workbench {
                         .child(field_label(label));
 
                     match display {
-                        RepoConfigDisplay::LocalOverride {
-                            repo_toml_overridden,
-                        } => {
+                        RepoConfigDisplay::LocalOverride { repo_toml_overridden } => {
                             let repo_for_clear = repo.clone();
                             let override_path = t.local_override_path.clone();
                             let reset_btn = if clear_busy {
-                                button_disabled("clear-repo-local-cfg", l.t("正在恢复…", "Resetting…"))
-                                    .into_any_element()
+                                button_disabled("clear-repo-local-cfg", l.t("正在恢复…", "Resetting…")).into_any_element()
                             } else if trust_busy {
-                                button_disabled(
-                                    "clear-repo-local-cfg",
-                                    l.t("恢复仓库默认", "Reset to repo default"),
-                                )
-                                .into_any_element()
+                                button_disabled("clear-repo-local-cfg", l.t("恢复仓库默认", "Reset to repo default")).into_any_element()
                             } else {
-                                button_icon(
-                                    "clear-repo-local-cfg",
-                                    "rotate-ccw",
-                                    l.t("恢复仓库默认", "Reset to repo default"),
-                                    BtnKind::Secondary,
-                                )
-                                .on_click(cx.listener(move |wb, _, _, cx| {
-                                    wb.clear_repo_local_override(repo_for_clear.clone(), cx)
-                                }))
-                                .into_any_element()
+                                button_icon("clear-repo-local-cfg", "rotate-ccw", l.t("恢复仓库默认", "Reset to repo default"), BtnKind::Secondary)
+                                    .on_click(cx.listener(move |wb, _, _, cx| wb.clear_repo_local_override(repo_for_clear.clone(), cx)))
+                                    .into_any_element()
                             };
                             let mut override_callout = super::components::callout(
                                 Tone::Success,
@@ -1023,10 +1696,7 @@ impl Workbench {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .text_size(px(theme::p().TEXT_SM))
-                                            .child(l.t(
-                                                "当前使用本机配置（存放在 Parley 数据目录，不会改动仓库文件）",
-                                                "Using local override in Parley data dir (keeps repo clean)",
-                                            )),
+                                            .child(l.t("当前使用本机配置（存放在 Parley 数据目录，不会改动仓库文件）", "Using local override in Parley data dir (keeps repo clean)")),
                                     )
                                     .child(reset_btn),
                             )
@@ -1062,27 +1732,15 @@ impl Workbench {
                                 .p(px(10.))
                                 .rounded(px(theme::p().R_CARD))
                                 .border_1()
-                                .border_color(c(if t.trusted {
-                                    theme::p().BORDER
-                                } else {
-                                    theme::p().AMBER_LINE
-                                }))
+                                .border_color(c(if t.trusted { theme::p().BORDER } else { theme::p().AMBER_LINE }))
                                 .font_family(theme::p().FONT_MONO)
                                 .text_size(px(theme::p().TEXT_SM))
                                 .text_color(c(theme::p().TEXT_2));
                             if !t.test_cmd.is_empty() {
-                                lines = lines.child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .child(format!("test_cmd = {}", t.test_cmd)),
-                                );
+                                lines = lines.child(div().whitespace_nowrap().child(format!("test_cmd = {}", t.test_cmd)));
                             }
                             for (lock, cmd) in &t.install_cmds {
-                                lines = lines.child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .child(format!("install [{lock}] = {cmd}")),
-                                );
+                                lines = lines.child(div().whitespace_nowrap().child(format!("install [{lock}] = {cmd}")));
                             }
                             if !t.review_extra_allowed_cmds.is_empty() {
                                 lines = lines.child(div().whitespace_nowrap().child(format!(
@@ -1101,36 +1759,17 @@ impl Workbench {
                                     .text_size(px(theme::p().TEXT_SM))
                                     .text_color(c(theme::p().GREEN_INK))
                                     .child(icon("check", 12., theme::p().GREEN_INK))
-                                    .child(div().flex_1().min_w(px(0.)).child(l.t(
-                                        "已信任这份内容。文件一改就要重新信任。",
-                                        "Trusted as it is now. Any change to the file needs trusting again.",
-                                    )))
+                                    .child(div().flex_1().min_w(px(0.)).child(l.t("已信任这份内容。文件一改就要重新信任。", "Trusted as it is now. Any change to the file needs trusting again.")))
                                     .into_any_element()
                             } else {
                                 let trust_btn = if trust_busy {
-                                    button_disabled("trust-repo-cmds", l.t("正在信任…", "Trusting…"))
-                                        .into_any_element()
+                                    button_disabled("trust-repo-cmds", l.t("正在信任…", "Trusting…")).into_any_element()
                                 } else if clear_busy {
-                                    button_disabled(
-                                        "trust-repo-cmds",
-                                        l.t("信任这些命令", "Trust these commands"),
-                                    )
-                                    .into_any_element()
+                                    button_disabled("trust-repo-cmds", l.t("信任这些命令", "Trust these commands")).into_any_element()
                                 } else {
-                                    button_icon(
-                                        "trust-repo-cmds",
-                                        "shield",
-                                        l.t("信任这些命令", "Trust these commands"),
-                                        BtnKind::Secondary,
-                                    )
-                                    .on_click(cx.listener(move |wb, _, _, cx| {
-                                        wb.trust_repo_commands(
-                                            repo_for_trust.clone(),
-                                            fingerprint.clone(),
-                                            cx,
-                                        )
-                                    }))
-                                    .into_any_element()
+                                    button_icon("trust-repo-cmds", "shield", l.t("信任这些命令", "Trust these commands"), BtnKind::Secondary)
+                                        .on_click(cx.listener(move |wb, _, _, cx| wb.trust_repo_commands(repo_for_trust.clone(), fingerprint.clone(), cx)))
+                                        .into_any_element()
                                 };
                                 div()
                                     .flex()
@@ -1160,23 +1799,15 @@ impl Workbench {
                             block = block.child(super::components::callout(
                                 Tone::Danger,
                                 div().text_size(px(theme::p().TEXT_SM)).child(match l {
-                                    super::i18n::Lang::Zh => {
-                                        format!("无法解析 .parley.toml（已忽略其中的配置）：{err}")
-                                    }
-                                    super::i18n::Lang::En => {
-                                        format!("Could not parse .parley.toml (ignored): {err}")
-                                    }
+                                    Lang::Zh => format!("无法解析 .parley.toml（已忽略其中的配置）：{err}"),
+                                    Lang::En => format!("Could not parse .parley.toml (ignored): {err}"),
                                 }),
                             ));
                         }
                         RepoConfigDisplay::Hidden => {}
                     }
-
                     if let Some(err) = trust_err {
-                        block = block.child(super::components::callout(
-                            Tone::Danger,
-                            div().text_size(px(theme::p().TEXT_SM)).child(err),
-                        ));
+                        block = block.child(super::components::callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(err)));
                     }
                     Some(block)
                 }
@@ -1213,7 +1844,7 @@ impl Workbench {
             .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("仓库", "Repository"))).child(repo_list))
             .when(chosen.is_some(), |d| d.child(mode_block))
             .when_some(trust_block, |d, b| d.child(b))
-            .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("成员、模型与会话", "Members, models & sessions"))).child(members))
+            .child(div().flex().flex_col().gap(px(8.)).child(members_header).child(members))
             .child(prompt_block)
             .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("自动互聊", "Auto-chat"))).child(auto_block));
 
@@ -1234,6 +1865,7 @@ impl Workbench {
                         div()
                             .flex()
                             .flex_wrap()
+                            .items_center()
                             .gap(px(8.))
                             .child(button_icon("clear-context", "rotate-ccw", l.t("清空上下文 (/clear)", "Clear context (/clear)"), BtnKind::Secondary).on_click(cx.listener(move |wb, _, _, cx| {
                                 wb.modal = None;
@@ -1246,6 +1878,17 @@ impl Workbench {
                                     .on_click(cx.listener(move |wb, _, _, cx| wb.archive_room(!archived, cx))),
                             )
                             .child(div().flex_1())
+                            .when(confirm, |d| {
+                                d.child(
+                                    button("delete-room-cancel", l.t("取消", "Cancel"), BtnKind::Secondary)
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            if let Some(f) = wb.form_mut() {
+                                                f.confirm_delete = false;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 button_icon("delete-room", "trash", if confirm { l.t("确认删除", "Confirm delete") } else { l.t("删除群", "Delete room") }, if confirm { BtnKind::Confirm } else { BtnKind::Danger })
                                     .on_click(cx.listener(|wb, _, _, cx| {
@@ -1266,10 +1909,293 @@ impl Workbench {
                     })),
             );
         }
-        if let Some(e) = &form.error {
-            col = col.child(super::components::callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(e.clone())));
-        }
         col.into_any_element()
+    }
+
+    fn render_modal_model_picker(
+        &self,
+        vendor: Vendor,
+        ix: usize,
+        cat: Option<&VendorModelCatalog>,
+        selected: &str,
+        show_overflow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = self.lang;
+        let default_hint = default_model_hint(cat);
+        let default_label = match default_hint {
+            Some(h) => match l {
+                Lang::Zh => format!("默认（{h}）"),
+                Lang::En => format!("Default ({h})"),
+            },
+            None => l.t("默认（跟随客户端配置）", "Default (CLI config)").to_string(),
+        };
+        let cat_clone = cat.cloned();
+
+        let mut list = div()
+            .id(("modal-model-drop", ix))
+            .ml(px(24.))
+            .p(px(4.))
+            .max_h(px(230.))
+            .overflow_y_scroll()
+            .rounded(px(theme::p().R_CONTROL))
+            .border_1()
+            .border_color(c(theme::p().BORDER_CONTROL))
+            .bg(c(theme::p().CARD_BG))
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+
+        let is_default_sel = selected.trim().is_empty();
+        let cat_for_default = cat_clone.clone();
+        list = list.child(
+            div()
+                .id(("modal-mopt-def", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(is_default_sel, |d| d.bg(c(theme::p().SELECTED)))
+                .when(!is_default_sel, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    if let Some(f) = wb.form_mut() {
+                        f.member_models[ix].clear();
+                        f.custom_model_mode[ix] = false;
+                        f.member_efforts[ix] = sanitize_effort_for_model(
+                            cat_for_default.as_ref(),
+                            "",
+                            &f.member_efforts[ix],
+                            false,
+                        );
+                        f.open_dropdown = None;
+                    }
+                    cx.notify();
+                }))
+                .child(div().w(px(14.)).flex().justify_center().when(is_default_sel, |d| d.child(icon("check", 12., theme::p().INK))))
+                .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::p().TEXT_SM)).font_weight(if is_default_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child(default_label)),
+        );
+
+        let (primary, overflow): (Vec<&VendorModelOption>, Vec<&VendorModelOption>) = match cat {
+            Some(c) => (
+                c.models.iter().filter(|m| !m.overflow).collect(),
+                c.models.iter().filter(|m| m.overflow).collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let render_opt = |opt: &VendorModelOption, oix: usize, prefix: &'static str, cx: &mut Context<Self>| {
+            let active = !selected.trim().is_empty() && opt.id.eq_ignore_ascii_case(selected);
+            let opt_id = opt.id.clone();
+            let cat_pick = cat_clone.clone();
+            let sub = opt
+                .resolved_id
+                .as_deref()
+                .filter(|r| !r.eq_ignore_ascii_case(&opt.id))
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| opt.id.clone());
+            let quota = (vendor == Vendor::Agy)
+                .then(|| self.agy_model_quota_pct(opt))
+                .flatten()
+                .map(|p| format!("{p:.0}%"));
+            div()
+                .id((prefix, ix * 1000 + oix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(active, |d| d.bg(c(theme::p().SELECTED)))
+                .when(!active, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    if let Some(f) = wb.form_mut() {
+                        f.member_models[ix] = opt_id.clone();
+                        f.custom_model_mode[ix] = false;
+                        f.member_efforts[ix] = sanitize_effort_for_model(
+                            cat_pick.as_ref(),
+                            &opt_id,
+                            &f.member_efforts[ix],
+                            false,
+                        );
+                        f.open_dropdown = None;
+                    }
+                    cx.notify();
+                }))
+                .child(div().w(px(14.)).flex().justify_center().when(active, |d| d.child(icon("check", 12., theme::p().INK))))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(210.))
+                        .truncate()
+                        .text_size(px(theme::p().TEXT_SM))
+                        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .child(opt.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .font_family(theme::p().FONT_MONO)
+                        .text_size(px(theme::p().TEXT_XS))
+                        .text_color(c(theme::p().FAINT))
+                        .child(sub),
+                )
+                .when_some(quota, |d, q| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::p().FONT_MONO)
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .child(q),
+                    )
+                })
+        };
+
+        for (oix, opt) in primary.iter().enumerate() {
+            list = list.child(render_opt(opt, oix, "modal-mopt-p", cx));
+        }
+
+        if !overflow.is_empty() {
+            let n = overflow.len();
+            list = list.child(
+                div()
+                    .id(("modal-mopt-more", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mt(px(3.))
+                    .pt(px(5.))
+                    .px(px(8.))
+                    .pb(px(4.))
+                    .border_t_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
+                    .cursor_pointer()
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().MUTED))
+                    .hover(|s| s.text_color(c(theme::p().TEXT)))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        if let Some(f) = wb.form_mut() {
+                            f.show_overflow[ix] = !f.show_overflow[ix];
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(if show_overflow { "chevron-down" } else { "chevron-right" }, 11., theme::p().FAINT))
+                    .child(match l {
+                        Lang::Zh => format!("更多模型（{n}）"),
+                        Lang::En => format!("More models ({n})"),
+                    }),
+            );
+            if show_overflow {
+                for (oix, opt) in overflow.iter().enumerate() {
+                    list = list.child(render_opt(opt, oix, "modal-mopt-o", cx));
+                }
+            }
+        }
+
+        let current_model = selected.to_string();
+        list = list.child(
+            div()
+                .id(("modal-mopt-custom", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(3.))
+                .pt(px(5.))
+                .px(px(8.))
+                .py(px(5.))
+                .border_t_1()
+                .border_color(c(theme::p().BORDER_SOFT))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(theme::p().TEXT_SM))
+                .text_color(c(theme::p().MUTED))
+                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
+                .on_click(cx.listener(move |wb, _, window, cx| {
+                    let fh = if let Some(f) = wb.form_mut() {
+                        f.custom_model_mode[ix] = true;
+                        f.open_dropdown = None;
+                        let input = f.custom_model_inputs[ix].clone();
+                        if !current_model.is_empty() && input.read(cx).text().trim().is_empty() {
+                            input.update(cx, |t, cx| t.set_text(current_model.clone(), cx));
+                        }
+                        Some(input.focus_handle(cx))
+                    } else {
+                        None
+                    };
+                    if let Some(fh) = fh {
+                        window.focus(&fh, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(div().w(px(14.)).flex().justify_center().child(icon("pencil", 12., theme::p().ICON)))
+                .child(l.t("自定义模型 ID…", "Custom model ID…")),
+        );
+
+        list.into_any_element()
+    }
+
+    fn render_modal_effort_picker(
+        &self,
+        ix: usize,
+        cat: Option<&VendorModelCatalog>,
+        model_id: &str,
+        selected_effort: &str,
+        supported: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = self.lang;
+        let def_hint = default_effort_hint(cat, model_id);
+        let def_label = match def_hint {
+            Some(h) => match l {
+                Lang::Zh => format!("默认（{h}）"),
+                Lang::En => format!("Default ({h})"),
+            },
+            None => l.t("默认强度", "Default effort").to_string(),
+        };
+        let mut row = div()
+            .ml(px(24.))
+            .p(px(6.))
+            .rounded(px(theme::p().R_CONTROL))
+            .border_1()
+            .border_color(c(theme::p().BORDER_CONTROL))
+            .bg(c(theme::p().CARD_BG))
+            .shadow_sm()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
+
+        let is_def = selected_effort.trim().is_empty();
+        row = row.child(
+            segment(("modal-eff-def", ix), def_label, is_def).on_click(cx.listener(move |wb, _, _, cx| {
+                if let Some(f) = wb.form_mut() {
+                    f.member_efforts[ix].clear();
+                    f.open_dropdown = None;
+                }
+                cx.notify();
+            })),
+        );
+        for (eix, eff) in supported.iter().enumerate() {
+            let on = eff.eq_ignore_ascii_case(selected_effort.trim());
+            let val = eff.clone();
+            row = row.child(
+                segment(("modal-eff-opt", ix * 32 + eix), eff.clone(), on).on_click(cx.listener(move |wb, _, _, cx| {
+                    if let Some(f) = wb.form_mut() {
+                        f.member_efforts[ix] = val.clone();
+                        f.open_dropdown = None;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        row.into_any_element()
     }
 
     fn room_form_footer(&mut self, editing: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1323,6 +2249,65 @@ fn repo_config_display(t: &parley_core::config::RepoConfigTrust) -> RepoConfigDi
 mod tests {
     use super::*;
     use parley_core::config::RepoConfigTrust;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn model_effort_helpers_roundtrip_and_sanitize() {
+        let mut variants = BTreeMap::new();
+        variants.insert("low".into(), "gemini-4-neon-low".into());
+        variants.insert("xhigh".into(), "gemini-4-neon-xhigh".into());
+        let cat = VendorModelCatalog {
+            vendor: Vendor::Agy,
+            source: CatalogSource::LiveCli,
+            fetched_at: String::new(),
+            default_model: "gemini-4-neon-high".into(),
+            default_effort: "high".into(),
+            models: vec![
+                VendorModelOption {
+                    id: "gemini-4-neon-high".into(),
+                    label: "Gemini 4 Neon".into(),
+                    resolved_id: None,
+                    description: String::new(),
+                    efforts: vec!["low".into(), "xhigh".into()],
+                    default_effort: Some("low".into()),
+                    is_default: true,
+                    overflow: false,
+                    effort_model_ids: variants,
+                    context_window: None,
+                },
+                VendorModelOption {
+                    id: "fast-no-effort".into(),
+                    label: "Fast".into(),
+                    resolved_id: None,
+                    description: String::new(),
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: false,
+                    overflow: true,
+                    effort_model_ids: BTreeMap::new(),
+                    context_window: None,
+                },
+            ],
+            error: String::new(),
+        };
+
+        assert_eq!(
+            resolve_member_model_effort(Some(&cat), "gemini-4-neon-high", "xhigh", false, ""),
+            ("gemini-4-neon-xhigh".into(), String::new())
+        );
+        assert_eq!(
+            sanitize_effort_for_model(Some(&cat), "fast-no-effort", "xhigh", false),
+            ""
+        );
+        assert_eq!(
+            model_button_label(Some(&cat), "", Lang::Zh),
+            "默认 · Gemini 4 Neon"
+        );
+        assert_eq!(
+            resolve_member_model_effort(Some(&cat), "", "high", true, "my-custom-id"),
+            ("my-custom-id".into(), "high".into())
+        );
+    }
 
     #[test]
     fn local_override_supersedes_untrusted_and_invalid_repo_toml() {

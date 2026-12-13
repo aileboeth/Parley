@@ -303,10 +303,15 @@ pub fn segmented() -> Div {
 }
 
 pub fn check_box(id: impl Into<ElementId>, checked: bool, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let has_label = !label.is_empty();
     div()
         .id(id)
         .flex()
-        .items_center()
+        .min_w(px(0.))
+        .max_w_full()
+        .when(has_label, |d| d.items_start())
+        .when(!has_label, |d| d.items_center())
         .gap(px(8.))
         .cursor_pointer()
         .text_size(px(theme::p().TEXT_MD))
@@ -314,6 +319,7 @@ pub fn check_box(id: impl Into<ElementId>, checked: bool, label: impl Into<Share
             div()
                 .size(px(16.))
                 .flex_none()
+                .when(has_label, |d| d.mt(px(2.)))
                 .rounded(px(4.))
                 .border_1()
                 .border_color(c(if checked { theme::p().INK } else { theme::p().BORDER_CONTROL }))
@@ -323,7 +329,7 @@ pub fn check_box(id: impl Into<ElementId>, checked: bool, label: impl Into<Share
                 .justify_center()
                 .when(checked, |d| d.child(icon("check", 12., theme::p().ON_INK))),
         )
-        .child(label.into())
+        .when(has_label, |d| d.child(div().flex_1().min_w(px(0.)).child(label)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

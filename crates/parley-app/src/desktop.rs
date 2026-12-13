@@ -1,7 +1,8 @@
-//! Windows native desktop helpers: system tray, configurable global hotkey (unbound by default),
-//! and native Win32 folder picker (`rfd`).
+//! Windows native desktop helpers: Win32 `Shell_NotifyIconW` system tray with localized popup
+//! menu and native Win11 toast notifications (`NIF_INFO`), configurable global hotkey (unbound
+//! by default), and native Win32 folder picker (`rfd`).
 
-#![allow(dead_code)] // Bridge helpers exposed for the GPUI frontend (owned by Claude).
+#![allow(dead_code)] // Bridge helpers exposed for the GPUI frontend.
 
 use std::path::PathBuf;
 use tokio::sync::broadcast;
@@ -10,6 +11,7 @@ use tokio::sync::broadcast;
 pub enum DesktopCommand {
     ShowOrFocus,
     ToggleWindow,
+    FocusRoom(String),
     UpdateHotkey(String),
     Quit,
 }
@@ -19,96 +21,463 @@ pub fn pick_folder_blocking(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
+/// Copy `src` into a fixed-size null-terminated UTF-16 buffer, never splitting a UTF-16 surrogate
+/// pair and always leaving at least one trailing NUL code unit (at most `N - 1` code units).
+/// When `src` exceeds `N - 1` UTF-16 code units, truncates cleanly with a trailing `…`.
+pub(crate) fn copy_utf16_truncated<const N: usize>(src: &str, dst: &mut [u16; N]) {
+    dst.fill(0);
+    if N <= 1 {
+        return;
+    }
+    let max_units = N - 1;
+    let total_units: usize = src
+        .chars()
+        .filter(|&ch| ch != '\0')
+        .map(char::len_utf16)
+        .sum();
+    let truncate = total_units > max_units;
+    let limit = if truncate && max_units >= 1 {
+        max_units - 1
+    } else {
+        max_units
+    };
+
+    let mut written = 0usize;
+    let mut enc = [0u16; 2];
+    for ch in src.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut enc);
+        if written + encoded.len() > limit {
+            break;
+        }
+        dst[written..written + encoded.len()].copy_from_slice(encoded);
+        written += encoded.len();
+    }
+    if truncate && written < max_units {
+        dst[written] = '…' as u16;
+        written += 1;
+    }
+    dst[written] = 0;
+}
+
 #[cfg(windows)]
 mod win_desktop {
+    use std::ffi::c_void;
+    use std::mem::size_of;
     use std::str::FromStr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use tokio::sync::broadcast;
     use tracing::{info, warn};
-    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE,
+        NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+        NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+        DestroyWindow, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW,
+        LoadImageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
+        LR_DEFAULTCOLOR, MF_STRING, SM_CXSMICON, SM_CYSMICON, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    };
 
-    use super::DesktopCommand;
+    use super::{copy_utf16_truncated, DesktopCommand};
 
-    const MENU_SHOW_ID: &str = "parley.tray.show";
-    const MENU_QUIT_ID: &str = "parley.tray.quit";
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
 
-    fn build_fallback_tray_icon() -> Option<Icon> {
-        // 16x16 minimal neutral graphite rounded square icon (Claude may replace with brand asset).
-        let w = 16u32;
-        let h = 16u32;
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let border = x == 0 || y == 0 || x == w - 1 || y == h - 1;
-                let corner = (x <= 1 || x >= w - 2) && (y <= 1 || y >= h - 2);
-                if corner {
-                    rgba.extend_from_slice(&[0, 0, 0, 0]);
-                } else if border {
-                    rgba.extend_from_slice(&[45, 55, 72, 255]);
-                } else {
-                    let inner_p = (x >= 5 && x <= 6 && y >= 4 && y <= 11)
-                        || (x >= 7 && x <= 10 && (y == 4 || y == 8))
-                        || (x == 10 && y >= 4 && y <= 8);
-                    if inner_p {
-                        rgba.extend_from_slice(&[248, 250, 252, 255]);
-                    } else {
-                        rgba.extend_from_slice(&[24, 29, 38, 255]);
+    fn current_hinstance() -> Option<HINSTANCE> {
+        let ptr = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(HINSTANCE(ptr))
+        }
+    }
+
+    const TRAY_UID: u32 = 1;
+    const WM_PARLEY_TRAY: u32 = WM_APP + 1;
+    const MENU_CMD_SHOW: usize = 1001;
+    const MENU_CMD_QUIT: usize = 1002;
+    const EMBEDDED_ICON_ID: usize = 1;
+    const TRAY_CLASS_NAME: &str = "ParleyTrayWindowClass";
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct TrayState {
+        cmd_tx: broadcast::Sender<DesktopCommand>,
+        zh: AtomicBool,
+        last_notification_room: Mutex<Option<String>>,
+        tooltip: Mutex<String>,
+        taskbar_created_msg: u32,
+        hicon_raw: isize,
+    }
+
+    impl TrayState {
+        fn hicon(&self) -> HICON {
+            HICON(self.hicon_raw as *mut c_void)
+        }
+    }
+
+    fn load_tray_icon(hinstance: HINSTANCE) -> (HICON, bool) {
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let icon_res = PCWSTR(EMBEDDED_ICON_ID as *const u16);
+            if let Ok(handle) = LoadImageW(
+                Some(hinstance),
+                icon_res,
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !handle.is_invalid() {
+                    return (HICON(handle.0), true);
+                }
+            }
+            if let Ok(icon) = LoadIconW(Some(hinstance), icon_res) {
+                return (icon, false);
+            }
+            let fallback = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            (fallback, false)
+        }
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_PARLEY_TRAY,
+            hIcon: hicon,
+            ..Default::default()
+        };
+        copy_utf16_truncated(tooltip, &mut nid.szTip);
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+    }
+
+    unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let zh = state.zh.load(Ordering::Relaxed);
+        let show_label = to_wide_nul(if zh { "显示 Parley" } else { "Show Parley" });
+        let quit_label = to_wide_nul(if zh { "退出 Parley" } else { "Quit Parley" });
+
+        let _ = unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_CMD_SHOW,
+                PCWSTR(show_label.as_ptr()),
+            )
+        };
+        let _ = unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_CMD_QUIT,
+                PCWSTR(quit_label.as_ptr()),
+            )
+        };
+
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        let chosen = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                None,
+                hwnd,
+                None,
+            )
+        };
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { DestroyMenu(menu) };
+
+        match chosen.0 as usize {
+            MENU_CMD_SHOW => {
+                let _ = state.cmd_tx.send(DesktopCommand::ShowOrFocus);
+            }
+            MENU_CMD_QUIT => {
+                let _ = state.cmd_tx.send(DesktopCommand::Quit);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
+            if !ptr.is_null() {
+                // Retain an owned Arc before dispatching (especially across TrackPopupMenu's
+                // nested modal message loop) so a concurrent NativeTray::drop cannot UAF.
+                let state: Arc<TrayState> = unsafe {
+                    Arc::increment_strong_count(ptr);
+                    Arc::from_raw(ptr)
+                };
+                if msg == WM_PARLEY_TRAY {
+                    let event = (lparam.0 as u32) & 0xFFFF;
+                    match event {
+                        WM_LBUTTONUP => {
+                            let _ = state.cmd_tx.send(DesktopCommand::ToggleWindow);
+                            return LRESULT(0);
+                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            unsafe { show_tray_menu(hwnd, &state) };
+                            return LRESULT(0);
+                        }
+                        NIN_BALLOONUSERCLICK => {
+                            let room_id = state
+                                .last_notification_room
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.take());
+                            match room_id {
+                                Some(rid) if !rid.is_empty() => {
+                                    let _ = state.cmd_tx.send(DesktopCommand::FocusRoom(rid));
+                                }
+                                _ => {
+                                    let _ = state.cmd_tx.send(DesktopCommand::ShowOrFocus);
+                                }
+                            }
+                            return LRESULT(0);
+                        }
+                        _ => {}
                     }
+                } else if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                    let tip = state
+                        .tooltip
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "Parley Workbench".to_string());
+                    let _ = unsafe { add_tray_icon(hwnd, state.hicon(), &tip) };
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    struct NativeTray {
+        hwnd: HWND,
+        hicon: HICON,
+        owns_icon: bool,
+        state: Arc<TrayState>,
+        /// Raw `Arc` pointer stored in `GWLP_USERDATA`, reclaimed cleanly in `Drop`.
+        userdata_ptr: *const TrayState,
+    }
+
+    impl NativeTray {
+        fn new(cmd_tx: broadcast::Sender<DesktopCommand>) -> Option<Self> {
+            unsafe {
+                let hinstance = current_hinstance()?;
+                let class_w = to_wide_nul(TRAY_CLASS_NAME);
+                let title_w = to_wide_nul("Parley Tray");
+
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(tray_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: PCWSTR(class_w.as_ptr()),
+                    ..Default::default()
+                };
+                // May already be registered if re-initialized; ignore duplicate-class error.
+                let _ = RegisterClassExW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                )
+                .map_err(|e| warn!("Tray hidden window init skipped: {e}"))
+                .ok()?;
+
+                let (hicon, owns_icon) = load_tray_icon(hinstance);
+                let taskbar_msg_w = to_wide_nul("TaskbarCreated");
+                let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr()));
+
+                let state = Arc::new(TrayState {
+                    cmd_tx,
+                    zh: AtomicBool::new(true),
+                    last_notification_room: Mutex::new(None),
+                    tooltip: Mutex::new("Parley Workbench".to_string()),
+                    taskbar_created_msg,
+                    hicon_raw: hicon.0 as isize,
+                });
+                let userdata_ptr = Arc::into_raw(Arc::clone(&state));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, userdata_ptr as isize);
+
+                if !add_tray_icon(hwnd, hicon, "Parley Workbench") {
+                    warn!("Shell_NotifyIconW(NIM_ADD) failed; tray icon unavailable");
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                    drop(Arc::from_raw(userdata_ptr));
+                    if owns_icon && !hicon.is_invalid() {
+                        let _ = DestroyIcon(hicon);
+                    }
+                    return None;
+                }
+
+                Some(Self {
+                    hwnd,
+                    hicon,
+                    owns_icon,
+                    state,
+                    userdata_ptr,
+                })
+            }
+        }
+
+        fn set_tooltip(&self, text: &str) {
+            if let Ok(mut g) = self.state.tooltip.lock() {
+                *g = text.to_string();
+            }
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            copy_utf16_truncated(text, &mut nid.szTip);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
+
+        fn set_lang(&self, zh: bool) {
+            self.state.zh.store(zh, Ordering::Relaxed);
+        }
+
+        fn show_notification(&self, title: &str, body: &str, room_id: Option<String>) {
+            if let Ok(mut g) = self.state.last_notification_room.lock() {
+                *g = room_id;
+            }
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_NONE | NIIF_RESPECT_QUIET_TIME,
+                ..Default::default()
+            };
+            copy_utf16_truncated(title, &mut nid.szInfoTitle);
+            copy_utf16_truncated(body, &mut nid.szInfo);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
+    }
+
+    impl Drop for NativeTray {
+        fn drop(&mut self) {
+            unsafe {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: TRAY_UID,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+                drop(Arc::from_raw(self.userdata_ptr));
+                if self.owns_icon && !self.hicon.is_invalid() {
+                    let _ = DestroyIcon(self.hicon);
                 }
             }
         }
-        Icon::from_rgba(rgba, w, h).ok()
+    }
+
+    /// True if the current Win32 foreground window belongs to the Windows taskbar or notification
+    /// overflow flyout (which steals focus right before a tray left-click fires).
+    fn is_foreground_taskbar() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(fg, &mut buf);
+            if len <= 0 {
+                return false;
+            }
+            let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+            matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+            )
+        }
+    }
+
+    /// True if the foreground window currently belongs to this Parley process and is visible and
+    /// not minimized.
+    pub fn is_process_window_foreground_visible() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            pid == std::process::id()
+                && IsWindowVisible(fg).as_bool()
+                && !IsIconic(fg).as_bool()
+        }
     }
 
     pub struct DesktopIntegration {
-        _tray: Option<TrayIcon>,
+        tray: Option<NativeTray>,
         hotkey_manager: Option<GlobalHotKeyManager>,
         registered_hotkey: Option<HotKey>,
         cmd_tx: broadcast::Sender<DesktopCommand>,
+        last_deactivated_at: Option<Instant>,
     }
 
     impl DesktopIntegration {
         /// Initialize system tray & optional global hotkey on the UI thread (Win32 message loop).
         pub fn init(initial_hotkey: &str, cmd_tx: broadcast::Sender<DesktopCommand>) -> Self {
-            let menu = Menu::new();
-            let show_item = MenuItem::with_id(MenuId::new(MENU_SHOW_ID), "Show Parley", true, None);
-            let quit_item = MenuItem::with_id(MenuId::new(MENU_QUIT_ID), "Quit Parley", true, None);
-            let _ = menu.append(&show_item);
-            let _ = menu.append(&quit_item);
-
-            let tray = build_fallback_tray_icon().and_then(|icon| {
-                TrayIconBuilder::new()
-                    .with_menu(Box::new(menu))
-                    .with_tooltip("Parley Workbench")
-                    .with_icon(icon)
-                    .build()
-                    .map_err(|e| warn!("Tray icon init skipped: {e}"))
-                    .ok()
-            });
-
-            let tx_menu = cmd_tx.clone();
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                if event.id.0 == MENU_SHOW_ID {
-                    let _ = tx_menu.send(DesktopCommand::ShowOrFocus);
-                } else if event.id.0 == MENU_QUIT_ID {
-                    let _ = tx_menu.send(DesktopCommand::Quit);
-                }
-            }));
-
-            let tx_tray = cmd_tx.clone();
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    let _ = tx_tray.send(DesktopCommand::ToggleWindow);
-                }
-            }));
+            let tray = NativeTray::new(cmd_tx.clone());
 
             let hotkey_manager = GlobalHotKeyManager::new()
                 .map_err(|e| warn!("GlobalHotKeyManager init skipped: {e}"))
@@ -122,10 +491,11 @@ mod win_desktop {
             }));
 
             let mut integration = Self {
-                _tray: tray,
+                tray,
                 hotkey_manager,
                 registered_hotkey: None,
                 cmd_tx,
+                last_deactivated_at: None,
             };
             if !initial_hotkey.trim().is_empty() {
                 if let Err(e) = integration.set_hotkey(initial_hotkey) {
@@ -177,9 +547,47 @@ mod win_desktop {
 
         /// Update the tray tooltip with privacy-safe status metadata (never message or code content).
         pub fn set_tray_tooltip(&self, text: &str) {
-            if let Some(tray) = self._tray.as_ref() {
-                let _ = tray.set_tooltip(Some(text));
+            if let Some(tray) = self.tray.as_ref() {
+                tray.set_tooltip(text);
             }
+        }
+
+        /// Update the tray popup menu language (`true` = Chinese, `false` = English).
+        pub fn set_tray_lang(&self, zh: bool) {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.set_lang(zh);
+            }
+        }
+
+        /// Show a native Windows 11 toast notification via `Shell_NotifyIconW(NIF_INFO)`.
+        pub fn show_notification(&self, title: &str, body: &str, room_id: Option<String>) {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.show_notification(title, body, room_id);
+            }
+        }
+
+        pub fn note_window_activation(&mut self, active: bool) {
+            if active {
+                self.last_deactivated_at = None;
+            } else {
+                self.last_deactivated_at = Some(Instant::now());
+            }
+        }
+
+        /// Decide whether `ToggleWindow` should minimize the existing window instead of restoring.
+        pub fn should_minimize_on_toggle(&mut self, gpui_active: bool) -> bool {
+            let just_blurred_by_taskbar = self
+                .last_deactivated_at
+                .map(|t| t.elapsed() <= Duration::from_millis(400))
+                .unwrap_or(false)
+                && is_foreground_taskbar();
+            let minimize = gpui_active
+                || is_process_window_foreground_visible()
+                || just_blurred_by_taskbar;
+            if minimize {
+                self.last_deactivated_at = None;
+            }
+            minimize
         }
     }
 }
@@ -205,6 +613,12 @@ mod win_desktop {
             self.cmd_tx.subscribe()
         }
         pub fn set_tray_tooltip(&self, _text: &str) {}
+        pub fn set_tray_lang(&self, _zh: bool) {}
+        pub fn show_notification(&self, _title: &str, _body: &str, _room_id: Option<String>) {}
+        pub fn note_window_activation(&mut self, _active: bool) {}
+        pub fn should_minimize_on_toggle(&mut self, gpui_active: bool) -> bool {
+            gpui_active
+        }
     }
 }
 
@@ -230,7 +644,98 @@ pub fn update_tray_tooltip(cx: &mut gpui::App, text: &str) {
     }
 }
 
+/// Show a native desktop notification (Win11 toast via `Shell_NotifyIconW(NIF_INFO)`).
+/// Works on both installed and portable `.exe` builds. Privacy rule: pass room/vendor status
+/// metadata only — never message or code content.
+pub fn show_notification(cx: &mut gpui::App, title: &str, body: &str, room_id: Option<String>) {
+    if cx.has_global::<DesktopIntegration>() {
+        cx.global::<DesktopIntegration>()
+            .show_notification(title, body, room_id);
+    }
+}
+
+/// Switch the tray popup menu language (`true` = Chinese, `false` = English).
+pub fn set_tray_lang(cx: &mut gpui::App, zh: bool) {
+    if cx.has_global::<DesktopIntegration>() {
+        cx.global::<DesktopIntegration>().set_tray_lang(zh);
+    }
+}
+
+/// Track main window activation transitions so clicking the tray icon while Parley is active
+/// can still distinguish taskbar focus-steal from Parley being in the background.
+pub fn note_window_activation(cx: &mut gpui::App, active: bool) {
+    if cx.has_global::<DesktopIntegration>() {
+        cx.global_mut::<DesktopIntegration>()
+            .note_window_activation(active);
+    }
+}
+
+pub fn should_minimize_on_toggle(cx: &mut gpui::App, gpui_active: bool) -> bool {
+    if cx.has_global::<DesktopIntegration>() {
+        cx.global_mut::<DesktopIntegration>()
+            .should_minimize_on_toggle(gpui_active)
+    } else {
+        gpui_active
+    }
+}
+
 pub fn create_desktop_channel() -> broadcast::Sender<DesktopCommand> {
     let (tx, _) = broadcast::channel(64);
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_utf16_truncated;
+
+    fn decode_cstr(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).expect("must be NUL terminated");
+        String::from_utf16(&buf[..end]).expect("must be valid UTF-16 without split surrogates")
+    }
+
+    #[test]
+    fn utf16_truncation_keeps_short_ascii_and_cjk() {
+        let mut title = [0u16; 64];
+        copy_utf16_truncated("Parley · 代码审查", &mut title);
+        assert_eq!(decode_cstr(&title), "Parley · 代码审查");
+    }
+
+    #[test]
+    fn utf16_truncation_respects_title_and_body_limits_with_surrogates() {
+        // 40 emoji = 80 UTF-16 code units (> 63). Must not split a surrogate pair.
+        let emojis = "🎉".repeat(40);
+        let mut title = [0u16; 64];
+        copy_utf16_truncated(&emojis, &mut title);
+        let end = title.iter().position(|&c| c == 0).unwrap();
+        assert!(end <= 63);
+        let decoded = decode_cstr(&title);
+        assert!(decoded.ends_with('…'));
+        // 31 emojis = 62 code units + '…' (1) = 63 code units.
+        assert_eq!(decoded.chars().count(), 32);
+
+        // Odd boundary: 1 ASCII + 35 emoji -> 1 + 60 + '…' = 62 code units, never splits 31st emoji.
+        let mixed = format!("a{}", "🚀".repeat(35));
+        let mut title2 = [0u16; 64];
+        copy_utf16_truncated(&mixed, &mut title2);
+        let end2 = title2.iter().position(|&c| c == 0).unwrap();
+        assert!(end2 <= 63);
+        let decoded2 = decode_cstr(&title2);
+        assert!(decoded2.starts_with("a🚀"));
+        assert!(decoded2.ends_with('…'));
+
+        // Body limit <= 255 UTF-16 code units.
+        let long_body = "你好世界".repeat(80);
+        let mut body = [0u16; 256];
+        copy_utf16_truncated(&long_body, &mut body);
+        let body_end = body.iter().position(|&c| c == 0).unwrap();
+        assert!(body_end <= 255);
+        assert!(decode_cstr(&body).ends_with('…'));
+    }
+
+    #[test]
+    fn utf16_truncation_strips_embedded_nuls() {
+        let mut buf = [0u16; 16];
+        copy_utf16_truncated("ab\0cd", &mut buf);
+        assert_eq!(decode_cstr(&buf), "abcd");
+    }
 }
