@@ -25,6 +25,7 @@ use crate::git_ops::{
     inspect_repo_live, is_ancestor, list_parley_branches, list_tracked_files, resolve_commit,
     run_git, validate_git_repo, ReadonlySnapshot, SnapshotBase, WorktreeManager,
 };
+use crate::model_catalog::{ModelCatalogManager, ModelCatalogSnapshot};
 use crate::models::{
     consult_result_schema, delegate_result_schema, review_result_schema, CleanupResult,
     ConsultGroup, ConsultRequest, ConsultSubmitResult, DelegateRequest, DoctorReport,
@@ -346,6 +347,7 @@ pub(crate) struct EngineInner {
     pub(crate) events: Arc<EventBus>,
     pub(crate) worktrees: WorktreeManager,
     pub(crate) usage: UsageMonitor,
+    pub(crate) model_catalog: Arc<ModelCatalogManager>,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
     pub(crate) vendor_locks: HashMap<Vendor, Arc<AsyncMutex<()>>>,
@@ -408,6 +410,7 @@ impl ParleyEngine {
         let events = Arc::new(EventBus::new(storage.clone(), 2000));
         let worktrees = WorktreeManager::new(storage.clone());
         let usage = UsageMonitor::new(storage.clone(), 60);
+        let model_catalog = Arc::new(ModelCatalogManager::new(shared_config.clone()));
         let terminals = Arc::new(TerminalManager::new());
 
         let mut vendor_locks = HashMap::new();
@@ -423,6 +426,7 @@ impl ParleyEngine {
                 events,
                 worktrees,
                 usage,
+                model_catalog,
                 terminals,
                 runners,
                 vendor_locks,
@@ -440,6 +444,7 @@ impl ParleyEngine {
     }
 
     pub fn startup(&self) -> Result<()> {
+        let _ = self.inner.storage.ensure_room_ux_columns()?;
         let _ = self.inner.storage.mark_interrupted_jobs_on_startup()?;
         let _ = self.inner.storage.recover_interrupted_room_messages()?;
         let cfg = self.config_snapshot();
@@ -664,6 +669,47 @@ impl ParleyEngine {
         self.inner
             .usage
             .snapshot(force_refresh, norm_repo.as_deref())
+    }
+
+    /// Instant (`< 2ms`), zero-subprocess Tier 0 model & effort catalog snapshot.
+    pub fn model_catalog(&self) -> ModelCatalogSnapshot {
+        self.inner.model_catalog.snapshot()
+    }
+
+    /// Refresh live model catalogs in parallel across `vendor` (or all 3 vendors when `None`),
+    /// emitting `"models.updated"` (`{ "vendor", "catalog" }`) as each vendor completes.
+    pub async fn refresh_model_catalog(
+        &self,
+        vendor: Option<Vendor>,
+        force: bool,
+    ) -> ModelCatalogSnapshot {
+        let targets: Vec<Vendor> = match vendor {
+            Some(v) => vec![v],
+            None => Vendor::ALL.to_vec(),
+        };
+        let mut handles = Vec::with_capacity(targets.len());
+        for v in targets {
+            let mgr = self.inner.model_catalog.clone();
+            let runner = self.inner.runners.get(&v).cloned();
+            let events = self.inner.events.clone();
+            handles.push(tokio::task::spawn_blocking(move || {
+                let diag = runner.as_ref().map(|r| r.detect());
+                let catalog = mgr.refresh_vendor(v, force, diag.as_ref());
+                events.emit(
+                    "models.updated",
+                    json!({
+                        "vendor": v.as_str(),
+                        "catalog": catalog,
+                    }),
+                    "",
+                );
+                catalog
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        self.inner.model_catalog.snapshot()
     }
 
     pub fn stats(&self, repo_path: Option<&str>) -> Result<StatsSnapshot> {

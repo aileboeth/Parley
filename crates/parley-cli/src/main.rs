@@ -15,12 +15,13 @@ use serde_json::{json, Value};
 
 use parley_core::{
     default_parley_home, normalize_path, updater, CompactMemberResult, ConsultRequest,
-    CreateRoomRequest, DelegateRequest, ForkRoomRequest, JobFilter, JobKind, JobRecord,
-    MergeRequest, ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest,
-    RoomDetail, RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord,
-    RoomMergeRequest, RoomRecord, RoomSearchRequest, RoomSearchResult, RoomWaitRequest,
-    RoomWorkspaceHealth, SendRoomMessageRequest, SlotRecoveryResult, UnblockAction,
-    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
+    CreateRoomRequest, DelegateRequest, DeleteMessageScope, DeleteRoomMessageRequest,
+    ForkRoomRequest, JobFilter, JobKind, JobRecord, MergeRequest, ModelCatalogSnapshot,
+    ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest, RoomDetail,
+    RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord, RoomMergeRequest,
+    RoomRecord, RoomSearchRequest, RoomSearchResult, RoomWaitRequest, RoomWorkspaceHealth,
+    SendRoomMessageRequest, SlotRecoveryResult, UnblockAction, UpdateRoomMemberRequest,
+    UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -59,6 +60,16 @@ enum Commands {
     Usage {
         #[arg(long)]
         refresh: bool,
+    },
+
+    /// List or refresh detected models & reasoning-effort capabilities across Claude, Codex, and Antigravity
+    Models {
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        vendor: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 
     /// List or register git repositories
@@ -361,8 +372,28 @@ enum RoomCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Stop all running replies and cancel auto-chat in a room
-    Stop { room_id: String },
+    /// Stop running replies in a room (all members, or one --vendor / --msg-id)
+    Stop {
+        room_id: String,
+        #[arg(long)]
+        vendor: Option<String>,
+        #[arg(long)]
+        msg_id: Option<i64>,
+    },
+    /// Delete a single room message (or a user turn and its descendant replies with --turn)
+    #[command(name = "delete-msg")]
+    DeleteMsg {
+        room_id: String,
+        msg_id: i64,
+        /// Delete the user message and all descendant replies chaining to it
+        #[arg(long)]
+        turn: bool,
+        /// Allow deleting messages that carry unsettled code cards or blocked patches
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show diff for a room message code-change or safety-blocked card
     Diff {
         room_id: String,
@@ -623,6 +654,22 @@ fn dispatch_standalone<'a>(
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
         }
+        "models.list" => {
+            let res = serde_json::to_value(engine.model_catalog()).map_err(json_err);
+            Box::pin(std::future::ready(res))
+        }
+        "models.refresh" => Box::pin(async move {
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s).map_err(map_err)?),
+                _ => None,
+            };
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snap = engine.refresh_model_catalog(vendor, force).await;
+            serde_json::to_value(snap).map_err(json_err)
+        }),
         "repos.list" => {
             let res = engine
                 .list_repos()
@@ -857,6 +904,34 @@ fn dispatch_standalone<'a>(
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
         }
+        "rooms.messages.around" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let target_msg_id = params
+                .get("target_msg_id")
+                .or_else(|| params.get("msg_id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let before = params.get("before").and_then(Value::as_u64).unwrap_or(40) as usize;
+            let after = params.get("after").and_then(Value::as_u64).unwrap_or(40) as usize;
+            let res = engine
+                .get_room_messages_around(rid, target_msg_id, before, after)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "rooms.messages.after" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let after_msg_id = params
+                .get("after_msg_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let res = engine
+                .get_room_messages_after(rid, after_msg_id, limit)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
         "rooms.update" => {
             let rid = params
                 .get("room_id")
@@ -893,8 +968,37 @@ fn dispatch_standalone<'a>(
         }),
         "rooms.stop" => Box::pin(async move {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
-            let cancelled = engine.stop_room(rid).await.map_err(map_err)?;
-            Ok(json!({ "room_id": rid, "cancelled": cancelled }))
+            if let Some(msg_id) = params.get("msg_id").and_then(Value::as_i64) {
+                let stopped = engine
+                    .stop_room_message(rid, msg_id)
+                    .await
+                    .map_err(map_err)?;
+                Ok(json!({
+                    "room_id": rid,
+                    "msg_id": msg_id,
+                    "stopped": stopped,
+                    "cancelled": if stopped { 1usize } else { 0usize },
+                }))
+            } else if let Some(vendor_s) = params
+                .get("vendor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let vendor = Vendor::from_str(vendor_s).map_err(map_err)?;
+                let cancelled = engine
+                    .stop_room_member(rid, vendor)
+                    .await
+                    .map_err(map_err)?;
+                Ok(json!({
+                    "room_id": rid,
+                    "vendor": vendor.as_str(),
+                    "cancelled": cancelled,
+                }))
+            } else {
+                let cancelled = engine.stop_room(rid).await.map_err(map_err)?;
+                Ok(json!({ "room_id": rid, "cancelled": cancelled }))
+            }
         }),
         "rooms.wait" => Box::pin(async move {
             let req: RoomWaitRequest = serde_json::from_value(params).map_err(json_err)?;
@@ -935,6 +1039,13 @@ fn dispatch_standalone<'a>(
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             serde_json::to_value(engine.delete_room(rid).await.map_err(map_err)?).map_err(json_err)
         }),
+        "rooms.message.delete" => {
+            let res = serde_json::from_value::<DeleteRoomMessageRequest>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.delete_room_message(req).map_err(map_err))
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
         "rooms.diff" => {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);
@@ -1453,6 +1564,63 @@ fn run<'a>(
         Commands::Usage { refresh } => {
             let res = backend.call("usage", json!({ "refresh": refresh })).await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        Commands::Models {
+            refresh,
+            vendor,
+            json: as_json,
+        } => {
+            let parsed_vendor = match vendor {
+                Some(ref s) if !s.trim().is_empty() => {
+                    Some(Vendor::from_str(s).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let res = if refresh {
+                backend
+                    .call(
+                        "models.refresh",
+                        json!({
+                            "vendor": parsed_vendor.map(|v| v.as_str()),
+                            "force": true,
+                        }),
+                    )
+                    .await?
+            } else {
+                backend.call("models.list", Value::Null).await?
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let snap: ModelCatalogSnapshot =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                for v in Vendor::ALL {
+                    if parsed_vendor.is_some_and(|pv| pv != v) {
+                        continue;
+                    }
+                    let Some(cat) = snap.vendors.get(v.as_str()) else {
+                        continue;
+                    };
+                    println!(
+                        "[{}] source={:?} default_model={:?} default_effort={:?} ({} models)",
+                        v.as_str(),
+                        cat.source,
+                        cat.default_model,
+                        cat.default_effort,
+                        cat.models.len()
+                    );
+                    for m in &cat.models {
+                        let star = if m.is_default { "*" } else { " " };
+                        let effs = if m.efforts.is_empty() {
+                            "-".to_string()
+                        } else {
+                            m.efforts.join(",")
+                        };
+                        println!("  {star} {:<28} ({}) efforts=[{effs}]", m.id, m.label);
+                    }
+                }
+            }
             Ok(0)
         }
         Commands::Repos {
@@ -2253,11 +2421,53 @@ fn run_room_command<'a>(
             }
             Ok(0)
         }
-        RoomCommands::Stop { room_id } => {
-            let res = backend
-                .call("rooms.stop", json!({ "room_id": room_id }))
-                .await?;
+        RoomCommands::Stop {
+            room_id,
+            vendor,
+            msg_id,
+        } => {
+            let mut payload = json!({ "room_id": room_id });
+            if let Some(ref v) = vendor {
+                let parsed = Vendor::from_str(v).map_err(|e| e.to_string())?;
+                payload["vendor"] = json!(parsed.as_str());
+            }
+            if let Some(mid) = msg_id {
+                payload["msg_id"] = json!(mid);
+            }
+            let res = backend.call("rooms.stop", payload).await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        RoomCommands::DeleteMsg {
+            room_id,
+            msg_id,
+            turn,
+            force,
+            json: as_json,
+        } => {
+            let req = DeleteRoomMessageRequest {
+                room_id: room_id.clone(),
+                msg_id,
+                scope: if turn {
+                    DeleteMessageScope::Turn
+                } else {
+                    DeleteMessageScope::Single
+                },
+                allow_unsettled: force,
+            };
+            let res = backend
+                .call("rooms.message.delete", serde_json::to_value(&req).unwrap())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let ids: Vec<i64> = res
+                    .get("deleted_msg_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                println!("room_id={room_id} deleted_msg_ids={ids:?}");
+            }
             Ok(0)
         }
         RoomCommands::Diff {
@@ -3321,6 +3531,55 @@ mod tests {
             Commands::Room {
                 action: RoomCommands::Send { stdin: true, .. }
             }
+        ));
+    }
+
+    #[test]
+    fn parse_wave1b_models_stop_and_delete_msg_commands() {
+        let models = parse(&["parley", "models", "--refresh", "--vendor", "claude", "--json"]).unwrap();
+        assert!(matches!(
+            models.command,
+            Commands::Models {
+                refresh: true,
+                vendor: Some(ref v),
+                json: true,
+            } if v == "claude"
+        ));
+
+        let stop_vendor = parse(&["parley", "room", "stop", "rm_1234", "--vendor", "codex"]).unwrap();
+        assert!(matches!(
+            stop_vendor.command,
+            Commands::Room {
+                action: RoomCommands::Stop {
+                    ref room_id,
+                    vendor: Some(ref v),
+                    msg_id: None,
+                }
+            } if room_id == "rm_1234" && v == "codex"
+        ));
+
+        let del_msg = parse(&[
+            "parley",
+            "room",
+            "delete-msg",
+            "rm_1234",
+            "42",
+            "--turn",
+            "--force",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            del_msg.command,
+            Commands::Room {
+                action: RoomCommands::DeleteMsg {
+                    ref room_id,
+                    msg_id: 42,
+                    turn: true,
+                    force: true,
+                    json: true,
+                }
+            } if room_id == "rm_1234"
         ));
     }
 }

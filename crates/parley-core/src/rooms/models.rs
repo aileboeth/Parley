@@ -236,6 +236,9 @@ pub struct RoomRecord {
     /// Optional per-room custom instructions appended to the L1 system protocol.
     #[serde(default)]
     pub custom_system_prompt: String,
+    /// True when `title` is still an auto/placeholder name eligible for first-message auto-titling.
+    #[serde(default)]
+    pub title_is_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,6 +625,49 @@ pub struct RoomFilePreview {
     pub truncated: bool,
     pub size_bytes: u64,
     pub content: String,
+    /// Optional 1-based target line parsed from `:line` / `#L<n>` references.
+    #[serde(default)]
+    pub focus_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteMessageScope {
+    /// Delete only the target `msg_id`.
+    #[default]
+    Single,
+    /// When targeting a user message, delete it and all descendant replies chaining `reply_to_msg_id` back to it.
+    Turn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteRoomMessageRequest {
+    pub room_id: String,
+    pub msg_id: i64,
+    #[serde(default)]
+    pub scope: DeleteMessageScope,
+    #[serde(default)]
+    pub allow_unsettled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteRoomMessageResult {
+    pub room_id: String,
+    pub deleted_msg_ids: Vec<i64>,
+    /// Members with warm native sessions whose `last_seen_msg_id` already covered a deleted message.
+    #[serde(default)]
+    pub stale_session_vendors: Vec<Vendor>,
+    pub room: RoomRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMessageWindow {
+    pub room_id: String,
+    #[serde(default)]
+    pub target_msg_id: Option<i64>,
+    pub messages: Vec<RoomMessageRecord>,
+    pub has_older: bool,
+    pub has_newer: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

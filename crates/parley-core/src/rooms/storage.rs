@@ -9,8 +9,8 @@ use crate::error::{ParleyError, Result};
 use crate::models::Vendor;
 use crate::rooms::models::{
     RoomAttachment, RoomEditMode, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
-    RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSearchResult, RoomSender, RoomStepRecord,
-    RoomTurnMode,
+    RoomMessageWindow, RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSearchResult, RoomSender,
+    RoomStepRecord, RoomTurnMode,
 };
 use crate::storage::{utc_now_iso, Storage};
 
@@ -25,6 +25,7 @@ pub struct NewRoomRecord {
     pub auto_chat_max_rounds: u8,
     pub write_lock_sticky: bool,
     pub custom_system_prompt: String,
+    pub title_is_default: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -38,6 +39,7 @@ pub struct RoomUpdateFields {
     pub write_lock_sticky: Option<bool>,
     pub archived: Option<bool>,
     pub custom_system_prompt: Option<String>,
+    pub title_is_default: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -141,6 +143,12 @@ fn row_to_room(r: &Row<'_>) -> rusqlite::Result<RoomRecord> {
             .ok()
             .flatten()
             .unwrap_or_default(),
+        title_is_default: r
+            .get::<_, Option<i64>>("title_is_default")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0,
     })
 }
 
@@ -239,19 +247,72 @@ SELECT
 FROM rooms r
 "#;
 
+fn ensure_title_is_default_column(conn: &rusqlite::Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(rooms)")?;
+    let has_col = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name.eq_ignore_ascii_case("title_is_default"));
+    if !has_col {
+        conn.execute_batch(
+            "ALTER TABLE rooms ADD COLUMN title_is_default INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
+
+fn attach_steps_for_messages(
+    conn: &rusqlite::Connection,
+    room_id: &str,
+    msgs: &mut [RoomMessageRecord],
+) -> Result<()> {
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let first_id = msgs.first().map(|m| m.msg_id).unwrap_or(0);
+    let last_id = msgs.last().map(|m| m.msg_id).unwrap_or(0);
+    let mut step_stmt = conn.prepare(
+        r#"
+        SELECT s.* FROM room_message_steps s
+        INNER JOIN room_messages m ON m.msg_id = s.msg_id
+        WHERE m.room_id = ?1 AND s.msg_id >= ?2 AND s.msg_id <= ?3
+        ORDER BY s.msg_id ASC, s.step_no ASC, s.id ASC
+        "#,
+    )?;
+    let mut step_map: HashMap<i64, Vec<RoomStepRecord>> = HashMap::new();
+    for s in step_stmt.query_map(params![room_id, first_id, last_id], row_to_step)? {
+        let step = s?;
+        step_map.entry(step.msg_id).or_default().push(step);
+    }
+    for m in msgs.iter_mut() {
+        if let Some(steps) = step_map.remove(&m.msg_id) {
+            m.steps = steps;
+        }
+    }
+    Ok(())
+}
+
 impl Storage {
+    /// Ensure additive UX columns on `rooms` exist (safe & idempotent on upgraded DBs).
+    pub fn ensure_room_ux_columns(&self) -> Result<()> {
+        let conn = self.conn_lock();
+        ensure_title_is_default_column(&conn)
+    }
+
     pub fn create_room(&self, rec: &NewRoomRecord, enabled_vendors: &[Vendor]) -> Result<RoomRecord> {
         let now = utc_now_iso();
         {
             let mut conn = self.conn_lock();
+            ensure_title_is_default_column(&conn)?;
             let tx = conn.transaction()?;
             tx.execute(
                 r#"
                 INSERT INTO rooms (
                     room_id, title, repo_path, base_branch, edit_mode,
                     auto_chat_enabled, auto_chat_max_rounds, write_lock_sticky,
-                    archived, created_at, updated_at, last_message_at, custom_system_prompt
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '', ?10)
+                    archived, created_at, updated_at, last_message_at, custom_system_prompt,
+                    title_is_default
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '', ?10, ?11)
                 "#,
                 params![
                     rec.room_id,
@@ -264,6 +325,7 @@ impl Storage {
                     if rec.write_lock_sticky { 1 } else { 0 },
                     now,
                     rec.custom_system_prompt,
+                    if rec.title_is_default { 1 } else { 0 },
                 ],
             )?;
 
@@ -342,6 +404,7 @@ impl Storage {
     pub fn update_room(&self, room_id: &str, patch: &RoomUpdateFields) -> Result<RoomRecord> {
         let now = utc_now_iso();
         let conn = self.conn_lock();
+        ensure_title_is_default_column(&conn)?;
         let sql = format!("{ROOM_SELECT_SQL} WHERE r.room_id = ?1");
         let Some(mut cur) = conn
             .query_row(&sql, params![room_id], row_to_room)
@@ -351,6 +414,9 @@ impl Storage {
         };
         if let Some(t) = &patch.title {
             cur.title = t.clone();
+            if patch.title_is_default.is_none() {
+                cur.title_is_default = false;
+            }
         }
         if let Some(rp) = &patch.repo_path {
             cur.repo_path = rp.clone();
@@ -376,13 +442,16 @@ impl Storage {
         if let Some(csp) = &patch.custom_system_prompt {
             cur.custom_system_prompt = csp.clone();
         }
+        if let Some(tid) = patch.title_is_default {
+            cur.title_is_default = tid;
+        }
         conn.execute(
             r#"
             UPDATE rooms
             SET title = ?1, repo_path = ?2, base_branch = ?3, edit_mode = ?4,
                 auto_chat_enabled = ?5, auto_chat_max_rounds = ?6,
                 write_lock_sticky = ?7, archived = ?8, updated_at = ?9,
-                custom_system_prompt = ?11
+                custom_system_prompt = ?11, title_is_default = ?12
             WHERE room_id = ?10
             "#,
             params![
@@ -397,6 +466,7 @@ impl Storage {
                 now,
                 room_id,
                 cur.custom_system_prompt,
+                if cur.title_is_default { 1 } else { 0 },
             ],
         )?;
         conn.query_row(&sql, params![room_id], row_to_room)
@@ -848,27 +918,297 @@ impl Storage {
             return Ok(msgs);
         }
 
-        let first_id = msgs.first().map(|m| m.msg_id).unwrap_or(0);
-        let last_id = msgs.last().map(|m| m.msg_id).unwrap_or(0);
-        let mut step_stmt = conn.prepare(
+        attach_steps_for_messages(&conn, room_id, &mut msgs)?;
+        Ok(msgs)
+    }
+
+    pub fn count_room_user_messages(&self, room_id: &str) -> Result<i64> {
+        let conn = self.conn_lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM room_messages WHERE room_id = ?1 AND sender_type = 'user'",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// Collect `root_msg_id` plus every descendant message in `room_id` whose `reply_to_msg_id`
+    /// chains back to `root_msg_id` (ascending `msg_id` order).
+    pub fn list_room_turn_descendants(
+        &self,
+        room_id: &str,
+        root_msg_id: i64,
+    ) -> Result<Vec<RoomMessageRecord>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
             r#"
-            SELECT s.* FROM room_message_steps s
-            INNER JOIN room_messages m ON m.msg_id = s.msg_id
-            WHERE m.room_id = ?1 AND s.msg_id >= ?2 AND s.msg_id <= ?3
-            ORDER BY s.msg_id ASC, s.step_no ASC, s.id ASC
+            SELECT * FROM room_messages
+            WHERE room_id = ?1 AND msg_id >= ?2
+            ORDER BY msg_id ASC
             "#,
         )?;
-        let mut step_map: HashMap<i64, Vec<RoomStepRecord>> = HashMap::new();
-        for s in step_stmt.query_map(params![room_id, first_id, last_id], row_to_step)? {
-            let step = s?;
-            step_map.entry(step.msg_id).or_default().push(step);
-        }
-        for m in &mut msgs {
-            if let Some(steps) = step_map.remove(&m.msg_id) {
-                m.steps = steps;
+        let candidates = stmt
+            .query_map(params![room_id, root_msg_id], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut selected_ids: HashSet<i64> = HashSet::new();
+        let mut out = Vec::new();
+        for msg in candidates {
+            if msg.msg_id == root_msg_id
+                || msg
+                    .reply_to_msg_id
+                    .is_some_and(|parent| selected_ids.contains(&parent))
+            {
+                selected_ids.insert(msg.msg_id);
+                out.push(msg);
             }
         }
-        Ok(msgs)
+        Ok(out)
+    }
+
+    /// Atomically delete `msg_ids` from `room_id`: null dangling `reply_to_msg_id`, delete rows
+    /// (firing FTS5 delete triggers & `room_message_steps` cascade), recompute `rooms.last_message_at`,
+    /// and clamp `room_members.last_seen_msg_id` monotonically.
+    pub fn delete_room_messages(
+        &self,
+        room_id: &str,
+        msg_ids: &[i64],
+    ) -> Result<(Vec<i64>, RoomRecord)> {
+        let mut unique_ids: Vec<i64> = msg_ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let now = utc_now_iso();
+
+        let deleted_ids = {
+            let mut conn = self.conn_lock();
+            let tx = conn.transaction()?;
+            let mut existing_ids = Vec::new();
+            if !unique_ids.is_empty() {
+                let placeholders = (0..unique_ids.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(unique_ids.len() + 1);
+                vals.push(room_id.to_string().into());
+                for id in &unique_ids {
+                    vals.push((*id).into());
+                }
+
+                let select_sql = format!(
+                    "SELECT msg_id FROM room_messages WHERE room_id = ?1 AND msg_id IN ({placeholders}) ORDER BY msg_id ASC"
+                );
+                {
+                    let mut stmt = tx.prepare(&select_sql)?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                    for r in rows {
+                        existing_ids.push(r?);
+                    }
+                }
+
+                if !existing_ids.is_empty() {
+                    let del_placeholders = (0..existing_ids.len())
+                        .map(|i| format!("?{}", i + 2))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut del_vals: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(existing_ids.len() + 1);
+                    del_vals.push(room_id.to_string().into());
+                    for id in &existing_ids {
+                        del_vals.push((*id).into());
+                    }
+
+                    let null_sql = format!(
+                        "UPDATE room_messages SET reply_to_msg_id = NULL WHERE room_id = ?1 AND reply_to_msg_id IN ({del_placeholders})"
+                    );
+                    tx.execute(&null_sql, rusqlite::params_from_iter(del_vals.iter()))?;
+
+                    let delete_sql = format!(
+                        "DELETE FROM room_messages WHERE room_id = ?1 AND msg_id IN ({del_placeholders})"
+                    );
+                    tx.execute(&delete_sql, rusqlite::params_from_iter(del_vals.iter()))?;
+
+                    tx.execute(
+                        r#"
+                        UPDATE rooms
+                        SET last_message_at = COALESCE(
+                                (SELECT CASE WHEN finished_at != '' THEN finished_at ELSE created_at END
+                                 FROM room_messages
+                                 WHERE room_id = ?1
+                                 ORDER BY msg_id DESC
+                                 LIMIT 1),
+                                ''
+                            ),
+                            updated_at = ?2
+                        WHERE room_id = ?1
+                        "#,
+                        params![room_id, now],
+                    )?;
+
+                    tx.execute(
+                        r#"
+                        UPDATE room_members
+                        SET last_seen_msg_id = MIN(
+                            last_seen_msg_id,
+                            COALESCE((SELECT MAX(msg_id) FROM room_messages WHERE room_id = ?1), 0)
+                        )
+                        WHERE room_id = ?1
+                        "#,
+                        params![room_id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            existing_ids
+        };
+
+        let room = self
+            .get_room(room_id)?
+            .ok_or_else(|| ParleyError::NotFound(format!("Room `{room_id}` not found")))?;
+        Ok((deleted_ids, room))
+    }
+
+    /// Fetch a bidirectional window centered on `target_msg_id` with exact `has_older` / `has_newer`
+    /// flags (via `LIMIT + 1` probes) and batched `room_message_steps`.
+    pub fn list_room_messages_around(
+        &self,
+        room_id: &str,
+        target_msg_id: i64,
+        before: usize,
+        after: usize,
+    ) -> Result<RoomMessageWindow> {
+        let conn = self.conn_lock();
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM room_messages WHERE room_id = ?1 AND msg_id = ?2",
+                params![room_id, target_msg_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(ParleyError::NotFound(format!(
+                "Message `{target_msg_id}` not found in room `{room_id}`"
+            )));
+        }
+
+        let before_cap = before.min(500);
+        let after_cap = after.min(500);
+
+        let mut older_desc: Vec<RoomMessageRecord> = {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT * FROM room_messages
+                WHERE room_id = ?1 AND msg_id <= ?2
+                ORDER BY msg_id DESC
+                LIMIT ?3
+                "#,
+            )?;
+            let probe = (before_cap + 2) as i64; // target + `before` + 1 probe
+            let rows = stmt
+                .query_map(params![room_id, target_msg_id, probe], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let has_older = older_desc.len() > before_cap + 1;
+        older_desc.truncate(before_cap + 1);
+        older_desc.reverse();
+
+        let mut newer_asc: Vec<RoomMessageRecord> = if after_cap == 0 {
+            let any_newer: bool = conn
+                .query_row(
+                    "SELECT 1 FROM room_messages WHERE room_id = ?1 AND msg_id > ?2 LIMIT 1",
+                    params![room_id, target_msg_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let mut msgs = older_desc;
+            attach_steps_for_messages(&conn, room_id, &mut msgs)?;
+            return Ok(RoomMessageWindow {
+                room_id: room_id.to_string(),
+                target_msg_id: Some(target_msg_id),
+                messages: msgs,
+                has_older,
+                has_newer: any_newer,
+            });
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT * FROM room_messages
+                WHERE room_id = ?1 AND msg_id > ?2
+                ORDER BY msg_id ASC
+                LIMIT ?3
+                "#,
+            )?;
+            let probe = (after_cap + 1) as i64;
+            let rows = stmt
+                .query_map(params![room_id, target_msg_id, probe], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let has_newer = newer_asc.len() > after_cap;
+        newer_asc.truncate(after_cap);
+
+        let mut msgs = older_desc;
+        msgs.extend(newer_asc);
+        attach_steps_for_messages(&conn, room_id, &mut msgs)?;
+        Ok(RoomMessageWindow {
+            room_id: room_id.to_string(),
+            target_msg_id: Some(target_msg_id),
+            messages: msgs,
+            has_older,
+            has_newer,
+        })
+    }
+
+    /// Fetch newer messages strictly after `after_msg_id` (ascending) with exact `has_older`/`has_newer`.
+    pub fn list_room_messages_after(
+        &self,
+        room_id: &str,
+        after_msg_id: i64,
+        limit: usize,
+    ) -> Result<RoomMessageWindow> {
+        let conn = self.conn_lock();
+        let limit_cap = limit.clamp(1, 500);
+        let probe = (limit_cap + 1) as i64;
+        let mut msgs: Vec<RoomMessageRecord> = {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT * FROM room_messages
+                WHERE room_id = ?1 AND msg_id > ?2
+                ORDER BY msg_id ASC
+                LIMIT ?3
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![room_id, after_msg_id, probe], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let has_newer = msgs.len() > limit_cap;
+        msgs.truncate(limit_cap);
+        let older_cutoff = msgs
+            .first()
+            .map(|m| m.msg_id)
+            .unwrap_or(after_msg_id.saturating_add(1));
+        let has_older: bool = conn
+            .query_row(
+                "SELECT 1 FROM room_messages WHERE room_id = ?1 AND msg_id < ?2 LIMIT 1",
+                params![room_id, older_cutoff],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        attach_steps_for_messages(&conn, room_id, &mut msgs)?;
+        Ok(RoomMessageWindow {
+            room_id: room_id.to_string(),
+            target_msg_id: None,
+            messages: msgs,
+            has_older,
+            has_newer,
+        })
     }
 
     /// Return completed messages strictly after `after_msg_id` up to (and excluding) `exclude_msg_id`,

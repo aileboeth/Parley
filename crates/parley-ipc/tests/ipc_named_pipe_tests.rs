@@ -950,3 +950,160 @@ async fn named_pipe_ipc_p0_settings_local_config_and_workspace_recovery() {
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_wave1b_models_pagination_message_delete_stop_and_file_anchors() {
+    use parley_core::rooms::storage::NewRoomMessage;
+    use parley_core::{RoomMessageStatus, RoomSender, RoomTurnMode, Vendor};
+
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("wave1b-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "Wave1B"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "wave1b@parley.local"], true).unwrap();
+    let src = (1..=30)
+        .map(|i| format!("row_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(repo_dir.join("lib.rs"), format!("{src}\n")).unwrap();
+    run_git(&repo_dir, &["add", "lib.rs"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "init"], true).unwrap();
+
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // 1. models.list (instant Tier 0 snapshot)
+    let models = client.call("models.list", Value::Null).await.unwrap();
+    for v in ["claude", "codex", "agy"] {
+        assert!(
+            !models["vendors"][v]["models"].as_array().unwrap().is_empty(),
+            "expected non-empty Tier 0 catalog for {v}"
+        );
+    }
+
+    // 2. Create default-titled room + seed messages for pagination & delete roundtrips
+    let created = client
+        .call(
+            "rooms.create",
+            json!({
+                "repo_path": repo_dir.to_string_lossy(),
+                "members": ["claude", "codex"]
+            }),
+        )
+        .await
+        .unwrap();
+    let rid = created["room"]["room_id"].as_str().unwrap().to_string();
+    assert_eq!(created["room"]["title_is_default"], true);
+
+    let mut msg_ids = Vec::new();
+    for i in 1..=8 {
+        let reply_to = if i % 2 == 0 {
+            msg_ids.last().copied()
+        } else {
+            None
+        };
+        let m = engine
+            .storage()
+            .insert_room_message(&NewRoomMessage {
+                room_id: rid.clone(),
+                sender: if i % 2 == 1 {
+                    RoomSender::User
+                } else {
+                    RoomSender::Vendor(Vendor::Claude)
+                },
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: format!("ipc_msg_token_{i:02}"),
+                mentions: Vec::new(),
+                reply_to_msg_id: reply_to,
+                auto_round: 0,
+                attachment: None,
+            })
+            .unwrap();
+        msg_ids.push(m.msg_id);
+    }
+
+    // 3. rooms.messages.around & rooms.messages.after
+    let around = client
+        .call(
+            "rooms.messages.around",
+            json!({ "room_id": rid, "target_msg_id": msg_ids[3], "before": 1, "after": 1 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(around["target_msg_id"], msg_ids[3]);
+    assert_eq!(around["has_older"], true);
+    assert_eq!(around["has_newer"], true);
+    assert_eq!(around["messages"].as_array().unwrap().len(), 3);
+
+    let after = client
+        .call(
+            "rooms.messages.after",
+            json!({ "room_id": rid, "after_msg_id": msg_ids[4], "limit": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after["has_older"], true);
+    assert_eq!(after["has_newer"], true);
+    assert_eq!(after["messages"].as_array().unwrap().len(), 2);
+
+    // 4. rooms.file with :line:col & file:///#L range
+    let f1 = client
+        .call("rooms.file", json!({ "room_id": rid, "rel_path": "lib.rs:12:4" }))
+        .await
+        .unwrap();
+    assert_eq!(f1["focus_line"], 12);
+    assert!(f1["content"].as_str().unwrap().contains("row_12"));
+
+    let abs_posix = repo_dir.join("lib.rs").to_string_lossy().replace('\\', "/");
+    let url = format!("file:///{abs_posix}#L5-L7");
+    let f2 = client
+        .call("rooms.file", json!({ "room_id": rid, "rel_path": url }))
+        .await
+        .unwrap();
+    assert_eq!(f2["start_line"], 5);
+    assert_eq!(f2["end_line"], 7);
+    assert_eq!(f2["focus_line"], 5);
+
+    // 5. rooms.stop with optional vendor / msg_id
+    let stop_v = client
+        .call("rooms.stop", json!({ "room_id": rid, "vendor": "claude" }))
+        .await
+        .unwrap();
+    assert_eq!(stop_v["vendor"], "claude");
+    assert_eq!(stop_v["cancelled"], 0);
+    let stop_m = client
+        .call("rooms.stop", json!({ "room_id": rid, "msg_id": msg_ids[1] }))
+        .await
+        .unwrap();
+    assert_eq!(stop_m["msg_id"], msg_ids[1]);
+    assert_eq!(stop_m["stopped"], false);
+
+    // 6. rooms.message.delete (Turn scope removes user msg + reply + FTS5 entries)
+    let del_turn = client
+        .call(
+            "rooms.message.delete",
+            json!({ "room_id": rid, "msg_id": msg_ids[6], "scope": "turn" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        del_turn["deleted_msg_ids"],
+        json!([msg_ids[6], msg_ids[7]])
+    );
+    let search_deleted = client
+        .call(
+            "rooms.search",
+            json!({ "query": "ipc_msg_token_08", "room_id": rid }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_deleted["total"], 0);
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

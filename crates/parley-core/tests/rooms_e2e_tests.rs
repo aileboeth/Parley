@@ -15,9 +15,9 @@ use parley_core::models::{
 };
 use parley_core::rooms::{
     parse_mentions, resolve_auto_chat_targets, resolve_user_targets, CreateRoomRequest,
-    ForkRoomRequest, ReadRoomFileRequest, RoomEditMode, RoomGcRequest, RoomMergeRequest,
-    RoomMessageStatus, RoomSearchRequest, RoomSender, RoomTurnMode, RoomWaitRequest,
-    SendRoomMessageRequest, UpdateRoomRequest,
+    DeleteMessageScope, DeleteRoomMessageRequest, ForkRoomRequest, ReadRoomFileRequest,
+    RoomEditMode, RoomGcRequest, RoomMergeRequest, RoomMessageStatus, RoomSearchRequest,
+    RoomSender, RoomTurnMode, RoomWaitRequest, SendRoomMessageRequest, UpdateRoomRequest,
 };
 use parley_core::runners::claude::ClaudeRunner;
 use parley_core::runners::codex::CodexRunner;
@@ -6725,6 +6725,1032 @@ async fn p0_workspace_health_detection_active_turn_skip_slot_recovery_and_main_a
     let final_health = h.engine.get_room_workspace_health(&rid).unwrap();
     assert!(final_health.paused_git_op.is_none());
     assert!(final_health.broken_slots.is_empty());
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_room_guard_and_update_room_busy_and_single_archive_event() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let started_c = started.clone();
+    let release_c = release.clone();
+    let slow_claude: ScriptFn = Arc::new(move |req, _| {
+        started_c.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while !release_c.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+            if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(parley_core::ParleyError::Cancelled("cancelled".to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(ok_turn(Vendor::Claude, "cl-guard", "done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], slow_claude, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Guard Room".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude hold".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while !started.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(started.load(Ordering::SeqCst));
+
+    // Changing edit_mode or repo_path while busy must be rejected, while title rename succeeds.
+    assert!(
+        h.engine
+            .update_room(
+                &rid,
+                UpdateRoomRequest {
+                    edit_mode: Some(RoomEditMode::Direct),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "edit_mode change while busy must be rejected"
+    );
+    assert!(
+        h.engine
+            .update_room(
+                &rid,
+                UpdateRoomRequest {
+                    repo_path: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "repo_path detach while busy must be rejected"
+    );
+    let renamed = h
+        .engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                title: Some("Guard Room Renamed".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(renamed.title, "Guard Room Renamed");
+
+    release.store(true, Ordering::SeqCst);
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+
+    // Archiving must emit exactly ONE room.updated event carrying both `room` and archive metadata.
+    let before_archive_seq = h.engine.events().head_seq();
+    let archived = h
+        .engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(archived.archived);
+    let evs = h
+        .engine
+        .events()
+        .replay_since(before_archive_seq, Some(&rid))
+        .unwrap();
+    let updated_evs: Vec<_> = evs.iter().filter(|e| e.event_type == "room.updated").collect();
+    assert_eq!(
+        updated_evs.len(),
+        1,
+        "archive must emit exactly one room.updated event: {updated_evs:?}"
+    );
+    assert_eq!(updated_evs[0].payload["sessions_reset"], true);
+    assert_eq!(updated_evs[0].payload["reason"], "archived");
+    assert_eq!(updated_evs[0].payload["room"]["archived"], true);
+
+    // Deleting a room rejects concurrent send/update while deletion is in flight.
+    let del_started = Arc::new(AtomicBool::new(false));
+    let del_release = Arc::new(AtomicBool::new(false));
+    let ds = del_started.clone();
+    let dr = del_release.clone();
+    let hold_on_cancel: ScriptFn = Arc::new(move |_req, _| {
+        ds.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while !dr.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(ok_turn(Vendor::Claude, "cl-del", "ok"))
+    });
+    let tmp2 = TempDir::new().unwrap();
+    let h2 = make_harness(tmp2.path(), |_| {}, &[], hold_on_cancel, noop_fn(), noop_fn());
+    let rid2 = h2
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Deleting Room".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    h2.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid2.clone(),
+            text: "@Claude busy".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t1 = std::time::Instant::now();
+    while !del_started.load(Ordering::SeqCst) && t1.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let eng_del = h2.engine.clone();
+    let rid2_del = rid2.clone();
+    let del_task = tokio::spawn(async move { eng_del.delete_room(&rid2_del).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert!(
+        h2.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid2.clone(),
+                text: "race send".to_string(),
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        "send_room_message must be rejected while room is deleting"
+    );
+    assert!(
+        h2.engine
+            .update_room(
+                &rid2,
+                UpdateRoomRequest {
+                    title: Some("race rename".to_string()),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "update_room must be rejected while room is deleting"
+    );
+
+    del_release.store(true, Ordering::SeqCst);
+    let del_res = del_task.await.unwrap().unwrap();
+    assert!(del_res.deleted);
+
+    h.engine.shutdown().await;
+    h2.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let turn3_started = Arc::new(AtomicBool::new(false));
+    let t3s = turn3_started.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        if idx == 0 {
+            // Turn 1: write edit -> creates unsettled isolated code_change card + .diff file
+            std::fs::write(req.cwd.join("hello.txt"), "edited by claude\n").unwrap();
+            Ok(ok_turn(Vendor::Claude, "cl-delmsg", "applied_edit_unique_111"))
+        } else if idx == 1 {
+            // Turn 2: plain read-only reply
+            Ok(ok_turn(Vendor::Claude, "cl-delmsg", "plain_reply_unique_222"))
+        } else {
+            // Turn 3: long streaming turn waiting for cancel
+            t3s.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_secs(10) {
+                if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(parley_core::ParleyError::Cancelled("stopped".to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(ok_turn(Vendor::Claude, "cl-delmsg", "late"))
+        }
+    });
+    let codex_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn(Vendor::Codex, "cx-delmsg", "codex_unique_333")));
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Delete Msg Room".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1: write turn (unsettled code card)
+    let send1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude edit hello.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let code_card_msg_id = send1.triggered_messages[0].msg_id;
+    let card_msg = h
+        .engine
+        .storage()
+        .get_room_message(code_card_msg_id)
+        .unwrap()
+        .unwrap();
+    let diff_path = PathBuf::from(&card_msg.attachment.as_ref().unwrap().diff_path);
+    assert!(diff_path.is_file(), "expected diff file on disk");
+
+    // Turn 2: parallel read-only turn to Claude + Codex
+    let send2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "question_turn2_unique_444".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let turn2_user_id = send2.user_message.msg_id;
+    let turn2_claude_id = send2
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap()
+        .msg_id;
+    let turn2_codex_id = send2
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Codex))
+        .unwrap()
+        .msg_id;
+
+    // Seed a step on turn2_claude_id to confirm cascade deletion.
+    h.engine
+        .storage()
+        .append_room_step(turn2_claude_id, 1, "tool", "Read", "hello.txt")
+        .unwrap();
+
+    // Turn 3: start streaming turn and verify streaming guard blocks Single & Turn delete.
+    let send3 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude stream forever".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while !turn3_started.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(turn3_started.load(Ordering::SeqCst));
+    assert!(
+        h.engine
+            .delete_room_message(DeleteRoomMessageRequest {
+                room_id: rid.clone(),
+                msg_id: send3.triggered_messages[0].msg_id,
+                scope: DeleteMessageScope::Single,
+                allow_unsettled: false,
+            })
+            .is_err(),
+        "must reject deleting an actively streaming message"
+    );
+    assert!(
+        h.engine
+            .delete_room_message(DeleteRoomMessageRequest {
+                room_id: rid.clone(),
+                msg_id: send3.user_message.msg_id,
+                scope: DeleteMessageScope::Turn,
+                allow_unsettled: false,
+            })
+            .is_err(),
+        "must reject deleting a user turn while its reply is still streaming"
+    );
+    h.engine.stop_room(&rid).await.unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+
+    // Delete Turn 3 cleanly now that it stopped.
+    let del3 = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: send3.user_message.msg_id,
+            scope: DeleteMessageScope::Turn,
+            allow_unsettled: false,
+        })
+        .unwrap();
+    assert_eq!(del3.deleted_msg_ids.len(), 2);
+
+    // Single delete of turn2_claude_id: keeps turn2_user_id & turn2_codex_id, removes FTS5 hit.
+    let before_seq = h.engine.events().head_seq();
+    let del_single = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: turn2_claude_id,
+            scope: DeleteMessageScope::Single,
+            allow_unsettled: false,
+        })
+        .unwrap();
+    assert_eq!(del_single.deleted_msg_ids, vec![turn2_claude_id]);
+    assert!(
+        h.engine
+            .search_room_messages(RoomSearchRequest {
+                query: "plain_reply_unique_222".to_string(),
+                room_id: Some(rid.clone()),
+                ..Default::default()
+            })
+            .unwrap()
+            .hits
+            .is_empty(),
+        "FTS5 must no longer return deleted message"
+    );
+    let del_evs = h
+        .engine
+        .events()
+        .replay_since(before_seq, Some(&rid))
+        .unwrap();
+    assert!(del_evs.iter().any(|e| e.event_type == "room.messages.deleted"));
+
+    // Turn delete of turn2_user_id: deletes user msg + surviving Codex reply, clamps last_seen_msg_id.
+    let del_turn = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: turn2_user_id,
+            scope: DeleteMessageScope::Turn,
+            allow_unsettled: false,
+        })
+        .unwrap();
+    assert_eq!(del_turn.deleted_msg_ids, vec![turn2_user_id, turn2_codex_id]);
+    assert!(
+        del_turn.stale_session_vendors.contains(&Vendor::Codex),
+        "Codex had warm session covering turn 2: {:?}",
+        del_turn.stale_session_vendors
+    );
+    assert_eq!(del_turn.room.message_count, 2);
+    let max_left = h.engine.storage().max_room_msg_id(&rid).unwrap();
+    for m in h.engine.storage().list_room_members(&rid).unwrap() {
+        assert!(
+            m.last_seen_msg_id <= max_left,
+            "last_seen_msg_id must be clamped to surviving max"
+        );
+    }
+
+    // Unsettled code card guard: blocked when allow_unsettled=false, allowed when true (+ deletes diff).
+    assert!(
+        h.engine
+            .delete_room_message(DeleteRoomMessageRequest {
+                room_id: rid.clone(),
+                msg_id: code_card_msg_id,
+                scope: DeleteMessageScope::Single,
+                allow_unsettled: false,
+            })
+            .is_err(),
+        "unsettled code card must block delete unless allow_unsettled=true"
+    );
+    let del_card = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: send1.user_message.msg_id,
+            scope: DeleteMessageScope::Turn,
+            allow_unsettled: true,
+        })
+        .unwrap();
+    assert_eq!(del_card.deleted_msg_ids.len(), 2);
+    assert_eq!(del_card.room.message_count, 0);
+    assert_eq!(del_card.room.last_message_at, "");
+    assert!(!diff_path.exists(), "diff artifact on disk must be cleaned up");
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_title_default_rooms_on_first_user_message_preserves_custom_titles() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("myrepo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(|_, _| Ok(ok_turn(Vendor::Claude, "cl-title", "ok")));
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+
+    // 1. Blank pure-chat room -> auto-titles on first user message, ignores second.
+    let detail1 = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(detail1.room.title_is_default);
+    let rid1 = detail1.room.room_id;
+
+    let before_seq = h.engine.events().head_seq();
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid1.clone(),
+            text: "@Claude 请帮我排查命名管道超时问题。".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid1.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    let after1 = h.engine.get_room_detail(&rid1, 10, None).unwrap().room;
+    assert_eq!(after1.title, "请帮我排查命名管道超时问题");
+    assert!(!after1.title_is_default);
+    let evs = h
+        .engine
+        .events()
+        .replay_since(before_seq, Some(&rid1))
+        .unwrap();
+    assert!(evs.iter().any(|e| {
+        e.event_type == "room.updated"
+            && e.payload["room"]["title"] == "请帮我排查命名管道超时问题"
+    }));
+
+    // Second message must NOT overwrite the title.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid1.clone(),
+            text: "Another totally different topic".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid1.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.engine.get_room_detail(&rid1, 10, None).unwrap().room.title,
+        "请帮我排查命名管道超时问题"
+    );
+
+    // 2. UI default title ("myrepo · 讨论") with code fence before prose still auto-titles,
+    //    even after a system `/clear` divider message.
+    let rid2 = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "myrepo · 讨论".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    h.engine.clear_room_context(&rid2, None).await.unwrap();
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid2.clone(),
+            text: "```rust\nfn x() {}\n```\n@Claude: Fix `auth` token [refresh](https://example.com) race condition in production servers!".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid2.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    let r2 = h.engine.get_room_detail(&rid2, 10, None).unwrap().room;
+    assert!(
+        r2.title.starts_with("Fix auth token refresh") && r2.title.ends_with('…'),
+        "unexpected auto-title: {:?}",
+        r2.title
+    );
+    assert!(!r2.title_is_default);
+
+    // 3. Explicit custom title must NEVER be overwritten.
+    let detail3 = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Custom Architecture Spec".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!detail3.room.title_is_default);
+    let rid3 = detail3.room.room_id;
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid3.clone(),
+            text: "Should not rename custom room".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid3.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.engine.get_room_detail(&rid3, 10, None).unwrap().room.title,
+        "Custom Architecture Spec"
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_room_member_and_stop_room_message_leave_sibling_streaming() {
+    let tmp = TempDir::new().unwrap();
+    let claude_started = Arc::new(AtomicBool::new(false));
+    let codex_started = Arc::new(AtomicBool::new(false));
+    let release_all = Arc::new(AtomicBool::new(false));
+
+    let cs = claude_started.clone();
+    let ra1 = release_all.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, _| {
+        cs.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while !ra1.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+            if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(parley_core::ParleyError::Cancelled("claude stopped".to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(ok_turn(Vendor::Claude, "cl-par", "claude finished cleanly"))
+    });
+    let xs = codex_started.clone();
+    let ra2 = release_all.clone();
+    let codex_fn: ScriptFn = Arc::new(move |req, _| {
+        xs.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while !ra2.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+            if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(parley_core::ParleyError::Cancelled("codex stopped".to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(ok_turn(Vendor::Codex, "cx-par", "codex finished cleanly"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Per-Member Stop".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. stop_room_member stops ONLY Claude while Codex finishes Done.
+    let send1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "parallel question 1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while (!claude_started.load(Ordering::SeqCst) || !codex_started.load(Ordering::SeqCst))
+        && t0.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(h.engine.stop_room_member(&rid, Vendor::Claude).await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    release_all.store(true, Ordering::SeqCst);
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    let c_id1 = send1
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap()
+        .msg_id;
+    let x_id1 = send1
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Codex))
+        .unwrap()
+        .msg_id;
+    assert_eq!(
+        h.engine.storage().get_room_message(c_id1).unwrap().unwrap().status,
+        RoomMessageStatus::Cancelled
+    );
+    let x_msg1 = h.engine.storage().get_room_message(x_id1).unwrap().unwrap();
+    assert_eq!(x_msg1.status, RoomMessageStatus::Done);
+    assert_eq!(x_msg1.content_md, "codex finished cleanly");
+
+    // 2. stop_room_message stops ONLY Codex's msg_id while Claude finishes Done.
+    claude_started.store(false, Ordering::SeqCst);
+    codex_started.store(false, Ordering::SeqCst);
+    release_all.store(false, Ordering::SeqCst);
+    let send2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "parallel question 2".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t1 = std::time::Instant::now();
+    while (!claude_started.load(Ordering::SeqCst) || !codex_started.load(Ordering::SeqCst))
+        && t1.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let c_id2 = send2
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap()
+        .msg_id;
+    let x_id2 = send2
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Codex))
+        .unwrap()
+        .msg_id;
+    assert!(h.engine.stop_room_message(&rid, x_id2).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    release_all.store(true, Ordering::SeqCst);
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.engine.storage().get_room_message(x_id2).unwrap().unwrap().status,
+        RoomMessageStatus::Cancelled
+    );
+    let c_msg2 = h.engine.storage().get_room_message(c_id2).unwrap().unwrap();
+    assert_eq!(c_msg2.status, RoomMessageStatus::Done);
+    assert_eq!(c_msg2.content_md, "claude finished cleanly");
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn get_room_messages_around_tail_snap_and_after_pagination() {
+    use parley_core::rooms::storage::NewRoomMessage;
+
+    let tmp = TempDir::new().unwrap();
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Pagination Room".to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let mut ids = Vec::new();
+    for i in 1..=15 {
+        let m = h
+            .engine
+            .storage()
+            .insert_room_message(&NewRoomMessage {
+                room_id: rid.clone(),
+                sender: if i % 2 == 1 {
+                    RoomSender::User
+                } else {
+                    RoomSender::Vendor(Vendor::Claude)
+                },
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: format!("message #{i}"),
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                auto_round: 0,
+                attachment: None,
+            })
+            .unwrap();
+        ids.push(m.msg_id);
+    }
+    h.engine
+        .storage()
+        .append_room_step(ids[2], 1, "tool", "Read", "a.rs")
+        .unwrap();
+    h.engine
+        .storage()
+        .append_room_step(ids[11], 1, "thinking", "Plan", "step")
+        .unwrap();
+
+    // Window near start: has_older=false, has_newer=true, steps attached.
+    let w1 = h.engine.get_room_messages_around(&rid, ids[2], 2, 2).unwrap();
+    assert_eq!(w1.target_msg_id, Some(ids[2]));
+    assert!(!w1.has_older);
+    assert!(w1.has_newer);
+    assert_eq!(
+        w1.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        ids[0..5].to_vec()
+    );
+    assert_eq!(w1.messages[2].steps.len(), 1);
+
+    // Middle window: both has_older and has_newer true.
+    let w2 = h.engine.get_room_messages_around(&rid, ids[7], 2, 2).unwrap();
+    assert!(w2.has_older);
+    assert!(w2.has_newer);
+    assert_eq!(
+        w2.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        ids[5..10].to_vec()
+    );
+
+    // Tail-snap: large `after` returns contiguous suffix with has_newer=false.
+    let w_tail = h.engine.get_room_messages_around(&rid, ids[7], 2, 40).unwrap();
+    assert!(w_tail.has_older);
+    assert!(!w_tail.has_newer);
+    assert_eq!(
+        w_tail.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        ids[5..15].to_vec()
+    );
+
+    // Forward pagination via get_room_messages_after.
+    let after1 = h.engine.get_room_messages_after(&rid, ids[9], 3).unwrap();
+    assert!(after1.has_older);
+    assert!(after1.has_newer);
+    assert_eq!(
+        after1.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        ids[10..13].to_vec()
+    );
+    assert_eq!(after1.messages[1].steps.len(), 1);
+
+    let after2 = h.engine.get_room_messages_after(&rid, ids[12], 10).unwrap();
+    assert!(after2.has_older);
+    assert!(!after2.has_newer);
+    assert_eq!(
+        after2.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        ids[13..15].to_vec()
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_room_file_supports_file_urls_abs_paths_line_anchors_and_blocks_escapes() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let sub_dir = repo_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    init_repo(&repo_dir);
+    let body = (1..=60)
+        .map(|n| format!("line-{n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let target_file = sub_dir.join("my file.rs");
+    std::fs::write(&target_file, format!("{body}\n")).unwrap();
+    std::fs::write(repo_dir.join(".env"), "SECRET=1\n").unwrap();
+    let outside_file = tmp.path().join("outside.txt");
+    std::fs::write(&outside_file, "outside secret\n").unwrap();
+
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. Relative path with `:line:col` centers around focus_line.
+    let p1 = h
+        .engine
+        .read_room_file(ReadRoomFileRequest {
+            room_id: rid.clone(),
+            rel_path: "sub/my file.rs:35:10".to_string(),
+            start_line: None,
+            end_line: None,
+        })
+        .unwrap();
+    assert_eq!(p1.rel_path, "sub/my file.rs");
+    assert_eq!(p1.focus_line, Some(35));
+    assert_eq!(p1.start_line, 15);
+    assert_eq!(p1.end_line, 60);
+    assert!(p1.content.contains("line-35"));
+
+    // 2. Backslashes + `#L10-L15` range anchor.
+    let p2 = h
+        .engine
+        .read_room_file(ReadRoomFileRequest {
+            room_id: rid.clone(),
+            rel_path: r"sub\my file.rs#L10-L15".to_string(),
+            start_line: None,
+            end_line: None,
+        })
+        .unwrap();
+    assert_eq!(p2.start_line, 10);
+    assert_eq!(p2.end_line, 15);
+    assert_eq!(p2.focus_line, Some(10));
+    assert!(p2.content.starts_with("line-10"));
+    assert!(p2.content.ends_with("line-15"));
+
+    // 3. Absolute path inside bound repo + `:25` (preserves Windows drive colon!).
+    let abs_with_line = format!("{}:25", target_file.display());
+    let p3 = h
+        .engine
+        .read_room_file(ReadRoomFileRequest {
+            room_id: rid.clone(),
+            rel_path: abs_with_line,
+            start_line: None,
+            end_line: None,
+        })
+        .unwrap();
+    assert_eq!(p3.rel_path, "sub/my file.rs");
+    assert_eq!(p3.focus_line, Some(25));
+    assert_eq!(p3.start_line, 5);
+    assert!(p3.content.contains("line-25"));
+
+    // 4. `file:///` URL with `%20` and `#L5-L8`, plus RFC 8089 / VS Code percent-encoded drive colon (`%3A`).
+    let posix_abs = target_file
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let file_url = if posix_abs.starts_with('/') {
+        format!("file://{posix_abs}#L5-L8")
+    } else {
+        format!("file:///{posix_abs}#L5-L8")
+    };
+    let p4 = h
+        .engine
+        .read_room_file(ReadRoomFileRequest {
+            room_id: rid.clone(),
+            rel_path: file_url,
+            start_line: None,
+            end_line: None,
+        })
+        .unwrap();
+    assert_eq!(p4.rel_path, "sub/my file.rs");
+    assert_eq!(p4.start_line, 5);
+    assert_eq!(p4.end_line, 8);
+    assert_eq!(p4.focus_line, Some(5));
+
+    if cfg!(windows) && posix_abs.len() >= 2 && posix_abs.as_bytes()[1] == b':' {
+        let encoded_drive = format!("{}%3A{}", &posix_abs[..1], &posix_abs[2..]);
+        for url in [
+            format!("file:///{encoded_drive}:12:4"),
+            format!("file://localhost/{encoded_drive}#L10-L20"),
+        ] {
+            let p_enc = h
+                .engine
+                .read_room_file(ReadRoomFileRequest {
+                    room_id: rid.clone(),
+                    rel_path: url.clone(),
+                    start_line: None,
+                    end_line: None,
+                })
+                .unwrap_or_else(|e| panic!("expected RFC 8089 URL `{url}` to succeed: {e}"));
+            assert_eq!(p_enc.rel_path, "sub/my file.rs");
+            assert!(p_enc.focus_line.is_some());
+        }
+    }
+
+    // 5. Plant an NTFS directory junction inside the repo pointing outside to verify symlink/junction jail.
+    let outside_dir = tmp.path().join("outside_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("leak.txt"), "top secret\n").unwrap();
+    let escape_link = repo_dir.join("escape_link");
+    #[cfg(windows)]
+    let junction_created = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &escape_link.to_string_lossy(),
+            &outside_dir.to_string_lossy(),
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let junction_created = std::os::unix::fs::symlink(&outside_dir, &escape_link).is_ok();
+    assert!(junction_created, "expected test junction/symlink to be created");
+
+    // 6. Adversarial security blocks: NTFS ADS (`.env::$DATA`), percent-encoded traversal
+    //    (`%2e%2e`, `%5c`, `%2f`, `%00`), UNC (`file://server/share`, `\\server\share`,
+    //    encoded `file:///%2f...` / `file:///%5c...`), absolute outside path, junction escape,
+    //    and absolute `.env` / `.git`.
+    let repo_posix = repo_dir.to_string_lossy().replace('\\', "/");
+    let repo_url_prefix = if repo_posix.starts_with('/') {
+        format!("file://{repo_posix}")
+    } else {
+        format!("file:///{repo_posix}")
+    };
+    let bad_specs = vec![
+        ".env::$DATA".to_string(),
+        ".env::$DATA:1".to_string(),
+        format!("{}\\.env::$DATA", repo_dir.display()),
+        format!("{repo_url_prefix}/.env%3A%3A%24DATA"),
+        "sub/my file.rs:stream".to_string(),
+        format!("{repo_url_prefix}/%2e%2e/outside.txt"),
+        format!("{repo_url_prefix}/%2e%2e%5coutside.txt"),
+        format!("{repo_url_prefix}/%2e%2e%2foutside.txt"),
+        "file:///%2fserver/share/secret.txt".to_string(),
+        "file:///%5cserver%5cshare%5csecret.txt".to_string(),
+        outside_file.to_string_lossy().to_string(),
+        format!("{}\\..\\outside.txt", repo_dir.display()),
+        r"\\evil-host\share\secret.txt".to_string(),
+        "file://evil-host/share/secret.txt".to_string(),
+        format!("file:///{posix_abs}%00.txt"),
+        repo_dir.join(".env").to_string_lossy().to_string(),
+        repo_dir.join(".git").join("HEAD").to_string_lossy().to_string(),
+        "escape_link/leak.txt".to_string(),
+        escape_link.join("leak.txt").to_string_lossy().to_string(),
+    ];
+    for bad in bad_specs {
+        assert!(
+            h.engine
+                .read_room_file(ReadRoomFileRequest {
+                    room_id: rid.clone(),
+                    rel_path: bad.clone(),
+                    start_line: None,
+                    end_line: None,
+                })
+                .is_err(),
+            "expected adversarial spec `{bad}` to be rejected"
+        );
+    }
 
     h.engine.shutdown().await;
 }

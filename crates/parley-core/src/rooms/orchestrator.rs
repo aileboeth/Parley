@@ -14,7 +14,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::config::{
-    normalize_path, repo_config_trust, repo_slug, to_posix_string, ParleyConfig, RepoConfig,
+    normalize_path, repo_config_trust, repo_slug, strip_verbatim_prefix, to_posix_string,
+    ParleyConfig, RepoConfig,
 };
 use crate::diff_parser::parse_unified_diff;
 use crate::engine::{
@@ -38,13 +39,13 @@ use crate::models::{
 };
 use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason};
 use crate::rooms::models::{
-    CompactMemberResult, CreateRoomRequest, ForkRoomRequest, ForkRoomResult, ReadRoomFileRequest,
-    RoomAttachment, RoomClearResult, RoomDeleteResult, RoomDetail, RoomDiscardResult,
-    RoomEditMode, RoomFilePreview,
-    RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus, RoomRecord,
-    RoomResetResult, RoomRevertResult, RoomSearchRequest, RoomSearchResult, RoomSender,
-    RoomTurnMode, RoomWaitRequest, RoomWaitResult, SendRoomMessageRequest, SendRoomMessageResult,
-    UpdateRoomMemberRequest, UpdateRoomRequest,
+    CompactMemberResult, CreateRoomRequest, DeleteMessageScope, DeleteRoomMessageRequest,
+    DeleteRoomMessageResult, ForkRoomRequest, ForkRoomResult, ReadRoomFileRequest, RoomAttachment,
+    RoomClearResult, RoomDeleteResult, RoomDetail, RoomDiscardResult, RoomEditMode,
+    RoomFilePreview, RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus,
+    RoomMessageWindow, RoomRecord, RoomResetResult, RoomRevertResult, RoomSearchRequest,
+    RoomSearchResult, RoomSender, RoomTurnMode, RoomWaitRequest, RoomWaitResult,
+    SendRoomMessageRequest, SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
     build_room_turn_prompt_v2, resolve_auto_chat_targets, resolve_user_targets,
@@ -85,6 +86,8 @@ pub(crate) struct RoomControl {
     /// under an older epoch must never write its native session back (it cleans up any
     /// session it created instead), without disturbing sibling vendors.
     pub session_epochs: [AtomicU64; 3],
+    /// Guard set during `delete_room` so concurrent sends/retries/updates cannot race DB/dir cleanup.
+    pub deleting: AtomicBool,
 }
 
 impl RoomControl {
@@ -98,7 +101,12 @@ impl RoomControl {
             stopped_through_msg_id: AtomicI64::new(0),
             pending_handoffs: Mutex::new(HashMap::new()),
             session_epochs: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            deleting: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_deleting(&self) -> bool {
+        self.deleting.load(Ordering::SeqCst)
     }
 
     pub fn session_epoch(&self, vendor: Vendor) -> u64 {
@@ -179,11 +187,31 @@ impl RoomControl {
         count
     }
 
-    fn register_cancel(&self, msg_id: i64, vendor: Vendor, flag: Arc<AtomicBool>) {
+    pub fn cancel_message_run(&self, msg_id: i64) -> bool {
+        let flags = self.active_cancels.lock().expect("active_cancels lock");
+        if let Some((_, flag)) = flags.get(&msg_id) {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_active_msg_run(&self, msg_id: i64) -> bool {
         self.active_cancels
             .lock()
             .expect("active_cancels lock")
-            .insert(msg_id, (vendor, flag));
+            .contains_key(&msg_id)
+    }
+
+    fn get_or_register_cancel(&self, msg_id: i64, vendor: Vendor) -> Arc<AtomicBool> {
+        let mut flags = self.active_cancels.lock().expect("active_cancels lock");
+        if let Some((_, existing)) = flags.get(&msg_id) {
+            return existing.clone();
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        flags.insert(msg_id, (vendor, flag.clone()));
+        flag
     }
 
     fn unregister_cancel(&self, msg_id: i64) {
@@ -327,6 +355,509 @@ fn is_sensitive_preview_path(rel_posix: &str) -> bool {
     )
 }
 
+struct DeletingFlagGuard {
+    ctrl: Arc<RoomControl>,
+    armed: bool,
+}
+
+impl DeletingFlagGuard {
+    fn new(ctrl: Arc<RoomControl>) -> Self {
+        ctrl.deleting.store(true, Ordering::SeqCst);
+        Self { ctrl, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeletingFlagGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctrl.deleting.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// True when `title` matches a known placeholder / auto-generated default room name.
+pub(crate) fn is_default_room_title(title: &str, repo_path: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t == "新群聊"
+        || t == "新的讨论"
+        || t.eq_ignore_ascii_case("new discussion")
+        || t.eq_ignore_ascii_case("new room")
+    {
+        return true;
+    }
+    let repo_trimmed = repo_path.trim();
+    if !repo_trimmed.is_empty() {
+        let repo_name = Path::new(repo_trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+        if !repo_name.is_empty() {
+            if t == repo_name
+                || t == format!("{repo_name} · 讨论")
+                || t.eq_ignore_ascii_case(&format!("{repo_name} · talk"))
+                || t == format!("{repo_name} - 讨论")
+                || t.eq_ignore_ascii_case(&format!("{repo_name} - talk"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_leading_vendor_mentions(mut s: &str) -> &str {
+    const VENDORS: [&str; 5] = ["antigravity", "claude-code", "claude", "codex", "agy"];
+    loop {
+        let trimmed = s.trim_start();
+        let after_at = if let Some(rest) = trimmed.strip_prefix('@') {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix('＠') {
+            rest
+        } else {
+            return trimmed;
+        };
+        let end = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after_at.len());
+        let word = after_at[..end].to_ascii_lowercase();
+        if VENDORS.contains(&word.as_str()) {
+            let rest = &after_at[end..];
+            s = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '、')
+            });
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn strip_inline_markdown(line: &str) -> String {
+    // Strip markdown links `[label](url)` -> `label`.
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close_br) = line[i + 1..].find(']') {
+                let label_end = i + 1 + close_br;
+                if line[label_end + 1..].starts_with('(') {
+                    if let Some(close_par) = line[label_end + 2..].find(')') {
+                        out.push_str(&line[i + 1..label_end]);
+                        i = label_end + 2 + close_par + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        if !matches!(ch, '`' | '*' | '~') {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn truncate_title_weighted(s: &str, max_units: usize) -> String {
+    // ASCII char = 2 units (max 36 chars at 72 units), non-ASCII/CJK = 3 units (max 24 chars at 72 units).
+    let mut units = 0usize;
+    let mut cut_byte = s.len();
+    let mut truncated = false;
+    for (idx, ch) in s.char_indices() {
+        let w = if ch.is_ascii() { 2 } else { 3 };
+        if units + w > max_units {
+            cut_byte = idx;
+            truncated = true;
+            break;
+        }
+        units += w;
+    }
+    if !truncated {
+        return s.to_string();
+    }
+    let mut prefix = &s[..cut_byte];
+    // For ASCII words, avoid cutting mid-word when a reasonable space boundary exists.
+    if s[cut_byte..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        if let Some(sp) = prefix.rfind(' ') {
+            if sp * 2 >= cut_byte {
+                prefix = &prefix[..sp];
+            }
+        }
+    }
+    let cleaned = prefix
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '。' | ',' | '，' | ':' | '：' | ';' | '；' | '-')
+        })
+        .trim();
+    if cleaned.is_empty() {
+        s[..cut_byte].trim().to_string()
+    } else {
+        format!("{cleaned}…")
+    }
+}
+
+/// Deterministically derive a concise room title from the first user message
+/// (~24 CJK / ~36 ASCII chars), stripping `@mentions`, code fences, and markdown punctuation.
+pub(crate) fn derive_room_title_from_message(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if in_fence {
+            if trimmed.starts_with(fence_char)
+                && trimmed.chars().take_while(|&c| c == fence_char).count() >= fence_len
+                && trimmed.trim_start_matches(fence_char).trim().is_empty()
+            {
+                in_fence = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.chars().next().unwrap();
+            fence_char = fc;
+            fence_len = trimmed.chars().take_while(|&c| c == fc).count();
+            in_fence = true;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Strip leading blockquote / heading / list markers.
+        let mut line = trimmed.trim_start_matches(|c: char| matches!(c, '>' | '#')).trim_start();
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            line = rest.trim_start();
+        }
+        let cleaned_mentions = strip_leading_vendor_mentions(line);
+        let stripped_md = strip_inline_markdown(cleaned_mentions);
+        let collapsed = stripped_md
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let without_trail = collapsed
+            .trim()
+            .trim_end_matches(|c: char| {
+                matches!(c, '。' | '.' | '？' | '?' | '！' | '!' | ':' | '：' | ',' | '，' | ';' | '；')
+            })
+            .trim();
+        if !without_trail.is_empty() {
+            return Some(truncate_title_weighted(without_trail, 72));
+        }
+    }
+    None
+}
+
+fn has_unsettled_code_card(msg: &RoomMessageRecord) -> bool {
+    let Some(att) = msg.attachment.as_ref() else {
+        return false;
+    };
+    match att.kind.as_str() {
+        "code_change" => match att.edit_mode {
+            RoomEditMode::Isolated => !att.merged && att.unblocked_action != "discard",
+            RoomEditMode::Direct => !att.reverted && !att.direct_snapshot_path.is_empty(),
+        },
+        "safety_blocked" => att.unblocked_action.is_empty(),
+        _ => false,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ParleyError::InvalidInput(
+                    "Invalid percent-encoding in file:// URL".to_string(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err(ParleyError::InvalidInput(
+                    "Invalid hex escape in file:// URL".to_string(),
+                ));
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return Err(ParleyError::InvalidInput(
+                    "NUL byte is not allowed in file preview path".to_string(),
+                ));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| ParleyError::InvalidInput("file:// URL is not valid UTF-8".to_string()))
+}
+
+fn parse_hash_line_anchor(anchor: &str) -> Option<(Option<usize>, Option<usize>, Option<usize>)> {
+    // Supports `L42`, `L42-L60`, `L42-60`, `L42C5` (case-insensitive).
+    let a = anchor.trim();
+    let rest = a.strip_prefix('L').or_else(|| a.strip_prefix('l'))?;
+    if let Some((lhs, rhs)) = rest.split_once('-') {
+        let start = lhs.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        let rhs_clean = rhs
+            .strip_prefix('L')
+            .or_else(|| rhs.strip_prefix('l'))
+            .unwrap_or(rhs);
+        let end = rhs_clean.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        return Some((Some(start), Some(end.max(start)), Some(start)));
+    }
+    let line_part = rest
+        .split_once('C')
+        .or_else(|| rest.split_once('c'))
+        .map(|(l, _)| l)
+        .unwrap_or(rest);
+    let line = line_part.parse::<usize>().ok().filter(|&n| n >= 1)?;
+    Some((None, None, Some(line)))
+}
+
+fn strip_colon_line_suffix(
+    path: &str,
+) -> (&str, Option<usize>, Option<usize>, Option<usize>) {
+    // Guard: never treat Windows drive colon (index 1) as a `:line` separator.
+    let Some(last_colon) = path.rfind(':') else {
+        return (path, None, None, None);
+    };
+    if last_colon < 2 {
+        return (path, None, None, None);
+    }
+    let tail = &path[last_colon + 1..];
+    if tail.is_empty() {
+        return (path, None, None, None);
+    }
+    // Check `:start-end`
+    if let Some((lhs, rhs)) = tail.split_once('-') {
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs.bytes().all(|b| b.is_ascii_digit())
+            && rhs.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let (Ok(s), Ok(e)) = (lhs.parse::<usize>(), rhs.parse::<usize>()) {
+                if s >= 1 && e >= 1 {
+                    return (&path[..last_colon], Some(s), Some(e.max(s)), Some(s));
+                }
+            }
+        }
+    }
+    // Check `:line` or `:line:col`
+    if tail.bytes().all(|b| b.is_ascii_digit()) {
+        let prefix = &path[..last_colon];
+        if let Some(prev_colon) = prefix.rfind(':') {
+            if prev_colon >= 2 {
+                let maybe_line = &prefix[prev_colon + 1..];
+                if !maybe_line.is_empty() && maybe_line.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(line) = maybe_line.parse::<usize>() {
+                        if line >= 1 {
+                            return (&prefix[..prev_colon], None, None, Some(line));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(line) = tail.parse::<usize>() {
+            if line >= 1 {
+                return (prefix, None, None, Some(line));
+            }
+        }
+    }
+    (path, None, None, None)
+}
+
+struct ParsedRoomFileSpec {
+    cleaned_path: String,
+    is_absolute: bool,
+    parsed_start: Option<usize>,
+    parsed_end: Option<usize>,
+    focus_line: Option<usize>,
+}
+
+fn parse_room_file_spec(raw: &str) -> Result<ParsedRoomFileSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ParleyError::InvalidInput("File path cannot be empty".to_string()));
+    }
+
+    let mut working = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let raw_path = if rest.starts_with('/') {
+            rest
+        } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+            &rest[9..] // keep leading '/'
+        } else if (rest.len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':')
+            || (rest.len() >= 4
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest[1..4].eq_ignore_ascii_case("%3a"))
+        {
+            // Tolerate loose `file://D:/repo/a.rs` or `file://D%3A/repo/a.rs`.
+            rest
+        } else {
+            return Err(ParleyError::InvalidInput(
+                "Remote file:// UNC hosts are not allowed in file preview".to_string(),
+            ));
+        };
+        let decoded = percent_decode_utf8(raw_path)?;
+        // Strip leading '/' before a Windows drive letter (`/[A-Za-z]:/` or `/[A-Za-z]:\`),
+        // including RFC 8089 / VS Code percent-encoded drive colons (`file:///D%3A/...`).
+        if let Some(after_slash) = decoded.strip_prefix('/') {
+            let b = after_slash.as_bytes();
+            if b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'/' | b'\\')
+            {
+                after_slash.to_string()
+            } else {
+                decoded
+            }
+        } else {
+            decoded
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    if working.contains('\0') {
+        return Err(ParleyError::InvalidInput(
+            "NUL byte is not allowed in file preview path".to_string(),
+        ));
+    }
+
+    let mut parsed_start = None;
+    let mut parsed_end = None;
+    let mut focus_line = None;
+
+    if let Some(hash_idx) = working.rfind('#') {
+        if let Some((ps, pe, fl)) = parse_hash_line_anchor(&working[hash_idx + 1..]) {
+            parsed_start = ps;
+            parsed_end = pe;
+            focus_line = fl;
+            working.truncate(hash_idx);
+        }
+    }
+    if focus_line.is_none() && parsed_start.is_none() {
+        let (stripped, ps, pe, fl) = strip_colon_line_suffix(&working);
+        if fl.is_some() || ps.is_some() {
+            parsed_start = ps;
+            parsed_end = pe;
+            focus_line = fl;
+            working = stripped.to_string();
+        }
+    }
+
+    let normalized = working.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.contains('\0') {
+        return Err(ParleyError::InvalidInput("File path cannot be empty".to_string()));
+    }
+
+    // Strip Windows verbatim prefix `//?/X:/...` if present, while strictly rejecting UNC paths.
+    let cleaned = if let Some(after_verb) = normalized.strip_prefix("//?/") {
+        if after_verb.len() >= 4 && after_verb[..4].eq_ignore_ascii_case("unc/") {
+            return Err(ParleyError::InvalidInput(
+                "UNC paths are not allowed in file preview".to_string(),
+            ));
+        }
+        after_verb.to_string()
+    } else if normalized.starts_with("//") {
+        return Err(ParleyError::InvalidInput(
+            "UNC paths are not allowed in file preview".to_string(),
+        ));
+    } else {
+        normalized
+    };
+
+    // Reject any remaining `:` outside a valid Windows drive prefix (`[A-Za-z]:/`).
+    // Blocks NTFS Alternate Data Streams (`.env::$DATA`, `C:\repo\.env::$DATA`) and drive-relative paths (`C:foo`).
+    let has_windows_drive_prefix = cleaned.len() >= 3
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':'
+        && cleaned.as_bytes()[2] == b'/';
+    let has_forbidden_colon = if has_windows_drive_prefix {
+        cleaned[2..].contains(':')
+    } else {
+        cleaned.contains(':')
+    };
+    if has_forbidden_colon {
+        return Err(ParleyError::InvalidInput(
+            "Colons / NTFS alternate data streams are not allowed in file preview path".to_string(),
+        ));
+    }
+
+    let raw_p = Path::new(&cleaned);
+    let is_absolute = raw_p.is_absolute() || cleaned.starts_with('/') || has_windows_drive_prefix;
+
+    for comp in raw_p.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(ParleyError::InvalidInput(
+                    "Path traversal is not allowed in file preview".to_string(),
+                ));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) if !is_absolute => {
+                return Err(ParleyError::InvalidInput(
+                    "Path traversal is not allowed in file preview".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ParsedRoomFileSpec {
+        cleaned_path: cleaned,
+        is_absolute,
+        parsed_start,
+        parsed_end,
+        focus_line,
+    })
+}
+
+fn strip_lexical_root(candidate_posix: &str, root_posix: &str) -> Option<String> {
+    let cand = candidate_posix.trim_end_matches('/');
+    let root = root_posix.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    if cfg!(windows) {
+        let cl = cand.to_ascii_lowercase();
+        let rl = root.to_ascii_lowercase();
+        if cl == rl {
+            return Some(String::new());
+        }
+        cl.strip_prefix(&format!("{rl}/"))
+            .map(|rest| rest.trim_start_matches('/').to_string())
+    } else if cand == root {
+        Some(String::new())
+    } else {
+        cand.strip_prefix(&format!("{root}/"))
+            .map(|rest| rest.trim_start_matches('/').to_string())
+    }
+}
+
 fn read_jailed_file_blocking(
     room_id: &str,
     root: &Path,
@@ -337,42 +868,40 @@ fn read_jailed_file_blocking(
     const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_LINES_PER_READ: usize = 500;
 
-    let trimmed = rel_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(ParleyError::InvalidInput("File path cannot be empty".to_string()));
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let raw_p = Path::new(&normalized);
-    if raw_p.is_absolute()
-        || normalized.starts_with('/')
-        || normalized.starts_with("//")
-        || (normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
-    {
-        return Err(ParleyError::InvalidInput(
-            "File preview path must be relative to the room workspace".to_string(),
-        ));
-    }
-    for comp in raw_p.components() {
-        match comp {
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
-                return Err(ParleyError::InvalidInput(
-                    "Path traversal is not allowed in file preview".to_string(),
-                ));
-            }
-            _ => {}
-        }
-    }
-    if is_sensitive_preview_path(&normalized) {
-        return Err(ParleyError::InvalidInput(format!(
-            "Refusing to preview sensitive path `{normalized}`"
-        )));
-    }
-
+    let spec = parse_room_file_spec(rel_path)?;
+    let normalized = spec.cleaned_path;
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| ParleyError::NotFound(format!("Room workspace root unavailable: {e}")))?;
-    let candidate = root.join(raw_p);
+
+    let candidate = if spec.is_absolute {
+        let canon_root_display = strip_verbatim_prefix(canon_root.clone())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw_root_display = strip_verbatim_prefix(root.to_path_buf())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let lex_rel = strip_lexical_root(&normalized, &canon_root_display)
+            .or_else(|| strip_lexical_root(&normalized, &raw_root_display))
+            .ok_or_else(|| {
+                ParleyError::InvalidInput(
+                    "Refusing to read file outside room workspace".to_string(),
+                )
+            })?;
+        if is_sensitive_preview_path(&lex_rel) {
+            return Err(ParleyError::InvalidInput(format!(
+                "Refusing to preview sensitive path `{lex_rel}`"
+            )));
+        }
+        PathBuf::from(&normalized)
+    } else {
+        if is_sensitive_preview_path(&normalized) {
+            return Err(ParleyError::InvalidInput(format!(
+                "Refusing to preview sensitive path `{normalized}`"
+            )));
+        }
+        root.join(Path::new(&normalized))
+    };
+
     let canon_target = std::fs::canonicalize(&candidate)
         .map_err(|_| ParleyError::NotFound(format!("File `{normalized}` not found")))?;
     if !canon_target.starts_with(&canon_root) {
@@ -417,11 +946,27 @@ fn read_jailed_file_blocking(
 
     let all_lines: Vec<&str> = text.lines().collect();
     let total_lines = all_lines.len();
-    let req_start = start_line.unwrap_or(1).max(1);
-    let req_end = end_line
-        .unwrap_or_else(|| req_start.saturating_add(199))
-        .max(req_start)
-        .min(req_start.saturating_add(MAX_LINES_PER_READ - 1));
+    let (req_start, req_end) = if start_line.is_some() || end_line.is_some() {
+        let s = start_line.unwrap_or(1).max(1);
+        let e = end_line
+            .unwrap_or_else(|| s.saturating_add(199))
+            .max(s)
+            .min(s.saturating_add(MAX_LINES_PER_READ - 1));
+        (s, e)
+    } else if let (Some(ps), Some(pe)) = (spec.parsed_start, spec.parsed_end) {
+        let s = ps.max(1);
+        let e = pe.max(s).min(s.saturating_add(MAX_LINES_PER_READ - 1));
+        (s, e)
+    } else if let Some(fl) = spec.focus_line {
+        let s = fl.saturating_sub(20).max(1);
+        let e = fl
+            .saturating_add(80)
+            .max(s)
+            .min(s.saturating_add(MAX_LINES_PER_READ - 1));
+        (s, e)
+    } else {
+        (1, 200)
+    };
 
     let (slice_start, slice_end, content, truncated) = if total_lines == 0 || req_start > total_lines {
         (req_start.min(total_lines.max(1)), total_lines, String::new(), false)
@@ -441,6 +986,7 @@ fn read_jailed_file_blocking(
         truncated,
         size_bytes,
         content,
+        focus_line: spec.focus_line,
     })
 }
 
@@ -2047,6 +2593,8 @@ impl ParleyEngine {
             "新群聊".to_string()
         };
 
+        let title_is_default =
+            req.title.trim().is_empty() || is_default_room_title(&title, &repo_path_str);
         let max_rounds = req.auto_chat_max_rounds.unwrap_or(3).clamp(1, 6);
         let new_rec = NewRoomRecord {
             room_id: room_id.clone(),
@@ -2063,6 +2611,7 @@ impl ParleyEngine {
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_string(),
+            title_is_default,
         };
         let room = self.inner.storage.create_room(&new_rec, &req.members)?;
 
@@ -2127,22 +2676,59 @@ impl ParleyEngine {
         })
     }
 
+    pub fn get_room_messages_around(
+        &self,
+        room_id: &str,
+        target_msg_id: i64,
+        before: usize,
+        after: usize,
+    ) -> Result<RoomMessageWindow> {
+        if self.inner.storage.get_room(room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        self.inner
+            .storage
+            .list_room_messages_around(room_id, target_msg_id, before, after)
+    }
+
+    pub fn get_room_messages_after(
+        &self,
+        room_id: &str,
+        after_msg_id: i64,
+        limit: usize,
+    ) -> Result<RoomMessageWindow> {
+        if self.inner.storage.get_room(room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        self.inner
+            .storage
+            .list_room_messages_after(room_id, after_msg_id, limit)
+    }
+
     pub fn update_room(&self, room_id: &str, req: UpdateRoomRequest) -> Result<RoomRecord> {
+        let ctrl = self.room_control(room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
         let Some(existing) = self.inner.storage.get_room(room_id)? else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
 
+        let new_title = req
+            .title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut patch = RoomUpdateFields {
-            title: req
-                .title
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            title: new_title.clone(),
             edit_mode: req.edit_mode,
             auto_chat_enabled: req.auto_chat_enabled,
             auto_chat_max_rounds: req.auto_chat_max_rounds.map(|n| n.clamp(1, 6)),
             write_lock_sticky: req.write_lock_sticky,
             archived: req.archived,
             custom_system_prompt: req.custom_system_prompt.map(|s| s.trim().to_string()),
+            title_is_default: new_title.as_ref().map(|_| false),
             ..Default::default()
         };
         let archiving = req.archived == Some(true) && !existing.archived;
@@ -2172,6 +2758,14 @@ impl ParleyEngine {
             }
         }
 
+        let edit_mode_changed = req.edit_mode.is_some_and(|em| em != existing.edit_mode);
+        if (repo_changed || edit_mode_changed) && ctrl.is_busy() {
+            return Err(ParleyError::Conflict(
+                "Cannot change repository binding or edit mode while replies are running; stop active turns first."
+                    .to_string(),
+            ));
+        }
+
         let updated = self.inner.storage.update_room(room_id, &patch)?;
         if repo_changed {
             for v in Vendor::ALL {
@@ -2195,17 +2789,23 @@ impl ParleyEngine {
             }
         }
 
-        let decorated = self.decorate_room(updated);
-        self.inner.events.emit(
-            "room.updated",
-            json!({ "room": decorated }),
-            room_id,
-        );
         if archiving {
             // Archive: stop active runs and immediately release all native CLI sessions while
             // keeping Parley's own transcript; unarchive + send rebuilds context via handoff.
             self.archive_room_sessions(room_id)?;
         }
+        let decorated = self.decorate_room(updated);
+        let payload = if archiving {
+            json!({
+                "room_id": room_id,
+                "room": decorated,
+                "sessions_reset": true,
+                "reason": "archived",
+            })
+        } else {
+            json!({ "room": decorated })
+        };
+        self.inner.events.emit("room.updated", payload, room_id);
         Ok(decorated)
     }
 
@@ -2238,6 +2838,37 @@ impl ParleyEngine {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         }
         Ok(self.stop_room_now(room_id))
+    }
+
+    /// Stop only one member's active run(s) in a room without bumping room generation or
+    /// interrupting sibling vendors streaming in parallel.
+    pub async fn stop_room_member(&self, room_id: &str, vendor: Vendor) -> Result<usize> {
+        if self.inner.storage.get_room(room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        let ctrl = self.room_control(room_id);
+        let cancelled = ctrl.cancel_vendor_runs(vendor);
+        self.notify_state_change();
+        Ok(cancelled)
+    }
+
+    /// Stop a single active message turn in a room without interrupting sibling streaming turns.
+    pub async fn stop_room_message(&self, room_id: &str, msg_id: i64) -> Result<bool> {
+        if self.inner.storage.get_room(room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        let Some(msg) = self.inner.storage.get_room_message(msg_id)? else {
+            return Err(ParleyError::NotFound(format!("Message `{msg_id}` not found")));
+        };
+        if msg.room_id != room_id {
+            return Err(ParleyError::NotFound(format!(
+                "Message `{msg_id}` does not belong to room `{room_id}`"
+            )));
+        }
+        let ctrl = self.room_control(room_id);
+        let cancelled = ctrl.cancel_message_run(msg_id);
+        self.notify_state_change();
+        Ok(cancelled)
     }
 
     /// Synchronous stop: raise the stop fence to the room's current max `msg_id`, cancel every
@@ -2277,11 +2908,6 @@ impl ParleyEngine {
         self.inner
             .storage
             .reset_room_member_sessions(room_id, &vendors)?;
-        self.inner.events.emit(
-            "room.updated",
-            json!({ "room_id": room_id, "sessions_reset": true, "reason": "archived" }),
-            room_id,
-        );
         if targets.is_empty() {
             return Ok(());
         }
@@ -2368,8 +2994,15 @@ impl ParleyEngine {
         let Some(room) = self.inner.storage.get_room(room_id)? else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
-        let reset = self.reset_room_sessions(room_id, None).await?;
         let ctrl = self.room_control(room_id);
+        if ctrl.deleting.swap(true, Ordering::SeqCst) {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is already being deleted"
+            )));
+        }
+        let mut del_guard = DeletingFlagGuard::new(ctrl.clone());
+
+        let reset = self.reset_room_sessions(room_id, None).await?;
         let tasks = ctrl.drain_tasks();
         let deadline = Instant::now() + Duration::from_secs(5);
         for mut h in tasks {
@@ -2377,13 +3010,6 @@ impl ParleyEngine {
             if tokio::time::timeout(remaining, &mut h).await.is_err() {
                 h.abort();
             }
-        }
-        {
-            self.inner
-                .room_controls
-                .lock()
-                .expect("room_controls lock")
-                .remove(room_id);
         }
 
         // Remove every `parley/<room_id>-*` branch (merged or not) from the bound repository.
@@ -2417,6 +3043,14 @@ impl ParleyEngine {
         }
 
         let deleted = self.inner.storage.delete_room(room_id)?;
+        del_guard.disarm();
+        {
+            self.inner
+                .room_controls
+                .lock()
+                .expect("room_controls lock")
+                .remove(room_id);
+        }
         let _ = std::fs::remove_dir_all(cfg.rooms_dir().join(room_id));
         let _ = std::fs::remove_dir_all(cfg.room_data_dir(room_id));
         let _ = std::fs::remove_dir_all(cfg.spills_dir().join(room_id));
@@ -2439,6 +3073,139 @@ impl ParleyEngine {
             cleanups: reset.cleanups,
             deleted_branches,
             pruned_events,
+        })
+    }
+
+    /// Delete a single message (or a user message + its descendant turn replies) safely:
+    /// refuses active/streaming messages and unsettled code cards unless `allow_unsettled == true`,
+    /// cleans FTS5/steps/cursors atomically, removes per-message disk artifacts, and emits
+    /// `room.messages.deleted`.
+    pub fn delete_room_message(
+        &self,
+        req: DeleteRoomMessageRequest,
+    ) -> Result<DeleteRoomMessageResult> {
+        let room_id = req.room_id.trim().to_string();
+        let ctrl = self.room_control(&room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
+        if self.inner.storage.get_room(&room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        let Some(target) = self.inner.storage.get_room_message(req.msg_id)? else {
+            return Err(ParleyError::NotFound(format!(
+                "Message `{}` not found",
+                req.msg_id
+            )));
+        };
+        if target.room_id != room_id {
+            return Err(ParleyError::NotFound(format!(
+                "Message `{}` does not belong to room `{room_id}`",
+                req.msg_id
+            )));
+        }
+
+        let targets: Vec<RoomMessageRecord> = match req.scope {
+            DeleteMessageScope::Single => vec![target],
+            DeleteMessageScope::Turn => {
+                if target.sender == RoomSender::User {
+                    self.inner
+                        .storage
+                        .list_room_turn_descendants(&room_id, target.msg_id)?
+                } else {
+                    vec![target]
+                }
+            }
+        };
+
+        for m in &targets {
+            if m.status.is_active() || ctrl.has_active_msg_run(m.msg_id) {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Cannot delete message #{}: it is still queued or streaming; stop it first.",
+                    m.msg_id
+                )));
+            }
+        }
+        if !req.allow_unsettled {
+            for m in &targets {
+                if has_unsettled_code_card(m) {
+                    return Err(ParleyError::InvalidInput(format!(
+                        "Cannot delete message #{}: it carries an unsettled code change or blocked patch; merge/discard/revert it first or pass allow_unsettled=true.",
+                        m.msg_id
+                    )));
+                }
+            }
+        }
+
+        let min_deleted_id = targets.iter().map(|m| m.msg_id).min().unwrap_or(req.msg_id);
+        let stale_session_vendors: Vec<Vendor> = self
+            .inner
+            .storage
+            .list_room_members(&room_id)?
+            .into_iter()
+            .filter(|m| !m.native_session_id.is_empty() && m.last_seen_msg_id >= min_deleted_id)
+            .map(|m| m.vendor)
+            .collect();
+
+        let target_ids: Vec<i64> = targets.iter().map(|m| m.msg_id).collect();
+        let (deleted_msg_ids, updated_room) = self
+            .inner
+            .storage
+            .delete_room_messages(&room_id, &target_ids)?;
+
+        // Clean up per-message disk artifacts strictly inside `room_data_dir`.
+        let cfg = self.config_snapshot();
+        let room_data_dir = cfg.room_data_dir(&room_id);
+        if room_data_dir.is_dir() {
+            let norm_data_dir = normalize_path(&room_data_dir);
+            let remove_file_if_jailed = |p: &Path| {
+                if p.is_file() && normalize_path(p).starts_with(&norm_data_dir) {
+                    let _ = std::fs::remove_file(p);
+                }
+            };
+            for m in &targets {
+                let id = m.msg_id;
+                remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}.diff")));
+                remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}_blocked.patch")));
+                for v in Vendor::ALL {
+                    remove_file_if_jailed(
+                        &room_data_dir.join(format!("msg_{id}_{}.jsonl", v.as_str())),
+                    );
+                }
+                let snap_dir = room_data_dir.join("snapshots").join(format!("msg_{id}"));
+                if snap_dir.is_dir() && normalize_path(&snap_dir).starts_with(&norm_data_dir) {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                }
+                if let Some(att) = &m.attachment {
+                    if !att.diff_path.is_empty() {
+                        remove_file_if_jailed(Path::new(&att.diff_path));
+                    }
+                    if !att.blocked_patch_path.is_empty() {
+                        remove_file_if_jailed(Path::new(&att.blocked_patch_path));
+                    }
+                }
+            }
+        }
+
+        let decorated = self.decorate_room(updated_room);
+        self.inner.events.emit(
+            "room.messages.deleted",
+            json!({
+                "room_id": room_id,
+                "deleted_msg_ids": deleted_msg_ids,
+                "room": decorated,
+            }),
+            &room_id,
+        );
+        self.notify_state_change();
+
+        Ok(DeleteRoomMessageResult {
+            room_id,
+            deleted_msg_ids,
+            stale_session_vendors,
+            room: decorated,
         })
     }
 
@@ -2743,8 +3510,17 @@ impl ParleyEngine {
         // Interrupt any queued auto-chat rounds from prior turns without killing an in-flight reply
         // (users who want to kill an in-flight reply click Stop).
         let ctrl = self.room_control(&room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
         ctrl.auto_chat_round.store(0, Ordering::SeqCst);
+
+        let should_auto_title = (room.title_is_default
+            || is_default_room_title(&room.title, &room.repo_path))
+            && self.inner.storage.count_room_user_messages(&room_id)? == 0;
 
         // 1. Persist user message.
         let user_msg = self.inner.storage.insert_room_message(&NewRoomMessage {
@@ -2764,7 +3540,29 @@ impl ParleyEngine {
             &room_id,
         );
 
-        // 2. Create queued placeholder messages for every target vendor so UI shows them immediately.
+        // Auto-title placeholder/default-named rooms from the first user message (zero LLM cost).
+        if should_auto_title {
+            if let Some(derived) = derive_room_title_from_message(&user_msg.content_md) {
+                if let Ok(updated_room) = self.inner.storage.update_room(
+                    &room_id,
+                    &RoomUpdateFields {
+                        title: Some(derived),
+                        title_is_default: Some(false),
+                        ..Default::default()
+                    },
+                ) {
+                    let decorated = self.decorate_room(updated_room);
+                    self.inner.events.emit(
+                        "room.updated",
+                        json!({ "room": decorated }),
+                        &room_id,
+                    );
+                }
+            }
+        }
+
+        // 2. Create queued placeholder messages for every target vendor so UI shows them immediately,
+        //    and pre-register cancel handles before `tokio::spawn` so instant Stop never races.
         let mut triggered_messages = Vec::new();
         for vendor in &targets {
             let placeholder = self.inner.storage.insert_room_message(&NewRoomMessage {
@@ -2778,6 +3576,7 @@ impl ParleyEngine {
                 auto_round: 0,
                 attachment: None,
             })?;
+            ctrl.get_or_register_cancel(placeholder.msg_id, *vendor);
             self.inner.events.emit(
                 "room.message.created",
                 json!({ "room_id": room_id, "message": placeholder }),
@@ -2934,6 +3733,11 @@ impl ParleyEngine {
         };
 
         let ctrl = self.room_control(&room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
         ctrl.auto_chat_round.store(0, Ordering::SeqCst);
 
@@ -2948,6 +3752,7 @@ impl ParleyEngine {
             auto_round: orig.auto_round,
             attachment: None,
         })?;
+        ctrl.get_or_register_cancel(placeholder.msg_id, vendor);
         self.inner.events.emit(
             "room.message.created",
             json!({ "room_id": room_id, "message": placeholder }),
@@ -3263,14 +4068,21 @@ impl ParleyEngine {
         if serial_initial {
             for (vendor, msg_id) in initial_pairs {
                 if ctrl.generation.load(Ordering::SeqCst) != my_generation {
-                    let _ = self.inner.storage.finish_room_message(
+                    ctrl.unregister_cancel(msg_id);
+                    if let Ok(finished) = self.inner.storage.finish_room_message(
                         msg_id,
                         &RoomMessageFinish {
                             status: RoomMessageStatus::Cancelled,
                             error: "Cancelled before starting".to_string(),
                             ..Default::default()
                         },
-                    );
+                    ) {
+                        self.inner.events.emit(
+                            "room.message.finished",
+                            json!({ "room_id": room_id, "message": finished }),
+                            &room_id,
+                        );
+                    }
                     continue;
                 }
                 if let Some(done_msg) = self
@@ -3476,8 +4288,7 @@ impl ParleyEngine {
         focus_files: &[String],
         timeout_sec: Option<u64>,
     ) -> Option<RoomMessageRecord> {
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        ctrl.register_cancel(msg_id, vendor, cancel_flag.clone());
+        let cancel_flag = ctrl.get_or_register_cancel(msg_id, vendor);
 
         let result = self
             .execute_single_room_turn_inner(

@@ -2157,6 +2157,7 @@ mod tests {
             active_run_count: 0,
             auto_chat_round: 0,
             custom_system_prompt: String::new(),
+            title_is_default: false,
         }
     }
 

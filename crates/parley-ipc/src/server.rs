@@ -10,9 +10,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use parley_core::{
-    ConsultRequest, CreateRoomRequest, DelegateRequest, ForkRoomRequest, GlobalSettingsUpdate,
-    JobFilter, MergeRequest, ParleyEngine, ParleyError, ReadRoomFileRequest, RepoConfig,
-    ReviewRequest, RoomGcRequest, RoomMergeRequest, RoomSearchRequest, RoomWaitRequest,
+    ConsultRequest, CreateRoomRequest, DelegateRequest, DeleteRoomMessageRequest, ForkRoomRequest,
+    GlobalSettingsUpdate, JobFilter, MergeRequest, ParleyEngine, ParleyError, ReadRoomFileRequest,
+    RepoConfig, ReviewRequest, RoomGcRequest, RoomMergeRequest, RoomSearchRequest, RoomWaitRequest,
     SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
     WaitRequest,
 };
@@ -328,6 +328,20 @@ async fn dispatch_request(
                 .await
                 .map_err(|e| ParleyError::Runner(e.to_string()))??;
             Ok(serde_json::to_value(snap)?)
+        }
+        "models.list" => Ok(serde_json::to_value(engine.model_catalog())?),
+        "models.refresh" => {
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s)?),
+                _ => None,
+            };
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(serde_json::to_value(
+                engine.refresh_model_catalog(vendor, force).await,
+            )?)
         }
         "stats" => {
             let repo_path = params.get("repo_path").and_then(Value::as_str);
@@ -687,6 +701,50 @@ async fn dispatch_request(
                 engine.get_room_detail(room_id, limit, before_msg_id)?,
             )?)
         }
+        "rooms.messages.around" => {
+            let room_id = require_str(&params, "room_id")?;
+            let target_msg_id = params
+                .get("target_msg_id")
+                .or_else(|| params.get("msg_id"))
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    ParleyError::InvalidInput(
+                        "Missing required integer `target_msg_id`".to_string(),
+                    )
+                })?;
+            let before = params
+                .get("before")
+                .and_then(Value::as_u64)
+                .unwrap_or(40) as usize;
+            let after = params
+                .get("after")
+                .and_then(Value::as_u64)
+                .unwrap_or(40) as usize;
+            Ok(serde_json::to_value(engine.get_room_messages_around(
+                room_id,
+                target_msg_id,
+                before,
+                after,
+            )?)?)
+        }
+        "rooms.messages.after" => {
+            let room_id = require_str(&params, "room_id")?;
+            let after_msg_id = params
+                .get("after_msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    ParleyError::InvalidInput("Missing required integer `after_msg_id`".to_string())
+                })?;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            Ok(serde_json::to_value(engine.get_room_messages_after(
+                room_id,
+                after_msg_id,
+                limit,
+            )?)?)
+        }
         "rooms.update" => {
             let room_id = require_str(&params, "room_id")?.to_string();
             let req: UpdateRoomRequest = serde_json::from_value(params)?;
@@ -710,8 +768,31 @@ async fn dispatch_request(
         }
         "rooms.stop" => {
             let room_id = require_str(&params, "room_id")?;
-            let cancelled = engine.stop_room(room_id).await?;
-            Ok(json!({ "room_id": room_id, "cancelled": cancelled }))
+            if let Some(msg_id) = params.get("msg_id").and_then(Value::as_i64) {
+                let stopped = engine.stop_room_message(room_id, msg_id).await?;
+                Ok(json!({
+                    "room_id": room_id,
+                    "msg_id": msg_id,
+                    "stopped": stopped,
+                    "cancelled": if stopped { 1usize } else { 0usize },
+                }))
+            } else if let Some(vendor_s) = params
+                .get("vendor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let vendor = Vendor::from_str(vendor_s)?;
+                let cancelled = engine.stop_room_member(room_id, vendor).await?;
+                Ok(json!({
+                    "room_id": room_id,
+                    "vendor": vendor.as_str(),
+                    "cancelled": cancelled,
+                }))
+            } else {
+                let cancelled = engine.stop_room(room_id).await?;
+                Ok(json!({ "room_id": room_id, "cancelled": cancelled }))
+            }
         }
         "rooms.wait" => {
             let req: RoomWaitRequest = serde_json::from_value(params)?;
@@ -743,6 +824,14 @@ async fn dispatch_request(
         "rooms.delete" => {
             let room_id = require_str(&params, "room_id")?;
             Ok(serde_json::to_value(engine.delete_room(room_id).await?)?)
+        }
+        "rooms.message.delete" => {
+            let req: DeleteRoomMessageRequest = serde_json::from_value(params)?;
+            let eng = engine.clone();
+            let res = tokio::task::spawn_blocking(move || eng.delete_room_message(req))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(res)?)
         }
         "rooms.diff" => {
             let room_id = require_str(&params, "room_id")?.to_string();
