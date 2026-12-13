@@ -45,7 +45,7 @@ use i18n::Lang;
 use markdown::Block;
 use prefs::UiPrefs;
 use room_modal::RoomForm;
-use terminal::TerminalPanel;
+use terminal::{TerminalExited, TerminalPanel};
 use text_input::{InputEvent, TextInput};
 use theme::c;
 
@@ -322,6 +322,9 @@ impl Workbench {
 
         let composer = cx.new(|cx| TextInput::multi(cx, "", 2).auto_grow(10).text_px(14., 22.).bare());
         let composer_sub = cx.subscribe(&composer, |wb, _, ev: &InputEvent, cx| wb.on_composer_event(*ev, cx));
+        let term_sub = cx.subscribe(&terminals, |wb, _, _: &TerminalExited, cx| {
+            wb.load_doctor(cx);
+        });
 
         let mut wb = Self {
             lang,
@@ -363,7 +366,7 @@ impl Workbench {
             usage: Load::Loading,
             notice: None,
             pending_focus: false,
-            _subs: vec![search_sub, composer_sub],
+            _subs: vec![search_sub, composer_sub, term_sub],
             _tasks: Vec::new(),
         };
 

@@ -58,26 +58,44 @@ impl TerminalSpawnRequest {
         }
     }
 
-    /// Spawn an interactive shell pre-configured for one-time isolated Claude seat login.
-    pub fn claude_isolated_login(claude_home: &Path, claude_bin: Option<&str>) -> Self {
+    /// Spawn an interactive `claude auth login` session in the embedded terminal.
+    ///
+    /// When `isolated_claude_home` is `Some(dir)`, pins `CLAUDE_CONFIG_DIR` to that isolated
+    /// directory; when `None`, signs into the user's System Default Claude Code account.
+    pub fn claude_login(isolated_claude_home: Option<&Path>, claude_bin: Option<&str>) -> Self {
         let mut env = BTreeMap::new();
-        env.insert(
-            "CLAUDE_CONFIG_DIR".to_string(),
-            claude_home.to_string_lossy().to_string(),
-        );
+        let (cwd, label) = match isolated_claude_home {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(dir);
+                env.insert(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    dir.to_string_lossy().to_string(),
+                );
+                (dir.to_path_buf(), "Claude Seat Login".to_string())
+            }
+            None => (
+                dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+                "Claude Login".to_string(),
+            ),
+        };
         let program = claude_bin
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| "claude".to_string());
         Self {
-            cwd: claude_home.to_path_buf(),
+            cwd,
             program: Some(program),
-            args: vec!["/login".to_string()],
+            args: vec!["auth".to_string(), "login".to_string()],
             env,
             cols: 100,
             rows: 28,
-            label: "Claude Seat Login".to_string(),
+            label,
         }
+    }
+
+    /// Spawn an interactive shell pre-configured for one-time isolated Claude seat login.
+    pub fn claude_isolated_login(claude_home: &Path, claude_bin: Option<&str>) -> Self {
+        Self::claude_login(Some(claude_home), claude_bin)
     }
 }
 
@@ -290,6 +308,9 @@ impl TerminalManager {
         cmd.env("NO_PROXY", "127.0.0.1,localhost,::1");
         cmd.env("no_proxy", "127.0.0.1,localhost,::1");
         cmd.env("TERM", "xterm-256color");
+        for blocked in crate::runners::claude::CLAUDE_HOST_ENV_VARS {
+            cmd.env_remove(blocked);
+        }
         for (k, v) in &req.env {
             cmd.env(k, v);
         }

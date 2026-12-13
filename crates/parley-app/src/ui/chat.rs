@@ -896,7 +896,10 @@ impl Workbench {
         }
 
         let text = m.text();
-        if !text.trim().is_empty() {
+        let duplicate_error = rec.status == RoomMessageStatus::Error
+            && !rec.error.trim().is_empty()
+            && text.trim() == rec.error.trim();
+        if !text.trim().is_empty() && !duplicate_error {
             // AI replies may use the serif reading face (Ivory); your own words stay in the UI face.
             let (face, size, lh) = if vendor.is_some() { theme::ai_body() } else { (theme::p().FONT_UI, 14., 23.) };
             body = body.child(
@@ -972,6 +975,23 @@ impl Workbench {
                     .child(icon("refresh", 12., theme::p().ICON))
                     .child(if retrying { l.t("重试中…", "Retrying…") } else { l.t("重试", "Retry") }),
             );
+            let err_lower = rec.error.to_ascii_lowercase();
+            let claude_auth_err = m.vendor() == Some(Vendor::Claude)
+                && (err_lower.contains("not logged in")
+                    || err_lower.contains("not signed in")
+                    || err_lower.contains("no_credential")
+                    || err_lower.contains("authentication_failed")
+                    || err_lower.contains("claude auth login")
+                    || err_lower.contains("please run /login"));
+            if claude_auth_err {
+                row = row.child(
+                    small_btn("signin-claude-msg", false)
+                        .tooltip(tip(l.t("在内置终端运行 `claude auth login` 登录 Claude Code", "Run `claude auth login` in the built-in terminal")))
+                        .on_click(cx.listener(|wb, _, window, cx| wb.open_claude_login(window, cx)))
+                        .child(brand(Vendor::Claude, 13.))
+                        .child(l.t("登录 Claude", "Sign in")),
+                );
+            }
         }
 
         let copy_text = m.text().to_string();
@@ -1453,7 +1473,7 @@ impl Workbench {
         bar = bar
             .child(
                 small_btn("term-login", false)
-                    .tooltip(tip(l.t("Parley 用独立的账号目录运行 Claude，在这里登录一次即可", "Parley runs Claude with an isolated home; sign in once here")))
+                    .tooltip(tip(l.t("在内置终端运行 `claude auth login` 登录 Claude Code", "Run `claude auth login` in the built-in terminal")))
                     .on_click(cx.listener(|wb, _, window, cx| wb.open_claude_login(window, cx)))
                     .child(brand(Vendor::Claude, 13.))
                     .child(l.t("Claude 登录", "Claude sign-in")),

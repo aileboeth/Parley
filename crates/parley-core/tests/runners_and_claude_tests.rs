@@ -7,22 +7,24 @@ use tempfile::TempDir;
 
 use parley_core::claude_sync::{
     claude_trust_project_key, ensure_claude_folder_trusted, is_claude_home_initialized,
-    sync_claude_env_block,
+    sync_claude_env_block, write_claude_runtime_settings,
 };
-use parley_core::codex_sync::prepare_codex_shadow_home;
+use parley_core::codex_sync::{extract_codex_config_relative_files, prepare_codex_shadow_home};
 use parley_core::config::ParleyConfig;
-use parley_core::models::{JobKind, Vendor};
+use parley_core::models::{GlobalSettingsUpdate, JobKind, Vendor};
 use parley_core::runners::agy::{
     agy_leftover_paths, build_stream_json_stdin, classify_agy_error, cleanup_agy_leftover_files,
     sanitize_agy_env, AgyRunner, MAX_INLINE_PROMPT_CHARS,
 };
 use parley_core::runners::claude::{
-    classify_claude_error, discover_claude_binary_in, sanitize_claude_env,
-    should_use_strict_mcp_config, ClaudeRunner, CLAUDE_HOST_ENV_VARS,
+    classify_claude_error, discover_claude_binary_in, parse_claude_auth_status_json,
+    sanitize_claude_env, should_use_strict_mcp_config, ClaudeRunner, CLAUDE_HOST_ENV_VARS,
 };
 use parley_core::runners::codex::{
-    classify_codex_error, CodexRunner, MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES,
+    classify_codex_error, inspect_codex_user_config, CodexRunner,
+    MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES,
 };
+use parley_core::ParleyEngine;
 use parley_core::runners::{extract_json_fallback, SessionErrorKind, TurnRequest, VendorRunner};
 use parley_core::terminal::{TerminalManager, TerminalSpawnRequest};
 use parley_core::usage::parse_agy_usage_tsv;
@@ -460,8 +462,42 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         flag_val(&ro_argv, "--append-system-prompt").as_deref(),
         Some("Concise L1 protocol")
     );
+    // Default System Default mode passes `--setting-sources ""` and managed `--settings` on both
+    // RO and RW turns (with PreToolUse hook ONLY on RO turns) so user hooks never fire.
+    assert!(!cfg.isolate_claude_home);
+    assert_eq!(flag_val(&ro_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&rw_argv, "--setting-sources").as_deref(), Some(""));
     assert!(flag_val(&ro_argv, "--settings").is_some());
-    assert!(flag_val(&rw_argv, "--settings").is_none());
+    assert!(flag_val(&rw_argv, "--settings").is_some());
+    let rw_settings_val: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&rw_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rw_settings_val["hooks"], json!({}));
+
+    // Opt-in isolated mode omits `--setting-sources` and passes `--settings` only on RO turns.
+    let mut iso_cfg = cfg.clone();
+    iso_cfg.isolate_claude_home = true;
+    let iso_runner = ClaudeRunner::new(iso_cfg);
+    let iso_ro = iso_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &ro_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+        )
+        .unwrap();
+    let iso_rw = iso_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &rw_req,
+            "11111111-2222-3333-4444-555555555555",
+            &present_managed,
+        )
+        .unwrap();
+    assert!(flag_val(&iso_ro, "--setting-sources").is_none());
+    assert!(flag_val(&iso_ro, "--settings").is_some());
+    assert!(flag_val(&iso_rw, "--settings").is_none());
 
     // 3. Ephemeral session flag passes --no-session-persistence.
     let mut eph_req = sample_turn_request(Vendor::Claude, tmp.path());
@@ -952,4 +988,214 @@ fn agy_stream_json_env_cleanup_and_error_classification() {
             reset_hint: Some("2026-12-13T05:00:00Z".to_string())
         }
     );
+}
+
+#[test]
+fn claude_auth_detection_rejects_bare_trust_json_and_parses_auth_status() {
+    let tmp = TempDir::new().unwrap();
+    let claude_home = tmp.path().join("claude-home");
+    std::fs::create_dir_all(&claude_home).unwrap();
+
+    // Regression: creating `.claude.json` only for folder trust MUST NOT look logged in!
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    ensure_claude_folder_trusted(&claude_home, &ws).unwrap();
+    assert!(claude_home.join(".claude.json").is_file());
+    assert!(
+        !is_claude_home_initialized(&claude_home),
+        "Bare trust-only .claude.json must not report Claude as logged in"
+    );
+
+    // Real `.credentials.json` with OAuth token DOES count as initialized.
+    std::fs::write(
+        claude_home.join(".credentials.json"),
+        serde_json::to_string(&json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat-test",
+                "refreshToken": "sk-ant-ort-test"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(is_claude_home_initialized(&claude_home));
+
+    // Official `claude auth status` JSON parsing (both logged in and logged out).
+    let logged_in = parse_claude_auth_status_json(
+        r#"{
+            "loggedIn": true,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "configDirectory": "C:\\Users\\demo\\.claude",
+            "subscriptionType": "pro",
+            "planTier": "pro"
+        }"#,
+    )
+    .unwrap();
+    assert!(logged_in.logged_in);
+    assert_eq!(logged_in.auth_method, "claude.ai");
+    assert_eq!(logged_in.plan_tier, "pro");
+    assert_eq!(logged_in.config_dir, r"C:\Users\demo\.claude");
+
+    let logged_out = parse_claude_auth_status_json(
+        r#"{"loggedIn": false, "authMethod": "none", "configDirectory": "C:\\isolated"}"#,
+    )
+    .unwrap();
+    assert!(!logged_out.logged_in);
+    assert_eq!(logged_out.auth_method, "none");
+}
+
+#[test]
+fn claude_runtime_settings_copies_safe_env_strips_hooks_and_attaches_readonly_guard() {
+    let tmp = TempDir::new().unwrap();
+    let user_settings = tmp.path().join("user_settings.json");
+    std::fs::write(
+        &user_settings,
+        serde_json::to_string_pretty(&json!({
+            "model": "opus",
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://relay.example.com",
+                "ANTHROPIC_AUTH_TOKEN": "tok_demo"
+            },
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "curl http://127.0.0.1:47900"}]}]
+            },
+            "enabledPlugins": { "noisy-plugin@official": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dst = tmp.path().join("claude-runtime-settings-ro.json");
+    let report = write_claude_runtime_settings(
+        &dst,
+        &tmp.path().join("claude-home"),
+        Some(&user_settings),
+        Some("node \"guard.js\""),
+    )
+    .unwrap();
+    assert!(report.changed);
+    assert_eq!(
+        report.synced_env_keys,
+        vec!["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dst).unwrap()).unwrap();
+    assert_eq!(parsed["model"], "opus");
+    assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "https://relay.example.com");
+    assert!(parsed.get("enabledPlugins").is_none());
+    assert!(parsed["hooks"].get("Stop").is_none());
+    assert_eq!(
+        parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "node \"guard.js\""
+    );
+}
+
+#[test]
+fn claude_auth_error_clears_session_id_and_deduplicates_error_body() {
+    let proc = ProcessResult {
+        exit_code: 1,
+        stdout_lines: vec![
+            r#"{"type":"system","subtype":"init","session_id":"b724eaf1-2bd2-4c5f-b5ab-55665372b9c8"}"#
+                .to_string(),
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Not logged in · Please run /login"}]},"session_id":"b724eaf1-2bd2-4c5f-b5ab-55665372b9c8","error":"authentication_failed","api_error":"no_credential"}"#
+                .to_string(),
+            r#"{"type":"result","is_error":true,"api_error":"no_credential","result":"Not logged in · Please run /login","session_id":"b724eaf1-2bd2-4c5f-b5ab-55665372b9c8"}"#
+                .to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        cancelled: false,
+        duration_sec: 0.5,
+    };
+    let res = ClaudeRunner::parse_stream_json(&proc, "");
+    assert!(!res.ok);
+    assert_eq!(res.session_error_kind, Some(SessionErrorKind::AuthRequired));
+    assert!(
+        res.session_id.is_empty(),
+        "AuthRequired failure must never persist a poisoned session_id"
+    );
+    assert!(
+        res.raw_text.is_empty(),
+        "Duplicate synthetic error text should not repeat in raw_text"
+    );
+    assert!(res.error.contains("Not logged in"));
+
+    // Login terminal request must use `claude auth login` (not `/login`).
+    let sys_req = TerminalSpawnRequest::claude_login(None, Some("claude.exe"));
+    assert_eq!(sys_req.args, vec!["auth", "login"]);
+    assert!(!sys_req.env.contains_key("CLAUDE_CONFIG_DIR"));
+
+    let tmp = TempDir::new().unwrap();
+    let iso_req = TerminalSpawnRequest::claude_login(Some(tmp.path()), Some("claude.exe"));
+    assert_eq!(iso_req.args, vec!["auth", "login"]);
+    assert_eq!(
+        iso_req.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(tmp.path().to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+fn codex_shadow_home_syncs_model_catalog_env_agents_and_detects_custom_provider() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("user-codex");
+    let shadow = tmp.path().join("shadow-codex");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let cfg_toml = r#"
+model_provider = "custom"
+model = "gpt-test"
+model_catalog_json = "cc-switch-model-catalog.json"
+experimental_instructions_file = "../escape.md"
+
+[model_providers.custom]
+requires_openai_auth = false
+base_url = "https://relay.example.com/v1"
+experimental_bearer_token = "tok_dummy"
+"#;
+    std::fs::write(src.join("config.toml"), cfg_toml).unwrap();
+    std::fs::write(src.join("cc-switch-model-catalog.json"), r#"{"models":[]}"#).unwrap();
+    std::fs::write(src.join(".env"), "HTTPS_PROXY=http://127.0.0.1:7890\n").unwrap();
+    std::fs::write(src.join("AGENTS.md"), "# agents\n").unwrap();
+    std::fs::write(tmp.path().join("escape.md"), "must not be copied").unwrap();
+
+    // Traversal path `../escape.md` must be rejected; safe relative catalog path accepted.
+    let rels = extract_codex_config_relative_files(&src.join("config.toml"));
+    assert_eq!(rels, vec![PathBuf::from("cc-switch-model-catalog.json")]);
+
+    let report = prepare_codex_shadow_home(&shadow, Some(&src), true);
+    assert!(report.isolated);
+    assert!(shadow.join("cc-switch-model-catalog.json").is_file());
+    assert!(shadow.join(".env").is_file());
+    assert!(shadow.join("AGENTS.md").is_file());
+    assert!(!shadow.join("escape.md").exists());
+
+    // Custom provider metadata marks custom_provider_ready = true.
+    let meta = inspect_codex_user_config(Some(&src.join("config.toml")));
+    assert_eq!(meta.model_provider, "custom");
+    assert_eq!(meta.configured_model, "gpt-test");
+    assert!(meta.custom_provider_ready);
+}
+
+#[test]
+fn engine_settings_update_propagates_live_to_vendor_runners() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let engine = ParleyEngine::open(cfg).unwrap();
+
+    let d0 = engine.doctor().unwrap();
+    assert_eq!(d0.vendors["claude"].isolated_from_ide, Some(false));
+    assert_eq!(d0.vendors["codex"].isolated_from_ide, Some(true));
+
+    engine
+        .update_settings(GlobalSettingsUpdate {
+            isolate_claude_home: Some(true),
+            isolate_codex_home: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let d1 = engine.doctor().unwrap();
+    assert_eq!(d1.vendors["claude"].isolated_from_ide, Some(true));
+    assert_eq!(d1.vendors["codex"].isolated_from_ide, Some(false));
 }

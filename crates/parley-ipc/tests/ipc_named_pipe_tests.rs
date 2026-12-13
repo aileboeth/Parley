@@ -514,11 +514,16 @@ async fn named_pipe_ipc_phase_b_clear_fork_search_file_and_settings() {
     let updated_cfg = client
         .call(
             "settings.update",
-            json!({ "isolate_codex_home": false, "notify_on_complete": false }),
+            json!({
+                "isolate_codex_home": false,
+                "isolate_claude_home": true,
+                "notify_on_complete": false
+            }),
         )
         .await
         .unwrap();
     assert_eq!(updated_cfg["isolate_codex_home"], false);
+    assert_eq!(updated_cfg["isolate_claude_home"], true);
     assert_eq!(updated_cfg["notify_on_complete"], false);
 
     // Create room + clear + fork + search + jailed file preview

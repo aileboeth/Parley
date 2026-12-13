@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 use gpui::{
     canvas, div, fill, font, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context,
-    CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font,
-    FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, ShapedLine,
-    SharedString, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
+    ShapedLine, SharedString, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use parley_core::{TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest};
 
@@ -617,6 +617,10 @@ fn readable_on(fg: u32, bg: u32) -> u32 {
 
 // --- panel with tabs ---
 
+/// Emitted when any embedded terminal tab exits (so `Workbench` can refresh CLI auth diagnostics).
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalExited;
+
 pub struct TerminalPanel {
     lang: Lang,
     tabs: Vec<Entity<TerminalView>>,
@@ -624,6 +628,8 @@ pub struct TerminalPanel {
     error: Option<SharedString>,
     _events: Task<()>,
 }
+
+impl EventEmitter<TerminalExited> for TerminalPanel {}
 
 impl TerminalPanel {
     pub fn new(cx: &mut Context<Self>, lang: Lang) -> Self {
@@ -671,7 +677,8 @@ impl TerminalPanel {
     pub fn open_claude_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = cx.global::<ParleyHost>().engine.config_snapshot();
         let bin = parley_core::runners::claude::find_claude_binary();
-        let req = TerminalSpawnRequest::claude_isolated_login(&cfg.claude_home(), bin.as_deref());
+        let isolated = cfg.isolate_claude_home.then(|| cfg.claude_home());
+        let req = TerminalSpawnRequest::claude_login(isolated.as_deref(), bin.as_deref());
         self.spawn(req, window, cx);
     }
 
@@ -727,6 +734,7 @@ impl TerminalPanel {
                 });
             }
         }
+        cx.emit(TerminalExited);
         cx.notify();
     }
 
@@ -838,8 +846,8 @@ impl Render for TerminalPanel {
                 .child(icon("terminal", 20., theme::p().ICON))
                 .child(div().font_weight(FontWeight::MEDIUM).child(l.t("还没有打开终端", "No terminal open")))
                 .child(div().max_w(px(460.)).text_center().text_color(c(theme::p().MUTED)).child(l.t(
-                    "用上面的按钮在仓库里开一个 PowerShell，或者登录 Claude 的独立账号目录。",
-                    "Use the buttons above to open PowerShell in the repository, or sign in to Claude's isolated home.",
+                    "用上面的按钮在仓库里开一个 PowerShell，或在内置终端运行 Claude 登录。",
+                    "Use the buttons above to open PowerShell in the repository, or sign in to Claude in the built-in terminal.",
                 )))
                 .into_any_element(),
         };

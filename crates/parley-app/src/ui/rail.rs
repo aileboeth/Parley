@@ -404,6 +404,7 @@ impl Workbench {
             };
             let quota = (v == Vendor::Agy).then_some(agy_quota).flatten().map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
             let claude_login = v == Vendor::Claude && signed_out;
+            let claude_isolated = diag.and_then(|d| d.isolated_from_ide).unwrap_or(false);
             list = list.child(
                 div()
                     .id(("vendor", v as usize))
@@ -416,7 +417,11 @@ impl Workbench {
                     .text_size(px(12.5))
                     .when(claude_login || missing, |d| {
                         d.cursor_pointer().hover(|s| s.bg(c(theme::p().HOVER))).tooltip(tip(if claude_login {
-                            l.t("点击在内置终端登录 Claude（独立账号目录）", "Click to sign in to Claude in the built-in terminal (isolated home)")
+                            if claude_isolated {
+                                l.t("点击在内置终端运行 `claude auth login`（独立账号目录）", "Click to run `claude auth login` in the built-in terminal (isolated home)")
+                            } else {
+                                l.t("点击在内置终端运行 `claude auth login` 登录 Claude Code", "Click to run `claude auth login` in the built-in terminal")
+                            }
                         } else {
                             l.t("没找到这家的命令行，点击查看设置里的诊断", "CLI not found; click for diagnostics in Settings")
                         }))

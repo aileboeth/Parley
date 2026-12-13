@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::claude_sync::sync_claude_env_block;
+use crate::claude_sync::{sync_claude_env_block, write_claude_runtime_settings};
 use crate::config::{normalize_path, repo_slug, ParleyConfig, RepoConfig};
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_live_log_line, EventBus};
@@ -244,7 +244,7 @@ fn acquire_instance_lock(config: &ParleyConfig) -> Result<std::fs::File> {
 pub(crate) struct EngineInner {
     /// Held for the engine's lifetime; released by the OS when the process exits.
     _instance_lock: std::fs::File,
-    pub(crate) config: RwLock<ParleyConfig>,
+    pub(crate) config: Arc<RwLock<ParleyConfig>>,
     pub(crate) storage: Arc<Storage>,
     pub(crate) events: Arc<EventBus>,
     pub(crate) worktrees: WorktreeManager,
@@ -268,12 +268,24 @@ pub struct ParleyEngine {
 }
 
 impl ParleyEngine {
-    pub fn open(config: ParleyConfig) -> Result<Self> {
+    pub fn open(mut config: ParleyConfig) -> Result<Self> {
+        config.ensure_dirs()?;
+        config.load_global_overrides();
+        let shared_config = Arc::new(RwLock::new(config));
         let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
-        runners.insert(Vendor::Claude, Arc::new(ClaudeRunner::new(config.clone())));
-        runners.insert(Vendor::Codex, Arc::new(CodexRunner::new(config.clone())));
-        runners.insert(Vendor::Agy, Arc::new(AgyRunner::new(config.clone())));
-        Self::with_runners(config, runners)
+        runners.insert(
+            Vendor::Claude,
+            Arc::new(ClaudeRunner::with_shared_config(shared_config.clone())),
+        );
+        runners.insert(
+            Vendor::Codex,
+            Arc::new(CodexRunner::with_shared_config(shared_config.clone())),
+        );
+        runners.insert(
+            Vendor::Agy,
+            Arc::new(AgyRunner::with_shared_config(shared_config.clone())),
+        );
+        Self::with_shared_config_and_runners(shared_config, runners)
     }
 
     pub fn with_runners(
@@ -281,8 +293,18 @@ impl ParleyEngine {
         runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
     ) -> Result<Self> {
         config.ensure_dirs()?;
-        let instance_lock = acquire_instance_lock(&config)?;
         config.load_global_overrides();
+        let shared_config = Arc::new(RwLock::new(config));
+        Self::with_shared_config_and_runners(shared_config, runners)
+    }
+
+    fn with_shared_config_and_runners(
+        shared_config: Arc<RwLock<ParleyConfig>>,
+        runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+    ) -> Result<Self> {
+        let config = shared_config.read().expect("config read lock").clone();
+        config.ensure_dirs()?;
+        let instance_lock = acquire_instance_lock(&config)?;
         ensure_pre_push_hook(&config.hooks_dir())?;
 
         let storage = Arc::new(Storage::open(config.db_path(), config.jobs_dir())?);
@@ -299,7 +321,7 @@ impl ParleyEngine {
         let engine = Self {
             inner: Arc::new(EngineInner {
                 _instance_lock: instance_lock,
-                config: RwLock::new(config),
+                config: shared_config,
                 storage,
                 events,
                 worktrees,
@@ -323,8 +345,17 @@ impl ParleyEngine {
     pub fn startup(&self) -> Result<()> {
         let _ = self.inner.storage.mark_interrupted_jobs_on_startup()?;
         let _ = self.inner.storage.recover_interrupted_room_messages()?;
-        let claude_home = self.config_snapshot().claude_home();
-        sync_claude_env_block(&claude_home, None);
+        let cfg = self.config_snapshot();
+        if cfg.isolate_claude_home {
+            sync_claude_env_block(&cfg.claude_home(), None);
+        } else {
+            let _ = write_claude_runtime_settings(
+                &cfg.hooks_dir().join("claude-runtime-settings.json"),
+                &cfg.claude_home(),
+                None,
+                None,
+            );
+        }
         Ok(())
     }
 
@@ -489,7 +520,25 @@ impl ParleyEngine {
 
     pub fn doctor(&self) -> Result<DoctorReport> {
         let cfg = self.config_snapshot();
-        let claude_sync = sync_claude_env_block(&cfg.claude_home(), None);
+        let claude_sync = if cfg.isolate_claude_home {
+            sync_claude_env_block(&cfg.claude_home(), None)
+        } else {
+            write_claude_runtime_settings(
+                &cfg.hooks_dir().join("claude-runtime-settings.json"),
+                &cfg.claude_home(),
+                None,
+                None,
+            )
+            .unwrap_or_else(|_| crate::models::ClaudeEnvSyncReport {
+                synced_env_keys: Vec::new(),
+                settings_path: cfg
+                    .hooks_dir()
+                    .join("claude-runtime-settings.json")
+                    .to_string_lossy()
+                    .to_string(),
+                changed: false,
+            })
+        };
         let mut vendors = BTreeMap::new();
         for v in Vendor::ALL {
             if let Some(runner) = self.inner.runners.get(&v) {
@@ -577,6 +626,9 @@ impl ParleyEngine {
             }
             if let Some(iso) = req.isolate_codex_home {
                 cfg.isolate_codex_home = iso;
+            }
+            if let Some(iso) = req.isolate_claude_home {
+                cfg.isolate_claude_home = iso;
             }
             if let Some(win) = req.agy_context_window_tokens {
                 cfg.agy_context_window_tokens = win.clamp(16_000, 2_000_000);

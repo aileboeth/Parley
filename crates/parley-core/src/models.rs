@@ -244,6 +244,8 @@ pub struct SettingsSnapshot {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub isolate_codex_home: bool,
+    #[serde(default)]
+    pub isolate_claude_home: bool,
     #[serde(default = "default_agy_window")]
     pub agy_context_window_tokens: u64,
     #[serde(default = "default_agy_ratio")]
@@ -283,6 +285,8 @@ pub struct GlobalSettingsUpdate {
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
     pub isolate_codex_home: Option<bool>,
+    #[serde(default)]
+    pub isolate_claude_home: Option<bool>,
     #[serde(default)]
     pub agy_context_window_tokens: Option<u64>,
     #[serde(default)]
@@ -335,6 +339,10 @@ pub struct VendorDiagnostic {
     pub model_reasoning_effort: Option<String>,
     #[serde(default)]
     pub isolated_from_ide: Option<bool>,
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

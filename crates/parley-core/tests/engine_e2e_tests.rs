@@ -65,6 +65,8 @@ impl VendorRunner for MockRunner {
             model_provider: None,
             model_reasoning_effort: None,
             isolated_from_ide: Some(true),
+            auth_method: None,
+            plan_tier: None,
         }
     }
 

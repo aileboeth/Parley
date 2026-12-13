@@ -64,6 +64,7 @@ pub enum SessionErrorKind {
     SessionArchived,
     SessionInUse,
     ContextFull,
+    AuthRequired,
     RateLimited { reset_hint: Option<String> },
     Other,
 }

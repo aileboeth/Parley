@@ -407,6 +407,20 @@ fn describe_session_error(
         SessionErrorKind::ContextFull => Some(format!(
             "{name} context window is full. Compact this member to continue in a fresh session with a room handoff."
         )),
+        SessionErrorKind::AuthRequired => Some(match vendor {
+            Vendor::Claude => {
+                "Claude Code is not signed in. Click Sign in or run `claude auth login`."
+                    .to_string()
+            }
+            Vendor::Codex => {
+                "Codex CLI is not signed in. Run `codex login` or check your provider in `~/.codex/config.toml`."
+                    .to_string()
+            }
+            Vendor::Agy => {
+                "Antigravity CLI is not signed in. Run `agy login` to re-authenticate."
+                    .to_string()
+            }
+        }),
         SessionErrorKind::Other => None,
     }
 }
@@ -3413,7 +3427,9 @@ impl ParleyEngine {
         );
         let keep_existing_session = matches!(
             t_res.session_error_kind,
-            Some(SessionErrorKind::SessionInUse) | Some(SessionErrorKind::RateLimited { .. })
+            Some(SessionErrorKind::SessionInUse)
+                | Some(SessionErrorKind::RateLimited { .. })
+                | Some(SessionErrorKind::AuthRequired)
         ) && !member.native_session_id.is_empty();
 
         let mut new_session_id: Option<String> = if dead_session {

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
 
@@ -231,6 +232,14 @@ pub fn classify_agy_error(error_msg: &str, stderr_text: &str) -> SessionErrorKin
     let combined = format!("{error_msg}\n{stderr_text}");
     let lower = combined.to_ascii_lowercase();
 
+    if lower.contains("not logged in")
+        || lower.contains("unauthenticated")
+        || lower.contains("authentication failed")
+        || lower.contains("please run `agy login`")
+        || lower.contains("login required")
+    {
+        return SessionErrorKind::AuthRequired;
+    }
     if (lower.contains("conversation") && lower.contains("not found"))
         || lower.contains("trajectory not found")
         || lower.contains("session not found")
@@ -266,16 +275,26 @@ pub fn classify_agy_error(error_msg: &str, stderr_text: &str) -> SessionErrorKin
 }
 
 pub struct AgyRunner {
-    config: ParleyConfig,
+    config: Arc<RwLock<ParleyConfig>>,
 }
 
 impl AgyRunner {
     pub fn new(config: ParleyConfig) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+        }
+    }
+
+    pub fn with_shared_config(config: Arc<RwLock<ParleyConfig>>) -> Self {
         Self { config }
     }
 
+    fn cfg(&self) -> ParleyConfig {
+        self.config.read().expect("agy config lock").clone()
+    }
+
     fn write_schema_file(&self, kind: &str, schema: &Value) -> Result<PathBuf> {
-        let dir = self.config.schemas_dir();
+        let dir = self.cfg().schemas_dir();
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("agy_{kind}_schema.json"));
         let content = format!("{}\n", serde_json::to_string_pretty(schema)?);
@@ -554,8 +573,13 @@ impl AgyRunner {
         };
 
         // CRITICAL: Never return a dead fallback_session_id when resume fails with SessionMissing
-        // or before `agy` reports a real conversation_id.
-        let session_id = if matches!(session_error_kind, Some(SessionErrorKind::SessionMissing)) {
+        // or AuthRequired, or when Turn 1 fails before any real reply succeeded.
+        let session_id = if matches!(
+            session_error_kind,
+            Some(SessionErrorKind::SessionMissing | SessionErrorKind::AuthRequired)
+        ) {
+            String::new()
+        } else if !ok && fallback_session_id.is_empty() {
             String::new()
         } else if let Some(cid) = observed_conv_id {
             cid
@@ -630,10 +654,13 @@ impl VendorRunner for AgyRunner {
             model_provider: None,
             model_reasoning_effort: None,
             isolated_from_ide: Some(true),
+            auth_method: None,
+            plan_tier: None,
         }
     }
 
     fn run_turn(&self, req: &TurnRequest) -> Result<TurnResult> {
+        let cfg = self.cfg();
         let schema_file = match &req.schema {
             Some(s) => Some(self.write_schema_file(req.kind.as_str(), s)?),
             None => None,
@@ -644,7 +671,7 @@ impl VendorRunner for AgyRunner {
             build_stream_json_stdin(&req.prompt, req.system_prompt.as_deref(), is_resume);
 
         let mut env = build_seat_env(
-            &self.config.hooks_dir(),
+            &cfg.hooks_dir(),
             self.vendor().as_str(),
             req.port,
             None,

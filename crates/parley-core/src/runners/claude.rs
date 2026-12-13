@@ -4,15 +4,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use regex::Regex;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::claude_sync::{
-    atomic_write_file, ensure_claude_folder_trusted, is_claude_home_initialized,
-    sync_claude_env_block,
+    atomic_write_file, ensure_claude_folder_trusted, has_claude_env_auth,
+    is_claude_dir_authenticated, resolve_active_claude_dir, sync_claude_env_block,
+    write_claude_runtime_settings,
 };
 use crate::config::{normalize_path, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
@@ -470,8 +471,27 @@ pub fn discover_claude_binary_in(
     which_claude.map(|p| p.to_string_lossy().to_string())
 }
 
+fn read_npmrc_prefix(home: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(home.join(".npmrc")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("prefix") {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(PathBuf::from(val));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Universally discover `claude.exe` (or pnpm/npm `.cmd` shim) from PATH, npm, pnpm,
-/// native installer, and WinGet without any hardcoded personal paths.
+/// nvm/volta/bun/scoop, native installer, and WinGet without any hardcoded personal paths.
 pub fn find_claude_binary() -> Option<String> {
     let which_claude = which::which("claude.exe")
         .ok()
@@ -483,14 +503,27 @@ pub fn find_claude_binary() -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if k.eq_ignore_ascii_case("NPM_CONFIG_PREFIX") || k.eq_ignore_ascii_case("PNPM_HOME") {
+        if k.eq_ignore_ascii_case("NPM_CONFIG_PREFIX")
+            || k.eq_ignore_ascii_case("PNPM_HOME")
+            || k.eq_ignore_ascii_case("NVM_SYMLINK")
+        {
             roots.push(PathBuf::from(trimmed));
+        } else if k.eq_ignore_ascii_case("VOLTA_HOME") || k.eq_ignore_ascii_case("BUN_INSTALL") {
+            roots.push(PathBuf::from(trimmed).join("bin"));
+        } else if k.eq_ignore_ascii_case("SCOOP") {
+            roots.push(PathBuf::from(trimmed).join("shims"));
         }
     }
 
     if let Some(home) = dirs::home_dir() {
+        if let Some(npm_prefix) = read_npmrc_prefix(&home) {
+            roots.push(npm_prefix);
+        }
         roots.push(home.join(".local").join("bin"));
         roots.push(home.join(".claude").join("local"));
+        roots.push(home.join(".volta").join("bin"));
+        roots.push(home.join(".bun").join("bin"));
+        roots.push(home.join("scoop").join("shims"));
         roots.push(home.join("AppData").join("Roaming").join("npm"));
         roots.push(home.join("AppData").join("Local").join("pnpm"));
         roots.push(
@@ -521,6 +554,91 @@ pub fn find_claude_binary() -> Option<String> {
     discover_claude_binary_in(which_claude, &roots, winget_pkgs.as_deref())
 }
 
+/// Sanitized, non-secret result of running official `claude auth status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeAuthProbe {
+    pub logged_in: bool,
+    pub auth_method: String,
+    pub plan_tier: String,
+    pub api_provider: String,
+    pub config_dir: String,
+}
+
+/// Parse JSON output emitted by `claude auth status`.
+pub fn parse_claude_auth_status_json(raw: &str) -> Option<ClaudeAuthProbe> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&trimmed[start..=end]).ok()?;
+    let obj = val.as_object()?;
+    let logged_in = obj.get("loggedIn").and_then(Value::as_bool)?;
+    let str_field = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let plan_tier = {
+        let p = str_field("planTier");
+        if !p.is_empty() {
+            p
+        } else {
+            str_field("subscriptionType")
+        }
+    };
+    Some(ClaudeAuthProbe {
+        logged_in,
+        auth_method: str_field("authMethod"),
+        plan_tier,
+        api_provider: str_field("apiProvider"),
+        config_dir: str_field("configDirectory"),
+    })
+}
+
+/// Query official `claude auth status` without ever reading or copying OAuth tokens.
+/// When `isolated_home` is `None`, inherits the user's real Claude environment (System Default).
+pub fn probe_claude_auth_status(exe: &str, isolated_home: Option<&Path>) -> Option<ClaudeAuthProbe> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    sanitize_claude_env(&mut env);
+    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+    env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
+    if let Some(dir) = isolated_home {
+        env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            dir.to_string_lossy().to_string(),
+        );
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let res = run_process_in_job(RunProcessOptions {
+        cmd: ProcessCommand::Argv(vec![
+            exe.to_string(),
+            "auth".to_string(),
+            "status".to_string(),
+        ]),
+        cwd: &cwd,
+        env: &env,
+        stdin_text: None,
+        timeout_sec: 5.0,
+        log_path: None,
+        cancel: None,
+        on_stdout_line: None,
+    })
+    .ok()?;
+    if res.timed_out {
+        return None;
+    }
+    let joined = res.stdout_lines.join("\n");
+    parse_claude_auth_status_json(&joined)
+}
+
 /// Classify a failed Claude turn into a typed `SessionErrorKind`.
 pub fn classify_claude_error(
     error_msg: &str,
@@ -530,6 +648,18 @@ pub fn classify_claude_error(
     let combined = format!("{error_msg}\n{stderr_text}");
     let lower = combined.to_ascii_lowercase();
 
+    if lower.contains("not logged in")
+        || lower.contains("please run /login")
+        || lower.contains("no_credential")
+        || lower.contains("authentication_failed")
+        || lower.contains("authentication_error")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("oauth token has expired")
+        || lower.contains("login required")
+    {
+        return SessionErrorKind::AuthRequired;
+    }
     if lower.contains("no conversation found with session id")
         || lower.contains("session not found")
         || lower.contains("could not find conversation")
@@ -608,30 +738,76 @@ fn find_non_stub_python() -> Option<PathBuf> {
     None
 }
 
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_dir_no_symlinks(dir: &Path) -> std::io::Result<()> {
+    if is_symlink_or_reparse(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to follow symlink or reparse point",
+        ));
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if is_symlink_or_reparse(&p) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to traverse symlink inside {}", p.display()),
+            ));
+        }
+        if p.is_dir() {
+            remove_dir_no_symlinks(&p)?;
+        } else {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
 pub struct ClaudeRunner {
-    config: ParleyConfig,
+    config: Arc<RwLock<ParleyConfig>>,
 }
 
 impl ClaudeRunner {
     pub fn new(config: ParleyConfig) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+        }
+    }
+
+    pub fn with_shared_config(config: Arc<RwLock<ParleyConfig>>) -> Self {
         Self { config }
     }
 
+    fn cfg(&self) -> ParleyConfig {
+        self.config.read().expect("claude config lock").clone()
+    }
+
     fn ensure_empty_mcp(&self) -> Result<PathBuf> {
-        let p = self.config.schemas_dir().join("empty_mcp.json");
+        let p = self.cfg().schemas_dir().join("empty_mcp.json");
         write_if_changed(&p, "{\"mcpServers\":{}}\n")?;
         Ok(p)
     }
 
-    /// Materialize Parley's read-only `PreToolUse` hook script and `--settings` JSON file
-    /// under `<PARLEY_HOME>/hooks/`. Because read-only enforcement happens in `PreToolUse`
-    /// rather than by toggling `--tools` / `--disallowedTools`, Claude's tool schema stays
-    /// identical across Read <-> Write turns and preserves Anthropic prompt-cache warmth.
-    pub fn ensure_readonly_hook_settings(&self) -> Result<PathBuf> {
-        let _guard = readonly_hook_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let hooks_dir = self.config.hooks_dir();
+    fn ensure_readonly_guard_cmd(&self) -> Result<String> {
+        let hooks_dir = self.cfg().hooks_dir();
         std::fs::create_dir_all(&hooks_dir)?;
 
         let guard_cmd = if which::which("node").is_ok() {
@@ -654,6 +830,19 @@ impl ClaudeRunner {
                 to_posix_string(&normalize_path(&script))
             )
         };
+        Ok(guard_cmd)
+    }
+
+    /// Materialize Parley's read-only `PreToolUse` hook script and `--settings` JSON file
+    /// under `<PARLEY_HOME>/hooks/`. Because read-only enforcement happens in `PreToolUse`
+    /// rather than by toggling `--tools` / `--disallowedTools`, Claude's tool schema stays
+    /// identical across Read <-> Write turns and preserves Anthropic prompt-cache warmth.
+    pub fn ensure_readonly_hook_settings(&self) -> Result<PathBuf> {
+        let _guard = readonly_hook_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hooks_dir = self.cfg().hooks_dir();
+        let guard_cmd = self.ensure_readonly_guard_cmd()?;
 
         let settings = json!({
             "hooks": {
@@ -675,6 +864,35 @@ impl ClaudeRunner {
         let serialized = format!("{}\n", serde_json::to_string_pretty(&settings)?);
         write_if_changed(&settings_path, &serialized)?;
         Ok(settings_path)
+    }
+
+    /// Materialize Parley's managed runtime `--settings` file for System Default turns
+    /// (used together with `--setting-sources ""`), carrying safe user `env`/provider keys
+    /// while stripping user hooks/plugins and optionally attaching Parley's `PreToolUse` guard.
+    pub fn ensure_runtime_settings(&self, attach_readonly_guard: bool) -> Result<PathBuf> {
+        let _guard = readonly_hook_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cfg = self.cfg();
+        let hooks_dir = cfg.hooks_dir();
+        let guard_cmd = if attach_readonly_guard {
+            Some(self.ensure_readonly_guard_cmd()?)
+        } else {
+            None
+        };
+        let filename = if attach_readonly_guard {
+            "claude-runtime-settings-ro.json"
+        } else {
+            "claude-runtime-settings.json"
+        };
+        let dest = hooks_dir.join(filename);
+        let _ = write_claude_runtime_settings(
+            &dest,
+            &cfg.claude_home(),
+            None,
+            guard_cmd.as_deref(),
+        )?;
+        Ok(dest)
     }
 
     pub fn build_argv(&self, req: &TurnRequest, assigned_session_id: &str) -> Result<Vec<String>> {
@@ -753,6 +971,21 @@ impl ClaudeRunner {
             argv.push(assigned_session_id.to_string());
         }
 
+        let cfg = self.cfg();
+        let isolate = cfg.isolate_claude_home;
+        let need_ro_hook = !req.disable_all_tools && req.readonly;
+
+        if !isolate {
+            // System Default mode (Orca-style): reuse the user's real Claude Code login directly
+            // without duplicating OAuth tokens, while suppressing user hooks & plugins via
+            // `--setting-sources ""` and injecting ONLY sanitized runtime settings via `--settings`.
+            argv.push("--setting-sources".to_string());
+            argv.push(String::new());
+            let runtime_settings = self.ensure_runtime_settings(need_ro_hook)?;
+            argv.push("--settings".to_string());
+            argv.push(runtime_settings.to_string_lossy().to_string());
+        }
+
         if req.disable_all_tools {
             // Pure-chat room: permanently zero tools; never toggles to write mode.
             argv.extend([
@@ -772,7 +1005,7 @@ impl ClaudeRunner {
                 "--permission-prompts".to_string(),
                 "none".to_string(),
             ]);
-            if req.readonly {
+            if isolate && req.readonly {
                 let ro_settings = self.ensure_readonly_hook_settings()?;
                 argv.push("--settings".to_string());
                 argv.push(ro_settings.to_string_lossy().to_string());
@@ -807,6 +1040,7 @@ impl ClaudeRunner {
         let mut last_assistant_context_tokens: Option<u64> = None;
         let mut last_assistant_cache_creation: Option<u64> = None;
         let mut rate_limit_hint: Option<String> = None;
+        let mut api_error_code = String::new();
         let mut error_msg = String::new();
         let mut is_error_event = false;
 
@@ -830,6 +1064,15 @@ impl ClaudeRunner {
 
             match obj.get("type").and_then(Value::as_str) {
                 Some("assistant") => {
+                    if let Some(ae) = obj
+                        .get("api_error")
+                        .or_else(|| obj.get("error"))
+                        .and_then(Value::as_str)
+                    {
+                        if !ae.is_empty() && api_error_code.is_empty() {
+                            api_error_code = ae.to_string();
+                        }
+                    }
                     if let Some(msg) = obj.get("message").and_then(Value::as_object) {
                         if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                             for b in blocks {
@@ -914,6 +1157,11 @@ impl ClaudeRunner {
                     if obj.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
                         is_error_event = true;
                     }
+                    if let Some(ae) = obj.get("api_error").and_then(Value::as_str) {
+                        if !ae.is_empty() {
+                            api_error_code = ae.to_string();
+                        }
+                    }
                     if let Some(so) = obj.get("structured_output") {
                         if so.is_object() {
                             structured = Some(so.clone());
@@ -965,13 +1213,13 @@ impl ClaudeRunner {
             }
         }
 
-        let raw_text = if !result_text.is_empty() {
+        let mut raw_text = if !result_text.is_empty() {
             result_text
         } else {
             assistant_texts.join("\n").trim().to_string()
         };
 
-        if structured.is_none() && !raw_text.is_empty() {
+        if structured.is_none() && !raw_text.is_empty() && !is_error_event {
             structured = extract_json_fallback(&raw_text);
         }
 
@@ -993,19 +1241,35 @@ impl ClaudeRunner {
             && !proc_res.cancelled
             && !is_error_event;
 
+        if !ok && is_error_event && !error_msg.is_empty() && raw_text.trim() == error_msg.trim() {
+            // Avoid rendering synthetic CLI errors (e.g. "Not logged in · Please run /login")
+            // twice in chat UI (once as reply text and again in the error callout).
+            raw_text.clear();
+        }
+
+        let classify_input = if api_error_code.is_empty() {
+            error_msg.clone()
+        } else {
+            format!("{error_msg}\n{api_error_code}")
+        };
         let session_error_kind = if ok {
             None
         } else {
             Some(classify_claude_error(
-                &error_msg,
+                &classify_input,
                 &proc_res.stderr_text,
                 rate_limit_hint,
             ))
         };
 
         // CRITICAL: Never return a dead fallback_session_id when resume fails with SessionMissing
-        // or when a startup error occurs before CLI reports a real session_id.
-        let session_id = if matches!(session_error_kind, Some(SessionErrorKind::SessionMissing)) {
+        // or AuthRequired, or when a Turn-1 startup error occurs before any real reply succeeded.
+        let session_id = if matches!(
+            session_error_kind,
+            Some(SessionErrorKind::SessionMissing | SessionErrorKind::AuthRequired)
+        ) {
+            String::new()
+        } else if !ok && fallback_session_id.is_empty() {
             String::new()
         } else if let Some(obs) = observed_session_id {
             obs
@@ -1052,38 +1316,87 @@ impl VendorRunner for ClaudeRunner {
     }
 
     fn detect(&self) -> VendorDiagnostic {
+        let cfg = self.cfg();
+        let isolate = cfg.isolate_claude_home;
         let exe = find_claude_binary();
-        let claude_home = self.config.claude_home();
-        let auth_ready = is_claude_home_initialized(&claude_home);
-        let login_cmd = format!(
-            "$env:CLAUDE_CONFIG_DIR=\"{}\"; claude /login",
-            claude_home.display()
-        );
-        let hint = if auth_ready {
-            String::new()
+        let isolated_home = cfg.claude_home();
+        if isolate {
+            let _ = sync_claude_env_block(&isolated_home, None);
+        }
+
+        let active_dir = resolve_active_claude_dir(&isolated_home, isolate);
+        let probe = exe
+            .as_deref()
+            .and_then(|bin| probe_claude_auth_status(bin, isolate.then_some(isolated_home.as_path())));
+
+        let (auth_ready, reported_home, auth_method, plan_tier) = if let Some(p) = probe {
+            let dir = if !p.config_dir.is_empty() {
+                Some(p.config_dir)
+            } else {
+                active_dir.as_ref().map(|d| d.to_string_lossy().to_string())
+            };
+            let method = (!p.auth_method.is_empty() && p.auth_method != "none")
+                .then_some(p.auth_method);
+            let tier = (!p.plan_tier.is_empty()).then_some(p.plan_tier);
+            (p.logged_in, dir, method, tier)
         } else {
-            format!("Isolated Claude seat home is not logged in yet. Run once in PowerShell: {login_cmd}")
+            let fallback_auth = has_claude_env_auth()
+                || active_dir
+                    .as_deref()
+                    .map(|d| is_claude_dir_authenticated(d, isolate))
+                    .unwrap_or(false);
+            let dir = active_dir.as_ref().map(|d| d.to_string_lossy().to_string());
+            (fallback_auth, dir, None, None)
         };
+
+        let login_cmd = if isolate {
+            format!(
+                "$env:CLAUDE_CONFIG_DIR=\"{}\"; claude auth login",
+                isolated_home.display()
+            )
+        } else {
+            "claude auth login".to_string()
+        };
+
+        let hint = if exe.is_none() {
+            "Install Claude Code CLI (`claude.exe`) and sign in with `claude auth login`."
+                .to_string()
+        } else if auth_ready {
+            String::new()
+        } else if isolate {
+            format!(
+                "Isolated Claude seat home is not logged in yet. Run once in PowerShell: {login_cmd}"
+            )
+        } else {
+            format!("Claude Code is not logged in yet. Run once in PowerShell: {login_cmd}")
+        };
+
         VendorDiagnostic {
             vendor: Vendor::Claude,
             available: exe.is_some(),
             binary: exe.unwrap_or_default(),
             hint,
-            claude_home: Some(claude_home.to_string_lossy().to_string()),
+            claude_home: reported_home,
             auth_initialized: Some(auth_ready),
             login_command: Some(login_cmd),
             uses_user_config_toml: None,
             configured_model: None,
             model_provider: None,
             model_reasoning_effort: None,
-            isolated_from_ide: None,
+            isolated_from_ide: Some(isolate),
+            auth_method,
+            plan_tier,
         }
     }
 
     fn run_turn(&self, req: &TurnRequest) -> Result<TurnResult> {
-        let claude_home = self.config.claude_home();
-        sync_claude_env_block(&claude_home, None);
-        let _ = ensure_claude_folder_trusted(&claude_home, &req.cwd);
+        let cfg = self.cfg();
+        let isolate = cfg.isolate_claude_home;
+        let claude_home = cfg.claude_home();
+        if isolate {
+            sync_claude_env_block(&claude_home, None);
+            let _ = ensure_claude_folder_trusted(&claude_home, &req.cwd);
+        }
 
         let assigned_sid = if !req.session_id.is_empty() && !req.is_ephemeral() {
             req.session_id.clone()
@@ -1094,10 +1407,13 @@ impl VendorRunner for ClaudeRunner {
         };
 
         let argv = self.build_argv(req, &assigned_sid)?;
-        let mut extra = vec![(
-            "CLAUDE_CONFIG_DIR",
-            claude_home.to_string_lossy().to_string(),
-        )];
+        let mut extra: Vec<(&str, String)> = Vec::new();
+        if isolate {
+            extra.push((
+                "CLAUDE_CONFIG_DIR",
+                claude_home.to_string_lossy().to_string(),
+            ));
+        }
         if req.readonly && !req.extra_allowed_cmds.is_empty() {
             let joined = req
                 .extra_allowed_cmds
@@ -1112,18 +1428,20 @@ impl VendorRunner for ClaudeRunner {
         }
 
         let mut env = build_seat_env(
-            &self.config.hooks_dir(),
+            &cfg.hooks_dir(),
             self.vendor().as_str(),
             req.port,
-            Some(&extra),
+            (!extra.is_empty()).then_some(extra.as_slice()),
         )?;
         sanitize_claude_env(&mut env);
-        // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
-        env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
-        env.insert(
-            "CLAUDE_CONFIG_DIR".to_string(),
-            claude_home.to_string_lossy().to_string(),
-        );
+        if isolate {
+            // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
+            env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
+            env.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                claude_home.to_string_lossy().to_string(),
+            );
+        }
 
         let proc_res = run_process_in_job(RunProcessOptions {
             cmd: ProcessCommand::Argv(argv),
@@ -1139,11 +1457,12 @@ impl VendorRunner for ClaudeRunner {
         Ok(Self::parse_stream_json(&proc_res, &assigned_sid))
     }
 
-    /// Delete ONE session's data from the isolated `claude-home`.
+    /// Delete ONE session's data from Claude's config directory (strictly UUID-validated and
+    /// symlink/reparse-safe).
     ///
     /// Never runs `claude purge <worktree>` because all Claude delegate jobs of a repo
     /// share one fixed worktree; deleting the whole project would break follow-ups on
-    /// sibling open jobs. Only removes UUID-named files strictly inside Parley's `claude-home`.
+    /// sibling open jobs. Only removes UUID-named files strictly inside Claude's config dir.
     fn cleanup_session(&self, session_id: &str, _worktree_path: Option<&Path>) -> CleanupResult {
         let sid = session_id.trim();
         if sid.is_empty() {
@@ -1171,55 +1490,90 @@ impl VendorRunner for ClaudeRunner {
             };
         }
 
-        let home = normalize_path(&self.config.claude_home());
-        let mut targets: Vec<PathBuf> = Vec::new();
-
-        let projects = home.join("projects");
-        if projects.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&projects) {
-                for entry in entries.flatten() {
-                    let proj = entry.path();
-                    if proj.is_dir() {
-                        let jsonl = proj.join(format!("{sid}.jsonl"));
-                        if jsonl.exists() {
-                            targets.push(jsonl);
-                        }
-                        let dir = proj.join(sid);
-                        if dir.exists() {
-                            targets.push(dir);
-                        }
-                    }
-                }
+        let cfg = self.cfg();
+        let mut homes: Vec<PathBuf> = Vec::new();
+        if let Some(active) = resolve_active_claude_dir(&cfg.claude_home(), cfg.isolate_claude_home)
+        {
+            let norm = normalize_path(&active);
+            if norm.is_dir() && !is_symlink_or_reparse(&norm) {
+                homes.push(norm);
             }
         }
-        for sub in ["file-history", "session-env"] {
-            let p = home.join(sub).join(sid);
-            if p.exists() {
-                targets.push(p);
-            }
+        let isolated = normalize_path(&cfg.claude_home());
+        if isolated.is_dir()
+            && !is_symlink_or_reparse(&isolated)
+            && !homes.iter().any(|h| h == &isolated)
+        {
+            homes.push(isolated);
         }
 
         let mut removed = Vec::new();
         let mut errors = Vec::new();
-        for p in targets {
-            let norm_p = normalize_path(&p);
-            if !norm_p.starts_with(&home) {
-                errors.push(format!("outside claude-home: {}", p.display()));
-                continue;
-            }
-            let res = if norm_p.is_dir() {
-                std::fs::remove_dir_all(&norm_p)
-            } else {
-                std::fs::remove_file(&norm_p)
-            };
-            match res {
-                Ok(()) => {
-                    if let Ok(rel) = norm_p.strip_prefix(&home) {
-                        removed.push(to_posix_string(rel));
+        for home in homes {
+            let mut targets: Vec<PathBuf> = Vec::new();
+            let mut touched_project_dirs: Vec<PathBuf> = Vec::new();
+            let projects = home.join("projects");
+            if projects.is_dir() && !is_symlink_or_reparse(&projects) {
+                if let Ok(entries) = std::fs::read_dir(&projects) {
+                    for entry in entries.flatten() {
+                        let proj = entry.path();
+                        if proj.is_dir() && !is_symlink_or_reparse(&proj) {
+                            let mut hit = false;
+                            let jsonl = proj.join(format!("{sid}.jsonl"));
+                            if std::fs::symlink_metadata(&jsonl).is_ok() {
+                                targets.push(jsonl);
+                                hit = true;
+                            }
+                            let dir = proj.join(sid);
+                            if std::fs::symlink_metadata(&dir).is_ok() {
+                                targets.push(dir);
+                                hit = true;
+                            }
+                            if hit {
+                                touched_project_dirs.push(proj);
+                            }
+                        }
                     }
                 }
-                Err(e) => {
-                    errors.push(format!("{}: {}", norm_p.display(), e));
+            }
+            for sub in ["file-history", "session-env"] {
+                let p = home.join(sub).join(sid);
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    targets.push(p);
+                }
+            }
+
+            for p in targets {
+                if is_symlink_or_reparse(&p) {
+                    errors.push(format!("Refused to follow symlink/reparse: {}", p.display()));
+                    continue;
+                }
+                let norm_p = normalize_path(&p);
+                if !norm_p.starts_with(&home) {
+                    errors.push(format!("outside claude-home: {}", p.display()));
+                    continue;
+                }
+                let res = if norm_p.is_dir() {
+                    remove_dir_no_symlinks(&norm_p)
+                } else {
+                    std::fs::remove_file(&norm_p)
+                };
+                match res {
+                    Ok(()) => {
+                        if let Ok(rel) = norm_p.strip_prefix(&home) {
+                            removed.push(to_posix_string(rel));
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("{}: {}", norm_p.display(), e));
+                    }
+                }
+            }
+
+            // Remove now-empty project directory (non-recursive: silently skips non-empty dirs).
+            for proj in touched_project_dirs {
+                if !is_symlink_or_reparse(&proj) && normalize_path(&proj).starts_with(&home) {
+                    let _ = std::fs::remove_dir(&proj);
                 }
             }
         }

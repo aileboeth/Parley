@@ -4,11 +4,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
 
-use crate::codex_sync::prepare_codex_shadow_home;
+use crate::codex_sync::{prepare_codex_shadow_home, resolve_source_codex_home};
 use crate::config::ParleyConfig;
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
@@ -66,6 +66,7 @@ pub struct CodexUserConfigMeta {
     pub configured_model: String,
     pub model_provider: String,
     pub model_reasoning_effort: String,
+    pub custom_provider_ready: bool,
 }
 
 /// Read ONLY sanitized non-secret model metadata from `$CODEX_HOME/config.toml` or `~/.codex/config.toml`.
@@ -91,22 +92,53 @@ pub fn inspect_codex_user_config(config_path: Option<&Path>) -> CodexUserConfigM
     let Some(tbl) = val.as_table() else {
         return CodexUserConfigMeta::default();
     };
+    let model_provider = tbl
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let custom_provider_ready = if !model_provider.is_empty() {
+        tbl.get("model_providers")
+            .and_then(|v| v.as_table())
+            .and_then(|mp| mp.get(&model_provider))
+            .and_then(|v| v.as_table())
+            .map(|ptbl| {
+                let no_openai_auth = ptbl
+                    .get("requires_openai_auth")
+                    .and_then(|v| v.as_bool())
+                    == Some(false);
+                let has_bearer = ptbl
+                    .get("experimental_bearer_token")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_env_key = ["env_key", "bearer_token_env_var"]
+                    .iter()
+                    .filter_map(|k| ptbl.get(*k).and_then(|v| v.as_str()))
+                    .any(|env_name| {
+                        std::env::var(env_name)
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                    });
+                no_openai_auth || has_bearer || has_env_key
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
     CodexUserConfigMeta {
         configured_model: tbl
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        model_provider: tbl
-            .get("model_provider")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        model_provider,
         model_reasoning_effort: tbl
             .get("model_reasoning_effort")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        custom_provider_ready,
     }
 }
 
@@ -127,6 +159,14 @@ pub fn classify_codex_error(error_msg: &str, stderr_text: &str) -> SessionErrorK
     let combined = format!("{error_msg}\n{stderr_text}");
     let lower = combined.to_ascii_lowercase();
 
+    if lower.contains("not logged in")
+        || lower.contains("invalid_api_key")
+        || lower.contains("invalid api key")
+        || lower.contains("authentication failed")
+        || lower.contains("unauthorized")
+    {
+        return SessionErrorKind::AuthRequired;
+    }
     if lower.contains("no rollout found")
         || lower.contains("thread not found")
         || lower.contains("conversation not found")
@@ -166,16 +206,27 @@ pub fn classify_codex_error(error_msg: &str, stderr_text: &str) -> SessionErrorK
 }
 
 pub struct CodexRunner {
-    config: ParleyConfig,
+    config: Arc<RwLock<ParleyConfig>>,
     cached_binary: Mutex<Option<String>>,
 }
 
 impl CodexRunner {
     pub fn new(config: ParleyConfig) -> Self {
         Self {
+            config: Arc::new(RwLock::new(config)),
+            cached_binary: Mutex::new(None),
+        }
+    }
+
+    pub fn with_shared_config(config: Arc<RwLock<ParleyConfig>>) -> Self {
+        Self {
             config,
             cached_binary: Mutex::new(None),
         }
+    }
+
+    fn cfg(&self) -> ParleyConfig {
+        self.config.read().expect("codex config lock").clone()
     }
 
     fn binary(&self) -> Option<String> {
@@ -191,7 +242,7 @@ impl CodexRunner {
     }
 
     fn write_schema_file(&self, kind: &str, schema: &Value) -> Result<PathBuf> {
-        let dir = self.config.schemas_dir();
+        let dir = self.cfg().schemas_dir();
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("codex_{kind}_schema.json"));
         let content = format!("{}\n", serde_json::to_string_pretty(schema)?);
@@ -429,11 +480,17 @@ impl CodexRunner {
         };
 
         // CRITICAL: Never return a dead fallback_session_id when resume fails with
-        // SessionMissing / SessionArchived or before Codex reports a real `thread.started` ID.
+        // SessionMissing / SessionArchived / AuthRequired, or when Turn 1 fails.
         let session_id = if matches!(
             session_error_kind,
-            Some(SessionErrorKind::SessionMissing | SessionErrorKind::SessionArchived)
+            Some(
+                SessionErrorKind::SessionMissing
+                    | SessionErrorKind::SessionArchived
+                    | SessionErrorKind::AuthRequired
+            )
         ) {
+            String::new()
+        } else if !ok && fallback_session_id.is_empty() {
             String::new()
         } else if let Some(tid) = observed_thread_id {
             tid
@@ -468,12 +525,62 @@ impl VendorRunner for CodexRunner {
     }
 
     fn detect(&self) -> VendorDiagnostic {
+        let cfg = self.cfg();
         let exe = self.binary();
         let meta = inspect_codex_user_config(None);
-        let hint = if exe.is_some() {
-            String::new()
+
+        let (auth_initialized, auth_method) = if exe.is_none() {
+            (None, None)
+        } else if meta.custom_provider_ready {
+            (Some(true), Some("custom_provider".to_string()))
+        } else if std::env::var("OPENAI_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            (Some(true), Some("api_key".to_string()))
+        } else if resolve_source_codex_home(&cfg.codex_home())
+            .map(|d| d.join("auth.json").is_file())
+            .unwrap_or(false)
+        {
+            (Some(true), Some("chatgpt".to_string()))
+        } else if let Some(bin) = exe.as_deref() {
+            let mut cmd = Command::new(bin);
+            cmd.args(["login", "status"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.output() {
+                Ok(out) if out.status.success() => (Some(true), Some("chatgpt".to_string())),
+                Ok(out) => {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                    .to_ascii_lowercase();
+                    if combined.contains("not logged in") {
+                        (Some(false), None)
+                    } else {
+                        (None, None)
+                    }
+                }
+                Err(_) => (None, None),
+            }
         } else {
+            (None, None)
+        };
+
+        let hint = if exe.is_none() {
             "Install OpenAI Codex CLI or OpenAI.Codex desktop package.".to_string()
+        } else if auth_initialized == Some(false) {
+            "Codex CLI is not logged in yet. Run `codex login` or configure a provider in `~/.codex/config.toml`.".to_string()
+        } else {
+            String::new()
         };
         VendorDiagnostic {
             vendor: Vendor::Codex,
@@ -481,20 +588,23 @@ impl VendorRunner for CodexRunner {
             binary: exe.unwrap_or_default(),
             hint,
             claude_home: None,
-            auth_initialized: None,
-            login_command: None,
+            auth_initialized,
+            login_command: Some("codex login".to_string()),
             uses_user_config_toml: Some(true),
             configured_model: Some(meta.configured_model),
             model_provider: Some(meta.model_provider),
             model_reasoning_effort: Some(meta.model_reasoning_effort),
-            isolated_from_ide: Some(self.config.isolate_codex_home),
+            isolated_from_ide: Some(cfg.isolate_codex_home),
+            auth_method,
+            plan_tier: None,
         }
     }
 
     fn run_turn(&self, req: &TurnRequest) -> Result<TurnResult> {
-        let shadow_home = self.config.codex_home();
+        let cfg = self.cfg();
+        let shadow_home = cfg.codex_home();
         let shadow_report =
-            prepare_codex_shadow_home(&shadow_home, None, self.config.isolate_codex_home);
+            prepare_codex_shadow_home(&shadow_home, None, cfg.isolate_codex_home);
 
         let schema_file = match &req.schema {
             Some(s) => Some(self.write_schema_file(req.kind.as_str(), s)?),
@@ -508,7 +618,7 @@ impl VendorRunner for CodexRunner {
 
         let argv = self.build_argv(req, schema_file.as_deref(), &last_msg_file)?;
         let mut env = build_seat_env(
-            &self.config.hooks_dir(),
+            &cfg.hooks_dir(),
             self.vendor().as_str(),
             req.port,
             None,
@@ -574,8 +684,9 @@ impl VendorRunner for CodexRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let shadow_home = self.config.codex_home();
-        if self.config.isolate_codex_home && shadow_home.is_dir() {
+        let cfg = self.cfg();
+        let shadow_home = cfg.codex_home();
+        if cfg.isolate_codex_home && shadow_home.is_dir() {
             cmd.env("CODEX_HOME", &shadow_home);
         }
 

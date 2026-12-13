@@ -708,12 +708,28 @@ impl Workbench {
             );
 
         let isolate_codex = settings.isolate_codex_home;
+        let isolate_claude = settings.isolate_claude_home;
         let gc_busy = self.settings.gc_busy;
         let gc_report = self.settings.gc_report.clone();
         let hygiene_row = div()
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(
+                check_box("isolate-claude", isolate_claude, l.t(
+                    "隔离 Claude 账号目录（默认关闭，直接复用你本机已登录的 Claude Code；开启后在独立目录单独登录）",
+                    "Isolate Claude account directory (off by default to reuse your existing Claude Code login; when on, sign in separately)",
+                ))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    let update = GlobalSettingsUpdate { isolate_claude_home: Some(!isolate_claude), ..Default::default() };
+                    if let Err(e) = Self::engine(cx).update_settings(update) {
+                        wb.notify_user(Tone::Danger, e.to_string());
+                    } else {
+                        wb.load_doctor(cx);
+                    }
+                    cx.notify();
+                })),
+            )
             .child(
                 check_box("isolate-codex", isolate_codex, l.t(
                     "隔离 Codex 会话目录（同步认证与配置，会话留在 Parley 内部，不污染个人 ~/.codex 与 TokenPulse）",
@@ -790,16 +806,32 @@ impl Workbench {
                     let Some(d) = report.vendors.get(v.as_str()) else { continue };
                     let mut facts: Vec<String> = Vec::new();
                     if let Some(m) = &d.configured_model {
-                        facts.push(format!("{} {m}", l.t("模型", "model")));
+                        if !m.is_empty() {
+                            facts.push(format!("{} {m}", l.t("模型", "model")));
+                        }
                     }
                     if let Some(p) = &d.model_provider {
-                        facts.push(format!("{} {p}", l.t("提供方", "provider")));
+                        if !p.is_empty() {
+                            facts.push(format!("{} {p}", l.t("提供方", "provider")));
+                        }
                     }
                     if let Some(e) = &d.model_reasoning_effort {
-                        facts.push(format!("{} {e}", l.t("推理强度", "effort")));
+                        if !e.is_empty() {
+                            facts.push(format!("{} {e}", l.t("推理强度", "effort")));
+                        }
+                    }
+                    if let Some(am) = &d.auth_method {
+                        if !am.is_empty() {
+                            match &d.plan_tier {
+                                Some(tier) if !tier.is_empty() => facts.push(format!("{am} ({tier})")),
+                                _ => facts.push(am.clone()),
+                            }
+                        }
                     }
                     if d.isolated_from_ide == Some(true) {
-                        facts.push(l.t("与 IDE 数据隔离", "isolated from the IDE").into());
+                        facts.push(l.t("独立目录隔离", "isolated home").into());
+                    } else if v == Vendor::Claude && d.available {
+                        facts.push(l.t("复用本机 Claude 登录", "system default login").into());
                     }
                     let (glyph_name, state) = if !d.available {
                         ("failed", l.t("没找到", "Not found"))
@@ -810,6 +842,7 @@ impl Workbench {
                     };
                     let needs_login =
                         v == Vendor::Claude && d.available && d.auth_initialized == Some(false);
+                    let claude_isolated = d.isolated_from_ide == Some(true);
                     vendors = vendors.child(
                         div()
                             .flex()
@@ -835,10 +868,17 @@ impl Workbench {
                                     .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
                                     .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
                                     .when(needs_login, |el| {
-                                        el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t(
-                                            "Parley 用一个独立的账号目录运行 Claude，需要在这里登录一次；不影响你平时用的 Claude。",
-                                            "Parley runs Claude with its own isolated home; sign in once here. Your everyday Claude is not affected.",
-                                        )))
+                                        el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if claude_isolated {
+                                            l.t(
+                                                "当前已开启 Claude 独立目录隔离，需在这里运行一次 `claude auth login`；关闭隔离即可直接复用本机登录。",
+                                                "Isolated Claude home is enabled; run `claude auth login` once here, or disable isolation to reuse your system login.",
+                                            )
+                                        } else {
+                                            l.t(
+                                                "未检测到本机 Claude Code 登录态；点击右侧按钮在内置终端运行 `claude auth login` 即可。",
+                                                "No active Claude Code login found; click Sign in to run `claude auth login` in the built-in terminal.",
+                                            )
+                                        }))
                                     })
                                     .when(!d.available && !d.hint.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().RED_INK)).child(d.hint.clone()))),
                             )
@@ -998,7 +1038,7 @@ impl Workbench {
             .child(section(l.t("关闭窗口与提醒", "Window & alerts"), None, tray_row))
             .child(section(
                 l.t("会话隔离与存储清理", "Session hygiene & GC"),
-                Some(l.t("管理 Codex 隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Codex session isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),
+                Some(l.t("管理 Claude / Codex 目录隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Claude / Codex home isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),
                 hygiene_row,
             ))
             .child(section(

@@ -337,6 +337,10 @@ pub fn default_isolate_codex_home() -> bool {
     true
 }
 
+pub fn default_isolate_claude_home() -> bool {
+    false
+}
+
 pub fn default_agy_context_window_tokens() -> u64 {
     128_000
 }
@@ -377,6 +381,8 @@ pub struct ParleyConfig {
     pub auto_check_updates: bool,
     #[serde(default = "default_isolate_codex_home")]
     pub isolate_codex_home: bool,
+    #[serde(default = "default_isolate_claude_home")]
+    pub isolate_claude_home: bool,
     #[serde(default = "default_agy_context_window_tokens")]
     pub agy_context_window_tokens: u64,
     #[serde(default = "default_agy_auto_rollover_ratio")]
@@ -399,6 +405,7 @@ impl Default for ParleyConfig {
             notify_on_complete: default_notify_on_complete(),
             auto_check_updates: default_auto_check_updates(),
             isolate_codex_home: default_isolate_codex_home(),
+            isolate_claude_home: default_isolate_claude_home(),
             agy_context_window_tokens: default_agy_context_window_tokens(),
             agy_auto_rollover_ratio: default_agy_auto_rollover_ratio(),
             events_max_rows: default_events_max_rows(),
@@ -415,6 +422,7 @@ struct GlobalConfigFile {
     desktop: Option<DesktopConfigSection>,
     runtime: Option<RuntimeConfigSection>,
     isolate_codex_home: Option<bool>,
+    isolate_claude_home: Option<bool>,
     agy_context_window_tokens: Option<u64>,
     agy_auto_rollover_ratio: Option<f32>,
     events_max_rows: Option<usize>,
@@ -432,6 +440,7 @@ struct DesktopConfigSection {
 #[derive(Debug, Default, Deserialize)]
 struct RuntimeConfigSection {
     isolate_codex_home: Option<bool>,
+    isolate_claude_home: Option<bool>,
     agy_context_window_tokens: Option<u64>,
     agy_auto_rollover_ratio: Option<f32>,
     events_max_rows: Option<usize>,
@@ -602,6 +611,14 @@ impl ParleyConfig {
         if let Some(v) = parsed
             .runtime
             .as_ref()
+            .and_then(|r| r.isolate_claude_home)
+            .or(parsed.isolate_claude_home)
+        {
+            self.isolate_claude_home = v;
+        }
+        if let Some(v) = parsed
+            .runtime
+            .as_ref()
             .and_then(|r| r.agy_context_window_tokens)
             .or(parsed.agy_context_window_tokens)
         {
@@ -648,6 +665,7 @@ impl ParleyConfig {
 
         lines.push("[runtime]".to_string());
         lines.push(format!("isolate_codex_home = {}", self.isolate_codex_home));
+        lines.push(format!("isolate_claude_home = {}", self.isolate_claude_home));
         lines.push(format!(
             "agy_context_window_tokens = {}",
             self.agy_context_window_tokens
@@ -703,6 +721,7 @@ impl ParleyConfig {
             notify_on_complete: self.notify_on_complete,
             auto_check_updates: self.auto_check_updates,
             isolate_codex_home: self.isolate_codex_home,
+            isolate_claude_home: self.isolate_claude_home,
             agy_context_window_tokens: self.agy_context_window_tokens,
             agy_auto_rollover_ratio: self.agy_auto_rollover_ratio,
             events_max_rows: self.events_max_rows,

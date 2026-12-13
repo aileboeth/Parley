@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::config::{normalize_path, to_posix_string};
@@ -33,6 +33,17 @@ pub fn resolve_source_claude_dir(target_claude_home: &Path) -> Option<PathBuf> {
         }
     }
     dirs::home_dir().map(|h| h.join(".claude"))
+}
+
+/// Resolve the active Claude config directory for the current isolation mode:
+/// - `isolate == true`: Parley's isolated `<PARLEY_HOME>/claude-home`.
+/// - `isolate == false`: user's own `CLAUDE_CONFIG_DIR` (if set & distinct) or `~/.claude`.
+pub fn resolve_active_claude_dir(parley_claude_home: &Path, isolate: bool) -> Option<PathBuf> {
+    if isolate {
+        Some(parley_claude_home.to_path_buf())
+    } else {
+        resolve_source_claude_dir(parley_claude_home)
+    }
 }
 
 fn default_user_claude_settings(target_claude_home: &Path) -> Option<PathBuf> {
@@ -243,25 +254,234 @@ pub fn sync_claude_env_block(
     }
 }
 
-/// Best-effort check whether isolated `claude-home` has login/credentials or relay env config.
-pub fn is_claude_home_initialized(claude_home: &Path) -> bool {
-    if !claude_home.is_dir() {
-        return false;
+/// Materialize a Parley-managed `--settings` JSON file for System Default Claude turns
+/// (paired with `--setting-sources ""`).
+///
+/// Copies ONLY safe runtime keys (`env`, `model`, `modelSettings`, `apiKeyHelper`,
+/// `awsAuthRefresh`, `awsCredentialExport`, `forceLoginMethod`, `forceLoginOrgUUID`) from the
+/// user's `~/.claude/settings.json` (or `CLAUDE_CONFIG_DIR/settings.json`), strictly excluding
+/// user `hooks`, `enabledPlugins`, and MCP servers so headless Parley turns never trigger
+/// desktop notification hooks. When `readonly_guard_cmd` is provided, attaches Parley's own
+/// cache-stable `PreToolUse` read-only guard hook.
+pub fn write_claude_runtime_settings(
+    dest_path: &Path,
+    target_claude_home: &Path,
+    user_claude_settings: Option<&Path>,
+    readonly_guard_cmd: Option<&str>,
+) -> Result<ClaudeEnvSyncReport> {
+    let src = user_claude_settings
+        .map(PathBuf::from)
+        .or_else(|| default_user_claude_settings(target_claude_home));
+
+    let src_obj: Option<Map<String, Value>> = src
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| {
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            serde_json::from_str::<Value>(clean).ok()
+        })
+        .and_then(|val| val.as_object().cloned());
+
+    let mut out_map = Map::new();
+    let mut synced_env_keys: Vec<String> = Vec::new();
+
+    if let Some(obj) = src_obj {
+        if let Some(env_obj) = obj.get("env").and_then(Value::as_object) {
+            if !env_obj.is_empty() {
+                synced_env_keys = env_obj.keys().cloned().collect();
+                synced_env_keys.sort();
+                out_map.insert("env".to_string(), Value::Object(env_obj.clone()));
+            }
+        }
+        for key in [
+            "model",
+            "modelSettings",
+            "apiKeyHelper",
+            "awsAuthRefresh",
+            "awsCredentialExport",
+            "forceLoginMethod",
+            "forceLoginOrgUUID",
+        ] {
+            if let Some(v) = obj.get(key) {
+                if !v.is_null() {
+                    out_map.insert(key.to_string(), v.clone());
+                }
+            }
+        }
     }
-    for candidate in [".credentials.json", ".claude.json"] {
-        if claude_home.join(candidate).is_file() {
+
+    if let Some(guard_cmd) = readonly_guard_cmd {
+        out_map.insert(
+            "hooks".to_string(),
+            json!({
+                "PreToolUse": [
+                    {
+                        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": guard_cmd,
+                                "timeout": 10
+                            }
+                        ]
+                    }
+                ]
+            }),
+        );
+    } else {
+        out_map.insert("hooks".to_string(), Value::Object(Map::new()));
+    }
+
+    let serialized = format!("{}\n", serde_json::to_string_pretty(&Value::Object(out_map))?);
+    let needs_write = match std::fs::read_to_string(dest_path) {
+        Ok(existing) => existing != serialized,
+        Err(_) => true,
+    };
+    if needs_write {
+        atomic_write_file(dest_path, serialized.as_bytes())?;
+    }
+
+    Ok(ClaudeEnvSyncReport {
+        synced_env_keys,
+        settings_path: dest_path.to_string_lossy().to_string(),
+        changed: needs_write,
+    })
+}
+
+fn is_truthy_flag(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_non_empty_str(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn env_map_has_claude_auth(env: &Map<String, Value>) -> bool {
+    for (k, v) in env {
+        let Some(s) = v.as_str() else { continue };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+            || k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+            || k.eq_ignore_ascii_case("CLAUDE_CODE_OAUTH_TOKEN")
+            || k.eq_ignore_ascii_case("AWS_BEARER_TOKEN_BEDROCK")
+        {
+            return true;
+        }
+        if (k.eq_ignore_ascii_case("CLAUDE_CODE_USE_BEDROCK")
+            || k.eq_ignore_ascii_case("CLAUDE_CODE_USE_VERTEX")
+            || k.eq_ignore_ascii_case("CLAUDE_CODE_USE_FOUNDRY"))
+            && is_truthy_flag(trimmed)
+        {
             return true;
         }
     }
-    let settings = claude_home.join("settings.json");
+    false
+}
+
+/// Returns `true` if the current process environment already supplies Anthropic / cloud provider auth.
+pub fn has_claude_env_auth() -> bool {
+    for (k, v) in std::env::vars() {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+            || k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+            || k.eq_ignore_ascii_case("CLAUDE_CODE_OAUTH_TOKEN")
+            || k.eq_ignore_ascii_case("AWS_BEARER_TOKEN_BEDROCK")
+        {
+            return true;
+        }
+        if (k.eq_ignore_ascii_case("CLAUDE_CODE_USE_BEDROCK")
+            || k.eq_ignore_ascii_case("CLAUDE_CODE_USE_VERTEX")
+            || k.eq_ignore_ascii_case("CLAUDE_CODE_USE_FOUNDRY"))
+            && is_truthy_flag(trimmed)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn credentials_file_has_auth(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(clean) else {
+        return false;
+    };
+    if let Some(oauth) = val.get("claudeAiOauth").and_then(Value::as_object) {
+        if is_non_empty_str(oauth.get("accessToken")) || is_non_empty_str(oauth.get("refreshToken"))
+        {
+            return true;
+        }
+    }
+    is_non_empty_str(val.get("apiKey"))
+        || is_non_empty_str(val.get("accessToken"))
+        || is_non_empty_str(val.get("oauthToken"))
+}
+
+fn claude_global_json_has_auth(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(clean) else {
+        return false;
+    };
+    if let Some(acct) = val.get("oauthAccount").and_then(Value::as_object) {
+        if is_non_empty_str(acct.get("accountUuid"))
+            || is_non_empty_str(acct.get("emailAddress"))
+            || is_non_empty_str(acct.get("organizationUuid"))
+        {
+            return true;
+        }
+    }
+    is_non_empty_str(val.get("primaryApiKey"))
+}
+
+/// Strict fallback check whether `claude_dir` holds real Claude Code login credentials,
+/// account metadata, or API/cloud provider configuration.
+///
+/// Unlike a naive file-existence check, a bare `.claude.json` created solely for folder trust
+/// (`{"projects": {...}}`) returns `false` so Parley never reports a false-positive login.
+pub fn is_claude_dir_authenticated(claude_dir: &Path, is_isolated: bool) -> bool {
+    if !claude_dir.is_dir() {
+        return false;
+    }
+    if credentials_file_has_auth(&claude_dir.join(".credentials.json")) {
+        return true;
+    }
+    if claude_global_json_has_auth(&claude_dir.join(".claude.json")) {
+        return true;
+    }
+    if !is_isolated {
+        if let Some(home) = dirs::home_dir() {
+            if claude_global_json_has_auth(&home.join(".claude.json")) {
+                return true;
+            }
+        }
+    }
+    let settings = claude_dir.join("settings.json");
     if settings.is_file() {
         if let Ok(raw) = std::fs::read_to_string(&settings) {
             let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
             if let Ok(val) = serde_json::from_str::<Value>(clean) {
-                if let Some(env) = val.get("env").and_then(|v| v.as_object()) {
-                    if env.contains_key("ANTHROPIC_API_KEY")
-                        || env.contains_key("ANTHROPIC_AUTH_TOKEN")
-                    {
+                if is_non_empty_str(val.get("apiKeyHelper")) {
+                    return true;
+                }
+                if let Some(env) = val.get("env").and_then(Value::as_object) {
+                    if env_map_has_claude_auth(env) {
                         return true;
                     }
                 }
@@ -269,4 +489,9 @@ pub fn is_claude_home_initialized(claude_home: &Path) -> bool {
         }
     }
     false
+}
+
+/// Best-effort check whether isolated `claude-home` has real login credentials or relay env config.
+pub fn is_claude_home_initialized(claude_home: &Path) -> bool {
+    is_claude_dir_authenticated(claude_home, true)
 }

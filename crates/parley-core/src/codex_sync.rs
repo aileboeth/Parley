@@ -206,11 +206,81 @@ fn remove_dir_no_symlinks(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
+/// Parse `config.toml` for relative auxiliary file paths (`model_catalog_json`,
+/// `model_instructions_file`, `experimental_instructions_file`, both top-level and inside
+/// `[profiles.*]`) so custom setups (e.g. `cc-switch-model-catalog.json`) work inside the
+/// isolated Codex Shadow Home without `os error 2`.
+///
+/// Strictly rejects absolute paths, drive prefixes, and `..` traversal components.
+pub fn extract_codex_config_relative_files(config_toml_path: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string(config_toml_path) else {
+        return Vec::new();
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(val) = toml::from_str::<toml::Value>(clean) else {
+        return Vec::new();
+    };
+    let Some(tbl) = val.as_table() else {
+        return Vec::new();
+    };
+
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let collect_from_table = |t: &toml::map::Map<String, toml::Value>, out: &mut BTreeSet<PathBuf>| {
+        for key in [
+            "model_catalog_json",
+            "model_instructions_file",
+            "experimental_instructions_file",
+        ] {
+            let Some(raw_path) = t.get(key).and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                continue;
+            }
+            let mut safe = true;
+            let mut normalized = PathBuf::new();
+            for comp in p.components() {
+                match comp {
+                    std::path::Component::Normal(seg) => normalized.push(seg),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if safe && !normalized.as_os_str().is_empty() {
+                out.insert(normalized);
+            }
+        }
+    };
+
+    collect_from_table(tbl, &mut seen);
+    if let Some(profiles) = tbl.get("profiles").and_then(toml::Value::as_table) {
+        for prof in profiles.values() {
+            if let Some(ptbl) = prof.as_table() {
+                collect_from_table(ptbl, &mut seen);
+            }
+        }
+    }
+
+    seen.into_iter().collect()
+}
+
 /// Prepare `<PARLEY_HOME>/codex-home` as an isolated Codex Shadow Home.
 ///
 /// - When `isolate == false` or no source Codex home exists, returns `isolated: false`
 ///   so the caller gracefully falls back to Codex's default home.
-/// - Syncs ONLY `auth.json`, `config.toml`, `instructions.md`, and `skills/`.
+/// - Syncs ONLY `auth.json`, `config.toml`, `instructions.md`, `AGENTS.md`, `.env`,
+///   relative config-referenced catalog/instruction files (e.g. `model_catalog_json`),
+///   and `skills/`.
 /// - Never syncs `sessions/`, `archived_sessions/`, `sqlite/`, `history.jsonl`,
 ///   `session_index.jsonl`, `hooks.json`, or `*.sqlite*`.
 pub fn prepare_codex_shadow_home(
@@ -294,10 +364,12 @@ pub fn prepare_codex_shadow_home(
     let mut synced_items = Vec::new();
     let mut changed = false;
 
-    for (fname, prefer_newer_dst) in [
-        ("auth.json", true),
-        ("config.toml", false),
-        ("instructions.md", false),
+    for (fname, prefer_newer_dst, prune_if_absent) in [
+        ("auth.json", true, false),
+        ("config.toml", false, false),
+        ("instructions.md", false, true),
+        ("AGENTS.md", false, true),
+        (".env", false, true),
     ] {
         let src_file = src_dir.join(fname);
         let dst_file = parley_codex_home.join(fname);
@@ -312,13 +384,52 @@ pub fn prepare_codex_shadow_home(
                 }
                 Ok(SyncOutcome::Skipped) | Err(_) => {}
             }
-        } else if fname == "instructions.md"
+        } else if prune_if_absent
             && dst_file.is_file()
             && !is_symlink_or_reparse_point(&dst_file)
         {
             if std::fs::remove_file(&dst_file).is_ok() {
                 changed = true;
             }
+        }
+    }
+
+    // Sync any safe relative files referenced by `config.toml` (e.g. `model_catalog_json = "cc-switch-model-catalog.json"`).
+    let src_config_toml = src_dir.join("config.toml");
+    let norm_src_root = normalize_path(&src_dir);
+    let norm_dst_root = normalize_path(parley_codex_home);
+    for rel_path in extract_codex_config_relative_files(&src_config_toml) {
+        let src_aux = src_dir.join(&rel_path);
+        if !src_aux.is_file() || is_symlink_or_reparse_point(&src_aux) {
+            continue;
+        }
+        if !normalize_path(&src_aux).starts_with(&norm_src_root) {
+            continue;
+        }
+        let dst_aux = parley_codex_home.join(&rel_path);
+        if let Some(parent) = dst_aux.parent() {
+            if parent != parley_codex_home {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if !normalize_path(dst_aux.parent().unwrap_or(parley_codex_home)).starts_with(&norm_dst_root)
+        {
+            continue;
+        }
+        let label = rel_path.to_string_lossy().replace('\\', "/");
+        match sync_regular_file(&src_aux, &dst_aux, false) {
+            Ok(SyncOutcome::Updated) => {
+                if !synced_items.contains(&label) {
+                    synced_items.push(label);
+                }
+                changed = true;
+            }
+            Ok(SyncOutcome::Unchanged) => {
+                if !synced_items.contains(&label) {
+                    synced_items.push(label);
+                }
+            }
+            Ok(SyncOutcome::Skipped) | Err(_) => {}
         }
     }
 
