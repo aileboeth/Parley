@@ -413,20 +413,66 @@ async fn dispatch_request(
             Ok(json!({ "deleted": deleted, "repo_id": repo_id }))
         }
         "repos.config.update" => {
-            let repo_id = require_str(&params, "repo_id")?.to_string();
             let cfg_val = params.get("config").cloned().unwrap_or(Value::Null);
             let cfg: RepoConfig = serde_json::from_value(cfg_val)?;
-            let id_for_call = repo_id.clone();
             let eng = engine.clone();
-            let (path, saved) =
-                tokio::task::spawn_blocking(move || eng.update_repo_config(&id_for_call, cfg))
-                    .await
-                    .map_err(|e| ParleyError::Runner(e.to_string()))??;
-            Ok(json!({
-                "repo_id": repo_id,
-                "config_path": path.to_string_lossy(),
-                "config": saved
-            }))
+            if let Some(repo_id) = params
+                .get("repo_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+            {
+                let id_for_call = repo_id.clone();
+                let (path, saved) =
+                    tokio::task::spawn_blocking(move || eng.update_repo_config(&id_for_call, cfg))
+                        .await
+                        .map_err(|e| ParleyError::Runner(e.to_string()))??;
+                Ok(json!({
+                    "repo_id": repo_id,
+                    "config_path": path.to_string_lossy(),
+                    "config": saved
+                }))
+            } else {
+                let repo_path = params
+                    .get("path")
+                    .or_else(|| params.get("repo_path"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        ParleyError::InvalidInput("Missing required string `repo_id`".to_string())
+                    })?
+                    .to_string();
+                let p_for_call = repo_path.clone();
+                let (path, saved) = tokio::task::spawn_blocking(move || {
+                    eng.update_repo_local_config(std::path::Path::new(&p_for_call), cfg)
+                })
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+                Ok(json!({
+                    "path": repo_path,
+                    "config_path": path.to_string_lossy(),
+                    "config": saved
+                }))
+            }
+        }
+        "repos.config.clear_local" => {
+            let path = params
+                .get("path")
+                .or_else(|| params.get("repo_path"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    ParleyError::InvalidInput("Missing required string `path`".to_string())
+                })?
+                .to_string();
+            let path_for_call = path.clone();
+            let eng = engine.clone();
+            let cleared = tokio::task::spawn_blocking(move || {
+                eng.clear_repo_local_config(std::path::Path::new(&path_for_call))
+            })
+            .await
+            .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(json!({ "path": path, "cleared": cleared }))
         }
         "repos.trust_status" => {
             let path = require_str(&params, "path")?.to_string();
@@ -829,6 +875,32 @@ async fn dispatch_request(
                 .await
                 .map_err(|e| ParleyError::Git(e.to_string()))??;
             Ok(serde_json::to_value(res)?)
+        }
+        "rooms.workspace_health" => {
+            let room_id = require_str(&params, "room_id")?.to_string();
+            let eng = engine.clone();
+            let health = tokio::task::spawn_blocking(move || eng.get_room_workspace_health(&room_id))
+                .await
+                .map_err(|e| ParleyError::Git(e.to_string()))??;
+            Ok(serde_json::to_value(health)?)
+        }
+        "rooms.recover_slot" => {
+            let room_id = require_str(&params, "room_id")?;
+            let vendor = Vendor::from_str(require_str(&params, "vendor")?)?;
+            let save_patch = params
+                .get("save_patch")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Ok(serde_json::to_value(
+                engine
+                    .recover_room_slot(room_id, vendor, save_patch)
+                    .await?,
+            )?)
+        }
+        "rooms.abort_git_op" => {
+            let room_id = require_str(&params, "room_id")?;
+            let aborted_op = engine.abort_main_paused_git_op(room_id).await?;
+            Ok(json!({ "room_id": room_id, "aborted_op": aborted_op }))
         }
         other => Err(ParleyError::InvalidInput(format!(
             "Unknown IPC method: {other}"

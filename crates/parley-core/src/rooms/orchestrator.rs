@@ -17,18 +17,24 @@ use crate::config::{
     normalize_path, repo_config_trust, repo_slug, to_posix_string, ParleyConfig, RepoConfig,
 };
 use crate::diff_parser::parse_unified_diff;
-use crate::engine::ParleyEngine;
+use crate::engine::{
+    build_write_extra_allowed_cmds, format_turn_timeout_error_for_engine,
+    resolve_effective_req_timeout_sec, ParleyEngine,
+};
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_room_stream_line, RoomStreamChunk};
 use crate::git_ops::{
-    branch_ahead_count_checked, branch_exists, build_seat_env, delete_branch_if_exists,
-    detach_worktree_from_branch, get_current_branch, get_dirty_files, get_symbolic_branch,
-    is_ancestor, list_parley_branches, resolve_commit, run_git, run_git_bytes,
-    run_git_bytes_with_stdin, run_git_with_fallback_identity, run_git_with_stdin,
-    validate_git_repo, worktree_fingerprint, WorktreeManager,
+    abort_paused_git_op, branch_ahead_count_checked, branch_exists, build_seat_env,
+    delete_branch_if_exists, detach_worktree_from_branch, detect_paused_git_op,
+    export_dirty_worktree_patch, get_current_branch, get_dirty_files, get_symbolic_branch,
+    is_ancestor, list_dirty_worktree_files, list_parley_branches, reset_and_clean_worktree,
+    resolve_commit, run_git, run_git_bytes, run_git_bytes_with_stdin,
+    run_git_with_fallback_identity, run_git_with_stdin, validate_git_repo, worktree_fingerprint,
+    WorktreeManager,
 };
 use crate::models::{
-    CleanupResult, JobKind, MergePreview, MergeResult, StructuredDiff, UnblockAction, Vendor,
+    BrokenSlotInfo, CleanupResult, JobKind, MergePreview, MergeResult, PausedGitOp,
+    RoomWorkspaceHealth, SlotRecoveryResult, StructuredDiff, UnblockAction, Vendor,
 };
 use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason};
 use crate::rooms::models::{
@@ -136,6 +142,14 @@ impl RoomControl {
             .lock()
             .expect("active_cancels lock")
             .len()
+    }
+
+    pub fn has_active_vendor_run(&self, vendor: Vendor) -> bool {
+        self.active_cancels
+            .lock()
+            .expect("active_cancels lock")
+            .values()
+            .any(|(v, _)| *v == vendor)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -3803,11 +3817,14 @@ impl ParleyEngine {
             let spill_dir = cfg.spills_dir().join(room_id);
             let step_counter = Arc::new(AtomicU64::new(0));
             // Surface untrusted `.parley.toml` warnings on Write turns, and also on Read-only turns
-            // when `review_extra_allowed_cmds` or a `.parley.toml` parse error affected the turn.
+            // when `review_extra_allowed_cmds`, a `.parley.toml` parse error, or a corrupted local
+            // override affected the turn.
             if let Some(w) = untrusted_cfg_warning.as_ref() {
                 let surface_on_ro = mode == RoomTurnMode::Readonly && {
                     let t = repo_config_trust(&cfg, &repo_path);
-                    !t.review_extra_allowed_cmds.is_empty() || t.parse_error.is_some()
+                    !t.review_extra_allowed_cmds.is_empty()
+                        || t.parse_error.is_some()
+                        || t.has_local_override
                 };
                 if mode == RoomTurnMode::Write || surface_on_ro {
                     pre_warnings.push(w.clone());
@@ -4062,13 +4079,19 @@ impl ParleyEngine {
                     }
                 });
 
-            let timeout = timeout_sec.unwrap_or_else(|| {
-                if mode == RoomTurnMode::Write {
-                    repo_cfg.turn_timeout_sec
-                } else {
-                    repo_cfg.readonly_timeout_sec
-                }
-            }) as f64;
+            let timeout = resolve_effective_req_timeout_sec(
+                &cfg,
+                if is_pure_chat { None } else { Some(&repo_path) },
+                &repo_cfg,
+                untrusted_cfg_warning.as_deref(),
+                timeout_sec,
+                mode == RoomTurnMode::Write,
+            );
+            let extra_allowed_cmds = if mode == RoomTurnMode::Write {
+                build_write_extra_allowed_cmds(&repo_cfg)
+            } else {
+                repo_cfg.review_extra_allowed_cmds.clone()
+            };
 
             let custom_prompt =
                 Some(room.custom_system_prompt.as_str()).filter(|s| !s.trim().is_empty());
@@ -4155,7 +4178,7 @@ impl ParleyEngine {
                     schema: None,
                     model: model.clone(),
                     effort: effort.clone(),
-                    extra_allowed_cmds: repo_cfg.review_extra_allowed_cmds.clone(),
+                    extra_allowed_cmds: extra_allowed_cmds.clone(),
                     skip_git_repo_check: is_pure_chat,
                     stream_partial_text: true,
                     disable_all_tools: is_pure_chat,
@@ -5958,13 +5981,25 @@ impl ParleyEngine {
 
             let status = if cancelled {
                 RoomMessageStatus::Cancelled
-            } else if t_res.ok {
+            } else if t_res.ok && !t_res.timed_out {
                 RoomMessageStatus::Done
             } else {
                 RoomMessageStatus::Error
             };
 
-            let mut error_text = t_res.error.clone();
+            let mut error_text = if !cancelled && t_res.timed_out {
+                format_turn_timeout_error_for_engine(vendor, &t_res, &cfg)
+            } else {
+                t_res.error.clone()
+            };
+            if status == RoomMessageStatus::Error && t_res.timed_out {
+                let step_label = if t_res.timed_out_idle {
+                    "Idle timeout"
+                } else {
+                    "Turn timeout"
+                };
+                self.push_info_step(room_id, msg_id, vendor, &step_counter, step_label, &error_text);
+            }
             if status == RoomMessageStatus::Error {
                 let sid_for_msg = if member.native_session_id.is_empty() {
                     t_res.session_id.as_str()
@@ -7077,6 +7112,312 @@ impl ParleyEngine {
             conflict_files: Vec::new(),
             warnings,
         })
+    }
+
+    // --- Workspace Health & Recovery (P0-4) ---
+
+    /// Inspect a room's workspace health: detects paused Git operations (`MERGE_HEAD`, rebase,
+    /// cherry-pick, revert) in the bound repository, and (in `Isolated` mode) checks each enabled
+    /// vendor's worktree slot for quarantine, dirty/untracked files, or paused Git ops while
+    /// skipping any vendor with an active in-flight turn.
+    pub fn get_room_workspace_health(&self, room_id: &str) -> Result<RoomWorkspaceHealth> {
+        let Some(room) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        if room.repo_path.trim().is_empty() {
+            return Ok(RoomWorkspaceHealth {
+                room_id: room.room_id,
+                repo_path: String::new(),
+                paused_git_op: None,
+                broken_slots: Vec::new(),
+            });
+        }
+
+        let norm_repo = normalize_path(Path::new(&room.repo_path));
+        let repo_key = norm_repo.to_string_lossy().to_string();
+        let paused_git_op = if norm_repo.is_dir() {
+            detect_paused_git_op(&norm_repo).map(|kind| PausedGitOp {
+                detail: describe_paused_git_op(&kind),
+                kind,
+            })
+        } else {
+            None
+        };
+
+        let mut broken_slots = Vec::new();
+        if room.edit_mode == RoomEditMode::Isolated {
+            let cfg = self.config_snapshot();
+            let ctrl = self.room_control(room_id);
+            let members = self.inner.storage.list_room_members(room_id)?;
+            for member in members.into_iter().filter(|m| m.enabled) {
+                let vendor = member.vendor;
+                if ctrl.has_active_vendor_run(vendor) {
+                    continue;
+                }
+                let slot_lock = self.slot_resource_lock(&norm_repo, vendor);
+                let Ok(_slot_guard) = slot_lock.try_lock() else {
+                    continue;
+                };
+                let slot = self.inner.storage.get_slot(&repo_key, vendor.as_str())?;
+                let wt_path = slot
+                    .as_ref()
+                    .filter(|s| !s.worktree_path.trim().is_empty())
+                    .map(|s| PathBuf::from(&s.worktree_path))
+                    .unwrap_or_else(|| {
+                        WorktreeManager::worktree_path_for(&cfg, &norm_repo, vendor.as_str())
+                    });
+                let quarantined = slot.as_ref().map(|s| s.quarantined).unwrap_or(false);
+                let quarantine_reason = slot
+                    .as_ref()
+                    .map(|s| s.quarantine_reason.clone())
+                    .unwrap_or_default();
+                let (dirty_files, paused_op) = if wt_path.join(".git").exists() {
+                    (
+                        list_dirty_worktree_files(&wt_path).unwrap_or_default(),
+                        detect_paused_git_op(&wt_path),
+                    )
+                } else {
+                    (Vec::new(), None)
+                };
+
+                if quarantined || !dirty_files.is_empty() || paused_op.is_some() {
+                    let mut reasons: Vec<String> = Vec::new();
+                    if quarantined {
+                        if quarantine_reason.trim().is_empty() {
+                            reasons.push("Slot is quarantined".to_string());
+                        } else {
+                            reasons.push(format!("Quarantined: {}", quarantine_reason.trim()));
+                        }
+                    }
+                    if let Some(ref op) = paused_op {
+                        reasons.push(format!("Paused git {op} in progress"));
+                    }
+                    if !dirty_files.is_empty() {
+                        reasons.push(format!("{} dirty/untracked file(s)", dirty_files.len()));
+                    }
+                    broken_slots.push(BrokenSlotInfo {
+                        vendor,
+                        worktree_path: wt_path.to_string_lossy().to_string(),
+                        quarantined,
+                        dirty_files,
+                        paused_op,
+                        reason: reasons.join("; "),
+                    });
+                }
+            }
+        }
+
+        Ok(RoomWorkspaceHealth {
+            room_id: room.room_id,
+            repo_path: room.repo_path,
+            paused_git_op,
+            broken_slots,
+        })
+    }
+
+    /// Recover a broken or quarantined vendor worktree slot for a repo-bound room: optionally
+    /// exports all dirty/untracked edits into `<parley_home>/data/recovery/*.patch`, resets &
+    /// cleans the worktree (aborting any paused git op inside it), clears quarantine in SQLite,
+    /// and emits `room.slot.recovered`.
+    pub async fn recover_room_slot(
+        &self,
+        room_id: &str,
+        vendor: Vendor,
+        save_patch: bool,
+    ) -> Result<SlotRecoveryResult> {
+        let Some(room) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        if room.repo_path.trim().is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "Pure discussion room has no repository worktree slot to recover".to_string(),
+            ));
+        }
+
+        // Strict global lock hierarchy: member_lock (if vendor is in room) -> slot_lock.
+        let _member_guard = if self
+            .inner
+            .storage
+            .get_room_member(room_id, vendor)?
+            .is_some()
+        {
+            Some(
+                self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()))
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+
+        // Re-read room under lock in case it was deleted or detached while waiting.
+        let Some(room) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        if room.repo_path.trim().is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "Pure discussion room has no repository worktree slot to recover".to_string(),
+            ));
+        }
+
+        let norm_repo = normalize_path(Path::new(&room.repo_path));
+        let repo_key = norm_repo.to_string_lossy().to_string();
+        let slot_lock = self.slot_resource_lock(&norm_repo, vendor);
+        let _slot_guard = slot_lock.lock().await;
+
+        let cfg = self.config_snapshot();
+        let slot = self.inner.storage.get_slot(&repo_key, vendor.as_str())?;
+        let wt_path = slot
+            .as_ref()
+            .filter(|s| !s.worktree_path.trim().is_empty())
+            .map(|s| PathBuf::from(&s.worktree_path))
+            .unwrap_or_else(|| {
+                WorktreeManager::worktree_path_for(&cfg, &norm_repo, vendor.as_str())
+            });
+
+        let wt_for_task = wt_path.clone();
+        let recovery_dir = cfg.data_dir().join("recovery");
+        let slug = repo_slug(&norm_repo);
+        let vendor_str = vendor.as_str().to_string();
+        let (saved_patch_path, aborted_op, did_reset) =
+            tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>, bool)> {
+                if !wt_for_task.join(".git").exists() {
+                    return Ok((None, None, false));
+                }
+                let saved = if save_patch {
+                    let ts_ms = chrono::Utc::now().timestamp_millis();
+                    let mut out_path =
+                        recovery_dir.join(format!("{slug}_{vendor_str}_{ts_ms}.patch"));
+                    if out_path.exists() {
+                        let suffix = &Uuid::new_v4().simple().to_string()[..6];
+                        out_path = recovery_dir
+                            .join(format!("{slug}_{vendor_str}_{ts_ms}_{suffix}.patch"));
+                    }
+                    if export_dirty_worktree_patch(&wt_for_task, &out_path)? {
+                        Some(out_path.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let aborted = reset_and_clean_worktree(&wt_for_task)?;
+                Ok((saved, aborted, true))
+            })
+            .await
+            .map_err(|e| ParleyError::Git(format!("slot recovery join error: {e}")))??;
+
+        let mut cleared_quarantine = false;
+        if let Some(s) = slot {
+            if s.quarantined {
+                self.inner.storage.upsert_slot(
+                    &repo_key,
+                    vendor.as_str(),
+                    &s.worktree_path,
+                    s.port,
+                    None,
+                    Some(false),
+                    Some(""),
+                    Some(""),
+                )?;
+                cleared_quarantine = true;
+                self.inner.events.emit(
+                    "slot.updated",
+                    json!({
+                        "repo_path": repo_key,
+                        "vendor": vendor.as_str(),
+                        "quarantined": false,
+                    }),
+                    "",
+                );
+            }
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref op) = aborted_op {
+            parts.push(format!("aborted paused git {op}"));
+        }
+        if let Some(ref p) = saved_patch_path {
+            let fname = Path::new(p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(p.as_str());
+            parts.push(format!("saved backup patch `{fname}`"));
+        }
+        if did_reset {
+            parts.push("reset and cleaned worktree".to_string());
+        }
+        if cleared_quarantine {
+            parts.push("cleared slot quarantine".to_string());
+        }
+        let message = if parts.is_empty() {
+            format!("{} worktree slot is clean.", vendor.display_name())
+        } else {
+            format!("Recovered {} slot: {}.", vendor.display_name(), parts.join(", "))
+        };
+
+        let result = SlotRecoveryResult {
+            room_id: room_id.to_string(),
+            vendor,
+            worktree_path: wt_path.to_string_lossy().to_string(),
+            saved_patch_path,
+            cleared_quarantine,
+            aborted_op,
+            message,
+        };
+        self.inner.events.emit(
+            "room.slot.recovered",
+            json!({
+                "room_id": room_id,
+                "vendor": vendor.as_str(),
+                "result": &result,
+            }),
+            room_id,
+        );
+        Ok(result)
+    }
+
+    /// Abort a paused Git operation (`merge`, `rebase`, `cherry-pick`, or `revert`) in the room's
+    /// bound main repository, emitting `room.git_op.aborted` and returning the aborted op kind.
+    pub async fn abort_main_paused_git_op(&self, room_id: &str) -> Result<String> {
+        let Some(room) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        if room.repo_path.trim().is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "Pure discussion room has no bound repository".to_string(),
+            ));
+        }
+
+        let repo_path = normalize_path(Path::new(&room.repo_path));
+        let rw = self.direct_repo_rwlock(&repo_path);
+        let _guard = rw.write().await;
+
+        let rp_c = repo_path.clone();
+        let op_kind = tokio::task::spawn_blocking(move || abort_paused_git_op(&rp_c))
+            .await
+            .map_err(|e| ParleyError::Git(format!("abort git op join error: {e}")))??;
+
+        self.inner.events.emit(
+            "room.git_op.aborted",
+            json!({
+                "room_id": room_id,
+                "repo_path": repo_path.to_string_lossy(),
+                "op": &op_kind,
+            }),
+            room_id,
+        );
+        Ok(op_kind)
+    }
+}
+
+fn describe_paused_git_op(kind: &str) -> String {
+    match kind {
+        "merge" => "Paused git merge in progress (MERGE_HEAD present)".to_string(),
+        "rebase" => "Paused git rebase in progress".to_string(),
+        "cherry-pick" => "Paused git cherry-pick in progress (CHERRY_PICK_HEAD present)".to_string(),
+        "revert" => "Paused git revert in progress (REVERT_HEAD present)".to_string(),
+        other => format!("Paused git operation `{other}` in progress"),
     }
 }
 

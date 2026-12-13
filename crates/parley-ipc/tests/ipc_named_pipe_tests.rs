@@ -759,3 +759,194 @@ async fn named_pipe_ipc_hardening_pipe_case_trust_validation_oversized_line_and_
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_p0_settings_local_config_and_workspace_recovery() {
+    use parley_core::git_ops::{
+        detect_paused_git_op, get_dirty_files, list_dirty_worktree_files, WorktreeManager,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("p0-ipc-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "IPC P0"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "p0@parley.local"], true).unwrap();
+    std::fs::write(repo_dir.join("app.txt"), "base\n").unwrap();
+    std::fs::write(repo_dir.join(".parley.toml"), "test_cmd = \"echo repo_default\"\n").unwrap();
+    run_git(&repo_dir, &["add", "-A"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "init"], true).unwrap();
+
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // 1. P0-1 & P0-2 settings roundtrip over IPC (with clamping).
+    let settings = client
+        .call(
+            "settings.update",
+            json!({
+                "claude_write_permission": "full_access",
+                "claude_load_project_instructions": false,
+                "idle_timeout_sec": 300,
+                "max_turn_timeout_sec": 99999
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings["claude_write_permission"], "full_access");
+    assert_eq!(settings["claude_load_project_instructions"], false);
+    assert_eq!(settings["idle_timeout_sec"], 300);
+    assert_eq!(settings["max_turn_timeout_sec"], 14400);
+
+    // 2. P0-3 off-repo local override via repos.config.update & repos.config.clear_local.
+    let reg = client
+        .call(
+            "repos.register",
+            json!({ "path": repo_dir.to_string_lossy(), "name": "P0Repo" }),
+        )
+        .await
+        .unwrap();
+    let repo_id = reg["repo_id"].as_str().unwrap().to_string();
+
+    let updated = client
+        .call(
+            "repos.config.update",
+            json!({
+                "repo_id": repo_id,
+                "config": { "test_cmd": "echo local_ipc_ok" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["config"]["test_cmd"], "echo local_ipc_ok");
+    assert!(
+        get_dirty_files(&repo_dir).unwrap().is_empty(),
+        "IPC repos.config.update must not dirty the repository"
+    );
+
+    let trust_before = client
+        .call("repos.trust_status", json!({ "path": repo_dir.to_string_lossy() }))
+        .await
+        .unwrap();
+    assert_eq!(trust_before["has_local_override"], true);
+
+    let cleared1 = client
+        .call(
+            "repos.config.clear_local",
+            json!({ "path": repo_dir.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared1["cleared"], true);
+
+    let cleared2 = client
+        .call(
+            "repos.config.clear_local",
+            json!({ "path": repo_dir.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared2["cleared"], false);
+
+    let trust_after = client
+        .call("repos.trust_status", json!({ "path": repo_dir.to_string_lossy() }))
+        .await
+        .unwrap();
+    assert_eq!(trust_after["has_local_override"], false);
+
+    // 3. P0-4 workspace health, slot recovery, and main paused git-op abort over IPC.
+    let created = client
+        .call(
+            "rooms.create",
+            json!({
+                "title": "IPC Recovery Room",
+                "repo_path": repo_dir.to_string_lossy(),
+                "edit_mode": "isolated",
+                "members": ["claude"]
+            }),
+        )
+        .await
+        .unwrap();
+    let rid = created["room"]["room_id"].as_str().unwrap().to_string();
+
+    // Create Claude's worktree slot via WorktreeManager, dirty it, and quarantine it.
+    let cfg = engine.config_snapshot();
+    let wm = WorktreeManager::new(engine.storage().clone());
+    let slot = wm
+        .ensure_slot(&cfg, &repo_dir, "claude", "main", &parley_core::RepoConfig::default())
+        .unwrap();
+    let claude_wt = std::path::PathBuf::from(&slot.worktree_path);
+    std::fs::write(claude_wt.join("dirty_ipc.txt"), "unsaved wip\n").unwrap();
+    engine
+        .storage()
+        .upsert_slot(
+            &slot.repo_path,
+            "claude",
+            &slot.worktree_path,
+            slot.port,
+            None,
+            Some(true),
+            Some("ipc_q"),
+            Some("Quarantined in IPC test"),
+        )
+        .unwrap();
+
+    // Create a real MERGE_HEAD conflict on the main repository.
+    run_git(&repo_dir, &["checkout", "-q", "-b", "ipc-conflict"], true).unwrap();
+    std::fs::write(repo_dir.join("app.txt"), "side\n").unwrap();
+    run_git(&repo_dir, &["add", "app.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "side"], true).unwrap();
+    run_git(&repo_dir, &["checkout", "-q", "main"], true).unwrap();
+    std::fs::write(repo_dir.join("app.txt"), "main\n").unwrap();
+    run_git(&repo_dir, &["add", "app.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "main"], true).unwrap();
+    let m = run_git(&repo_dir, &["merge", "ipc-conflict"], false).unwrap();
+    assert_ne!(m.exit_code, 0);
+
+    let health = client
+        .call("rooms.workspace_health", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    assert_eq!(health["paused_git_op"]["kind"], "merge");
+    let broken = health["broken_slots"].as_array().unwrap();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0]["vendor"], "claude");
+    assert_eq!(broken[0]["quarantined"], true);
+    assert!(broken[0]["dirty_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "dirty_ipc.txt"));
+
+    let recovered = client
+        .call(
+            "rooms.recover_slot",
+            json!({ "room_id": rid, "vendor": "claude", "save_patch": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered["cleared_quarantine"], true);
+    let saved_patch = recovered["saved_patch_path"].as_str().unwrap();
+    assert!(std::path::Path::new(saved_patch).is_file());
+    assert!(list_dirty_worktree_files(&claude_wt).unwrap().is_empty());
+
+    let aborted = client
+        .call("rooms.abort_git_op", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    assert_eq!(aborted["aborted_op"], "merge");
+    assert!(detect_paused_git_op(&repo_dir).is_none());
+
+    let health_after = client
+        .call("rooms.workspace_health", json!({ "room_id": rid }))
+        .await
+        .unwrap();
+    assert!(health_after["paused_git_op"].is_null());
+    assert!(health_after["broken_slots"].as_array().unwrap().is_empty());
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

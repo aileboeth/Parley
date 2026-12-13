@@ -19,8 +19,8 @@ use parley_core::{
     MergeRequest, ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest,
     RoomDetail, RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord,
     RoomMergeRequest, RoomRecord, RoomSearchRequest, RoomSearchResult, RoomWaitRequest,
-    SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
-    WaitMode, WaitRequest,
+    RoomWorkspaceHealth, SendRoomMessageRequest, SlotRecoveryResult, UnblockAction,
+    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -63,19 +63,22 @@ enum Commands {
 
     /// List or register git repositories
     Repos {
-        #[arg(long, conflicts_with_all = ["trust_status", "trust"])]
+        #[arg(long, conflicts_with_all = ["trust_status", "trust", "clear_local"])]
         add: Option<PathBuf>,
         #[arg(long, default_value = "")]
         name: String,
         /// Show whether this repository's .parley.toml commands may run
-        #[arg(long, conflicts_with_all = ["add", "trust"])]
+        #[arg(long, conflicts_with_all = ["add", "trust", "clear_local"])]
         trust_status: Option<PathBuf>,
         /// Trust the commands in this repository's .parley.toml as they are now
-        #[arg(long, conflicts_with_all = ["add", "trust_status"])]
+        #[arg(long, conflicts_with_all = ["add", "trust_status", "clear_local"])]
         trust: Option<PathBuf>,
         /// Optional SHA-256 fingerprint from `--trust-status` to guard against TOCTOU edits
-        #[arg(long, requires = "trust", conflicts_with_all = ["add", "trust_status"])]
+        #[arg(long, requires = "trust", conflicts_with_all = ["add", "trust_status", "clear_local"])]
         fingerprint: Option<String>,
+        /// Remove the off-repo local configuration override for this repository
+        #[arg(long, conflicts_with_all = ["add", "trust_status", "trust", "fingerprint"])]
+        clear_local: Option<PathBuf>,
     },
 
     /// Delegate a coding task (or follow up in the same native session with --job)
@@ -456,6 +459,28 @@ enum RoomCommands {
     },
     /// Delete a room and clean up all its native CLI sessions
     Delete { room_id: String },
+    /// Inspect room repository and isolated worktree slot health
+    Health {
+        room_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recover a broken or quarantined vendor worktree slot
+    RecoverSlot {
+        room_id: String,
+        vendor: String,
+        /// Skip exporting dirty/untracked changes to a backup patch before resetting
+        #[arg(long)]
+        no_patch: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Abort a paused Git operation (merge/rebase/cherry-pick/revert) in the room's bound repo
+    AbortGitOp {
+        room_id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 enum Backend {
@@ -642,6 +667,22 @@ fn dispatch_standalone<'a>(
                         .map_err(map_err)
                         .and_then(|v| serde_json::to_value(v).map_err(json_err))
                 })
+            };
+            Box::pin(std::future::ready(res))
+        }
+        "repos.config.clear_local" => {
+            let path = params
+                .get("path")
+                .or_else(|| params.get("repo_path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let res = if path.trim().is_empty() {
+                Err("Missing required string `path`".to_string())
+            } else {
+                engine
+                    .clear_repo_local_config(Path::new(path))
+                    .map_err(map_err)
+                    .map(|cleared| json!({ "path": path, "cleared": cleared }))
             };
             Box::pin(std::future::ready(res))
         }
@@ -1031,6 +1072,35 @@ fn dispatch_standalone<'a>(
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
         }
+        "rooms.workspace_health" => {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let res = engine
+                .get_room_workspace_health(rid)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "rooms.recover_slot" => Box::pin(async move {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let v = Vendor::from_str(params.get("vendor").and_then(Value::as_str).unwrap_or(""))
+                .map_err(map_err)?;
+            let save_patch = params
+                .get("save_patch")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            serde_json::to_value(
+                engine
+                    .recover_room_slot(rid, v, save_patch)
+                    .await
+                    .map_err(map_err)?,
+            )
+            .map_err(json_err)
+        }),
+        "rooms.abort_git_op" => Box::pin(async move {
+            let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
+            let aborted_op = engine.abort_main_paused_git_op(rid).await.map_err(map_err)?;
+            Ok(json!({ "room_id": rid, "aborted_op": aborted_op }))
+        }),
         other => Box::pin(std::future::ready(Err(format!(
             "Unsupported standalone method: {other}"
         )))),
@@ -1391,6 +1461,7 @@ fn run<'a>(
             trust_status,
             trust,
             fingerprint,
+            clear_local,
         } => {
             let require_non_empty_path = |p: &Path, flag: &str| -> Result<String, String> {
                 if p.as_os_str().to_string_lossy().trim().is_empty() {
@@ -1398,7 +1469,13 @@ fn run<'a>(
                 }
                 Ok(normalize_path(p).to_string_lossy().to_string())
             };
-            if let Some(path) = trust_status {
+            if let Some(path) = clear_local {
+                let abs = require_non_empty_path(&path, "--clear-local")?;
+                let res = backend
+                    .call("repos.config.clear_local", json!({ "path": abs }))
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else if let Some(path) = trust_status {
                 let abs = require_non_empty_path(&path, "--trust-status")?;
                 let res = backend
                     .call("repos.trust_status", json!({ "path": abs }))
@@ -2492,6 +2569,94 @@ fn run_room_command<'a>(
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
+        RoomCommands::Health {
+            room_id,
+            json: as_json,
+        } => {
+            let res = backend
+                .call("rooms.workspace_health", json!({ "room_id": room_id }))
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let health: RoomWorkspaceHealth =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                if health.paused_git_op.is_none() && health.broken_slots.is_empty() {
+                    println!("room_id={} status=healthy", health.room_id);
+                } else {
+                    println!(
+                        "room_id={} status=needs_attention repo={}",
+                        health.room_id, health.repo_path
+                    );
+                    if let Some(op) = &health.paused_git_op {
+                        println!("  main_paused_op={} ({})", op.kind, op.detail);
+                    }
+                    for slot in &health.broken_slots {
+                        println!(
+                            "  slot={} quarantined={} dirty={} paused_op={} reason={}",
+                            slot.vendor,
+                            slot.quarantined,
+                            slot.dirty_files.len(),
+                            slot.paused_op.as_deref().unwrap_or("none"),
+                            slot.reason
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+        RoomCommands::RecoverSlot {
+            room_id,
+            vendor,
+            no_patch,
+            json: as_json,
+        } => {
+            let v = Vendor::from_str(&vendor).map_err(|e| e.to_string())?;
+            let res = backend
+                .call(
+                    "rooms.recover_slot",
+                    json!({
+                        "room_id": room_id,
+                        "vendor": v.as_str(),
+                        "save_patch": !no_patch,
+                    }),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let rec: SlotRecoveryResult =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                println!(
+                    "room_id={} vendor={} cleared_quarantine={} aborted_op={} patch={} {}",
+                    rec.room_id,
+                    rec.vendor,
+                    rec.cleared_quarantine,
+                    rec.aborted_op.as_deref().unwrap_or("none"),
+                    rec.saved_patch_path.as_deref().unwrap_or("none"),
+                    rec.message
+                );
+            }
+            Ok(0)
+        }
+        RoomCommands::AbortGitOp {
+            room_id,
+            json: as_json,
+        } => {
+            let res = backend
+                .call("rooms.abort_git_op", json!({ "room_id": room_id }))
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let op = res
+                    .get("aborted_op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                println!("room_id={room_id} aborted_op={op}");
+            }
+            Ok(0)
+        }
         }
     })
 }
@@ -3047,6 +3212,80 @@ mod tests {
         assert!(parse(&["parley", "repos", "--add", ".", "--trust", "."]).is_err());
         assert!(parse(&["parley", "repos", "--trust", ".", "--trust-status", "."]).is_err());
         assert!(parse(&["parley", "repos", "--add", ".", "--trust-status", "."]).is_err());
+        assert!(parse(&["parley", "repos", "--clear-local", ".", "--add", "."]).is_err());
+        assert!(parse(&["parley", "repos", "--clear-local", ".", "--trust", "."]).is_err());
+        assert!(parse(&["parley", "repos", "--clear-local", ".", "--trust-status", "."]).is_err());
+        assert!(parse(&["parley", "repos", "--clear-local", ".", "--fingerprint", "abc"]).is_err());
+
+        let clear_local = parse(&["parley", "repos", "--clear-local", "C:\\repo"]).unwrap();
+        assert!(matches!(
+            clear_local.command,
+            Commands::Repos {
+                clear_local: Some(ref p),
+                ..
+            } if p == Path::new("C:\\repo")
+        ));
+    }
+
+    #[test]
+    fn parse_p0_workspace_health_and_recovery_commands() {
+        let health = parse(&["parley", "room", "health", "rm_1234", "--json"]).unwrap();
+        assert!(matches!(
+            health.command,
+            Commands::Room {
+                action: RoomCommands::Health {
+                    ref room_id,
+                    json: true
+                }
+            } if room_id == "rm_1234"
+        ));
+
+        let recover = parse(&[
+            "parley",
+            "room",
+            "recover-slot",
+            "rm_1234",
+            "claude",
+            "--no-patch",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            recover.command,
+            Commands::Room {
+                action: RoomCommands::RecoverSlot {
+                    ref room_id,
+                    ref vendor,
+                    no_patch: true,
+                    json: true
+                }
+            } if room_id == "rm_1234" && vendor == "claude"
+        ));
+
+        let recover_default =
+            parse(&["parley", "room", "recover-slot", "rm_1234", "codex"]).unwrap();
+        assert!(matches!(
+            recover_default.command,
+            Commands::Room {
+                action: RoomCommands::RecoverSlot {
+                    ref room_id,
+                    ref vendor,
+                    no_patch: false,
+                    json: false
+                }
+            } if room_id == "rm_1234" && vendor == "codex"
+        ));
+
+        let abort = parse(&["parley", "room", "abort-git-op", "rm_1234", "--json"]).unwrap();
+        assert!(matches!(
+            abort.command,
+            Commands::Room {
+                action: RoomCommands::AbortGitOp {
+                    ref room_id,
+                    json: true
+                }
+            } if room_id == "rm_1234"
+        ));
     }
 
     #[test]

@@ -8,10 +8,13 @@ use tempfile::TempDir;
 use parley_core::config::{ParleyConfig, RepoConfig};
 use parley_core::diff_parser::parse_unified_diff;
 use parley_core::git_ops::{
-    build_local_git_env, build_seat_env, delete_branch_if_exists, detach_worktree_from_branch,
-    get_dirty_files, is_ignorable_agy_empty_dir, run_git, run_git_with_fallback_identity,
+    abort_paused_git_op, build_local_git_env, build_seat_env, delete_branch_if_exists,
+    detach_worktree_from_branch, detect_paused_git_op, export_dirty_worktree_patch,
+    get_dirty_files, is_ignorable_agy_empty_dir, list_dirty_worktree_files,
+    reset_and_clean_worktree, run_git, run_git_with_fallback_identity,
     wait_for_index_lock_with_budget, IndexLockWaitOutcome, WorktreeManager,
 };
+use parley_core::error::ParleyError;
 use parley_core::models::DiffLineKind;
 use parley_core::safety::stage_scan_and_commit;
 use parley_core::storage::Storage;
@@ -743,4 +746,376 @@ fn overlay_working_tree_preserves_non_utf8_bytes_and_no_implicit_lockfile_instal
         raw_bytes,
         "non-UTF-8 tracked edits must overlay losslessly without UTF-8 replacement corruption"
     );
+}
+
+#[test]
+fn paused_git_op_detect_and_abort_merge_in_main_and_linked_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    // Clean repo: no paused op, abort returns InvalidInput.
+    assert_eq!(detect_paused_git_op(&repo), None);
+    let err = abort_paused_git_op(&repo).unwrap_err();
+    assert!(
+        matches!(err, ParleyError::InvalidInput(ref msg) if msg.contains("No paused git operation found")),
+        "unexpected error: {err:?}"
+    );
+
+    // Prepare divergent branches that conflict on app.txt.
+    run_git(&repo, &["switch", "-c", "feat"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-feat\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "feat edit"], true).unwrap();
+
+    run_git(&repo, &["switch", "main"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-main\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "main edit"], true).unwrap();
+
+    // 1. Real merge conflict in the main repository.
+    let merge_main = run_git(&repo, &["merge", "feat"], false).unwrap();
+    assert_ne!(merge_main.exit_code, 0, "expected merge conflict in main repo");
+    assert_eq!(detect_paused_git_op(&repo).as_deref(), Some("merge"));
+    assert_eq!(abort_paused_git_op(&repo).unwrap(), "merge");
+    assert_eq!(detect_paused_git_op(&repo), None);
+    assert!(list_dirty_worktree_files(&repo).unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("app.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "line1\nfrom-main\nline3\n"
+    );
+
+    // 2. Real merge conflict inside a linked git worktree (`.git` is a gitdir file).
+    let wt = tmp.path().join("linked-wt");
+    let wt_str = wt.to_string_lossy().to_string();
+    run_git(&repo, &["worktree", "add", "--detach", &wt_str, "main"], true).unwrap();
+    assert!(wt.join(".git").is_file(), "linked worktree must have a .git file");
+
+    let merge_wt = run_git(&wt, &["merge", "feat"], false).unwrap();
+    assert_ne!(merge_wt.exit_code, 0, "expected merge conflict in linked worktree");
+    assert_eq!(
+        detect_paused_git_op(&repo),
+        None,
+        "main repo must not report a conflict that only exists in a linked worktree"
+    );
+    assert_eq!(detect_paused_git_op(&wt).as_deref(), Some("merge"));
+    assert_eq!(abort_paused_git_op(&wt).unwrap(), "merge");
+    assert_eq!(detect_paused_git_op(&wt), None);
+    assert!(list_dirty_worktree_files(&wt).unwrap().is_empty());
+}
+
+#[test]
+fn paused_git_op_detect_and_abort_rebase_cherry_pick_and_revert() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    run_git(&repo, &["switch", "-c", "feat"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-feat\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "feat edit"], true).unwrap();
+    let feat_sha = run_git(&repo, &["rev-parse", "HEAD"], true)
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+
+    run_git(&repo, &["switch", "main"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-main-1\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "main edit 1"], true).unwrap();
+    let main_edit_1 = run_git(&repo, &["rev-parse", "HEAD"], true)
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-main-2\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "main edit 2"], true).unwrap();
+
+    // 1. Rebase conflict in a linked worktree checked out on `feat`.
+    let wt = tmp.path().join("rebase-wt");
+    let wt_str = wt.to_string_lossy().to_string();
+    run_git(&repo, &["worktree", "add", &wt_str, "feat"], true).unwrap();
+    let rebase_res = run_git(&wt, &["rebase", "main"], false).unwrap();
+    assert_ne!(rebase_res.exit_code, 0, "expected rebase conflict");
+    assert_eq!(detect_paused_git_op(&wt).as_deref(), Some("rebase"));
+    assert_eq!(abort_paused_git_op(&wt).unwrap(), "rebase");
+    assert_eq!(detect_paused_git_op(&wt), None);
+    assert!(list_dirty_worktree_files(&wt).unwrap().is_empty());
+    let after_sha = run_git(&wt, &["rev-parse", "HEAD"], true)
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    assert_eq!(after_sha, feat_sha, "rebase --abort must restore original HEAD");
+
+    // 2. Cherry-pick conflict in main repo.
+    let cp_res = run_git(&repo, &["cherry-pick", &feat_sha], false).unwrap();
+    assert_ne!(cp_res.exit_code, 0, "expected cherry-pick conflict");
+    assert_eq!(detect_paused_git_op(&repo).as_deref(), Some("cherry-pick"));
+    assert_eq!(abort_paused_git_op(&repo).unwrap(), "cherry-pick");
+    assert_eq!(detect_paused_git_op(&repo), None);
+    assert!(list_dirty_worktree_files(&repo).unwrap().is_empty());
+
+    // 3. Revert conflict in main repo (reverting main_edit_1 conflicts with main_edit_2).
+    let rev_res = run_git(&repo, &["revert", &main_edit_1], false).unwrap();
+    assert_ne!(rev_res.exit_code, 0, "expected revert conflict");
+    assert_eq!(detect_paused_git_op(&repo).as_deref(), Some("revert"));
+    assert_eq!(abort_paused_git_op(&repo).unwrap(), "revert");
+    assert_eq!(detect_paused_git_op(&repo), None);
+    assert!(list_dirty_worktree_files(&repo).unwrap().is_empty());
+}
+
+#[test]
+fn export_dirty_worktree_patch_restores_tracked_gbk_binary_and_untracked_via_git_apply() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+    std::fs::write(repo.join("gbk.txt"), b"ascii-init\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add gbk file"], true).unwrap();
+
+    let wt = tmp.path().join("wt");
+    let wt_str = wt.to_string_lossy().to_string();
+    run_git(&repo, &["worktree", "add", "--detach", &wt_str, "main"], true).unwrap();
+
+    let patch_path = tmp.path().join("exports").join("dirty.patch");
+
+    // Clean worktree returns Ok(false) and does not create an empty patch file.
+    assert!(!export_dirty_worktree_patch(&wt, &patch_path).unwrap());
+    assert!(!patch_path.exists());
+
+    // Ignored cache file must be ignored by export and preserved across reset.
+    let ignored_dir = wt.join("ignored_cache");
+    std::fs::create_dir_all(&ignored_dir).unwrap();
+    std::fs::write(ignored_dir.join("keep.bin"), b"keep-me").unwrap();
+
+    // Tracked text edit + tracked non-UTF-8 GBK bytes (no trailing LF to keep exact bytes under autocrlf).
+    std::fs::write(wt.join("app.txt"), "line1\nedited-in-wt\nline3\n").unwrap();
+    let tracked_gbk: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, 0xFF, 0xFE];
+    std::fs::write(wt.join("gbk.txt"), &tracked_gbk).unwrap();
+
+    // Untracked files: subdir with spaces, non-UTF-8 GBK, binary with NULs, empty file.
+    std::fs::create_dir_all(wt.join("notes dir")).unwrap();
+    std::fs::write(wt.join("notes dir").join("my note.txt"), "hello spaces\n").unwrap();
+    let untracked_gbk: Vec<u8> = vec![0xBA, 0xC3, 0xC4, 0xE3, 0xFE, 0xFF];
+    std::fs::write(wt.join("untracked_gbk.txt"), &untracked_gbk).unwrap();
+    let untracked_bin: Vec<u8> = vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0x0A];
+    std::fs::write(wt.join("blob.bin"), &untracked_bin).unwrap();
+    std::fs::write(wt.join("empty.txt"), b"").unwrap();
+
+    let dirty_before = list_dirty_worktree_files(&wt).unwrap();
+    assert!(dirty_before.contains(&"app.txt".to_string()), "{dirty_before:?}");
+    assert!(dirty_before.contains(&"gbk.txt".to_string()), "{dirty_before:?}");
+    assert!(dirty_before.contains(&"blob.bin".to_string()), "{dirty_before:?}");
+
+    assert!(export_dirty_worktree_patch(&wt, &patch_path).unwrap());
+    assert!(patch_path.is_file());
+
+    // Exporting must NEVER modify `wt`!
+    assert_eq!(list_dirty_worktree_files(&wt).unwrap(), dirty_before);
+    assert_eq!(std::fs::read(wt.join("gbk.txt")).unwrap(), tracked_gbk);
+    assert!(wt.join("blob.bin").is_file());
+
+    // Patch must NOT contain ignored_cache/keep.bin.
+    let patch_bytes = std::fs::read(&patch_path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&patch_bytes).contains("ignored_cache/keep.bin"),
+        "gitignored files must not be exported in dirty patch"
+    );
+
+    // Reset & clean the worktree, then apply the exported patch and verify exact restoration.
+    assert_eq!(reset_and_clean_worktree(&wt).unwrap(), None);
+    assert!(list_dirty_worktree_files(&wt).unwrap().is_empty());
+    assert!(ignored_dir.join("keep.bin").is_file());
+    assert!(!wt.join("blob.bin").exists());
+    assert!(!wt.join("notes dir").join("my note.txt").exists());
+
+    let patch_str = patch_path.to_string_lossy().to_string();
+    run_git(&wt, &["apply", "--binary", "--whitespace=nowarn", &patch_str], true).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(wt.join("app.txt")).unwrap().replace("\r\n", "\n"),
+        "line1\nedited-in-wt\nline3\n"
+    );
+    assert_eq!(
+        std::fs::read(wt.join("gbk.txt")).unwrap(),
+        tracked_gbk,
+        "tracked non-UTF-8/GBK bytes must survive export + git apply --binary losslessly"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("notes dir").join("my note.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "hello spaces\n"
+    );
+    assert_eq!(
+        std::fs::read(wt.join("untracked_gbk.txt")).unwrap(),
+        untracked_gbk,
+        "untracked non-UTF-8/GBK bytes must survive export + git apply --binary losslessly"
+    );
+    assert_eq!(std::fs::read(wt.join("blob.bin")).unwrap(), untracked_bin);
+    assert!(wt.join("empty.txt").is_file());
+    assert_eq!(std::fs::metadata(wt.join("empty.txt")).unwrap().len(), 0);
+}
+
+#[test]
+fn export_dirty_worktree_patch_skips_reparse_point_with_header_note() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside_secret_dir");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    init_test_repo(&repo);
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET_PAYLOAD\n").unwrap();
+
+    let link_path = repo.join("linked_outside");
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+    }
+
+    std::fs::write(repo.join("normal_untracked.txt"), "safe content\n").unwrap();
+    let patch_path = tmp.path().join("reparse.patch");
+    let exported = export_dirty_worktree_patch(&repo, &patch_path).unwrap();
+    assert!(exported);
+
+    let patch_text = String::from_utf8_lossy(&std::fs::read(&patch_path).unwrap()).into_owned();
+    assert!(
+        patch_text.contains("# [parley] Skipped untracked symlink/reparse point:"),
+        "expected skipped symlink/reparse point header note; got:\n{patch_text}"
+    );
+    assert!(
+        !patch_text.contains("OUTSIDE_SECRET_PAYLOAD"),
+        "outside target behind symlink/reparse point must NEVER be exported"
+    );
+    assert!(patch_text.contains("normal_untracked.txt"), "{patch_text}");
+
+    // Remove the junction/symlink before resetting and applying the patch.
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(&link_path);
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&link_path);
+    }
+
+    assert_eq!(reset_and_clean_worktree(&repo).unwrap(), None);
+    let patch_str = patch_path.to_string_lossy().to_string();
+    run_git(&repo, &["apply", "--binary", "--whitespace=nowarn", &patch_str], true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("normal_untracked.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "safe content\n"
+    );
+}
+
+#[test]
+fn reset_and_clean_worktree_recovers_dirty_and_conflicted_linked_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+    std::fs::write(repo.join("other.txt"), "orig\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add other.txt"], true).unwrap();
+
+    run_git(&repo, &["switch", "-c", "feat"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-feat\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "feat edit"], true).unwrap();
+
+    run_git(&repo, &["switch", "main"], true).unwrap();
+    std::fs::write(repo.join("app.txt"), "line1\nfrom-main\nline3\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "main edit"], true).unwrap();
+
+    let wt = tmp.path().join("linked-wt");
+    let wt_str = wt.to_string_lossy().to_string();
+    run_git(&repo, &["worktree", "add", "--detach", &wt_str, "main"], true).unwrap();
+
+    // Ignored cache must survive recovery (never `git clean -fdx`!).
+    let ignored_dir = wt.join("ignored_cache");
+    std::fs::create_dir_all(&ignored_dir).unwrap();
+    std::fs::write(ignored_dir.join("cache.dat"), b"precious").unwrap();
+
+    // 1. Conflicted merge + extra tracked edit + untracked files in linked worktree.
+    let merge_res = run_git(&wt, &["merge", "feat"], false).unwrap();
+    assert_ne!(merge_res.exit_code, 0);
+    std::fs::write(wt.join("other.txt"), "dirty-extra-edit\n").unwrap();
+    std::fs::create_dir_all(wt.join("scratch")).unwrap();
+    std::fs::write(wt.join("scratch").join("wip.txt"), "untracked\n").unwrap();
+    assert_eq!(detect_paused_git_op(&wt).as_deref(), Some("merge"));
+
+    let recovered = reset_and_clean_worktree(&wt).unwrap();
+    assert_eq!(recovered.as_deref(), Some("merge"));
+    assert_eq!(detect_paused_git_op(&wt), None);
+    assert!(list_dirty_worktree_files(&wt).unwrap().is_empty());
+    assert!(get_dirty_files(&wt).unwrap().is_empty());
+    assert!(!wt.join("scratch").join("wip.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("other.txt")).unwrap().replace("\r\n", "\n"),
+        "orig\n"
+    );
+    assert!(
+        ignored_dir.join("cache.dat").is_file(),
+        "ignored files must be preserved by reset_and_clean_worktree"
+    );
+
+    // 2. Fallback path: corrupt `rebase-merge` directory where `git rebase --abort` fails,
+    // plus dirty tracked & untracked files -> fallback reset + marker cleanup must recover cleanly.
+    let git_dir_raw = run_git(&wt, &["rev-parse", "--git-dir"], true)
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let git_dir = if Path::new(&git_dir_raw).is_absolute() {
+        Path::new(&git_dir_raw).to_path_buf()
+    } else {
+        wt.join(&git_dir_raw)
+    };
+    std::fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
+    std::fs::write(git_dir.join("REBASE_HEAD"), "0000000000000000000000000000000000000000\n")
+        .unwrap();
+    std::fs::write(wt.join("other.txt"), "dirty-during-corrupt-rebase\n").unwrap();
+    std::fs::write(wt.join("stray.txt"), "stray\n").unwrap();
+    assert_eq!(detect_paused_git_op(&wt).as_deref(), Some("rebase"));
+    assert!(
+        abort_paused_git_op(&wt).is_err(),
+        "corrupt rebase-merge dir must cause raw abort to fail so reset fallback is exercised"
+    );
+
+    let fallback_recovered = reset_and_clean_worktree(&wt).unwrap();
+    assert_eq!(fallback_recovered.as_deref(), Some("rebase"));
+    assert_eq!(detect_paused_git_op(&wt), None);
+    assert!(list_dirty_worktree_files(&wt).unwrap().is_empty());
+    assert!(!wt.join("stray.txt").exists());
+    assert!(ignored_dir.join("cache.dat").is_file());
 }

@@ -1179,3 +1179,295 @@ async fn legacy_delegate_resume_rejects_mismatched_repo_path() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn p0_settings_update_and_off_repo_local_config_override_lifecycle() {
+    use parley_core::models::{ClaudeWritePermission, GlobalSettingsUpdate};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("parley-home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    // Commit an untrusted `.parley.toml` inside the repository.
+    std::fs::write(
+        repo.join(".parley.toml"),
+        "[parley]\ntest_cmd = \"echo UNTRUSTED_IN_REPO\"\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", ".parley.toml"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add untrusted parley.toml"], true).unwrap();
+    assert!(get_dirty_files(&repo).unwrap().is_empty());
+
+    let engine = ParleyEngine::open(ParleyConfig::new(home.clone())).unwrap();
+
+    // 1. P0-1 & P0-2 settings update + clamping + persistence across restarts.
+    let updated = engine
+        .update_settings(GlobalSettingsUpdate {
+            claude_write_permission: Some(ClaudeWritePermission::EditsOnly),
+            claude_load_project_instructions: Some(false),
+            idle_timeout_sec: Some(99_999),
+            max_turn_timeout_sec: Some(99_999),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated.claude_write_permission, ClaudeWritePermission::EditsOnly);
+    assert!(!updated.claude_load_project_instructions);
+    assert_eq!(updated.idle_timeout_sec, 3_600);
+    assert_eq!(updated.max_turn_timeout_sec, 14_400);
+
+    // 2. P0-3 off-repo local override via update_repo_config keeps repo git status clean.
+    let reg = engine
+        .register_repo(&repo.to_string_lossy(), "CleanRepo")
+        .unwrap();
+    let mut local_cfg = RepoConfig::default();
+    local_cfg.test_cmd = "echo LOCAL_OVERRIDE_OK".to_string();
+    local_cfg.review_extra_allowed_cmds = vec!["just check".to_string()];
+
+    let (saved_path, saved_cfg) = engine
+        .update_repo_config(&reg.repo_id, local_cfg)
+        .unwrap();
+    assert_eq!(saved_cfg.test_cmd, "echo LOCAL_OVERRIDE_OK");
+    assert!(
+        saved_path.starts_with(&home),
+        "override must be stored inside PARLEY_HOME, got: {}",
+        saved_path.display()
+    );
+    assert!(
+        !saved_path.starts_with(&repo),
+        "override must never live inside the git repo"
+    );
+    assert!(
+        get_dirty_files(&repo).unwrap().is_empty(),
+        "update_repo_config must keep repo git status 100% clean"
+    );
+    assert!(
+        std::fs::read_to_string(repo.join(".parley.toml"))
+            .unwrap()
+            .contains("UNTRUSTED_IN_REPO"),
+        "checked-in .parley.toml must remain untouched"
+    );
+
+    // Inspect helpers + load_for_run prefer the local override with no untrusted warning.
+    let effective = engine.get_repo_config(&repo).unwrap();
+    assert_eq!(effective.test_cmd, "echo LOCAL_OVERRIDE_OK");
+    assert_eq!(
+        engine.get_repo(&reg.repo_id).unwrap().config.unwrap().test_cmd,
+        "echo LOCAL_OVERRIDE_OK"
+    );
+    let (for_run, warn) = RepoConfig::load_for_run(&engine.config_snapshot(), &repo);
+    assert!(warn.is_none(), "valid local override must be implicitly trusted: {warn:?}");
+    assert_eq!(for_run.test_cmd, "echo LOCAL_OVERRIDE_OK");
+    assert_eq!(for_run.review_extra_allowed_cmds, vec!["just check"]);
+    assert!(
+        engine
+            .repo_config_trust(&repo.to_string_lossy())
+            .unwrap()
+            .has_local_override
+    );
+
+    // 3. Clearing local override emits `repo.config.updated` and falls back to untrusted `.parley.toml`.
+    let before_seq = engine.events().head_seq();
+    assert!(engine.clear_repo_local_config(&repo).unwrap());
+    assert!(!engine.clear_repo_local_config(&repo).unwrap());
+    let replayed = engine.events().replay_since(before_seq, None).unwrap();
+    assert!(
+        replayed.iter().any(|e| e.event_type == "repo.config.updated"),
+        "expected repo.config.updated event in {replayed:?}"
+    );
+    assert!(
+        !engine
+            .repo_config_trust(&repo.to_string_lossy())
+            .unwrap()
+            .has_local_override
+    );
+    assert_eq!(
+        engine.get_repo_config(&repo).unwrap().test_cmd,
+        "echo UNTRUSTED_IN_REPO"
+    );
+    let (fallback_run, fallback_warn) = RepoConfig::load_for_run(&engine.config_snapshot(), &repo);
+    assert!(fallback_run.test_cmd.is_empty(), "untrusted .parley.toml commands must be stripped");
+    assert!(fallback_warn.is_some());
+
+    engine.shutdown().await;
+    drop(engine);
+
+    // Reopen and verify P0-1 & P0-2 settings persisted to config.toml.
+    let reopened = ParleyEngine::open(ParleyConfig::new(home)).unwrap();
+    let snap = reopened.settings();
+    assert_eq!(snap.claude_write_permission, ClaudeWritePermission::EditsOnly);
+    assert!(!snap.claude_load_project_instructions);
+    assert_eq!(snap.idle_timeout_sec, 3_600);
+    assert_eq!(snap.max_turn_timeout_sec, 14_400);
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn p0_legacy_delegate_passes_extra_cmds_default_zero_timeout_and_distinguishes_idle_timeout() {
+    use std::sync::Mutex;
+
+    struct InspectRunner {
+        vendor: Vendor,
+        seen: Arc<Mutex<Vec<(f64, Vec<String>)>>>,
+        next_idle: Arc<AtomicBool>,
+    }
+
+    impl VendorRunner for InspectRunner {
+        fn vendor(&self) -> Vendor {
+            self.vendor
+        }
+        fn detect(&self) -> VendorDiagnostic {
+            VendorDiagnostic {
+                vendor: self.vendor,
+                available: true,
+                binary: "mock".to_string(),
+                hint: String::new(),
+                claude_home: None,
+                auth_initialized: Some(true),
+                login_command: None,
+                uses_user_config_toml: None,
+                configured_model: None,
+                model_provider: None,
+                model_reasoning_effort: None,
+                isolated_from_ide: Some(true),
+                auth_method: None,
+                plan_tier: None,
+            }
+        }
+        fn run_turn(&self, req: &TurnRequest) -> parley_core::Result<TurnResult> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((req.timeout_sec, req.extra_allowed_cmds.clone()));
+            let is_idle = self.next_idle.swap(false, Ordering::SeqCst);
+            Ok(TurnResult {
+                ok: false,
+                exit_code: -1,
+                timed_out: true,
+                timed_out_idle: is_idle,
+                duration_sec: 12.5,
+                error: String::new(),
+                ..Default::default()
+            })
+        }
+        fn cleanup_session(&self, sid: &str, _wt: Option<&Path>) -> CleanupResult {
+            CleanupResult {
+                cleaned: true,
+                reason: String::new(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let next_idle = Arc::new(AtomicBool::new(true));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    for v in Vendor::ALL {
+        runners.insert(
+            v,
+            Arc::new(InspectRunner {
+                vendor: v,
+                seen: seen.clone(),
+                next_idle: next_idle.clone(),
+            }),
+        );
+    }
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+
+    // Save off-repo local override with test_cmd + review_extra_allowed_cmds and default turn_timeout_sec.
+    let mut rcfg = RepoConfig::default();
+    rcfg.test_cmd = "cargo test --quiet".to_string();
+    rcfg.review_extra_allowed_cmds = vec!["cargo check".to_string()];
+    engine.update_repo_local_config(&repo, rcfg).unwrap();
+
+    // Turn 1: idle timeout (timed_out_idle == true)
+    let j1 = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Claude,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "First".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+    let w1 = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![j1.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(w1.jobs[0].status, JobStatus::Failed);
+    assert!(
+        w1.jobs[0].error.to_ascii_lowercase().contains("idle")
+            || w1.jobs[0].error.to_ascii_lowercase().contains("no output"),
+        "idle timeout error must distinguish idle silence: {}",
+        w1.jobs[0].error
+    );
+
+    // Turn 2: total duration timeout (timed_out_idle == false)
+    let j2 = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Claude,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Second".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+    let w2 = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![j2.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(w2.jobs[0].status, JobStatus::Failed);
+    assert!(
+        w2.jobs[0].error.to_ascii_lowercase().contains("total")
+            && !w2.jobs[0].error.to_ascii_lowercase().contains("idle"),
+        "total timeout error must not claim idle silence: {}",
+        w2.jobs[0].error
+    );
+
+    let captured = seen.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].0, 0.0,
+        "default RepoConfig turn_timeout_sec must NOT override global max_turn_timeout_sec=0"
+    );
+    assert_eq!(
+        captured[0].1,
+        vec!["cargo check".to_string(), "cargo test --quiet".to_string()],
+        "delegate write turn must pass review_extra_allowed_cmds + test_cmd"
+    );
+
+    engine.shutdown().await;
+}

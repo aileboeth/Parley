@@ -670,6 +670,463 @@ pub fn get_dirty_files(repo_path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// List dirty/untracked repo-relative file paths in `wt_path` using `git status --porcelain -z`
+/// (readonly). Preserves spaces in filenames, consumes rename/copy (`R`/`C`) source pairs
+/// cleanly without misparsing them, and ignores empty `.gemini/skills` / `.agents/skills` dirs.
+pub fn list_dirty_worktree_files(wt_path: &Path) -> Result<Vec<String>> {
+    let res = run_git(wt_path, &["status", "--porcelain", "-z"], true)?;
+    let mut out = Vec::new();
+    let mut entries = res.stdout.split('\0');
+    while let Some(entry) = entries.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
+            continue;
+        }
+        let code = &entry[..2];
+        let rel = &entry[3..];
+        let is_rename_or_copy =
+            matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C');
+        if is_rename_or_copy {
+            // In `-z` format, `R`/`C` emits `XY NEW_PATH\0OLD_PATH\0`; consume OLD_PATH.
+            let _ = entries.next();
+        }
+        if code == "??" && is_ignorable_agy_empty_dir(wt_path, rel) {
+            continue;
+        }
+        if !rel.is_empty() {
+            out.push(rel.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_git_dir(repo_or_wt: &Path) -> Option<PathBuf> {
+    let res = run_git(repo_or_wt, &["rev-parse", "--git-dir"], true).ok()?;
+    let raw = res.stdout.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(repo_or_wt.join(p))
+    }
+}
+
+/// Detect whether `repo_or_wt` (main repository or linked worktree) currently has a paused Git
+/// operation in progress: `"merge"`, `"rebase"`, `"cherry-pick"`, or `"revert"`.
+pub fn detect_paused_git_op(repo_or_wt: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir(repo_or_wt)?;
+    if git_dir.join("MERGE_HEAD").exists() {
+        return Some("merge".to_string());
+    }
+    if git_dir.join("rebase-merge").is_dir()
+        || git_dir.join("rebase-apply").is_dir()
+        || git_dir.join("REBASE_HEAD").exists()
+    {
+        return Some("rebase".to_string());
+    }
+    if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        return Some("cherry-pick".to_string());
+    }
+    if git_dir.join("REVERT_HEAD").exists() {
+        return Some("revert".to_string());
+    }
+    None
+}
+
+/// Abort a currently paused Git operation (`merge`, `rebase`, `cherry-pick`, or `revert`) in
+/// `repo_or_wt` and return the aborted operation kind.
+pub fn abort_paused_git_op(repo_or_wt: &Path) -> Result<String> {
+    let Some(op) = detect_paused_git_op(repo_or_wt) else {
+        return Err(ParleyError::InvalidInput(
+            "No paused git operation found".to_string(),
+        ));
+    };
+    let args: &[&str] = match op.as_str() {
+        "merge" => &["merge", "--abort"],
+        "rebase" => &["rebase", "--abort"],
+        "cherry-pick" => &["cherry-pick", "--abort"],
+        "revert" => &["revert", "--abort"],
+        other => {
+            return Err(ParleyError::Git(format!(
+                "Unsupported paused git operation `{other}` in {}",
+                repo_or_wt.display()
+            )));
+        }
+    };
+    let res = run_git(repo_or_wt, args, false)?;
+    if res.exit_code != 0 {
+        let detail = if !res.stderr.trim().is_empty() {
+            res.stderr.trim()
+        } else {
+            res.stdout.trim()
+        };
+        return Err(ParleyError::Git(format!(
+            "Failed to abort paused git {op} in {} (rc={}): {detail}",
+            repo_or_wt.display(),
+            res.exit_code
+        )));
+    }
+    Ok(op)
+}
+
+const EXPORT_PATCH_UNTRACKED_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_symlink_or_reparse_ancestor(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return true;
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+            Component::CurDir => {}
+        }
+    }
+    false
+}
+
+fn append_patch_chunk(dst: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if !dst.is_empty() && !dst.ends_with(b"\n") {
+        dst.push(b'\n');
+    }
+    dst.extend_from_slice(chunk);
+}
+
+fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let Some(idx) = haystack.windows(needle.len()).position(|w| w == needle) else {
+        return haystack.to_vec();
+    };
+    let mut out = Vec::with_capacity(haystack.len() - needle.len() + replacement.len());
+    out.extend_from_slice(&haystack[..idx]);
+    out.extend_from_slice(replacement);
+    out.extend_from_slice(&haystack[idx + needle.len()..]);
+    out
+}
+
+fn normalize_no_index_diff_headers(raw: &[u8], rel: &str, dot_prefixed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_end = match raw[pos..].iter().position(|&b| b == b'\n') {
+            Some(offset) => pos + offset + 1,
+            None => raw.len(),
+        };
+        let line = &raw[pos..line_end];
+        if line.starts_with(b"@@ ") || line.starts_with(b"GIT binary patch") {
+            out.extend_from_slice(&raw[pos..]);
+            break;
+        }
+        if line.starts_with(b"diff --git ") {
+            let mut rewritten = line.to_vec();
+            if dot_prefixed {
+                let old_a = format!("a/./{rel}");
+                let new_a = format!("a/{rel}");
+                let old_b = format!("b/./{rel}");
+                let new_b = format!("b/{rel}");
+                rewritten = replace_subslice(&rewritten, old_a.as_bytes(), new_a.as_bytes());
+                rewritten = replace_subslice(&rewritten, old_b.as_bytes(), new_b.as_bytes());
+            }
+            if rewritten.starts_with(b"diff --git a//dev/null ") {
+                let new_prefix = format!("diff --git a/{rel} ");
+                rewritten = replace_subslice(
+                    &rewritten,
+                    b"diff --git a//dev/null ",
+                    new_prefix.as_bytes(),
+                );
+            }
+            out.extend_from_slice(&rewritten);
+        } else if line.starts_with(b"+++ ") {
+            if dot_prefixed {
+                let old_b = format!("+++ b/./{rel}");
+                let new_b = format!("+++ b/{rel}");
+                let rewritten = replace_subslice(line, old_b.as_bytes(), new_b.as_bytes());
+                out.extend_from_slice(&rewritten);
+            } else {
+                out.extend_from_slice(line);
+            }
+            out.extend_from_slice(&raw[line_end..]);
+            break;
+        } else {
+            out.extend_from_slice(line);
+        }
+        pos = line_end;
+    }
+    out
+}
+
+/// Export all uncommitted work in `wt_path` (tracked staged/unstaged edits plus non-ignored
+/// untracked regular files) into `out_path` without mutating `wt_path`.
+///
+/// Uses raw byte git output (`--binary`) so non-UTF-8 (e.g. GBK) and binary files survive
+/// losslessly. Skips symlinks/reparse points and untracked files larger than 20 MiB with a
+/// comment header note. Returns `Ok(false)` without creating `out_path` when nothing is dirty.
+pub fn export_dirty_worktree_patch(wt_path: &Path, out_path: &Path) -> Result<bool> {
+    let mut tracked_patch: Vec<u8> = Vec::new();
+    if resolve_commit(wt_path, "HEAD").is_some() {
+        let (_, bytes, _) = run_git_bytes(
+            wt_path,
+            &[
+                "diff",
+                "HEAD",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+            true,
+        )?;
+        append_patch_chunk(&mut tracked_patch, &bytes);
+    } else {
+        // Unborn HEAD (0 commits yet): combine staged (`--cached`) and unstaged diffs.
+        let (_, cached_bytes, _) = run_git_bytes(
+            wt_path,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+            true,
+        )?;
+        append_patch_chunk(&mut tracked_patch, &cached_bytes);
+
+        let (_, unstaged_bytes, _) = run_git_bytes(
+            wt_path,
+            &[
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+            true,
+        )?;
+        append_patch_chunk(&mut tracked_patch, &unstaged_bytes);
+    }
+
+    let (_, raw_untracked, _) = run_git_bytes(
+        wt_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        true,
+    )?;
+
+    let mut header_notes: Vec<String> = Vec::new();
+    let mut untracked_patches: Vec<Vec<u8>> = Vec::new();
+
+    for entry in raw_untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let rel = match std::str::from_utf8(entry) {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(entry);
+                header_notes.push(format!(
+                    "# [parley] Skipped untracked path with non-UTF-8 name: {lossy}\n"
+                ));
+                continue;
+            }
+        };
+        let rel_path = Path::new(&rel);
+        let full_path = wt_path.join(rel_path);
+        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || has_symlink_or_reparse_ancestor(wt_path, rel_path)
+        {
+            header_notes.push(format!(
+                "# [parley] Skipped untracked symlink/reparse point: {rel}\n"
+            ));
+            continue;
+        }
+        if !meta.is_file() {
+            header_notes.push(format!(
+                "# [parley] Skipped non-regular untracked entry: {rel}\n"
+            ));
+            continue;
+        }
+        if meta.len() > EXPORT_PATCH_UNTRACKED_MAX_BYTES {
+            header_notes.push(format!(
+                "# [parley] Skipped untracked file (> 20 MiB, {} bytes): {rel}\n",
+                meta.len()
+            ));
+            continue;
+        }
+
+        let dot_prefixed = rel == "-";
+        let target_arg = if dot_prefixed {
+            "./-".to_string()
+        } else {
+            rel.clone()
+        };
+        let (rc, raw_diff, stderr) = run_git_bytes(
+            wt_path,
+            &[
+                "diff",
+                "--no-index",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--",
+                "/dev/null",
+                &target_arg,
+            ],
+            false,
+        )?;
+        // `git diff --no-index` exits 1 when differences exist, 0 when identical.
+        if rc != 0 && rc != 1 {
+            return Err(ParleyError::Git(format!(
+                "git diff --no-index failed for `{rel}` in {} (rc={rc}): {}",
+                wt_path.display(),
+                stderr.trim()
+            )));
+        }
+        if raw_diff.is_empty() {
+            if rc != 0 && !stderr.trim().is_empty() {
+                return Err(ParleyError::Git(format!(
+                    "git diff --no-index failed for `{rel}` in {}: {}",
+                    wt_path.display(),
+                    stderr.trim()
+                )));
+            }
+            continue;
+        }
+        untracked_patches.push(normalize_no_index_diff_headers(
+            &raw_diff,
+            &rel,
+            dot_prefixed,
+        ));
+    }
+
+    let mut combined: Vec<u8> = Vec::new();
+    for note in &header_notes {
+        combined.extend_from_slice(note.as_bytes());
+    }
+    append_patch_chunk(&mut combined, &tracked_patch);
+    for chunk in &untracked_patches {
+        append_patch_chunk(&mut combined, chunk);
+    }
+
+    if combined.is_empty() {
+        return Ok(false);
+    }
+
+    let target = if out_path.parent().is_some_and(|p| p.as_os_str().is_empty()) {
+        Path::new(".").join(out_path)
+    } else {
+        out_path.to_path_buf()
+    };
+    crate::claude_sync::atomic_write_file(&target, &combined)?;
+    Ok(true)
+}
+
+fn cleanup_leftover_paused_git_state(wt_path: &Path) {
+    let Some(git_dir) = resolve_git_dir(wt_path) else {
+        return;
+    };
+    for file in [
+        "MERGE_HEAD",
+        "MERGE_MODE",
+        "MERGE_MSG",
+        "AUTO_MERGE",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+    ] {
+        let p = git_dir.join(file);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    for dir in ["rebase-merge", "rebase-apply", "sequencer"] {
+        let p = git_dir.join(dir);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// Recover a dirty or mid-conflict worktree back to a clean state: aborts any paused Git
+/// operation (falling back cleanly to hard reset + leftover marker removal if abort fails),
+/// runs `git reset --hard --quiet` and `git clean -fdq` (preserving gitignored files), and
+/// verifies `git status --porcelain` is empty.
+///
+/// Returns `Ok(Some(op))` if a paused operation was detected and cleared, or `Ok(None)`.
+pub fn reset_and_clean_worktree(wt_path: &Path) -> Result<Option<String>> {
+    let aborted_op = detect_paused_git_op(wt_path);
+    if aborted_op.is_some() && abort_paused_git_op(wt_path).is_err() {
+        if resolve_commit(wt_path, "HEAD").is_some() {
+            run_git(wt_path, &["reset", "--hard", "--quiet"], true)?;
+        }
+        cleanup_leftover_paused_git_state(wt_path);
+    }
+
+    if resolve_commit(wt_path, "HEAD").is_some() {
+        run_git(wt_path, &["reset", "--hard", "--quiet"], true)?;
+    } else {
+        let _ = run_git(wt_path, &["read-tree", "--empty"], false);
+    }
+    run_git(wt_path, &["clean", "-fdq"], true)?;
+
+    if let Some(remaining_op) = detect_paused_git_op(wt_path) {
+        return Err(ParleyError::Git(format!(
+            "Worktree {} still has paused git operation `{remaining_op}` after reset and clean",
+            wt_path.display()
+        )));
+    }
+
+    let status = run_git(wt_path, &["status", "--porcelain"], true)?;
+    let remaining: Vec<&str> = status
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if !remaining.is_empty() {
+        let preview: Vec<&str> = remaining.iter().take(10).copied().collect();
+        return Err(ParleyError::Git(format!(
+            "Worktree {} is still dirty after reset and clean ({} remaining entries): {}",
+            wt_path.display(),
+            remaining.len(),
+            preview.join(", ")
+        )));
+    }
+
+    Ok(aborted_op)
+}
+
 /// Detach `worktree_path` from `branch_name` if that branch is currently checked out there.
 /// Returns `Ok(true)` if the worktree was detached, `Ok(false)` if not on `branch_name` or missing.
 pub fn detach_worktree_from_branch(worktree_path: &Path, branch_name: &str) -> Result<bool> {
@@ -1819,5 +2276,92 @@ mod tests {
         let header = format!("{blob_oid} blob 9\n");
         assert!(raw.starts_with(header.as_bytes()));
         assert_eq!(&raw[header.len()..header.len() + 9], b"abc\x00\xff\xfeEND");
+    }
+
+    #[test]
+    fn normalize_no_index_diff_headers_rewrites_dot_prefix_and_preserves_raw_bytes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"diff --git a/./- b/./-\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/./-\n@@ -0,0 +1 @@\n+",
+        );
+        raw.extend_from_slice(&[0xC4, 0xE3, 0xFF, 0xFE, b'\n']);
+        let norm = normalize_no_index_diff_headers(&raw, "-", true);
+        let expected_prefix = b"diff --git a/- b/-\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/-\n@@ -0,0 +1 @@\n+";
+        assert!(norm.starts_with(expected_prefix));
+        assert_eq!(&norm[expected_prefix.len()..], &[0xC4, 0xE3, 0xFF, 0xFE, b'\n']);
+
+        let alt = b"diff --git a//dev/null b/foo.txt\nnew file mode 100644\n--- /dev/null\n+++ b/foo.txt\n@@ -0,0 +1 @@\n+ok\n";
+        let alt_norm = normalize_no_index_diff_headers(alt, "foo.txt", false);
+        assert!(alt_norm.starts_with(b"diff --git a/foo.txt b/foo.txt\n"));
+    }
+
+    #[test]
+    fn list_dirty_worktree_files_preserves_spaces_and_handles_renames() {
+        let tmp = init_tmp_repo();
+        std::fs::write(tmp.path().join("old name.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(tmp.path().join("space file.txt"), "v1\n").unwrap();
+        run_git(tmp.path(), &["add", "-A"], true).unwrap();
+        run_git(tmp.path(), &["commit", "-q", "-m", "init"], true).unwrap();
+
+        assert!(list_dirty_worktree_files(tmp.path()).unwrap().is_empty());
+
+        // Rename with spaces + modify renamed file + modify file with spaces + untracked file with spaces.
+        run_git(tmp.path(), &["mv", "old name.txt", "new name.txt"], true).unwrap();
+        std::fs::write(tmp.path().join("new name.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        std::fs::write(tmp.path().join("space file.txt"), "v2\n").unwrap();
+        std::fs::write(tmp.path().join("untracked with space.txt"), "u\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join(".gemini").join("skills")).unwrap();
+
+        let dirty = list_dirty_worktree_files(tmp.path()).unwrap();
+        assert_eq!(dirty.len(), 3, "unexpected dirty list: {dirty:?}");
+        assert!(dirty.contains(&"new name.txt".to_string()), "{dirty:?}");
+        assert!(dirty.contains(&"space file.txt".to_string()), "{dirty:?}");
+        assert!(
+            dirty.contains(&"untracked with space.txt".to_string()),
+            "{dirty:?}"
+        );
+        // Ensure rename source `old name.txt` was consumed rather than sliced into ` name.txt`.
+        assert!(!dirty.iter().any(|p| p.contains("old name") || p.starts_with(' ')));
+    }
+
+    #[test]
+    fn export_dirty_worktree_patch_handles_unborn_head_and_oversized_file_note() {
+        let tmp = init_tmp_repo();
+        let out_dir = TempDir::new().unwrap();
+        let patch_path = out_dir.path().join("nested").join("unborn.patch");
+
+        // Clean unborn repo: must return Ok(false) and not create patch_path.
+        assert!(!export_dirty_worktree_patch(tmp.path(), &patch_path).unwrap());
+        assert!(!patch_path.exists());
+
+        // Stage a file, modify it further unstaged, and add a >20 MiB untracked file.
+        std::fs::write(tmp.path().join("staged.txt"), "v1\n").unwrap();
+        run_git(tmp.path(), &["add", "staged.txt"], true).unwrap();
+        std::fs::write(tmp.path().join("staged.txt"), "v2\n").unwrap();
+        let big_file = std::fs::File::create(tmp.path().join("huge.bin")).unwrap();
+        big_file.set_len(EXPORT_PATCH_UNTRACKED_MAX_BYTES + 1).unwrap();
+        drop(big_file);
+
+        assert!(export_dirty_worktree_patch(tmp.path(), &patch_path).unwrap());
+        assert!(patch_path.is_file());
+        let patch_text = String::from_utf8_lossy(&std::fs::read(&patch_path).unwrap()).into_owned();
+        assert!(
+            patch_text.contains("# [parley] Skipped untracked file (> 20 MiB"),
+            "missing oversized file header note: {patch_text}"
+        );
+        assert!(patch_text.contains("huge.bin"), "{patch_text}");
+
+        // Reset unborn repo and verify `git apply --binary` restores `staged.txt` to v2.
+        assert_eq!(reset_and_clean_worktree(tmp.path()).unwrap(), None);
+        assert!(!tmp.path().join("staged.txt").exists());
+        assert!(!tmp.path().join("huge.bin").exists());
+        let p_str = patch_path.to_string_lossy().to_string();
+        run_git(tmp.path(), &["apply", "--binary", "--whitespace=nowarn", &p_str], true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("staged.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v2\n"
+        );
     }
 }

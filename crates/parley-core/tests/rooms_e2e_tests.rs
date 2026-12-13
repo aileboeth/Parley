@@ -45,6 +45,8 @@ struct RecordedTurn {
     disable_all_tools: bool,
     has_schema: bool,
     system_prompt: Option<String>,
+    timeout_sec: f64,
+    extra_allowed_cmds: Vec<String>,
 }
 
 type ScriptFn = Arc<dyn Fn(&TurnRequest, usize) -> parley_core::Result<TurnResult> + Send + Sync>;
@@ -115,6 +117,8 @@ impl VendorRunner for ScriptedRunner {
             disable_all_tools: req.disable_all_tools,
             has_schema: req.schema.is_some(),
             system_prompt: req.system_prompt.clone(),
+            timeout_sec: req.timeout_sec,
+            extra_allowed_cmds: req.extra_allowed_cmds.clone(),
         });
         (self.handler)(req, idx)
     }
@@ -6066,6 +6070,661 @@ async fn direct_readonly_side_branch_dedup_and_non_amend_rewind_detection() {
     assert_eq!(att2.kind, "code_change", "detached rewind+commit must not false-block on M1's dropped files: {att2:?}");
     assert!(att2.hard_blocks.is_empty(), "{:?}", att2.hard_blocks);
     assert_eq!(att2.changed_files, vec!["detached_fresh.txt".to_string()]);
+
+    h.engine.shutdown().await;
+}
+
+/// P0-1 / P0-3 E2E: off-repo local override keeps repo clean, runs `test_cmd`, forwards
+/// `review_extra_allowed_cmds` + `test_cmd` into Claude SafeWrite `TurnRequest.extra_allowed_cmds`
+/// (and `PARLEY_WRITE_EXTRA_ALLOWED_CMDS`), and `clear_repo_local_config` falls back to untrusted `.parley.toml`.
+#[tokio::test]
+async fn p0_local_override_keeps_repo_clean_runs_test_cmd_and_clear_falls_back() {
+    use parley_core::config::RepoConfig;
+    use parley_core::models::ClaudeWritePermission;
+    use parley_core::runners::claude::apply_claude_extra_allowed_cmds_env;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    // Commit an UNTRUSTED `.parley.toml` inside the repository.
+    std::fs::write(
+        repo_dir.join(".parley.toml"),
+        "[parley]\ntest_cmd = \"echo UNTRUSTED_REPO_CMD\"\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", ".parley.toml"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "add untrusted toml"], true).unwrap();
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    let captured_env_val = Arc::new(Mutex::new(Option::<String>::None));
+    let captured_env_val_c = captured_env_val.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        if !req.readonly {
+            let mut env = HashMap::new();
+            apply_claude_extra_allowed_cmds_env(&mut env, req, ClaudeWritePermission::SafeWrite);
+            *captured_env_val_c.lock().unwrap() =
+                env.get("PARLEY_WRITE_EXTRA_ALLOWED_CMDS").cloned();
+        }
+        std::fs::write(req.cwd.join("feature.txt"), format!("turn {idx}\n"))?;
+        Ok(ok_turn(Vendor::Claude, "sid_p0_local", "edited feature.txt"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let reg = h
+        .engine
+        .register_repo(&repo_dir.to_string_lossy(), "P0LocalRepo")
+        .unwrap();
+
+    // Update via `update_repo_config`: writes off-repo override, repo stays clean!
+    let mut local_cfg = RepoConfig::default();
+    local_cfg.test_cmd = "echo LOCAL_OVERRIDE_TEST_PASSED".to_string();
+    local_cfg.review_extra_allowed_cmds = vec!["just lint".to_string()];
+    let (saved_path, _) = h
+        .engine
+        .update_repo_config(&reg.repo_id, local_cfg)
+        .unwrap();
+    assert!(saved_path.is_file());
+    assert!(
+        get_dirty_files(&repo_dir).unwrap().is_empty(),
+        "update_repo_config must never dirty the repository"
+    );
+
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "P0 Local Override Room".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. Write turn with active local override -> runs local `test_cmd` & passes extra cmds to Claude SafeWrite.
+    let s1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude implement feature".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let att1 = card_of(&h.engine, &rid, s1.triggered_messages[0].msg_id);
+    assert_eq!(att1.kind, "code_change");
+    assert_eq!(att1.test_exit_code, Some(0));
+    assert!(
+        att1.test_output.contains("LOCAL_OVERRIDE_TEST_PASSED"),
+        "expected local override test_cmd output, got: {}",
+        att1.test_output
+    );
+    {
+        let rec = h.recorded.lock().unwrap();
+        assert_eq!(
+            rec[0].extra_allowed_cmds,
+            vec![
+                "just lint".to_string(),
+                "echo LOCAL_OVERRIDE_TEST_PASSED".to_string()
+            ]
+        );
+    }
+    let env_val = captured_env_val.lock().unwrap().clone().unwrap_or_default();
+    assert!(
+        env_val.contains("just lint") && env_val.contains("echo LOCAL_OVERRIDE_TEST_PASSED"),
+        "Claude SafeWrite must receive both review_extra_allowed_cmds and test_cmd in PARLEY_WRITE_EXTRA_ALLOWED_CMDS: {env_val:?}"
+    );
+
+    // 2. Clear local override -> next write turn falls back to untrusted `.parley.toml` (skips test_cmd + warns).
+    assert!(h.engine.clear_repo_local_config(&repo_dir).unwrap());
+    let s2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude second edit".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let att2 = card_of(&h.engine, &rid, s2.triggered_messages[0].msg_id);
+    assert_eq!(att2.kind, "code_change");
+    assert!(
+        att2.test_exit_code.is_none(),
+        "untrusted .parley.toml test_cmd must NOT execute after clearing local override"
+    );
+    assert!(
+        att2.warnings.iter().any(|w| w.contains(".parley.toml")),
+        "expected untrusted .parley.toml warning, got: {:?}",
+        att2.warnings
+    );
+    {
+        let rec = h.recorded.lock().unwrap();
+        assert!(
+            rec[1].extra_allowed_cmds.is_empty(),
+            "untrusted .parley.toml must NOT pass extra_allowed_cmds: {:?}",
+            rec[1].extra_allowed_cmds
+        );
+    }
+
+    h.engine.shutdown().await;
+}
+
+/// P0-2 E2E: pure-discussion and repo-bound rooms pass `timeout_sec = 0.0` by default so runners
+/// resolve global `idle_timeout_sec` + `max_turn_timeout_sec`, while trusted non-default repo
+/// overrides still apply; idle silence timeouts are cleanly distinguished from total timeouts.
+#[tokio::test]
+async fn p0_global_timeouts_pure_chat_and_repo_rooms_and_idle_vs_total_error() {
+    use parley_core::config::RepoConfig;
+    use parley_core::runners::resolve_turn_timeouts;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| match idx {
+        // Turn 0 (pure chat): ok
+        // Turn 1 (repo write default timeout): ok
+        // Turn 2 (repo write explicit 900s override): ok
+        0 | 1 | 2 => Ok(ok_turn(Vendor::Claude, "sid_p0_to", "ok")),
+        // Turn 3: idle silence timeout
+        3 => Ok(TurnResult {
+            ok: false,
+            exit_code: -1,
+            timed_out: true,
+            timed_out_idle: true,
+            duration_sec: 121.0,
+            error: String::new(),
+            ..Default::default()
+        }),
+        // Turn 4: total wall-clock timeout
+        _ => {
+            let _ = req;
+            Ok(TurnResult {
+                ok: false,
+                exit_code: -1,
+                timed_out: true,
+                timed_out_idle: false,
+                duration_sec: 600.0,
+                error: String::new(),
+                ..Default::default()
+            })
+        }
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            idle_timeout_sec: Some(120),
+            max_turn_timeout_sec: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Pure-discussion room passes timeout_sec == 0.0 -> resolves to unlimited wall-clock + 120s idle.
+    let pure_rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Pure Chat Timeout".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: pure_rid.clone(),
+            text: "@Claude hello".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: pure_rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    // 2. Repo-bound room with local override keeping default turn_timeout_sec (600) still passes 0.0.
+    let mut cfg_default_timeout = RepoConfig::default();
+    cfg_default_timeout.test_cmd = "echo ok".to_string();
+    h.engine
+        .update_repo_local_config(&repo_dir, cfg_default_timeout)
+        .unwrap();
+
+    let repo_rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Repo Timeout Room".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: repo_rid.clone(),
+            text: "@Claude write default timeout".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: repo_rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    // 3. Non-default explicit `turn_timeout_sec = 900` in trusted local override IS passed through.
+    let mut cfg_custom_timeout = RepoConfig::default();
+    cfg_custom_timeout.turn_timeout_sec = 900;
+    h.engine
+        .update_repo_local_config(&repo_dir, cfg_custom_timeout)
+        .unwrap();
+
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: repo_rid.clone(),
+            text: "@Claude write explicit 900s".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: repo_rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    // 4. Idle timeout vs total duration timeout error messages + step labels are distinct.
+    let s_idle = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: pure_rid.clone(),
+            text: "@Claude trigger idle timeout".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: pure_rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let s_total = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: pure_rid.clone(),
+            text: "@Claude trigger total timeout".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: pure_rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    {
+        let rec = h.recorded.lock().unwrap();
+        assert_eq!(rec[0].timeout_sec, 0.0, "pure-chat room must pass 0.0");
+        assert_eq!(
+            rec[1].timeout_sec, 0.0,
+            "default RepoConfig turn_timeout_sec (600) must not override global max_turn_timeout_sec=0"
+        );
+        assert_eq!(
+            rec[2].timeout_sec, 900.0,
+            "explicit non-default trusted turn_timeout_sec must pass through"
+        );
+    }
+
+    // Verify `resolve_turn_timeouts` uses global 120s idle + 0s hard cap when req.timeout_sec == 0.0.
+    let dummy_req = TurnRequest {
+        job_id: "j".to_string(),
+        turn_no: 1,
+        kind: parley_core::JobKind::Consult,
+        vendor: Vendor::Claude,
+        cwd: repo_dir.clone(),
+        prompt: String::new(),
+        log_path: tmp.path().join("log.jsonl"),
+        port: 18100,
+        timeout_sec: 0.0,
+        session_id: String::new(),
+        ephemeral: false,
+        readonly: true,
+        schema: None,
+        model: String::new(),
+        effort: String::new(),
+        extra_allowed_cmds: Vec::new(),
+        skip_git_repo_check: true,
+        stream_partial_text: true,
+        disable_all_tools: true,
+        system_prompt: None,
+        ephemeral_session: false,
+        cancel: None,
+        on_stdout_line: None,
+    };
+    let eff = resolve_turn_timeouts(&h.engine.config_snapshot(), &dummy_req);
+    assert_eq!(eff.hard_timeout_sec, 0.0);
+    assert_eq!(eff.idle_timeout_sec, Some(120.0));
+
+    let detail = h.engine.get_room_detail(&pure_rid, 50, None).unwrap();
+    let msg_idle = detail
+        .messages
+        .iter()
+        .find(|m| m.msg_id == s_idle.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(msg_idle.status, RoomMessageStatus::Error);
+    assert!(
+        msg_idle.error.to_ascii_lowercase().contains("idle")
+            && msg_idle.error.to_ascii_lowercase().contains("no output"),
+        "expected idle timeout error, got: {}",
+        msg_idle.error
+    );
+    assert!(
+        msg_idle.steps.iter().any(|s| s.label == "Idle timeout"),
+        "expected Idle timeout step: {:?}",
+        msg_idle.steps
+    );
+
+    let msg_total = detail
+        .messages
+        .iter()
+        .find(|m| m.msg_id == s_total.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(msg_total.status, RoomMessageStatus::Error);
+    assert!(
+        msg_total.error.to_ascii_lowercase().contains("total")
+            && !msg_total.error.to_ascii_lowercase().contains("idle"),
+        "expected total duration timeout error, got: {}",
+        msg_total.error
+    );
+    assert!(
+        msg_total.steps.iter().any(|s| s.label == "Turn timeout"),
+        "expected Turn timeout step: {:?}",
+        msg_total.steps
+    );
+
+    h.engine.shutdown().await;
+}
+
+/// P0-4 E2E: `get_room_workspace_health` detects dirty+quarantined slots & main `MERGE_HEAD` while
+/// skipping vendors with an active in-flight turn; `recover_room_slot` exports an applicable patch,
+/// resets & cleans the slot, clears quarantine, and emits `room.slot.recovered`;
+/// `abort_main_paused_git_op` aborts the main merge conflict and emits `room.git_op.aborted`.
+#[tokio::test]
+async fn p0_workspace_health_detection_active_turn_skip_slot_recovery_and_main_abort() {
+    use parley_core::git_ops::{
+        detect_paused_git_op, list_dirty_worktree_files, WorktreeManager,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let codex_started = Arc::new(AtomicBool::new(false));
+    let codex_release = Arc::new(AtomicBool::new(false));
+    let codex_started_c = codex_started.clone();
+    let codex_release_c = codex_release.clone();
+
+    let claude_fn: ScriptFn = Arc::new(move |req, _idx| {
+        std::fs::write(req.cwd.join("claude_init.txt"), "ok\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_p0_h_claude", "done"))
+    });
+    let codex_fn: ScriptFn = Arc::new(move |req, _idx| {
+        // Dirty Codex's worktree while turn is actively running.
+        std::fs::write(req.cwd.join("codex_in_flight.txt"), "working...\n")?;
+        codex_started_c.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !codex_release_c.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(ok_turn(Vendor::Codex, "sid_p0_h_codex", "done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+
+    // 1. Pure-discussion room always returns empty health.
+    let pure_rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Pure Health".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let pure_health = h.engine.get_room_workspace_health(&pure_rid).unwrap();
+    assert!(pure_health.repo_path.is_empty());
+    assert!(pure_health.paused_git_op.is_none());
+    assert!(pure_health.broken_slots.is_empty());
+
+    // 2. Repo-bound isolated room: run one Claude write turn so its slot exists on disk & SQLite.
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Health Room".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude init slot".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let clean_health = h.engine.get_room_workspace_health(&rid).unwrap();
+    assert!(clean_health.paused_git_op.is_none());
+    assert!(clean_health.broken_slots.is_empty());
+
+    // 3. Plant dirty tracked + untracked edits in Claude's worktree and quarantine it in SQLite.
+    let cfg = h.engine.config_snapshot();
+    let claude_wt = WorktreeManager::worktree_path_for(&cfg, &repo_dir, "claude");
+    assert!(claude_wt.join(".git").exists());
+    std::fs::write(claude_wt.join("hello.txt"), "dirty tracked recovery edit\n").unwrap();
+    std::fs::write(claude_wt.join("wip_recovery.txt"), "untracked wip content\n").unwrap();
+
+    let norm_repo = parley_core::normalize_path(&repo_dir)
+        .to_string_lossy()
+        .to_string();
+    let existing_slot = h
+        .engine
+        .storage()
+        .get_slot(&norm_repo, "claude")
+        .unwrap()
+        .unwrap();
+    h.engine
+        .storage()
+        .upsert_slot(
+            &norm_repo,
+            "claude",
+            &existing_slot.worktree_path,
+            existing_slot.port,
+            None,
+            Some(true),
+            Some("job_q1"),
+            Some("Simulated failed reset"),
+        )
+        .unwrap();
+
+    // 4. Plant a real MERGE_HEAD merge conflict in the main repository.
+    run_git(&repo_dir, &["checkout", "-q", "-b", "conflict-side"], true).unwrap();
+    std::fs::write(repo_dir.join("hello.txt"), "from side branch\n").unwrap();
+    run_git(&repo_dir, &["add", "hello.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "side edit"], true).unwrap();
+    run_git(&repo_dir, &["checkout", "-q", "main"], true).unwrap();
+    std::fs::write(repo_dir.join("hello.txt"), "from main branch\n").unwrap();
+    run_git(&repo_dir, &["add", "hello.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "main edit"], true).unwrap();
+    let merge_out = run_git(&repo_dir, &["merge", "conflict-side"], false).unwrap();
+    assert_ne!(merge_out.exit_code, 0, "expected real merge conflict");
+    assert_eq!(detect_paused_git_op(&repo_dir).as_deref(), Some("merge"));
+
+    // 5. Start an active Codex turn that dirties Codex's worktree; health MUST skip Codex!
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Codex slow active turn".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let wait_start = std::time::Instant::now();
+    while !codex_started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(codex_started.load(Ordering::SeqCst));
+
+    let broken_health = h.engine.get_room_workspace_health(&rid).unwrap();
+    assert_eq!(
+        broken_health.paused_git_op.as_ref().map(|p| p.kind.as_str()),
+        Some("merge")
+    );
+    assert_eq!(
+        broken_health.broken_slots.len(),
+        1,
+        "only Claude (not active in-flight Codex) should be reported: {:?}",
+        broken_health.broken_slots
+    );
+    let claude_info = &broken_health.broken_slots[0];
+    assert_eq!(claude_info.vendor, Vendor::Claude);
+    assert!(claude_info.quarantined);
+    assert!(claude_info.dirty_files.iter().any(|f| f == "hello.txt"));
+    assert!(claude_info.dirty_files.iter().any(|f| f == "wip_recovery.txt"));
+
+    // Let Codex finish cleanly.
+    codex_release.store(true, Ordering::SeqCst);
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    // 6. Recover Claude's slot with `save_patch = true`.
+    let before_seq = h.engine.events().head_seq();
+    let rec = h
+        .engine
+        .recover_room_slot(&rid, Vendor::Claude, true)
+        .await
+        .unwrap();
+    assert_eq!(rec.vendor, Vendor::Claude);
+    assert!(rec.cleared_quarantine);
+    let patch_path = PathBuf::from(rec.saved_patch_path.expect("backup patch must be saved"));
+    assert!(patch_path.is_file());
+    assert!(
+        patch_path.starts_with(cfg.data_dir().join("recovery")),
+        "patch must live under <parley_home>/data/recovery: {}",
+        patch_path.display()
+    );
+    let patch_text = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(patch_text.contains("dirty tracked recovery edit"));
+    assert!(patch_text.contains("wip_recovery.txt"));
+    assert!(patch_text.contains("untracked wip content"));
+
+    // Verify worktree is now clean, quarantine cleared, AND exported patch applies cleanly!
+    assert!(list_dirty_worktree_files(&claude_wt).unwrap().is_empty());
+    assert!(
+        !h.engine
+            .storage()
+            .get_slot(&norm_repo, "claude")
+            .unwrap()
+            .unwrap()
+            .quarantined
+    );
+    run_git(
+        &claude_wt,
+        &["apply", "--check", "--binary", &patch_path.to_string_lossy()],
+        true,
+    )
+    .expect("exported recovery patch must apply cleanly back onto worktree HEAD");
+
+    let evs_slot = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+    assert!(
+        evs_slot.iter().any(|e| e.event_type == "room.slot.recovered"),
+        "expected room.slot.recovered event: {evs_slot:?}"
+    );
+
+    // 7. Abort main repo paused merge operation.
+    let before_abort_seq = h.engine.events().head_seq();
+    let aborted = h.engine.abort_main_paused_git_op(&rid).await.unwrap();
+    assert_eq!(aborted, "merge");
+    assert!(detect_paused_git_op(&repo_dir).is_none());
+    let evs_abort = h
+        .engine
+        .events()
+        .replay_since(before_abort_seq, Some(&rid))
+        .unwrap();
+    assert!(
+        evs_abort.iter().any(|e| e.event_type == "room.git_op.aborted"),
+        "expected room.git_op.aborted event: {evs_abort:?}"
+    );
+
+    // 8. Final health check is 100% clean.
+    let final_health = h.engine.get_room_workspace_health(&rid).unwrap();
+    assert!(final_health.paused_git_op.is_none());
+    assert!(final_health.broken_slots.is_empty());
 
     h.engine.shutdown().await;
 }

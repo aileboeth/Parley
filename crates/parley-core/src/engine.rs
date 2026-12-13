@@ -39,7 +39,7 @@ use crate::rooms::orchestrator::{delete_branches_detaching_slots, RoomControl};
 use crate::runners::agy::{cleanup_agy_leftover_files, resolve_agy_cli_home, AgyRunner};
 use crate::runners::claude::ClaudeRunner;
 use crate::runners::codex::CodexRunner;
-use crate::runners::{TurnRequest, VendorRunner};
+use crate::runners::{TurnRequest, TurnResult, VendorRunner};
 use crate::safety::{stage_scan_and_commit, SafetyVerdict};
 use crate::storage::{utc_now_iso, JobUpdate, NewJobRecord, Storage, TurnFinish};
 use crate::terminal::TerminalManager;
@@ -64,6 +64,103 @@ fn parse_iso_utc(ts: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(ts)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Compute `TurnRequest.timeout_sec`:
+/// - Explicit per-call `timeout_sec` always wins (passing `0` defers to global settings).
+/// - Otherwise defaults to `0.0` (so runners resolve global `max_turn_timeout_sec` +
+///   `idle_timeout_sec` via `resolve_turn_timeouts`), UNLESS a trusted repo config (valid
+///   off-repo local override or trusted `.parley.toml`) explicitly overrides `turn_timeout_sec`
+///   / `readonly_timeout_sec` to a non-default value.
+pub(crate) fn resolve_effective_req_timeout_sec(
+    cfg: &ParleyConfig,
+    repo_path: Option<&Path>,
+    repo_cfg: &RepoConfig,
+    untrusted_cfg_warning: Option<&str>,
+    explicit_timeout_sec: Option<u64>,
+    is_write: bool,
+) -> f64 {
+    if let Some(explicit) = explicit_timeout_sec {
+        return explicit as f64;
+    }
+    let Some(rp) = repo_path else {
+        return 0.0;
+    };
+    if untrusted_cfg_warning.is_some() {
+        return 0.0;
+    }
+    let trusted = RepoConfig::local_override_path(&cfg.parley_home, rp).is_file()
+        || crate::config::repo_config_trust(cfg, rp).trusted;
+    if !trusted {
+        return 0.0;
+    }
+    let defaults = RepoConfig::default();
+    if is_write {
+        if repo_cfg.turn_timeout_sec != defaults.turn_timeout_sec {
+            repo_cfg.turn_timeout_sec as f64
+        } else {
+            0.0
+        }
+    } else if repo_cfg.readonly_timeout_sec != defaults.readonly_timeout_sec {
+        repo_cfg.readonly_timeout_sec as f64
+    } else {
+        0.0
+    }
+}
+
+/// Collect trusted extra allowed commands for write turns (and reviews):
+/// `repo_cfg.review_extra_allowed_cmds` plus non-empty `repo_cfg.test_cmd` (deduplicated).
+pub(crate) fn build_write_extra_allowed_cmds(repo_cfg: &RepoConfig) -> Vec<String> {
+    let mut extra_cmds = repo_cfg.review_extra_allowed_cmds.clone();
+    let tc = repo_cfg.test_cmd.trim();
+    if !tc.is_empty() && !extra_cmds.iter().any(|c| c == tc) {
+        extra_cmds.push(tc.to_string());
+    }
+    extra_cmds
+}
+
+/// Format a clear timeout error message distinguishing idle (no-output silence) vs total duration
+/// timeout whenever `t_res.timed_out` is true.
+pub(crate) fn format_turn_timeout_error_for_engine(
+    vendor: Vendor,
+    t_res: &TurnResult,
+    cfg: &ParleyConfig,
+) -> String {
+    let existing = t_res.error.trim();
+    let lower = existing.to_ascii_lowercase();
+    if t_res.timed_out_idle {
+        if existing.is_empty() {
+            if cfg.idle_timeout_sec > 0 {
+                format!(
+                    "{} idle timeout: no output for {}s (total {:.1}s)",
+                    vendor.display_name(),
+                    cfg.idle_timeout_sec,
+                    t_res.duration_sec
+                )
+            } else {
+                format!(
+                    "{} idle timeout: no output ({:.1}s)",
+                    vendor.display_name(),
+                    t_res.duration_sec
+                )
+            }
+        } else if !lower.contains("no output") && !lower.contains("idle") {
+            format!("Idle timeout (no output): {existing}")
+        } else {
+            existing.to_string()
+        }
+    } else if existing.is_empty() {
+        format!(
+            "{} turn exceeded total duration timeout ({:.1}s)",
+            vendor.display_name(),
+            t_res.duration_sec
+        )
+    } else if !lower.contains("timed out") && !lower.contains("timeout") && !lower.contains("total")
+    {
+        format!("Total duration timeout: {existing}")
+    } else {
+        existing.to_string()
+    }
 }
 
 fn build_delegate_prompt(
@@ -648,6 +745,18 @@ impl ParleyEngine {
             if let Some(undo) = req.direct_auto_undo_commits {
                 next.direct_auto_undo_commits = undo;
             }
+            if let Some(perm) = req.claude_write_permission {
+                next.claude_write_permission = perm;
+            }
+            if let Some(load_instr) = req.claude_load_project_instructions {
+                next.claude_load_project_instructions = load_instr;
+            }
+            if let Some(idle) = req.idle_timeout_sec {
+                next.idle_timeout_sec = idle.clamp(0, 3_600);
+            }
+            if let Some(max_t) = req.max_turn_timeout_sec {
+                next.max_turn_timeout_sec = max_t.clamp(0, 14_400);
+            }
             // Persist before swapping in-memory state so disk-write failures never leave
             // unsaved settings active in memory/UI.
             next.save_global_overrides()?;
@@ -716,6 +825,25 @@ impl ParleyEngine {
 
     // --- Repository Management ---
 
+    fn load_repo_config_with_override(&self, repo_path: &Path) -> RepoConfig {
+        let parley_home = self.config_snapshot().parley_home;
+        match RepoConfig::load_local_override(&parley_home, repo_path) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) | Err(_) => RepoConfig::load(repo_path),
+        }
+    }
+
+    /// Inspect effective repository configuration, preferring the user's off-repo local override
+    /// under `<parley_home>/data/repos/` and falling back to `<repo>/.parley.toml`.
+    pub fn get_repo_config(&self, repo_path: &Path) -> Result<RepoConfig> {
+        let p = validate_git_repo(repo_path)?;
+        let parley_home = self.config_snapshot().parley_home;
+        if let Some(cfg) = RepoConfig::load_local_override(&parley_home, &p)? {
+            return Ok(cfg);
+        }
+        Ok(RepoConfig::load(&p))
+    }
+
     pub fn register_repo(&self, path_str: &str, name: &str) -> Result<RepoDetail> {
         let resolved = validate_git_repo(Path::new(path_str))?;
         let rid = repo_slug(&resolved);
@@ -733,7 +861,7 @@ impl ParleyEngine {
             .storage
             .upsert_repo(&rid, display, &resolved.to_string_lossy())?;
         let live = inspect_repo_live(&resolved, &self.inner.storage)?;
-        let config = RepoConfig::load(&resolved);
+        let config = self.load_repo_config_with_override(&resolved);
         self.inner.events.emit(
             "repo.updated",
             json!({"action": "registered", "repo_id": row.repo_id, "path": row.path}),
@@ -759,7 +887,7 @@ impl ParleyEngine {
             let p = PathBuf::from(&row.path);
             match inspect_repo_live(&p, &self.inner.storage) {
                 Ok(live) => {
-                    let config = RepoConfig::load(&p);
+                    let config = self.load_repo_config_with_override(&p);
                     out.push(RepoDetail {
                         repo_id: row.repo_id,
                         name: row.name,
@@ -798,7 +926,7 @@ impl ParleyEngine {
             .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
         let p = PathBuf::from(&row.path);
         let live = inspect_repo_live(&p, &self.inner.storage)?;
-        let config = RepoConfig::load(&p);
+        let config = self.load_repo_config_with_override(&p);
         Ok(RepoDetail {
             repo_id: row.repo_id,
             name: row.name,
@@ -812,55 +940,78 @@ impl ParleyEngine {
         })
     }
 
+    /// Persist a user-owned off-repo local configuration override under
+    /// `<parley_home>/data/repos/<repo_slug>.toml` (never creating or dirtying `<repo>/.parley.toml`).
+    pub fn update_repo_local_config(
+        &self,
+        repo_path: &Path,
+        cfg: RepoConfig,
+    ) -> Result<(PathBuf, RepoConfig)> {
+        let p = validate_git_repo(repo_path)?;
+        let clean = cfg.sanitized();
+        let parley_home = self.config_snapshot().parley_home;
+        let saved = clean.save_local_override(&parley_home, &p)?;
+        let repo_id = repo_slug(&p);
+        self.inner.events.emit(
+            "repo.config.updated",
+            json!({
+                "action": "local_config_updated",
+                "repo_id": repo_id,
+                "path": p.to_string_lossy(),
+                "config_path": saved.to_string_lossy(),
+            }),
+            "",
+        );
+        self.inner.events.emit(
+            "repo.updated",
+            json!({
+                "action": "config_updated",
+                "repo_id": repo_id,
+                "path": p.to_string_lossy(),
+            }),
+            "",
+        );
+        Ok((saved, clean))
+    }
+
     pub fn update_repo_config(&self, repo_id: &str, cfg: RepoConfig) -> Result<(PathBuf, RepoConfig)> {
         let row = self
             .inner
             .storage
             .get_repo(repo_id)?
             .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
-        let p = validate_git_repo(Path::new(&row.path))?;
-        let clean = cfg.sanitized();
+        self.update_repo_local_config(Path::new(&row.path), cfg)
+    }
 
-        // Serialize `.parley.toml` writes with direct-mode turns / merges on this repository.
-        let rw = self.direct_repo_rwlock(&p);
-        let _repo_guard = match rw.try_write() {
-            Ok(g) => g,
-            Err(_) => match tokio::runtime::Handle::try_current() {
-                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(|| rw.blocking_write())
-                }
-                Ok(_) => {
-                    let mut attempts = 0usize;
-                    loop {
-                        if let Ok(g) = rw.try_write() {
-                            break g;
-                        }
-                        attempts += 1;
-                        if attempts > 500 {
-                            return Err(ParleyError::Conflict(
-                                "Repository is busy; retry updating .parley.toml shortly."
-                                    .to_string(),
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                Err(_) => rw.blocking_write(),
-            },
-        };
-
-        let expected_fp = crate::config::repo_config_sha256(clean.to_toml_string().as_bytes());
-        let saved = clean.save(&p)?;
-        // Pin trust to the exact SHA-256 of the bytes Parley just wrote.
-        crate::config::trust_repo_config(&self.config_snapshot(), &p, Some(&expected_fp))?;
-        drop(_repo_guard);
-
+    /// Remove the off-repo local override for `repo_path` so runs fall back to `<repo>/.parley.toml`.
+    /// Returns `Ok(true)` if an override existed and was deleted, `Ok(false)` otherwise.
+    pub fn clear_repo_local_config(&self, repo_path: &Path) -> Result<bool> {
+        let p = validate_git_repo(repo_path)?;
+        let parley_home = self.config_snapshot().parley_home;
+        let cleared = RepoConfig::clear_local_override(&parley_home, &p)?;
+        let repo_id = repo_slug(&p);
         self.inner.events.emit(
-            "repo.updated",
-            json!({"action": "config_updated", "repo_id": repo_id, "path": p.to_string_lossy()}),
+            "repo.config.updated",
+            json!({
+                "action": "local_config_cleared",
+                "repo_id": repo_id,
+                "path": p.to_string_lossy(),
+                "cleared": cleared,
+            }),
             "",
         );
-        Ok((saved, clean))
+        if cleared {
+            self.inner.events.emit(
+                "repo.updated",
+                json!({
+                    "action": "local_config_cleared",
+                    "repo_id": repo_id,
+                    "path": p.to_string_lossy(),
+                }),
+                "",
+            );
+        }
+        Ok(cleared)
     }
 
     /// Whether the commands in `<repo>/.parley.toml` may run (and what they are).
@@ -1662,6 +1813,16 @@ impl ParleyEngine {
                     events_for_line.emit_live_log(&jid_for_line, turn_no, vendor, line_no, raw_line);
                 });
 
+            let effective_timeout_sec = resolve_effective_req_timeout_sec(
+                &cfg,
+                Some(&repo_path),
+                &repo_cfg,
+                untrusted_cfg_warning.as_deref(),
+                timeout_sec,
+                true,
+            );
+            let write_extra_cmds = build_write_extra_allowed_cmds(&repo_cfg);
+
             let t_req = TurnRequest {
                 job_id: job_id.clone(),
                 turn_no,
@@ -1671,14 +1832,14 @@ impl ParleyEngine {
                 prompt: full_prompt,
                 log_path: log_path.clone(),
                 port: prep.port,
-                timeout_sec: timeout_sec.unwrap_or(repo_cfg.turn_timeout_sec) as f64,
+                timeout_sec: effective_timeout_sec,
                 session_id: session_id.clone(),
                 ephemeral: false,
                 readonly: false,
                 schema: Some(delegate_result_schema()),
                 model,
                 effort,
-                extra_allowed_cmds: Vec::new(),
+                extra_allowed_cmds: write_extra_cmds,
                 skip_git_repo_check: false,
                 stream_partial_text: false,
                 disable_all_tools: false,
@@ -1913,12 +2074,13 @@ impl ParleyEngine {
                 .unwrap_or_else(|| t_res.raw_text.chars().take(800).collect());
 
             let mut blocked_reason = String::new();
-            let final_status = if cancel_flag.load(Ordering::SeqCst) {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            let final_status = if cancelled {
                 JobStatus::Cancelled
             } else if !verdict.passed {
                 blocked_reason = format!("Safety hard block: {}", verdict.hard_blocks.join("; "));
                 JobStatus::Blocked
-            } else if !t_res.ok {
+            } else if t_res.timed_out || !t_res.ok {
                 JobStatus::Failed
             } else if let Some(st) = t_res
                 .structured
@@ -1950,6 +2112,12 @@ impl ParleyEngine {
                 JobStatus::AwaitingReview
             };
 
+            let turn_error = if !cancelled && t_res.timed_out {
+                format_turn_timeout_error_for_engine(vendor, &t_res, &cfg)
+            } else {
+                t_res.error.clone()
+            };
+
             self.inner.storage.finish_turn(
                 turn_id,
                 TurnFinish {
@@ -1963,10 +2131,10 @@ impl ParleyEngine {
                     output_tokens: t_res.output_tokens,
                     raw_text: t_res.raw_text.clone(),
                     structured: t_res.structured.clone(),
-                    error: if t_res.error.is_empty() {
+                    error: if turn_error.is_empty() {
                         blocked_reason.clone()
                     } else {
-                        t_res.error.clone()
+                        turn_error.clone()
                     },
                 },
             )?;
@@ -1999,7 +2167,7 @@ impl ParleyEngine {
                     warnings: Some(warnings),
                     blocked_reason: Some(blocked_reason),
                     blocked_patch_path: Some(verdict.blocked_patch_path),
-                    error: Some(t_res.error),
+                    error: Some(turn_error),
                     last_active_at: Some(utc_now_iso()),
                     total_input_tokens: Some(job.total_input_tokens + t_res.input_tokens),
                     total_cache_read_tokens: Some(
@@ -2127,6 +2295,14 @@ impl ParleyEngine {
                 });
 
             let port = self.config_snapshot().port_for_vendor(vendor.as_str());
+            let effective_timeout_sec = resolve_effective_req_timeout_sec(
+                &cfg,
+                Some(&repo_path),
+                &repo_cfg,
+                untrusted_cfg_warning.as_deref(),
+                timeout_sec,
+                false,
+            );
             let t_req = TurnRequest {
                 job_id: job_id.clone(),
                 turn_no: 1,
@@ -2136,14 +2312,14 @@ impl ParleyEngine {
                 prompt,
                 log_path,
                 port,
-                timeout_sec: timeout_sec.unwrap_or(repo_cfg.readonly_timeout_sec) as f64,
+                timeout_sec: effective_timeout_sec,
                 session_id: String::new(),
                 ephemeral: true,
                 readonly: true,
                 schema: Some(consult_result_schema()),
                 model,
                 effort,
-                extra_allowed_cmds: Vec::new(),
+                extra_allowed_cmds: repo_cfg.review_extra_allowed_cmds.clone(),
                 skip_git_repo_check: false,
                 stream_partial_text: false,
                 disable_all_tools: false,
@@ -2163,12 +2339,18 @@ impl ParleyEngine {
             }
             let t_res = t_res?;
 
-            let status = if cancel_flag.load(Ordering::SeqCst) {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            let status = if cancelled {
                 JobStatus::Cancelled
-            } else if t_res.ok {
+            } else if t_res.ok && !t_res.timed_out {
                 JobStatus::Completed
             } else {
                 JobStatus::Failed
+            };
+            let turn_error = if !cancelled && t_res.timed_out {
+                format_turn_timeout_error_for_engine(vendor, &t_res, &cfg)
+            } else {
+                t_res.error.clone()
             };
 
             let summary = t_res
@@ -2192,7 +2374,7 @@ impl ParleyEngine {
                     output_tokens: t_res.output_tokens,
                     raw_text: t_res.raw_text.clone(),
                     structured: t_res.structured.clone(),
-                    error: t_res.error.clone(),
+                    error: turn_error.clone(),
                 },
             )?;
 
@@ -2204,7 +2386,7 @@ impl ParleyEngine {
                     raw_text: Some(t_res.raw_text),
                     structured: Some(t_res.structured),
                     warnings: Some(warnings),
-                    error: Some(t_res.error),
+                    error: Some(turn_error),
                     last_active_at: Some(utc_now_iso()),
                     total_input_tokens: Some(t_res.input_tokens),
                     total_cache_read_tokens: Some(t_res.cache_read_tokens),
@@ -2338,11 +2520,7 @@ impl ParleyEngine {
             let (model, effort) =
                 self.resolve_model_effort(reviewer, &repo_cfg, req_model.as_deref(), None);
 
-            let mut extra_cmds = repo_cfg.review_extra_allowed_cmds.clone();
-            let tc = repo_cfg.test_cmd.trim();
-            if !tc.is_empty() && !extra_cmds.iter().any(|c| c == tc) {
-                extra_cmds.push(tc.to_string());
-            }
+            let extra_cmds = build_write_extra_allowed_cmds(&repo_cfg);
 
             let events_for_line = self.inner.events.clone();
             let jid_for_line = job_id.clone();
@@ -2352,6 +2530,14 @@ impl ParleyEngine {
                 });
 
             let port = self.config_snapshot().port_for_vendor(reviewer.as_str());
+            let effective_timeout_sec = resolve_effective_req_timeout_sec(
+                &cfg,
+                Some(&repo_path),
+                &repo_cfg,
+                untrusted_cfg_warning.as_deref(),
+                timeout_sec,
+                false,
+            );
             let t_req = TurnRequest {
                 job_id: job_id.clone(),
                 turn_no: 1,
@@ -2361,7 +2547,7 @@ impl ParleyEngine {
                 prompt,
                 log_path,
                 port,
-                timeout_sec: timeout_sec.unwrap_or(repo_cfg.readonly_timeout_sec) as f64,
+                timeout_sec: effective_timeout_sec,
                 session_id: String::new(),
                 ephemeral: true,
                 readonly: true,
@@ -2390,12 +2576,18 @@ impl ParleyEngine {
             }
             let t_res = t_res?;
 
-            let status = if cancel_flag.load(Ordering::SeqCst) {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            let status = if cancelled {
                 JobStatus::Cancelled
-            } else if t_res.ok {
+            } else if t_res.ok && !t_res.timed_out {
                 JobStatus::Completed
             } else {
                 JobStatus::Failed
+            };
+            let turn_error = if !cancelled && t_res.timed_out {
+                format_turn_timeout_error_for_engine(reviewer, &t_res, &cfg)
+            } else {
+                t_res.error.clone()
             };
 
             let summary = if let Some(s) = t_res
@@ -2432,7 +2624,7 @@ impl ParleyEngine {
                     output_tokens: t_res.output_tokens,
                     raw_text: t_res.raw_text.clone(),
                     structured: t_res.structured.clone(),
-                    error: t_res.error.clone(),
+                    error: turn_error.clone(),
                 },
             )?;
 
@@ -2445,7 +2637,7 @@ impl ParleyEngine {
                     structured: Some(t_res.structured),
                     diff_stat: Some(diff_stat),
                     warnings: Some(warnings),
-                    error: Some(t_res.error),
+                    error: Some(turn_error),
                     last_active_at: Some(utc_now_iso()),
                     total_input_tokens: Some(t_res.input_tokens),
                     total_cache_read_tokens: Some(t_res.cache_read_tokens),
