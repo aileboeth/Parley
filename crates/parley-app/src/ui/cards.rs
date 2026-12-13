@@ -769,6 +769,7 @@ fn direct_branch_only_card(att: &RoomAttachment) -> bool {
         && att.edit_mode == RoomEditMode::Direct
         && att.total_files == 0
         && att.changed_files.is_empty()
+        && att.direct_commit_range.is_empty()
         && !att.warnings.is_empty()
 }
 
@@ -890,6 +891,16 @@ mod tests {
             ..bare.clone()
         };
         assert!(!direct_revertable(&legacy_bare));
+
+        // Same-branch empty commit (`--allow-empty` or add+delete net empty) has a revertable
+        // commit range and must NOT show the amber "Branch or history changed" header.
+        let empty_commit = RoomAttachment {
+            direct_snapshot_path: "/tmp/msg_5_revert.json".into(),
+            direct_commit_range: "a1b2c3d4e5..f6a7b8c9d0".into(),
+            ..bare
+        };
+        assert!(!direct_branch_only_card(&empty_commit));
+        assert!(direct_revertable(&empty_commit));
     }
 
     #[test]
