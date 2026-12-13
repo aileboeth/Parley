@@ -44,11 +44,22 @@ fn protected_config_patterns() -> &'static [Regex] {
     })
 }
 
-fn is_protected_config_file(rel: &str) -> bool {
+pub fn is_protected_config_file(rel: &str) -> bool {
     let norm = rel.replace('\\', "/");
     protected_config_patterns()
         .iter()
         .any(|pat| pat.is_match(&norm))
+}
+
+/// Check a single line of text against `secret_content_patterns()` and return the matched rule
+/// label (if any). Shared across working-tree, staged-diff, and kept-commit scans.
+pub fn scan_secret_line(line: &str) -> Option<&'static str> {
+    for (label, pat) in secret_content_patterns() {
+        if pat.is_match(line) {
+            return Some(*label);
+        }
+    }
+    None
 }
 
 fn secret_content_patterns() -> &'static [(&'static str, Regex)] {
@@ -139,6 +150,10 @@ pub fn is_sensitive_path(rel_posix: &str) -> bool {
     is_sensitive_file(rel_posix)
 }
 
+pub fn is_protected_config_path(rel_posix: &str) -> bool {
+    is_protected_config_file(rel_posix)
+}
+
 /// Scan a specific set of modified/added/deleted paths directly on disk (used by direct-edit
 /// room mode without touching the user's git staging area).
 pub fn scan_direct_paths(
@@ -196,15 +211,13 @@ pub fn scan_direct_paths(
             if let Ok(bytes) = std::fs::read(&fpath) {
                 if !bytes.contains(&0) {
                     let text = String::from_utf8_lossy(&bytes);
-                    'lines: for line in text.lines() {
-                        for (label, pat) in secret_content_patterns() {
-                            if pat.is_match(line) {
-                                hard_blocks.push(format!(
-                                    "Potential secret ({label}) detected in {}",
-                                    rel.replace('\\', "/")
-                                ));
-                                break 'lines;
-                            }
+                    for line in text.lines() {
+                        if let Some(label) = scan_secret_line(line) {
+                            hard_blocks.push(format!(
+                                "Potential secret ({label}) detected in {}",
+                                rel.replace('\\', "/")
+                            ));
+                            break;
                         }
                     }
                 }
@@ -341,18 +354,15 @@ pub fn stage_scan_and_commit(
         }
         if line.starts_with('+') && !line.starts_with("+++") {
             let added_line = &line[1..];
-            for (label, pat) in secret_content_patterns() {
-                if pat.is_match(added_line) {
-                    let target = if current_file.is_empty() {
-                        "<unknown>"
-                    } else {
-                        &current_file
-                    };
-                    hard_blocks.push(format!(
-                        "Potential secret ({label}) detected in {target}"
-                    ));
-                    break;
-                }
+            if let Some(label) = scan_secret_line(added_line) {
+                let target = if current_file.is_empty() {
+                    "<unknown>"
+                } else {
+                    &current_file
+                };
+                hard_blocks.push(format!(
+                    "Potential secret ({label}) detected in {target}"
+                ));
             }
         }
     }
@@ -427,4 +437,21 @@ pub fn stage_scan_and_commit(
         commit_sha: sha,
         worktree_reset_ok: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_secret_line_and_protected_config_helpers_work() {
+        let key = ["sk-ant-", "api03-1122334455abcdefghijklmnop"].concat();
+        assert_eq!(scan_secret_line(&format!("TOKEN={key}")), Some("openai_or_anthropic_key"));
+        assert_eq!(scan_secret_line("normal code line"), None);
+
+        assert!(is_protected_config_file(".parley.toml"));
+        assert!(is_protected_config_path(".claude/settings.local.json"));
+        assert!(is_protected_config_file(".codex\\config.toml"));
+        assert!(!is_protected_config_file("src/main.rs"));
+    }
 }

@@ -167,9 +167,9 @@ fn is_readonly_git_args(args: &[&str]) -> bool {
             continue;
         }
         return match tok {
-            "status" | "diff" | "rev-parse" | "show-ref" | "for-each-ref" | "ls-files"
-            | "symbolic-ref" | "merge-tree" | "log" | "show" | "merge-base" | "rev-list"
-            | "check-ignore" => true,
+            "status" | "diff" | "diff-tree" | "rev-parse" | "show-ref" | "for-each-ref"
+            | "ls-files" | "ls-tree" | "symbolic-ref" | "merge-tree" | "log" | "show"
+            | "merge-base" | "rev-list" | "check-ignore" | "cat-file" => true,
             "config" => args[idx + 1..]
                 .iter()
                 .any(|a| matches!(*a, "--get" | "--get-all" | "-l" | "--list")),
@@ -321,9 +321,10 @@ fn run_git_raw_inner_stdin(
     {
         cmd.arg("-c").arg("core.longpaths=true");
     }
-    // Disable user-configured `diff.external` on `git diff` commands without setting an empty
-    // `diff.external=""` (which Git treats as invoking an external diff command named `""`).
-    let mut diff_cmd_idx = None;
+    // Disable user-configured `diff.external` (on `git diff`) and `diff.<driver>.textconv` (on
+    // both `git diff` and `git log`) without setting an empty `diff.external=""` (which Git treats
+    // as invoking an external diff command named `""`).
+    let mut diff_or_log_cmd: Option<(usize, &str)> = None;
     {
         let mut idx = 0usize;
         while idx < args.len() {
@@ -339,23 +340,32 @@ fn run_git_raw_inner_stdin(
                 idx += 1;
                 continue;
             }
-            if tok == "diff" {
-                diff_cmd_idx = Some(idx);
+            if tok == "diff" || tok == "log" {
+                diff_or_log_cmd = Some((idx, tok));
             }
             break;
         }
     }
-    if let Some(di) = diff_cmd_idx {
-        let already_has_flag = args[di + 1..]
-            .iter()
-            .take_while(|a| **a != "--")
-            .any(|a| *a == "--no-ext-diff");
-        if already_has_flag {
+    if let Some((si, subcmd)) = diff_or_log_cmd {
+        let has_flag = |flag: &str| {
+            args[si + 1..]
+                .iter()
+                .take_while(|a| **a != "--")
+                .any(|a| *a == flag)
+        };
+        let inject_no_ext_diff = subcmd == "diff" && !has_flag("--no-ext-diff");
+        let inject_no_textconv = !has_flag("--no-textconv");
+        if !inject_no_ext_diff && !inject_no_textconv {
             cmd.args(args);
         } else {
-            cmd.args(&args[..=di]);
-            cmd.arg("--no-ext-diff");
-            cmd.args(&args[di + 1..]);
+            cmd.args(&args[..=si]);
+            if inject_no_ext_diff {
+                cmd.arg("--no-ext-diff");
+            }
+            if inject_no_textconv {
+                cmd.arg("--no-textconv");
+            }
+            cmd.args(&args[si + 1..]);
         }
     } else {
         cmd.args(args);
@@ -381,18 +391,29 @@ fn run_git_raw_inner_stdin(
             let mut child = cmd.spawn().map_err(exec_err)?;
             // Feed stdin from its own thread while `wait_with_output` drains stdout/stderr, so
             // neither side can block on a full pipe; dropping the handle sends EOF.
-            let writer = child.stdin.take().map(|mut sin| {
-                let data = data.to_vec();
-                std::thread::spawn(move || {
-                    use std::io::Write;
-                    let _ = sin.write_all(&data);
-                })
-            });
-            let out = child.wait_with_output().map_err(exec_err)?;
+            let writer = match child.stdin.take() {
+                Some(mut sin) => {
+                    let data = data.to_vec();
+                    let handle = std::thread::Builder::new()
+                        .name("parley-git-stdin".into())
+                        .spawn(move || {
+                            use std::io::Write;
+                            let _ = sin.write_all(&data);
+                        })
+                        .map_err(|e| {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            exec_err(e)
+                        })?;
+                    Some(handle)
+                }
+                None => None,
+            };
+            let wait_res = child.wait_with_output();
             if let Some(w) = writer {
                 let _ = w.join();
             }
-            out
+            wait_res.map_err(exec_err)?
         }
     };
 
@@ -471,6 +492,23 @@ pub fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Git
         stdout: String::from_utf8_lossy(&raw_stdout).into_owned(),
         stderr: String::from_utf8_lossy(&raw_stderr).into_owned(),
     })
+}
+
+/// Like [`run_git_with_stdin`], returning raw stdout bytes without UTF-8 lossy replacement
+/// (required for `git cat-file --batch`, where binary/non-UTF-8 blob byte lengths must stay exact).
+pub fn run_git_bytes_with_stdin(
+    cwd: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<(i32, Vec<u8>, String)> {
+    let readonly = is_readonly_git_args(args);
+    let (exit_code, raw_stdout, raw_stderr) =
+        run_git_raw_inner_stdin(cwd, args, readonly, None, Some(input))?;
+    Ok((
+        exit_code,
+        raw_stdout,
+        String::from_utf8_lossy(&raw_stderr).into_owned(),
+    ))
 }
 
 fn git_config_value_present(cwd: &Path, key: &str) -> bool {
@@ -1668,4 +1706,118 @@ impl WorktreeManager {
 fn base_branch_mismatch(repo_path: &Path, current: &str, base_branch: &str) -> bool {
     let base = base_branch.trim();
     !base.is_empty() && current != base && branch_exists(repo_path, base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn init_tmp_repo() -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        run_git(tmp.path(), &["init", "-q", "-b", "main"], true).unwrap();
+        run_git(tmp.path(), &["config", "user.name", "Test"], true).unwrap();
+        run_git(tmp.path(), &["config", "user.email", "t@t.local"], true).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn is_readonly_git_args_covers_plumbing_readers() {
+        assert!(is_readonly_git_args(&["cat-file", "--batch-check"]));
+        assert!(is_readonly_git_args(&["ls-tree", "-r", "HEAD"]));
+        assert!(is_readonly_git_args(&["diff-tree", "--no-commit-id", "HEAD"]));
+        assert!(is_readonly_git_args(&["-c", "log.diffMerges=first-parent", "log", "--stdin"]));
+        assert!(is_readonly_git_args(&["rev-list", "--stdin"]));
+        assert!(is_readonly_git_args(&["for-each-ref"]));
+        assert!(!is_readonly_git_args(&["commit", "-m", "x"]));
+    }
+
+    #[test]
+    fn run_git_injects_no_textconv_on_diff_and_log() {
+        let tmp = init_tmp_repo();
+        let marker = tmp.path().join("textconv_ran.txt");
+        // Configure a textconv driver that would both mask blob content and leave a marker.
+        let cmd = format!("echo MASKED_BY_TEXTCONV && echo ran > \"{}\"", marker.display());
+        run_git(tmp.path(), &["config", "diff.mask.textconv", &cmd], true).unwrap();
+        std::fs::write(tmp.path().join(".gitattributes"), "secret.txt diff=mask\n").unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), "REAL_CONTENT_LINE\n").unwrap();
+        run_git(tmp.path(), &["add", ".gitattributes", "secret.txt"], true).unwrap();
+        run_git(tmp.path(), &["commit", "-q", "-m", "initial"], true).unwrap();
+        let sha = run_git(tmp.path(), &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+
+        // Modify working tree and inspect via `git diff` -> must bypass textconv.
+        std::fs::write(tmp.path().join("secret.txt"), "REAL_CONTENT_LINE\nSECOND_REAL_LINE\n")
+            .unwrap();
+        let diff_out = run_git(tmp.path(), &["diff", "--no-color", "-U0"], true).unwrap();
+        assert!(diff_out.stdout.contains("+SECOND_REAL_LINE"), "{}", diff_out.stdout);
+        assert!(!diff_out.stdout.contains("MASKED_BY_TEXTCONV"), "{}", diff_out.stdout);
+
+        // Inspect commit via `git log -p --stdin` -> must also bypass textconv.
+        let log_out = run_git_with_stdin(
+            tmp.path(),
+            &["log", "--no-walk=unsorted", "--stdin", "--format=", "-p", "--no-color", "-U0"],
+            format!("{sha}\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(log_out.exit_code, 0, "{}", log_out.stderr);
+        assert!(log_out.stdout.contains("+REAL_CONTENT_LINE"), "{}", log_out.stdout);
+        assert!(!log_out.stdout.contains("MASKED_BY_TEXTCONV"), "{}", log_out.stdout);
+        assert!(!marker.exists(), "textconv command must never execute");
+    }
+
+    #[test]
+    fn run_git_with_stdin_handles_large_payload_and_bytes_preserves_binary() {
+        let tmp = init_tmp_repo();
+        std::fs::write(tmp.path().join("bin.dat"), b"abc\x00\xff\xfeEND").unwrap();
+        run_git(tmp.path(), &["add", "bin.dat"], true).unwrap();
+        run_git(tmp.path(), &["commit", "-q", "-m", "c1"], true).unwrap();
+        let c1 = run_git(tmp.path(), &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        std::fs::write(tmp.path().join("next.txt"), "hello\n").unwrap();
+        run_git(tmp.path(), &["add", "next.txt"], true).unwrap();
+        run_git(tmp.path(), &["commit", "-q", "-m", "c2"], true).unwrap();
+        let c2 = run_git(tmp.path(), &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+
+        // >200 KB stdin payload to verify no pipe deadlock on Windows.
+        let mut big = format!("{c2}\n^{c1}\n");
+        for i in 0..5000u32 {
+            big.push_str(&format!("^{i:040x}\n"));
+        }
+        let rev = run_git_with_stdin(
+            tmp.path(),
+            &["rev-list", "--ignore-missing", "--stdin"],
+            big.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(rev.exit_code, 0, "{}", rev.stderr);
+        assert_eq!(rev.stdout.trim(), c2);
+
+        // Raw byte-preserving cat-file --batch.
+        let blob_oid = run_git(tmp.path(), &["rev-parse", &format!("{c1}:bin.dat")], true)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        let (rc, raw, err) = run_git_bytes_with_stdin(
+            tmp.path(),
+            &["cat-file", "--batch"],
+            format!("{blob_oid}\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(rc, 0, "{err}");
+        let header = format!("{blob_oid} blob 9\n");
+        assert!(raw.starts_with(header.as_bytes()));
+        assert_eq!(&raw[header.len()..header.len() + 9], b"abc\x00\xff\xfeEND");
+    }
 }
