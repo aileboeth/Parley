@@ -4,9 +4,9 @@
 
 use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use parley_core::{
-    detect_install_kind, open_external_url, GlobalSettingsUpdate, InstallKind, RoomGcReport,
-    RoomGcRequest, StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor, ENGINE_VERSION,
-    RELEASES_URL, REPO_URL,
+    detect_install_kind, open_external_url, ClaudeWritePermission, GlobalSettingsUpdate,
+    InstallKind, RoomGcReport, RoomGcRequest, StagedUpdate, UpdateCheckResult,
+    UpdateDownloadProgress, Vendor, ENGINE_VERSION, RELEASES_URL, REPO_URL,
 };
 
 use super::components::{
@@ -747,6 +747,224 @@ impl Workbench {
                 )
             }));
 
+        let claude_perm = settings.claude_write_permission;
+        let claude_instructions = settings.claude_load_project_instructions;
+        let set_claude_perm = |perm: ClaudeWritePermission| {
+            move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if perm == claude_perm {
+                    return;
+                }
+                let update = GlobalSettingsUpdate {
+                    claude_write_permission: Some(perm),
+                    ..Default::default()
+                };
+                if let Err(e) = Self::engine(cx).update_settings(update) {
+                    wb.notify_user(Tone::Danger, e.to_string());
+                }
+                cx.notify();
+            }
+        };
+        let claude_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .min_w(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w(px(0.))
+                    .child(
+                        segmented()
+                            .child(
+                                segment(
+                                    "claude-perm-safe",
+                                    l.t("安全写入（推荐）", "Safe write (recommended)"),
+                                    claude_perm == ClaudeWritePermission::SafeWrite,
+                                )
+                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::SafeWrite))),
+                            )
+                            .child(
+                                segment(
+                                    "claude-perm-edits",
+                                    l.t("仅改文件", "Edits only"),
+                                    claude_perm == ClaudeWritePermission::EditsOnly,
+                                )
+                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::EditsOnly))),
+                            )
+                            .child(
+                                segment(
+                                    "claude-perm-full",
+                                    l.t("全权限", "Full access"),
+                                    claude_perm == ClaudeWritePermission::FullAccess,
+                                )
+                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2))
+                    .child(claude_write_permission_desc(claude_perm, l)),
+            )
+            .child(
+                check_box(
+                    "claude-load-instructions",
+                    claude_instructions,
+                    l.t(
+                        "加载 CLAUDE.md 与 .claude/rules（阻断第三方 Hook）",
+                        "Load CLAUDE.md & .claude/rules (hooks stay blocked)",
+                    ),
+                )
+                .min_w(px(0.))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    let update = GlobalSettingsUpdate {
+                        claude_load_project_instructions: Some(!claude_instructions),
+                        ..Default::default()
+                    };
+                    if let Err(e) = Self::engine(cx).update_settings(update) {
+                        wb.notify_user(Tone::Danger, e.to_string());
+                    }
+                    cx.notify();
+                })),
+            );
+
+        let idle_sec = settings.idle_timeout_sec;
+        let max_turn_sec = settings.max_turn_timeout_sec;
+        let set_idle_timeout = |sec: u64| {
+            move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if sec == idle_sec {
+                    return;
+                }
+                let update = GlobalSettingsUpdate {
+                    idle_timeout_sec: Some(sec),
+                    ..Default::default()
+                };
+                if let Err(e) = Self::engine(cx).update_settings(update) {
+                    wb.notify_user(Tone::Danger, e.to_string());
+                }
+                cx.notify();
+            }
+        };
+        let set_max_turn_timeout = |sec: u64| {
+            move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if sec == max_turn_sec {
+                    return;
+                }
+                let update = GlobalSettingsUpdate {
+                    max_turn_timeout_sec: Some(sec),
+                    ..Default::default()
+                };
+                if let Err(e) = Self::engine(cx).update_settings(update) {
+                    wb.notify_user(Tone::Danger, e.to_string());
+                }
+                cx.notify();
+            }
+        };
+        let timeout_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .min_w(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t("空闲超时", "Idle timeout")),
+                    )
+                    .child(
+                        segmented()
+                            .child(
+                                segment("idle-120", l.t("120 秒", "120s"), idle_sec == 120)
+                                    .on_click(cx.listener(set_idle_timeout(120))),
+                            )
+                            .child(
+                                segment("idle-180", l.t("180 秒", "180s"), idle_sec == 180)
+                                    .on_click(cx.listener(set_idle_timeout(180))),
+                            )
+                            .child(
+                                segment("idle-300", l.t("300 秒", "300s"), idle_sec == 300)
+                                    .on_click(cx.listener(set_idle_timeout(300))),
+                            )
+                            .child(
+                                segment("idle-0", l.t("不限", "Off"), idle_sec == 0)
+                                    .on_click(cx.listener(set_idle_timeout(0))),
+                            ),
+                    )
+                    .when_some(custom_idle_timeout_hint(idle_sec, l), |d, hint| {
+                        d.child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().MUTED))
+                                .child(hint),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t("单轮总上限", "Total cap")),
+                    )
+                    .child(
+                        segmented()
+                            .child(
+                                segment("max-turn-0", l.t("不限", "Unlimited"), max_turn_sec == 0)
+                                    .on_click(cx.listener(set_max_turn_timeout(0))),
+                            )
+                            .child(
+                                segment("max-turn-600", l.t("10 分钟", "10m"), max_turn_sec == 600)
+                                    .on_click(cx.listener(set_max_turn_timeout(600))),
+                            )
+                            .child(
+                                segment("max-turn-1800", l.t("30 分钟", "30m"), max_turn_sec == 1800)
+                                    .on_click(cx.listener(set_max_turn_timeout(1800))),
+                            ),
+                    )
+                    .when_some(custom_max_turn_timeout_hint(max_turn_sec, l), |d, hint| {
+                        d.child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().MUTED))
+                                .child(hint),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2))
+                    .child(l.t(
+                        "连续无输出达到空闲超时才中断，正在思考/流式输出时不会误杀。",
+                        "Cancels only after silence exceeds the idle timeout; active streaming keeps running.",
+                    )),
+            );
+
         let isolate_codex = settings.isolate_codex_home;
         let isolate_claude = settings.isolate_claude_home;
         let gc_busy = self.settings.gc_busy;
@@ -1087,6 +1305,22 @@ impl Workbench {
                 direct_row,
             ))
             .child(section(
+                l.t("Claude Code 权限与项目指令", "Claude Code permissions & instructions"),
+                Some(l.t(
+                    "控制写轮次里 Claude Code 的命令放行等级，以及是否向提示词注入项目规范文件。",
+                    "Control Claude Code command permissions during write turns and whether project instruction files are injected.",
+                )),
+                claude_row,
+            ))
+            .child(section(
+                l.t("单轮超时", "Turn timeouts"),
+                Some(l.t(
+                    "适用于所有群聊（包含纯讨论群）。",
+                    "Applies to all rooms, including discussion-only rooms.",
+                )),
+                timeout_row,
+            ))
+            .child(section(
                 l.t("会话隔离与存储清理", "Session hygiene & GC"),
                 Some(l.t("管理 Claude / Codex 目录隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Claude / Codex home isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),
                 hygiene_row,
@@ -1140,4 +1374,103 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
         .gap(px(12.))
         .child(div().w(px(120.)).flex_none().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(label))
         .child(grow().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(value.into()))
+}
+
+const IDLE_TIMEOUT_PRESETS: [u64; 4] = [120, 180, 300, 0];
+const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
+
+fn claude_write_permission_desc(perm: ClaudeWritePermission, l: Lang) -> &'static str {
+    match perm {
+        ClaudeWritePermission::SafeWrite => l.t(
+            "可编辑文件并运行只读查询、测试、构建等安全命令；破坏性或外网命令仍会被安全钩子拦下。",
+            "Edits files and runs safe read-only, test, and build commands; destructive or network commands stay blocked.",
+        ),
+        ClaudeWritePermission::EditsOnly => l.t(
+            "仅允许读写项目文件，禁用写轮次里的终端命令执行；需要最严格本地约束时选这个。",
+            "Allows file edits only and blocks shell commands during write turns; pick this for the strictest local control.",
+        ),
+        ClaudeWritePermission::FullAccess => l.t(
+            "允许 Claude 在写轮次里不经确认执行任意终端命令（仅在受信任仓库且明确需要时开启）。",
+            "Lets Claude run any shell command without prompts during write turns (enable only in trusted repositories).",
+        ),
+    }
+}
+
+fn custom_idle_timeout_hint(sec: u64, l: Lang) -> Option<String> {
+    if IDLE_TIMEOUT_PRESETS.contains(&sec) {
+        return None;
+    }
+    Some(match l {
+        Lang::Zh => format!("当前自定义：{sec} 秒（来自 config.toml）"),
+        Lang::En => format!("Custom: {sec}s (from config.toml)"),
+    })
+}
+
+fn custom_max_turn_timeout_hint(sec: u64, l: Lang) -> Option<String> {
+    if MAX_TURN_TIMEOUT_PRESETS.contains(&sec) {
+        return None;
+    }
+    Some(match l {
+        Lang::Zh if sec % 60 == 0 => format!("当前自定义：{} 分钟（来自 config.toml）", sec / 60),
+        Lang::Zh => format!("当前自定义：{sec} 秒（来自 config.toml）"),
+        Lang::En if sec % 60 == 0 => format!("Custom: {}m (from config.toml)", sec / 60),
+        Lang::En => format!("Custom: {sec}s (from config.toml)"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_idle_timeout_hint_only_for_non_presets() {
+        for sec in IDLE_TIMEOUT_PRESETS {
+            assert_eq!(custom_idle_timeout_hint(sec, Lang::Zh), None);
+            assert_eq!(custom_idle_timeout_hint(sec, Lang::En), None);
+        }
+        assert_eq!(
+            custom_idle_timeout_hint(240, Lang::Zh).as_deref(),
+            Some("当前自定义：240 秒（来自 config.toml）")
+        );
+        assert_eq!(
+            custom_idle_timeout_hint(240, Lang::En).as_deref(),
+            Some("Custom: 240s (from config.toml)")
+        );
+    }
+
+    #[test]
+    fn custom_max_turn_timeout_hint_formats_minutes_and_seconds() {
+        for sec in MAX_TURN_TIMEOUT_PRESETS {
+            assert_eq!(custom_max_turn_timeout_hint(sec, Lang::Zh), None);
+            assert_eq!(custom_max_turn_timeout_hint(sec, Lang::En), None);
+        }
+        assert_eq!(
+            custom_max_turn_timeout_hint(900, Lang::Zh).as_deref(),
+            Some("当前自定义：15 分钟（来自 config.toml）")
+        );
+        assert_eq!(
+            custom_max_turn_timeout_hint(900, Lang::En).as_deref(),
+            Some("Custom: 15m (from config.toml)")
+        );
+        assert_eq!(
+            custom_max_turn_timeout_hint(75, Lang::Zh).as_deref(),
+            Some("当前自定义：75 秒（来自 config.toml）")
+        );
+        assert_eq!(
+            custom_max_turn_timeout_hint(75, Lang::En).as_deref(),
+            Some("Custom: 75s (from config.toml)")
+        );
+    }
+
+    #[test]
+    fn claude_write_permission_desc_covers_all_modes() {
+        for perm in [
+            ClaudeWritePermission::SafeWrite,
+            ClaudeWritePermission::EditsOnly,
+            ClaudeWritePermission::FullAccess,
+        ] {
+            assert!(!claude_write_permission_desc(perm, Lang::Zh).is_empty());
+            assert!(!claude_write_permission_desc(perm, Lang::En).is_empty());
+        }
+    }
 }

@@ -147,7 +147,7 @@ impl Workbench {
     }
 
     fn trust_repo_commands(&mut self, repo: String, fingerprint: String, cx: &mut Context<Self>) {
-        if self.repo_trust_busy.contains(&repo) {
+        if self.repo_trust_busy.contains(&repo) || self.repo_local_clear_busy.contains(&repo) {
             return;
         }
         self.repo_trust_busy.insert(repo.clone());
@@ -170,6 +170,43 @@ impl Workbench {
                 }
             }
         });
+        cx.notify();
+    }
+
+    fn clear_repo_local_override(&mut self, repo: String, cx: &mut Context<Self>) {
+        if self.repo_local_clear_busy.contains(&repo) || self.repo_trust_busy.contains(&repo) {
+            return;
+        }
+        let l = self.lang;
+        self.repo_local_clear_busy.insert(repo.clone());
+        self.repo_trust_error.remove(&repo);
+        let path = repo.clone();
+        self.run_blocking(
+            cx,
+            move |eng| eng.clear_repo_local_config(std::path::Path::new(&path)),
+            move |wb, res, cx| {
+                wb.repo_local_clear_busy.remove(&repo);
+                match res {
+                    Ok(removed) => {
+                        wb.repo_trust_error.remove(&repo);
+                        wb.load_repo_trust(Some(repo), false, cx);
+                        if removed {
+                            wb.notify_user(
+                                Tone::Success,
+                                l.t(
+                                    "已移除本机覆盖配置，恢复使用仓库默认配置。",
+                                    "Removed local override and reset to repository default.",
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        wb.repo_trust_error.insert(repo.clone(), e.into());
+                        wb.load_repo_trust(Some(repo), false, cx);
+                    }
+                }
+            },
+        );
         cx.notify();
     }
 
@@ -913,111 +950,235 @@ impl Workbench {
 
         // Commands the repository's .parley.toml asks Parley to run (tests, installs) run
         // outside the agents' sandboxes, so they run only once the user trusted that content.
+        // Off-repo local overrides live under Parley's data directory and take precedence over
+        // `.parley.toml` (matching `RepoConfig::load_for_run`) while keeping the repo clean.
         let trust_block = chosen.as_ref().and_then(|repo| {
             let trust_err = self.repo_trust_error.get(repo).cloned();
             let trust_busy = self.repo_trust_busy.contains(repo);
+            let clear_busy = self.repo_local_clear_busy.contains(repo);
             match self.repo_trust.get(repo) {
-                Some(Load::Ready(t)) if t.has_commands => {
-                    let repo = repo.clone();
+                Some(Load::Ready(t)) => {
+                    let display = repo_config_display(t);
+                    if display == RepoConfigDisplay::Hidden && trust_err.is_none() {
+                        return None;
+                    }
                     let t = t.clone();
-                    let mut lines = div()
-                        .id("repo-trust-cmds")
-                        .w_full()
-                        .min_w(px(0.))
-                        .overflow_x_scroll()
+                    let label = match display {
+                        RepoConfigDisplay::LocalOverride { .. } => {
+                            l.t("仓库配置", "Repository config")
+                        }
+                        RepoConfigDisplay::RepoCommands
+                        | RepoConfigDisplay::RepoParseError
+                        | RepoConfigDisplay::Hidden => l.t(
+                            "仓库里的命令（.parley.toml）",
+                            "Repository commands (.parley.toml)",
+                        ),
+                    };
+                    let mut block = div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
-                        .p(px(10.))
-                        .rounded(px(theme::p().R_CARD))
-                        .border_1()
-                        .border_color(c(if t.trusted { theme::p().BORDER } else { theme::p().AMBER_LINE }))
-                        .font_family(theme::p().FONT_MONO)
-                        .text_size(px(theme::p().TEXT_SM))
-                        .text_color(c(theme::p().TEXT_2));
-                    if !t.test_cmd.is_empty() {
-                        lines = lines.child(div().whitespace_nowrap().child(format!("test_cmd = {}", t.test_cmd)));
-                    }
-                    for (lock, cmd) in &t.install_cmds {
-                        lines = lines.child(div().whitespace_nowrap().child(format!("install [{lock}] = {cmd}")));
-                    }
-                    if !t.review_extra_allowed_cmds.is_empty() {
-                        lines = lines.child(div().whitespace_nowrap().child(format!("review_extra_allowed_cmds = {}", t.review_extra_allowed_cmds.join(", "))));
-                    }
-                    let fingerprint = t.fingerprint.clone();
-                    let status = if t.trusted {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .w_full()
-                            .min_w(px(0.))
-                            .text_size(px(theme::p().TEXT_SM))
-                            .text_color(c(theme::p().GREEN_INK))
-                            .child(icon("check", 12., theme::p().GREEN_INK))
-                            .child(div().flex_1().min_w(px(0.)).child(l.t("已信任这份内容。文件一改就要重新信任。", "Trusted as it is now. Any change to the file needs trusting again.")))
-                            .into_any_element()
-                    } else {
-                        let trust_btn = if trust_busy {
-                            button_disabled("trust-repo-cmds", l.t("正在信任…", "Trusting…")).into_any_element()
-                        } else {
-                            button_icon("trust-repo-cmds", "shield", l.t("信任这些命令", "Trust these commands"), BtnKind::Secondary)
-                                .on_click(cx.listener(move |wb, _, _, cx| wb.trust_repo_commands(repo.clone(), fingerprint.clone(), cx)))
+                        .gap(px(8.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(field_label(label));
+
+                    match display {
+                        RepoConfigDisplay::LocalOverride {
+                            repo_toml_overridden,
+                        } => {
+                            let repo_for_clear = repo.clone();
+                            let override_path = t.local_override_path.clone();
+                            let reset_btn = if clear_busy {
+                                button_disabled("clear-repo-local-cfg", l.t("正在恢复…", "Resetting…"))
+                                    .into_any_element()
+                            } else if trust_busy {
+                                button_disabled(
+                                    "clear-repo-local-cfg",
+                                    l.t("恢复仓库默认", "Reset to repo default"),
+                                )
                                 .into_any_element()
-                        };
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.))
-                            .w_full()
-                            .min_w(px(0.))
-                            .child(
+                            } else {
+                                button_icon(
+                                    "clear-repo-local-cfg",
+                                    "rotate-ccw",
+                                    l.t("恢复仓库默认", "Reset to repo default"),
+                                    BtnKind::Secondary,
+                                )
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.clear_repo_local_override(repo_for_clear.clone(), cx)
+                                }))
+                                .into_any_element()
+                            };
+                            let mut override_callout = super::components::callout(
+                                Tone::Success,
                                 div()
-                                    .flex_1()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(theme::p().TEXT_SM))
+                                            .child(l.t(
+                                                "当前使用本机配置（存放在 Parley 数据目录，不会改动仓库文件）",
+                                                "Using local override in Parley data dir (keeps repo clean)",
+                                            )),
+                                    )
+                                    .child(reset_btn),
+                            )
+                            .id("repo-local-override");
+                            if !override_path.is_empty() {
+                                override_callout = override_callout.tooltip(tip(override_path));
+                            }
+                            block = block.child(override_callout);
+                            if repo_toml_overridden {
+                                block = block.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme::p().TEXT_SM))
+                                        .text_color(c(theme::p().MUTED))
+                                        .child(l.t(
+                                            "仓库内的 .parley.toml 当前已被本机配置覆盖；点击「恢复仓库默认」后将重新生效。",
+                                            "The repo's .parley.toml is currently overridden by your local config and will take effect again after resetting to repo default.",
+                                        )),
+                                );
+                            }
+                        }
+                        RepoConfigDisplay::RepoCommands => {
+                            let repo_for_trust = repo.clone();
+                            let mut lines = div()
+                                .id("repo-trust-cmds")
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_x_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .p(px(10.))
+                                .rounded(px(theme::p().R_CARD))
+                                .border_1()
+                                .border_color(c(if t.trusted {
+                                    theme::p().BORDER
+                                } else {
+                                    theme::p().AMBER_LINE
+                                }))
+                                .font_family(theme::p().FONT_MONO)
+                                .text_size(px(theme::p().TEXT_SM))
+                                .text_color(c(theme::p().TEXT_2));
+                            if !t.test_cmd.is_empty() {
+                                lines = lines.child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .child(format!("test_cmd = {}", t.test_cmd)),
+                                );
+                            }
+                            for (lock, cmd) in &t.install_cmds {
+                                lines = lines.child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .child(format!("install [{lock}] = {cmd}")),
+                                );
+                            }
+                            if !t.review_extra_allowed_cmds.is_empty() {
+                                lines = lines.child(div().whitespace_nowrap().child(format!(
+                                    "review_extra_allowed_cmds = {}",
+                                    t.review_extra_allowed_cmds.join(", ")
+                                )));
+                            }
+                            let fingerprint = t.fingerprint.clone();
+                            let status = if t.trusted {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .w_full()
                                     .min_w(px(0.))
                                     .text_size(px(theme::p().TEXT_SM))
-                                    .text_color(c(theme::p().AMBER_INK))
-                                    .child(l.t(
-                                        "还没信任：Parley 不会运行这些命令（它们在 AI 沙箱之外执行）。确认内容没问题再信任。",
-                                        "Not trusted: Parley will not run these (they run outside the agents' sandboxes). Trust them once you have checked them.",
-                                    )),
-                            )
-                            .child(trust_btn)
-                            .into_any_element()
-                    };
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .w_full()
-                            .min_w(px(0.))
-                            .child(field_label(l.t("仓库里的命令（.parley.toml）", "Repository commands (.parley.toml)")))
-                            .child(lines)
-                            .child(status)
-                            .when_some(trust_err, |d, err| {
-                                d.child(super::components::callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(err)))
-                            }),
-                    )
-                }
-                Some(Load::Ready(t)) if t.parse_error.is_some() => {
-                    let err = t.parse_error.clone().unwrap_or_default();
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .w_full()
-                            .min_w(px(0.))
-                            .child(field_label(l.t("仓库里的命令（.parley.toml）", "Repository commands (.parley.toml)")))
-                            .child(super::components::callout(
+                                    .text_color(c(theme::p().GREEN_INK))
+                                    .child(icon("check", 12., theme::p().GREEN_INK))
+                                    .child(div().flex_1().min_w(px(0.)).child(l.t(
+                                        "已信任这份内容。文件一改就要重新信任。",
+                                        "Trusted as it is now. Any change to the file needs trusting again.",
+                                    )))
+                                    .into_any_element()
+                            } else {
+                                let trust_btn = if trust_busy {
+                                    button_disabled("trust-repo-cmds", l.t("正在信任…", "Trusting…"))
+                                        .into_any_element()
+                                } else if clear_busy {
+                                    button_disabled(
+                                        "trust-repo-cmds",
+                                        l.t("信任这些命令", "Trust these commands"),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    button_icon(
+                                        "trust-repo-cmds",
+                                        "shield",
+                                        l.t("信任这些命令", "Trust these commands"),
+                                        BtnKind::Secondary,
+                                    )
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        wb.trust_repo_commands(
+                                            repo_for_trust.clone(),
+                                            fingerprint.clone(),
+                                            cx,
+                                        )
+                                    }))
+                                    .into_any_element()
+                                };
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .gap(px(10.))
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(theme::p().TEXT_SM))
+                                            .text_color(c(theme::p().AMBER_INK))
+                                            .child(l.t(
+                                                "还没信任：Parley 不会运行这些命令（它们在 AI 沙箱之外执行）。确认内容没问题再信任。",
+                                                "Not trusted: Parley will not run these (they run outside the agents' sandboxes). Trust them once you have checked them.",
+                                            )),
+                                    )
+                                    .child(trust_btn)
+                                    .into_any_element()
+                            };
+                            block = block.child(lines).child(status);
+                        }
+                        RepoConfigDisplay::RepoParseError => {
+                            let err = t.parse_error.as_deref().unwrap_or_default();
+                            block = block.child(super::components::callout(
                                 Tone::Danger,
                                 div().text_size(px(theme::p().TEXT_SM)).child(match l {
-                                    super::i18n::Lang::Zh => format!("无法解析 .parley.toml（已忽略其中的配置）：{err}"),
-                                    super::i18n::Lang::En => format!("Could not parse .parley.toml (ignored): {err}"),
+                                    super::i18n::Lang::Zh => {
+                                        format!("无法解析 .parley.toml（已忽略其中的配置）：{err}")
+                                    }
+                                    super::i18n::Lang::En => {
+                                        format!("Could not parse .parley.toml (ignored): {err}")
+                                    }
                                 }),
-                            )),
-                    )
+                            ));
+                        }
+                        RepoConfigDisplay::Hidden => {}
+                    }
+
+                    if let Some(err) = trust_err {
+                        block = block.child(super::components::callout(
+                            Tone::Danger,
+                            div().text_size(px(theme::p().TEXT_SM)).child(err),
+                        ));
+                    }
+                    Some(block)
                 }
                 Some(Load::Failed(e)) => Some(
                     div()
@@ -1133,5 +1294,98 @@ impl Workbench {
                     .on_click(cx.listener(|wb, _, _, cx| wb.save_room_form(cx)))
             })
             .into_any_element()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoConfigDisplay {
+    Hidden,
+    LocalOverride { repo_toml_overridden: bool },
+    RepoCommands,
+    RepoParseError,
+}
+
+fn repo_config_display(t: &parley_core::config::RepoConfigTrust) -> RepoConfigDisplay {
+    if t.has_local_override {
+        RepoConfigDisplay::LocalOverride {
+            repo_toml_overridden: t.exists,
+        }
+    } else if t.has_commands {
+        RepoConfigDisplay::RepoCommands
+    } else if t.parse_error.is_some() {
+        RepoConfigDisplay::RepoParseError
+    } else {
+        RepoConfigDisplay::Hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parley_core::config::RepoConfigTrust;
+
+    #[test]
+    fn local_override_supersedes_untrusted_and_invalid_repo_toml() {
+        let untrusted_with_override = RepoConfigTrust {
+            exists: true,
+            has_commands: true,
+            trusted: false,
+            has_local_override: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            repo_config_display(&untrusted_with_override),
+            RepoConfigDisplay::LocalOverride {
+                repo_toml_overridden: true
+            }
+        );
+
+        let invalid_toml_with_override = RepoConfigTrust {
+            exists: true,
+            parse_error: Some("bad toml".into()),
+            has_local_override: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            repo_config_display(&invalid_toml_with_override),
+            RepoConfigDisplay::LocalOverride {
+                repo_toml_overridden: true
+            }
+        );
+
+        let override_without_repo_toml = RepoConfigTrust {
+            exists: false,
+            has_local_override: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            repo_config_display(&override_without_repo_toml),
+            RepoConfigDisplay::LocalOverride {
+                repo_toml_overridden: false
+            }
+        );
+    }
+
+    #[test]
+    fn repo_toml_modes_apply_when_no_local_override() {
+        let cmds = RepoConfigTrust {
+            exists: true,
+            has_commands: true,
+            trusted: false,
+            has_local_override: false,
+            ..Default::default()
+        };
+        assert_eq!(repo_config_display(&cmds), RepoConfigDisplay::RepoCommands);
+
+        let parse_err = RepoConfigTrust {
+            exists: true,
+            parse_error: Some("syntax error".into()),
+            has_local_override: false,
+            ..Default::default()
+        };
+        assert_eq!(repo_config_display(&parse_err), RepoConfigDisplay::RepoParseError);
+
+        let clean = RepoConfigTrust::default();
+        assert_eq!(repo_config_display(&clean), RepoConfigDisplay::Hidden);
     }
 }

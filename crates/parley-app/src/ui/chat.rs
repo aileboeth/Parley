@@ -8,8 +8,8 @@ use gpui::{
     SpringAnimation, SpringConfig, Stateful, Window,
 };
 use parley_core::{
-    RoomMessageStatus, RoomSender, RoomStepRecord, RoomTurnMode, UpdateRoomMemberRequest,
-    UpdateRoomRequest, Vendor,
+    BrokenSlotInfo, PausedGitOp, RoomMessageStatus, RoomSender, RoomStepRecord, RoomTurnMode,
+    RoomWorkspaceHealth, SlotRecoveryResult, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
 };
 
 use super::components::{
@@ -17,6 +17,7 @@ use super::components::{
     switch, tip, user_avatar, BtnKind, Tone,
 };
 use super::format;
+use super::i18n::Lang;
 use super::markdown;
 use super::theme::{self, c};
 use super::{ChatMsg, Completion, Load, RoomView, Workbench};
@@ -46,6 +47,26 @@ pub(crate) fn small_btn(id: impl Into<ElementId>, ghost: bool) -> Stateful<Div> 
                 .shadow_xs()
         })
         .hover(|s| s.bg(c(theme::p().HOVER)))
+}
+
+/// Small inert button matching `small_btn` height (24px) for in-flight busy states.
+fn small_btn_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(theme::p().R_CONTROL))
+        .bg(c(theme::p().SUBTLE))
+        .border_1()
+        .border_color(c(theme::p().BORDER))
+        .text_size(px(theme::p().TEXT_SM))
+        .text_color(c(theme::p().DISABLED))
+        .whitespace_nowrap()
+        .child(label.into())
 }
 
 /// Small solid button: ink for the primary action, red for a confirming destructive click.
@@ -103,6 +124,7 @@ impl Workbench {
         if self.room.is_some() {
             stage = stage
                 .child(self.render_header(cx))
+                .when_some(self.render_workspace_health_banner(cx), |d, banner| d.child(banner))
                 .child(self.render_timeline(cx))
                 .child(self.render_composer(window, cx));
         } else {
@@ -133,12 +155,12 @@ impl Workbench {
         stage
     }
 
-    pub(crate) fn render_notice(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_notice(&self, top_offset: gpui::Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notice = self.notice.as_ref()?;
         Some(
             div()
                 .absolute()
-                .top(px(60.))
+                .top(top_offset)
                 .left_0()
                 .right_0()
                 .flex()
@@ -501,6 +523,161 @@ impl Workbench {
             )
     }
 
+    /// Calm amber hairline banner directly below the room header, shown ONLY when the main
+    /// repository has a paused git operation or one or more isolated slots need recovery.
+    fn render_workspace_health_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rv = self.room.as_ref()?;
+        let health = self
+            .workspace_health
+            .as_ref()
+            .filter(|h| h.room_id == rv.room.room_id)?;
+        if !workspace_health_needs_banner(health) {
+            return None;
+        }
+        let l = self.lang;
+        let room_id = rv.room.room_id.clone();
+
+        let mut rows = div()
+            .w_full()
+            .max_w(px(COL))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(6.));
+
+        if let Some(op) = &health.paused_git_op {
+            let op_busy = self.health_busy.contains(&abort_op_busy_key(&room_id));
+            let confirming = self.abort_op_confirm && !op_busy;
+            let mut msg = div()
+                .id("workspace-paused-op-msg")
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(theme::p().TEXT_SM))
+                .text_color(c(theme::p().AMBER_INK))
+                .child(paused_git_op_banner_text(op, l));
+            if !op.detail.trim().is_empty() {
+                msg = msg.tooltip(tip(op.detail.clone()));
+            }
+            let actions = if op_busy {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .child(small_btn_disabled("abort-git-op", l.t("正在中止…", "Aborting…")))
+            } else if confirming {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        small_btn("abort-git-op-cancel", true)
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.abort_op_confirm = false;
+                                cx.notify();
+                            }))
+                            .child(l.t("取消", "Cancel")),
+                    )
+                    .child(
+                        small_solid("abort-git-op-confirm", true)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.abort_paused_git_op(cx)))
+                            .child(l.t("确认中止", "Confirm abort")),
+                    )
+            } else {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .child(
+                        small_btn("abort-git-op", false)
+                            .text_color(c(theme::p().RED_TEXT))
+                            .tooltip(tip(l.t(
+                                "中止主仓库中未完成的 Git 操作（按 Esc 可取消确认）",
+                                "Abort the unfinished git operation in the main repository",
+                            )))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.abort_op_confirm = true;
+                                cx.notify();
+                            }))
+                            .child(abort_op_button_label(&op.kind, l)),
+                    )
+            };
+
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(icon("alert", 14., theme::p().AMBER_INK))
+                    .child(msg)
+                    .child(actions),
+            );
+        }
+
+        for (ix, slot) in health.broken_slots.iter().enumerate() {
+            let vendor = slot.vendor;
+            let busy = self.health_busy.contains(&slot_busy_key(&room_id, vendor));
+            let mut text_el = div()
+                .id(("broken-slot-msg", vendor as usize))
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(theme::p().TEXT_SM))
+                .text_color(c(theme::p().AMBER_INK))
+                .child(broken_slot_summary(slot, l));
+            if let Some(tip_text) = broken_slot_tooltip(slot, l) {
+                text_el = text_el.tooltip(tip(tip_text));
+            }
+            let action = if busy {
+                small_btn_disabled(("recover-slot", vendor as usize), l.t("正在清理…", "Resetting…"))
+            } else {
+                small_btn(("recover-slot", vendor as usize), false)
+                    .tooltip(tip(l.t(
+                        "先导出未提交改动为备份补丁保存到 Parley 数据目录，再重置工作槽位并解除隔离。",
+                        "Export uncommitted changes as a backup patch in Parley's data dir, then reset and clear quarantine.",
+                    )))
+                    .on_click(cx.listener(move |wb, _, _, cx| wb.recover_slot(vendor, cx)))
+                    .child(icon("rotate-ccw", 12., theme::p().ICON))
+                    .child(l.t("保存补丁并清理", "Save patch & reset"))
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .when(ix == 0 && health.paused_git_op.is_some(), |d| {
+                        d.pt(px(6.)).border_t_1().border_color(c(theme::p().AMBER_LINE))
+                    })
+                    .child(brand(vendor, 15.))
+                    .child(text_el)
+                    .child(action),
+            );
+        }
+
+        Some(
+            div()
+                .id("workspace-health-banner")
+                .flex_none()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .py(px(8.))
+                .bg(c(theme::p().AMBER_TINT))
+                .border_b_1()
+                .border_color(c(theme::p().AMBER_LINE))
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn patch_room(&mut self, req: UpdateRoomRequest, cx: &mut Context<Self>) {
         let Some(id) = self.current_room_id().map(str::to_string) else { return };
         self.run_blocking(cx, move |eng| eng.update_room(&id, req), |wb, res, cx| match res {
@@ -557,6 +734,10 @@ impl Workbench {
         let l = self.lang;
         let state = self.room.as_ref().expect("room open").list.clone();
         let away = !state.is_following_tail() && state.is_scrolled_to_end() == Some(false);
+        let inline_notice = self
+            .notice_in_timeline()
+            .then(|| self.render_notice(px(8.), cx))
+            .flatten();
         div()
             .flex_1()
             .min_h(px(0.))
@@ -591,6 +772,7 @@ impl Workbench {
                     ),
                 )
             })
+            .when_some(inline_notice, |d, n| d.child(n))
     }
 
     fn render_item(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1679,4 +1861,286 @@ fn step_list(steps: &[RoomStepRecord], l: super::i18n::Lang) -> impl IntoElement
         );
     }
     col
+}
+
+pub(crate) fn slot_busy_key(room_id: &str, vendor: Vendor) -> String {
+    format!("{room_id}:slot:{}", vendor.as_str())
+}
+
+pub(crate) fn abort_op_busy_key(room_id: &str) -> String {
+    format!("{room_id}:main_git_op")
+}
+
+pub(crate) fn workspace_health_needs_banner(health: &RoomWorkspaceHealth) -> bool {
+    health.paused_git_op.is_some() || !health.broken_slots.is_empty()
+}
+
+fn paused_git_op_zh(kind: &str) -> &str {
+    match kind {
+        "merge" => "合并",
+        "rebase" => "变基",
+        "cherry-pick" => "拣选",
+        "revert" => "还原",
+        other if !other.is_empty() => other,
+        _ => "Git",
+    }
+}
+
+fn paused_git_op_banner_text(op: &PausedGitOp, l: Lang) -> String {
+    let kind = op.kind.trim();
+    match l {
+        Lang::Zh => match kind {
+            "merge" => "主仓库存在未完成的合并（merge），建议先中止或手动解决冲突。".to_string(),
+            "rebase" => "主仓库存在未完成的变基（rebase），建议先中止或手动解决冲突。".to_string(),
+            "cherry-pick" => "主仓库存在未完成的拣选（cherry-pick），建议先中止或手动解决冲突。".to_string(),
+            "revert" => "主仓库存在未完成的还原（revert），建议先中止或手动解决冲突。".to_string(),
+            other if !other.is_empty() => {
+                format!("主仓库存在未完成的 Git 操作（{other}），建议先中止或手动解决冲突。")
+            }
+            _ => "主仓库存在未完成的 Git 操作，建议先中止或手动解决冲突。".to_string(),
+        },
+        Lang::En => {
+            let label = if kind.is_empty() { "git operation" } else { kind };
+            format!("Main repository has an unfinished {label}; abort or resolve it before continuing.")
+        }
+    }
+}
+
+fn abort_op_button_label(kind: &str, l: Lang) -> String {
+    match l {
+        Lang::Zh => "中止操作".to_string(),
+        Lang::En => {
+            let kind = kind.trim();
+            if kind.is_empty() {
+                "Abort operation".to_string()
+            } else {
+                format!("Abort {kind}")
+            }
+        }
+    }
+}
+
+fn broken_slot_summary(slot: &BrokenSlotInfo, l: Lang) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if slot.quarantined {
+        parts.push(l.t("已隔离", "quarantined").to_string());
+    }
+    if let Some(op) = slot.paused_op.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(match l {
+            Lang::Zh => format!("未完成的{}", paused_git_op_zh(op)),
+            Lang::En => format!("paused {op}"),
+        });
+    }
+    if !slot.dirty_files.is_empty() {
+        let n = slot.dirty_files.len();
+        parts.push(match l {
+            Lang::Zh => format!("{n} 个未清理改动"),
+            Lang::En if n == 1 => "1 dirty file".to_string(),
+            Lang::En => format!("{n} dirty files"),
+        });
+    }
+    if parts.is_empty() {
+        if !slot.reason.trim().is_empty() {
+            parts.push(format::one_line(&slot.reason, 80));
+        } else {
+            parts.push(l.t("工作槽位需要清理", "workspace slot needs reset").to_string());
+        }
+    }
+    match l {
+        Lang::Zh => format!("{} 工作槽位：{}", format::member_name(slot.vendor), parts.join(" · ")),
+        Lang::En => format!("{} slot: {}", format::member_name(slot.vendor), parts.join(" · ")),
+    }
+}
+
+fn broken_slot_tooltip(slot: &BrokenSlotInfo, l: Lang) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if !slot.reason.trim().is_empty() {
+        lines.push(slot.reason.trim().to_string());
+    }
+    if !slot.dirty_files.is_empty() {
+        let shown: Vec<&str> = slot.dirty_files.iter().take(5).map(String::as_str).collect();
+        let more = slot.dirty_files.len().saturating_sub(shown.len());
+        let list = if more > 0 {
+            match l {
+                Lang::Zh => format!("{} 等共 {} 个文件", shown.join(", "), slot.dirty_files.len()),
+                Lang::En => format!("{} (+{more} more)", shown.join(", ")),
+            }
+        } else {
+            shown.join(", ")
+        };
+        lines.push(list);
+    }
+    if !slot.worktree_path.trim().is_empty() {
+        lines.push(slot.worktree_path.trim().to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn extract_patch_filename(path: Option<&str>) -> Option<&str> {
+    path.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn format_slot_recovery_toast(result: &SlotRecoveryResult, l: Lang) -> String {
+    let name = format::member_name(result.vendor);
+    match extract_patch_filename(result.saved_patch_path.as_deref()) {
+        Some(file) => match l {
+            Lang::Zh => format!("已重置 {name} 工作槽位，改动已备份为 {file}"),
+            Lang::En => format!("Reset {name} slot; saved backup patch {file}"),
+        },
+        None => match l {
+            Lang::Zh => format!("已重置并恢复 {name} 工作槽位。"),
+            Lang::En => format!("Reset and recovered {name} workspace slot."),
+        },
+    }
+}
+
+pub(crate) fn format_abort_git_op_toast(op_kind: &str, l: Lang) -> String {
+    let kind = op_kind.trim();
+    match l {
+        Lang::Zh => format!("已中止主仓库未完成的{}操作。", paused_git_op_zh(kind)),
+        Lang::En => {
+            let label = if kind.is_empty() { "git operation" } else { kind };
+            format!("Aborted paused {label} in the main repository.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_health_banner_visibility() {
+        let clean = RoomWorkspaceHealth {
+            room_id: "r1".into(),
+            repo_path: "D:/repo".into(),
+            paused_git_op: None,
+            broken_slots: vec![],
+        };
+        assert!(!workspace_health_needs_banner(&clean));
+
+        let with_op = RoomWorkspaceHealth {
+            paused_git_op: Some(PausedGitOp {
+                kind: "merge".into(),
+                detail: "MERGE_HEAD".into(),
+            }),
+            ..clean.clone()
+        };
+        assert!(workspace_health_needs_banner(&with_op));
+
+        let with_slot = RoomWorkspaceHealth {
+            broken_slots: vec![BrokenSlotInfo {
+                vendor: Vendor::Claude,
+                worktree_path: "D:/wt/claude".into(),
+                quarantined: true,
+                dirty_files: vec![],
+                paused_op: None,
+                reason: "leftover".into(),
+            }],
+            ..clean
+        };
+        assert!(workspace_health_needs_banner(&with_slot));
+    }
+
+    #[test]
+    fn paused_op_banner_and_button_labels_bilingual() {
+        for (kind, zh_word) in [
+            ("merge", "合并"),
+            ("rebase", "变基"),
+            ("cherry-pick", "拣选"),
+            ("revert", "还原"),
+        ] {
+            let op = PausedGitOp {
+                kind: kind.into(),
+                detail: String::new(),
+            };
+            assert!(paused_git_op_banner_text(&op, Lang::Zh).contains(zh_word));
+            assert!(paused_git_op_banner_text(&op, Lang::En).contains(kind));
+            assert_eq!(abort_op_button_label(kind, Lang::Zh), "中止操作");
+            assert_eq!(abort_op_button_label(kind, Lang::En), format!("Abort {kind}"));
+            assert!(format_abort_git_op_toast(kind, Lang::Zh).contains(zh_word));
+            assert!(format_abort_git_op_toast(kind, Lang::En).contains(kind));
+        }
+    }
+
+    #[test]
+    fn broken_slot_summary_handles_combinations_and_fallbacks() {
+        let combo = BrokenSlotInfo {
+            vendor: Vendor::Codex,
+            worktree_path: "D:/wt/codex".into(),
+            quarantined: true,
+            dirty_files: vec!["src/a.rs".into(), "src/b.rs".into()],
+            paused_op: Some("rebase".into()),
+            reason: "rebase conflict".into(),
+        };
+        let zh = broken_slot_summary(&combo, Lang::Zh);
+        assert!(zh.contains("Codex"));
+        assert!(zh.contains("已隔离"));
+        assert!(zh.contains("未完成的变基"));
+        assert!(zh.contains("2 个未清理改动"));
+
+        let en = broken_slot_summary(&combo, Lang::En);
+        assert!(en.contains("Codex"));
+        assert!(en.contains("quarantined"));
+        assert!(en.contains("paused rebase"));
+        assert!(en.contains("2 dirty files"));
+
+        let single_dirty = BrokenSlotInfo {
+            vendor: Vendor::Agy,
+            worktree_path: String::new(),
+            quarantined: false,
+            dirty_files: vec!["README.md".into()],
+            paused_op: None,
+            reason: String::new(),
+        };
+        assert!(broken_slot_summary(&single_dirty, Lang::En).contains("1 dirty file"));
+
+        let reason_only = BrokenSlotInfo {
+            vendor: Vendor::Claude,
+            worktree_path: String::new(),
+            quarantined: false,
+            dirty_files: vec![],
+            paused_op: None,
+            reason: "corrupted HEAD".into(),
+        };
+        assert!(broken_slot_summary(&reason_only, Lang::En).contains("corrupted HEAD"));
+    }
+
+    #[test]
+    fn slot_recovery_toast_includes_patch_filename_when_present() {
+        let with_patch = SlotRecoveryResult {
+            room_id: "r1".into(),
+            vendor: Vendor::Claude,
+            worktree_path: "D:/wt/claude".into(),
+            saved_patch_path: Some(r"C:\Users\u\.parley\data\recovery\repo_claude_12345.patch".into()),
+            cleared_quarantine: true,
+            aborted_op: None,
+            message: "ok".into(),
+        };
+        assert!(format_slot_recovery_toast(&with_patch, Lang::Zh).contains("repo_claude_12345.patch"));
+        assert!(format_slot_recovery_toast(&with_patch, Lang::En).contains("repo_claude_12345.patch"));
+
+        let without_patch = SlotRecoveryResult {
+            saved_patch_path: None,
+            ..with_patch
+        };
+        assert!(!format_slot_recovery_toast(&without_patch, Lang::Zh).contains(".patch"));
+        assert!(!format_slot_recovery_toast(&without_patch, Lang::En).contains(".patch"));
+    }
+
+    #[test]
+    fn health_busy_keys_are_room_scoped() {
+        assert_ne!(
+            slot_busy_key("room-a", Vendor::Claude),
+            slot_busy_key("room-b", Vendor::Claude)
+        );
+        assert_ne!(
+            slot_busy_key("room-a", Vendor::Claude),
+            slot_busy_key("room-a", Vendor::Codex)
+        );
+        assert_ne!(abort_op_busy_key("room-a"), abort_op_busy_key("room-b"));
+    }
 }

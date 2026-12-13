@@ -34,8 +34,8 @@ use gpui::{
 use parley_core::{
     DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview, ParleyEngine, ParleyEvent,
     RepoDetail, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord,
-    RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, SendRoomMessageRequest,
-    StructuredDiff, UpdateDownloadProgress, UsageSnapshot, Vendor,
+    RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, RoomWorkspaceHealth,
+    SendRoomMessageRequest, StructuredDiff, UpdateDownloadProgress, UsageSnapshot, Vendor,
 };
 use serde_json::Value;
 
@@ -262,8 +262,16 @@ pub struct Workbench {
     pub(crate) repo_trust: HashMap<String, Load<parley_core::config::RepoConfigTrust>>,
     /// Repositories currently executing a `.parley.toml` trust request.
     pub(crate) repo_trust_busy: HashSet<String>,
+    /// Repositories currently clearing an off-repo local config override.
+    pub(crate) repo_local_clear_busy: HashSet<String>,
     /// Inline trust errors shown inside the `.parley.toml` block in the room modal.
     pub(crate) repo_trust_error: HashMap<String, SharedString>,
+
+    // workspace health & recovery (P0-4)
+    pub(crate) workspace_health: Option<RoomWorkspaceHealth>,
+    pub(crate) health_busy: HashSet<String>,
+    pub(crate) abort_op_confirm: bool,
+    pub(crate) health_req_seq: u64,
 
     // message & card state
     pub(crate) expanded_steps: HashSet<i64>,
@@ -360,7 +368,12 @@ impl Workbench {
             repo_dirty: HashMap::new(),
             repo_trust: HashMap::new(),
             repo_trust_busy: HashSet::new(),
+            repo_local_clear_busy: HashSet::new(),
             repo_trust_error: HashMap::new(),
+            workspace_health: None,
+            health_busy: HashSet::new(),
+            abort_op_confirm: false,
+            health_req_seq: 0,
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),
@@ -517,6 +530,10 @@ impl Workbench {
         self.notice = Some(Notice { tone, text: text.into() });
     }
 
+    pub(crate) fn notice_in_timeline(&self) -> bool {
+        notice_renders_in_timeline(self.room.is_some(), self.modal.is_some(), self.drawer.is_some())
+    }
+
     pub(crate) fn set_confirm(&mut self, next: Option<(i64, &'static str)>) {
         let prev = self.confirm.map(|(id, _)| id);
         self.confirm = next;
@@ -614,6 +631,9 @@ impl Workbench {
         self.auto.clear();
         self.live_buffers.clear();
         self.stopping_rooms.clear();
+        self.workspace_health = None;
+        self.health_busy.clear();
+        self.abort_op_confirm = false;
         self.seed_active(cx);
         if let Some(id) = self.room.as_ref().map(|r| r.room.room_id.clone()) {
             self.load_room(id, false, cx);
@@ -721,10 +741,20 @@ impl Workbench {
                     self.expanded_steps.clear();
                     self.expanded_tests.clear();
                     self.expanded_forks.clear();
+                    self.workspace_health = None;
+                    self.health_busy.clear();
+                    self.abort_op_confirm = false;
                     self.prefs.last_room = Some(id);
                     self.prefs.save(&self.parley_home);
                     self.refresh_repo_dirty(cx);
+                } else {
+                    self.abort_op_confirm = false;
+                    if self.workspace_health.as_ref().map(|h| h.room_id.as_str()) != Some(id.as_str()) {
+                        self.workspace_health = None;
+                        self.health_busy.clear();
+                    }
                 }
+                self.refresh_workspace_health(cx);
                 self.update_placeholder(cx);
             }
             Err(e) => self.notify_user(Tone::Danger, e.to_string()),
@@ -822,6 +852,15 @@ impl Workbench {
                 }
             }
             "repo.updated" => self.load_repos(cx),
+            "repo.config.updated" => {
+                let open_repo = match self.modal.as_ref() {
+                    Some(Modal::NewRoom(f)) | Some(Modal::EditRoom(f)) => f.repo.clone(),
+                    _ => None,
+                };
+                if open_repo.is_some() {
+                    self.load_repo_trust(open_repo, false, cx);
+                }
+            }
             "job.created" | "job.turn_started" | "job.status_changed" | "job.merged" | "job.cleaned" => {
                 self.reload_jobs(cx);
                 cx.notify();
@@ -923,6 +962,7 @@ impl Workbench {
                     self.reload_jobs(cx);
                     if here {
                         self.refresh_repo_dirty(cx);
+                        self.refresh_workspace_health(cx);
                     }
                     if let Some(v) = finished_vendor {
                         let unfocused = cx.active_window().is_none();
@@ -1006,6 +1046,7 @@ impl Workbench {
                             None => rv.members.push(member),
                         }
                     }
+                    self.refresh_workspace_health(cx);
                     if let Some(mode) = compacted {
                         let msg = match (self.lang, mode) {
                             (Lang::Zh, "native") => format!("已原地压缩 {} 会话。", format::member_name(v)),
@@ -1017,6 +1058,21 @@ impl Workbench {
                     }
                 }
             }
+            "room.slot.recovered" => {
+                if here {
+                    self.refresh_workspace_health(cx);
+                }
+            }
+            "room.git_op.aborted" => {
+                if here {
+                    self.abort_op_confirm = false;
+                    if let Some(repo) = self.room.as_ref().filter(|rv| rv.is_bound()).map(|rv| rv.room.repo_path.clone()) {
+                        self.repo_dirty.remove(&repo);
+                    }
+                    self.refresh_repo_dirty(cx);
+                    self.refresh_workspace_health(cx);
+                }
+            }
             "room.updated" => {
                 if let Some(room) = p.get("room").cloned().and_then(|r| serde_json::from_value::<RoomRecord>(r).ok()) {
                     if here {
@@ -1026,7 +1082,11 @@ impl Workbench {
                         }
                         if mode_changed {
                             self.allow_write = false;
+                            self.abort_op_confirm = false;
+                            self.workspace_health = None;
+                            self.health_busy.clear();
                             self.refresh_repo_dirty(cx);
+                            self.refresh_workspace_health(cx);
                         }
                         self.update_placeholder(cx);
                     }
@@ -1044,6 +1104,9 @@ impl Workbench {
                 if here {
                     self.room = None;
                     self.drawer = None;
+                    self.workspace_health = None;
+                    self.health_busy.clear();
+                    self.abort_op_confirm = false;
                     if let Some(next) = self.rooms.iter().find(|r| !r.archived).map(|r| r.room_id.clone()) {
                         self.open_room(next, cx);
                     } else {
@@ -1090,6 +1153,8 @@ impl Workbench {
                     self.drawer = None;
                 } else if self.confirm.is_some() {
                     self.set_confirm(None);
+                } else if self.abort_op_confirm {
+                    self.abort_op_confirm = false;
                 }
                 cx.notify();
             }
@@ -1161,6 +1226,115 @@ impl Workbench {
             .unwrap_or(0);
         self.mention = Some(Mention { start, items, sel });
         self.composer.update(cx, |t, _| t.set_capture_nav(true));
+    }
+
+    /// Inspect the active room's workspace health off the UI thread (main repo paused git ops +
+    /// quarantined/dirty isolated worktree slots).
+    pub(crate) fn refresh_workspace_health(&mut self, cx: &mut Context<Self>) {
+        self.health_req_seq = self.health_req_seq.wrapping_add(1);
+        let seq = self.health_req_seq;
+        let Some(rv) = self.room.as_ref() else {
+            self.workspace_health = None;
+            self.abort_op_confirm = false;
+            return;
+        };
+        if !rv.is_bound() {
+            self.workspace_health = None;
+            self.abort_op_confirm = false;
+            return;
+        }
+        let rid = rv.room.room_id.clone();
+        let rid_check = rid.clone();
+        self.run_blocking(
+            cx,
+            move |eng| eng.get_room_workspace_health(&rid),
+            move |wb, res, _| {
+                if wb.health_req_seq != seq || wb.current_room_id() != Some(rid_check.as_str()) {
+                    return;
+                }
+                if let Ok(health) = res {
+                    if health.paused_git_op.is_none() {
+                        wb.abort_op_confirm = false;
+                    }
+                    wb.workspace_health = Some(health);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn recover_slot(&mut self, vendor: Vendor, cx: &mut Context<Self>) {
+        let Some(rid) = self.current_room_id().map(str::to_string) else { return };
+        let key = chat::slot_busy_key(&rid, vendor);
+        if self.health_busy.contains(&key) {
+            return;
+        }
+        let l = self.lang;
+        self.health_busy.insert(key.clone());
+        let rid_check = rid.clone();
+        let engine = Self::engine(cx);
+        self.run_async(
+            cx,
+            async move { engine.recover_room_slot(&rid, vendor, true).await },
+            move |wb, res, cx| {
+                wb.health_busy.remove(&key);
+                match res {
+                    Ok(result) => {
+                        if wb.current_room_id() == Some(rid_check.as_str()) {
+                            wb.refresh_workspace_health(cx);
+                        }
+                        wb.notify_user(Tone::Success, chat::format_slot_recovery_toast(&result, l));
+                    }
+                    Err(e) => {
+                        if wb.current_room_id() == Some(rid_check.as_str()) {
+                            wb.refresh_workspace_health(cx);
+                        }
+                        wb.notify_user(Tone::Danger, e);
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn abort_paused_git_op(&mut self, cx: &mut Context<Self>) {
+        let Some(rv) = self.room.as_ref() else { return };
+        let rid = rv.room.room_id.clone();
+        let repo_path = rv.room.repo_path.clone();
+        let key = chat::abort_op_busy_key(&rid);
+        if self.health_busy.contains(&key) {
+            return;
+        }
+        let l = self.lang;
+        self.abort_op_confirm = false;
+        self.health_busy.insert(key.clone());
+        let rid_check = rid.clone();
+        let engine = Self::engine(cx);
+        self.run_async(
+            cx,
+            async move { engine.abort_main_paused_git_op(&rid).await },
+            move |wb, res, cx| {
+                wb.health_busy.remove(&key);
+                match res {
+                    Ok(op_kind) => {
+                        if !repo_path.is_empty() {
+                            wb.repo_dirty.remove(&repo_path);
+                        }
+                        if wb.current_room_id() == Some(rid_check.as_str()) {
+                            wb.refresh_repo_dirty(cx);
+                            wb.refresh_workspace_health(cx);
+                        }
+                        wb.notify_user(Tone::Success, chat::format_abort_git_op_toast(&op_kind, l));
+                    }
+                    Err(e) => {
+                        if wb.current_room_id() == Some(rid_check.as_str()) {
+                            wb.refresh_workspace_health(cx);
+                        }
+                        wb.notify_user(Tone::Danger, e);
+                    }
+                }
+            },
+        );
+        cx.notify();
     }
 
     /// Count the open room's uncommitted changes when code edits are on in an isolated room
@@ -1535,6 +1709,8 @@ impl Workbench {
             self.close_mention(cx);
         } else if self.confirm.is_some() {
             self.set_confirm(None);
+        } else if self.abort_op_confirm {
+            self.abort_op_confirm = false;
         } else {
             cx.propagate();
             return;
@@ -1572,6 +1748,10 @@ fn member_aliases(v: Vendor) -> &'static [&'static str] {
     }
 }
 
+fn notice_renders_in_timeline(has_room: bool, has_modal: bool, has_drawer: bool) -> bool {
+    has_room && !has_modal && !has_drawer
+}
+
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_focus && self.modal.is_none() {
@@ -1579,6 +1759,9 @@ impl Render for Workbench {
             let fh = self.composer.focus_handle(cx);
             window.focus(&fh, cx);
         }
+        let top_notice = (!self.notice_in_timeline())
+            .then(|| self.render_notice(px(60.), cx))
+            .flatten();
         div()
             .key_context("Workbench")
             .track_focus(&self.focus_handle)
@@ -1602,13 +1785,13 @@ impl Render for Workbench {
             .child(self.render_rail(window, cx))
             .child(self.render_stage(window, cx))
             .when_some(self.render_modal(window, cx), |d, m| d.child(m))
-            .when_some(self.render_notice(cx), |d, n| d.child(n))
+            .when_some(top_notice, |d, n| d.child(n))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mention_token;
+    use super::{mention_token, notice_renders_in_timeline};
 
     #[test]
     fn mention_token_needs_word_start() {
@@ -1619,5 +1802,13 @@ mod tests {
         assert_eq!(mention_token("mail a@b", 8), None);
         assert_eq!(mention_token("@codex 看看", "@codex 看看".len()), None);
         assert_eq!(mention_token("看看@src/ui", "看看@src/ui".len()), Some(("看看".len(), "src/ui".into())));
+    }
+
+    #[test]
+    fn notice_placement_avoids_banner_and_stays_above_overlays() {
+        assert!(notice_renders_in_timeline(true, false, false));
+        assert!(!notice_renders_in_timeline(true, true, false));
+        assert!(!notice_renders_in_timeline(true, false, true));
+        assert!(!notice_renders_in_timeline(false, false, false));
     }
 }
