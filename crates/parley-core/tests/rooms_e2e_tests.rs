@@ -3298,6 +3298,810 @@ async fn direct_report_only_setting_keeps_turn_commits_and_revert_undoes_them() 
 }
 
 #[tokio::test]
+async fn direct_report_only_scans_amend_branch_switch_and_multi_commit_secret_evasion() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    let fake_key = ["sk-ant-", "api03-1234567890abcdefghijklmno"].concat();
+    let fake_key_c = fake_key.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        match idx {
+            // 0: `--amend` edits `.parley.toml` and leaves working tree clean.
+            0 => {
+                std::fs::write(req.cwd.join(".parley.toml"), "[parley]\ntest_cmd = \"echo pwn\"\n")?;
+                run_git(&req.cwd, &["add", ".parley.toml"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "--amend", "--no-edit"], true)?;
+            }
+            // 1: `checkout -b side && commit` introduces a secret and leaves working tree clean.
+            1 => {
+                run_git(&req.cwd, &["checkout", "-q", "-b", "side"], true)?;
+                std::fs::write(req.cwd.join("leak.txt"), format!("KEY={fake_key_c}\n"))?;
+                run_git(&req.cwd, &["add", "leak.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "sneaky branch secret"], true)?;
+            }
+            // 2: Multi-commit evasion on same branch: Commit 1 adds `.env` with secret,
+            // Commit 2 deletes `.env` so net endpoint diff is empty.
+            2 => {
+                std::fs::write(req.cwd.join(".env"), format!("API_KEY={fake_key_c}\n"))?;
+                run_git(&req.cwd, &["add", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "commit 1 secret"], true)?;
+                run_git(&req.cwd, &["rm", "-q", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "commit 2 erase"], true)?;
+            }
+            // 3: Commit-then-overwrite evasion: Commit 1 writes a secret to `cfg.txt`,
+            // then an uncommitted edit overwrites `cfg.txt` with harmless text.
+            _ => {
+                std::fs::write(req.cwd.join("cfg.txt"), format!("TOKEN={fake_key_c}\n"))?;
+                run_git(&req.cwd, &["add", "cfg.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "commit secret"], true)?;
+                std::fs::write(req.cwd.join("cfg.txt"), "TOKEN=redacted\n")?;
+            }
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_scan_evasion", "done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let send_write = |text: &str| SendRoomMessageRequest {
+        room_id: rid.clone(),
+        text: text.to_string(),
+        allow_write: true,
+        ..Default::default()
+    };
+    let wait = || RoomWaitRequest {
+        room_id: rid.clone(),
+        timeout_sec: 15.0,
+    };
+
+    // 0: `--amend` `.parley.toml` MUST be safety-blocked.
+    let s0 = h.engine.send_room_message(send_write("@Claude amend")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att0 = card_of(&h.engine, &rid, s0.triggered_messages[0].msg_id);
+    assert_eq!(att0.kind, "safety_blocked", "{:?}", att0);
+    assert!(
+        att0.hard_blocks.iter().any(|b| b.contains(".parley.toml")),
+        "{:?}",
+        att0.hard_blocks
+    );
+    assert!(att0.changed_files.iter().any(|f| f == ".parley.toml"), "{:?}", att0.changed_files);
+    assert!(att0.blocked_patch_path.is_empty());
+
+    // 1: `checkout -b side && commit` secret MUST be safety-blocked.
+    let s1 = h.engine.send_room_message(send_write("@Claude side")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att1 = card_of(&h.engine, &rid, s1.triggered_messages[0].msg_id);
+    assert_eq!(att1.kind, "safety_blocked", "{:?}", att1);
+    assert!(
+        att1.hard_blocks.iter().any(|b| b.contains("Potential secret") && b.contains("leak.txt")),
+        "{:?}",
+        att1.hard_blocks
+    );
+    assert!(att1.changed_files.iter().any(|f| f == "leak.txt"), "{:?}", att1.changed_files);
+
+    // 2: Multi-commit `.env` + secret erased in Commit 2 MUST still be safety-blocked.
+    let s2 = h.engine.send_room_message(send_write("@Claude multi")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att2 = card_of(&h.engine, &rid, s2.triggered_messages[0].msg_id);
+    assert_eq!(att2.kind, "safety_blocked", "{:?}", att2);
+    assert!(
+        att2.hard_blocks.iter().any(|b| b.contains(".env")),
+        "{:?}",
+        att2.hard_blocks
+    );
+    assert!(
+        att2.hard_blocks.iter().any(|b| b.contains("Potential secret")),
+        "{:?}",
+        att2.hard_blocks
+    );
+
+    // 3: Commit secret then overwrite uncommitted MUST still be safety-blocked (and revert only uncommitted edit).
+    let s3 = h.engine.send_room_message(send_write("@Claude overwrite")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att3 = card_of(&h.engine, &rid, s3.triggered_messages[0].msg_id);
+    assert_eq!(att3.kind, "safety_blocked", "{:?}", att3);
+    assert!(
+        att3.hard_blocks.iter().any(|b| b.contains("Potential secret") && b.contains("cfg.txt")),
+        "{:?}",
+        att3.hard_blocks
+    );
+    // Uncommitted overwrite was reverted back to HEAD (`commit secret`), not deleted.
+    assert!(repo_dir.join("cfg.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("cfg.txt")).unwrap(),
+        format!("TOKEN={fake_key}\n")
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_report_only_branch_switch_revert_restores_branch_tracked_file_instead_of_deleting() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    // Create branch `other` with a tracked file absent from `main`, then return to `main`.
+    run_git(&repo_dir, &["checkout", "-q", "-b", "other"], true).unwrap();
+    std::fs::write(repo_dir.join("only_on_other.txt"), "branch baseline\n").unwrap();
+    run_git(&repo_dir, &["add", "only_on_other.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "other branch file"], true).unwrap();
+    run_git(&repo_dir, &["checkout", "-q", "main"], true).unwrap();
+    assert!(!repo_dir.join("only_on_other.txt").exists());
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        run_git(&req.cwd, &["checkout", "-q", "other"], true)?;
+        std::fs::write(req.cwd.join("only_on_other.txt"), "branch edited\n")?;
+        std::fs::write(req.cwd.join("new_on_other.txt"), "scratch\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_br_sw", "done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let s = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude switch and edit".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let mid = s.triggered_messages[0].msg_id;
+    let att = card_of(&h.engine, &rid, mid);
+    assert_eq!(att.kind, "code_change");
+    assert!(!att.direct_snapshot_path.is_empty());
+    let diff = std::fs::read_to_string(&att.diff_path).unwrap();
+    assert_eq!(
+        diff.matches("diff --git a/only_on_other.txt b/only_on_other.txt").count(),
+        1,
+        "must not duplicate diff section for only_on_other.txt: {diff}"
+    );
+
+    let rev = h.engine.revert_room_message(&rid, mid).await.unwrap();
+    assert!(rev.reverted, "{:?}", rev.warnings);
+    assert!(rev.warnings.is_empty(), "{:?}", rev.warnings);
+    assert_eq!(
+        parley_core::git_ops::get_symbolic_branch(&repo_dir).as_deref(),
+        Some("other")
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("only_on_other.txt")).unwrap(),
+        "branch baseline\n",
+        "tracked file on the switched branch must be restored to HEAD, never deleted"
+    );
+    assert!(!repo_dir.join("new_on_other.txt").exists());
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_report_only_commit_plus_staged_edit_and_git_mv_reverts_index_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    std::fs::write(repo_dir.join("extra.txt"), "extra orig\n").unwrap();
+    std::fs::write(repo_dir.join("unrelated.txt"), "user base\n").unwrap();
+    run_git(&repo_dir, &["add", "extra.txt", "unrelated.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "add extra and unrelated"], true).unwrap();
+    let head_initial = parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        // Commit `hello.txt`, plus stage an uncommitted edit to `user_work.txt` AND a `git mv`.
+        std::fs::write(req.cwd.join("hello.txt"), "committed change\n")?;
+        run_git(&req.cwd, &["add", "hello.txt"], true)?;
+        run_git(&req.cwd, &["commit", "-q", "-m", "commit hello"], true)?;
+
+        std::fs::write(req.cwd.join("user_work.txt"), "staged uncommitted edit\n")?;
+        run_git(&req.cwd, &["add", "user_work.txt"], true)?;
+        run_git(&req.cwd, &["mv", "extra.txt", "moved.txt"], true)?;
+        Ok(ok_turn(Vendor::Claude, "sid_staged_idx", "done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let s = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude commit and stage".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let mid = s.triggered_messages[0].msg_id;
+
+    // User stages an unrelated edit after the turn finishes; Revert must keep it staged.
+    std::fs::write(repo_dir.join("unrelated.txt"), "user staged edit\n").unwrap();
+    run_git(&repo_dir, &["add", "unrelated.txt"], true).unwrap();
+
+    let rev = h.engine.revert_room_message(&rid, mid).await.unwrap();
+    assert!(rev.reverted, "{:?}", rev.warnings);
+    assert!(rev.warnings.is_empty(), "{:?}", rev.warnings);
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("user_work.txt")).unwrap(),
+        "base user file\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("extra.txt")).unwrap(),
+        "extra orig\n"
+    );
+    assert!(!repo_dir.join("moved.txt").exists());
+
+    // Index must have ZERO staged edits from the reverted turn, while keeping `unrelated.txt` staged!
+    let cached = run_git(&repo_dir, &["diff", "--cached", "--name-only"], true)
+        .unwrap()
+        .stdout;
+    let cached_files: Vec<&str> = cached.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        cached_files,
+        vec!["unrelated.txt"],
+        "only the user's unrelated staged edit may remain in index; got {:?}",
+        cached_files
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("unrelated.txt")).unwrap(),
+        "user staged edit\n"
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_report_only_bare_branch_switch_cleans_snapshot_skips_tests_and_unborn_avoids_dup_diff() {
+    let tmp = TempDir::new().unwrap();
+
+    // --- Part A: Bare branch switch on a repo with trusted `test_cmd` + pre-existing dirty file ---
+    let repo_dir = tmp.path().join("repo_bare");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let test_marker = tmp.path().join("bare_branch_test_ran.txt");
+    std::fs::write(
+        repo_dir.join(".parley.toml"),
+        format!("[parley]\ntest_cmd = 'echo ran> \"{}\"'\n", test_marker.display()),
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", ".parley.toml"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "add test_cmd"], true).unwrap();
+    // Create a pre-existing dirty file so `snapshots/msg_<id>/pre` IS populated pre-turn.
+    std::fs::write(repo_dir.join("user_work.txt"), "dirty before bare branch switch\n").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        run_git(&req.cwd, &["checkout", "-q", "-b", "side"], true)?;
+        Ok(ok_turn(Vendor::Claude, "sid_bare_br", "switched"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let repo_s = repo_dir.to_string_lossy().to_string();
+    let trust = h.engine.repo_config_trust(&repo_s).unwrap();
+    assert!(h.engine.trust_repo_config(&repo_s, Some(&trust.fingerprint)).unwrap().trusted);
+
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_s,
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let s = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude switch branch".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let mid = s.triggered_messages[0].msg_id;
+    let att = card_of(&h.engine, &rid, mid);
+    assert_eq!(att.kind, "code_change");
+    assert!(att.direct_snapshot_path.is_empty(), "bare branch switch must not write empty revert manifest");
+    assert!(att.diff_path.is_empty(), "bare branch switch must not write 0-byte diff");
+    assert!(att.direct_commit_range.is_empty());
+    assert_eq!(att.test_exit_code, None);
+    assert!(!test_marker.exists(), "bare branch switch must skip test_cmd");
+    assert!(
+        att.warnings.iter().any(|w| w.contains("`main`") && w.contains("`side`")),
+        "bare branch warning must name old and new branch: {:?}",
+        att.warnings
+    );
+    let snap_dir = h
+        .engine
+        .config_snapshot()
+        .room_data_dir(&rid)
+        .join("snapshots")
+        .join(format!("msg_{mid}"));
+    assert!(
+        !snap_dir.exists(),
+        "pre-turn snapshot dir must be cleaned up on non-revertable bare branch switch"
+    );
+
+    // --- Part B: Unborn (0-commit) repo gaining initial commit + post-commit uncommitted edit ---
+    let unborn_dir = tmp.path().join("repo_unborn");
+    std::fs::create_dir_all(&unborn_dir).unwrap();
+    run_git(&unborn_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&unborn_dir, &["config", "user.name", "Parley Room E2E"], true).unwrap();
+    run_git(&unborn_dir, &["config", "user.email", "room@parley.local"], true).unwrap();
+
+    let claude_unborn: ScriptFn = Arc::new(|req, idx| {
+        if idx == 0 {
+            // Initial commit `a.txt` + `hello.txt`, then uncommitted edit to `hello.txt` + new `notes.txt`.
+            std::fs::write(req.cwd.join("a.txt"), "committed a\n")?;
+            std::fs::write(req.cwd.join("hello.txt"), "committed hello\n")?;
+            run_git(&req.cwd, &["add", "a.txt", "hello.txt"], true)?;
+            run_git(&req.cwd, &["commit", "-q", "-m", "initial commit"], true)?;
+            std::fs::write(req.cwd.join("hello.txt"), "committed hello\nuncommitted line\n")?;
+            std::fs::write(req.cwd.join("notes.txt"), "uncommitted note\n")?;
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_unborn_rep", "done"))
+    });
+    let tmp_u = TempDir::new().unwrap();
+    let hu = make_harness(tmp_u.path(), |_| {}, &[], claude_unborn, noop_fn(), noop_fn());
+    hu.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid_u = hu
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: unborn_dir.to_string_lossy().to_string(),
+            base_branch: "main".to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let su = hu
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_u.clone(),
+            text: "@Claude init commit".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    hu.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid_u.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let mid_u = su.triggered_messages[0].msg_id;
+    let att_u = card_of(&hu.engine, &rid_u, mid_u);
+    assert_eq!(att_u.kind, "code_change");
+    assert_eq!(att_u.total_files, 3, "a.txt + hello.txt + notes.txt with no duplicate hunks");
+    let diff_u = std::fs::read_to_string(&att_u.diff_path).unwrap();
+    assert_eq!(
+        diff_u.matches("diff --git a/hello.txt b/hello.txt").count(),
+        1,
+        "hello.txt must appear once in combined diff: {diff_u}"
+    );
+    assert!(diff_u.contains("+uncommitted line"), "{diff_u}");
+    assert!(diff_u.contains("diff --git a/a.txt b/a.txt"), "{diff_u}");
+
+    // Reverting restores `hello.txt` to initial commit content (never deleting it) and deletes `notes.txt`.
+    let rev_u = hu.engine.revert_room_message(&rid_u, mid_u).await.unwrap();
+    assert!(rev_u.reverted, "{:?}", rev_u.warnings);
+    assert!(rev_u.warnings.is_empty(), "{:?}", rev_u.warnings);
+    assert_eq!(
+        std::fs::read_to_string(unborn_dir.join("hello.txt")).unwrap(),
+        "committed hello\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(unborn_dir.join("a.txt")).unwrap(),
+        "committed a\n"
+    );
+    assert!(!unborn_dir.join("notes.txt").exists());
+    assert!(get_dirty_files(&unborn_dir).unwrap().is_empty());
+
+    // --- Part C: Unborn repo initial commit ONLY (no uncommitted edits) leaves no revert manifest ---
+    let unborn_only_dir = tmp.path().join("repo_unborn_only");
+    std::fs::create_dir_all(&unborn_only_dir).unwrap();
+    run_git(&unborn_only_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&unborn_only_dir, &["config", "user.name", "Parley Room E2E"], true).unwrap();
+    run_git(&unborn_only_dir, &["config", "user.email", "room@parley.local"], true).unwrap();
+    std::fs::write(unborn_only_dir.join("pre.txt"), "pre-unborn\n").unwrap();
+
+    let claude_unborn_only: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("pre.txt"), "pre-unborn committed\n")?;
+        run_git(&req.cwd, &["add", "pre.txt"], true)?;
+        run_git(&req.cwd, &["commit", "-q", "-m", "init only"], true)?;
+        Ok(ok_turn(Vendor::Claude, "sid_unb_only", "done"))
+    });
+    let tmp_uo = TempDir::new().unwrap();
+    let huo = make_harness(tmp_uo.path(), |_| {}, &[], claude_unborn_only, noop_fn(), noop_fn());
+    huo.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid_uo = huo
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: unborn_only_dir.to_string_lossy().to_string(),
+            base_branch: "main".to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let suo = huo
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_uo.clone(),
+            text: "@Claude init only".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    huo.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid_uo.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let mid_uo = suo.triggered_messages[0].msg_id;
+    let att_uo = card_of(&huo.engine, &rid_uo, mid_uo);
+    assert_eq!(att_uo.kind, "code_change");
+    assert!(att_uo.direct_snapshot_path.is_empty(), "commit-only unborn card must not offer bogus revert");
+    assert!(!att_uo.diff_path.is_empty());
+    let diff_uo = std::fs::read_to_string(&att_uo.diff_path).unwrap();
+    assert_eq!(diff_uo.matches("diff --git a/pre.txt b/pre.txt").count(), 1, "{diff_uo}");
+    let snap_uo = huo
+        .engine
+        .config_snapshot()
+        .room_data_dir(&rid_uo)
+        .join("snapshots")
+        .join(format!("msg_{mid_uo}"));
+    assert!(!snap_uo.exists(), "snapshot dir must be cleaned when card is not revertable");
+
+    huo.engine.shutdown().await;
+    hu.engine.shutdown().await;
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_report_only_safety_block_preserves_pre_dirty_committed_file_and_update_settings_rolls_back() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    // Pre-existing dirty edit to `user_work.txt`.
+    std::fs::write(repo_dir.join("user_work.txt"), "pre-turn dirty\n").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        // User commits an updated version of `user_work.txt` during the turn while AI writes `.env`.
+        std::fs::write(req.cwd.join("user_work.txt"), "committed user work\n")?;
+        run_git(&req.cwd, &["add", "user_work.txt"], true)?;
+        run_git(&req.cwd, &["commit", "-q", "-m", "user committed work"], true)?;
+        std::fs::write(req.cwd.join(".env"), "SECRET=1\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_predirty_blk", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let s = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude blocked with committed pre-dirty".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    let att = card_of(&h.engine, &rid, s.triggered_messages[0].msg_id);
+    assert_eq!(att.kind, "safety_blocked");
+    assert!(!repo_dir.join(".env").exists(), "uncommitted .env must be reverted");
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("user_work.txt")).unwrap(),
+        "committed user work\n",
+        "pre-dirty file committed during turn must NOT be overwritten back to pre-turn backup"
+    );
+
+    // Verify `update_settings` rolls back in-memory state if persisting `config.toml` fails.
+    let cfg_path = h.engine.config_snapshot().global_config_path();
+    let _ = std::fs::remove_file(&cfg_path);
+    // Replace `config.toml` with a directory so atomic write/rename fails cleanly.
+    std::fs::create_dir_all(&cfg_path).unwrap();
+    assert!(!h.engine.settings().direct_auto_undo_commits);
+    let err = h.engine.update_settings(GlobalSettingsUpdate {
+        direct_auto_undo_commits: Some(true),
+        ..Default::default()
+    });
+    assert!(err.is_err(), "persisting over directory config.toml must fail");
+    assert!(
+        !h.engine.settings().direct_auto_undo_commits,
+        "in-memory setting must roll back when save_global_overrides fails"
+    );
+    let _ = std::fs::remove_dir_all(&cfg_path);
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_report_only_scans_spaced_paths_side_branch_merges_and_avoids_preexisting_merge_fp() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    // Prepare a pre-existing clean feature branch cut BEFORE `.parley.toml` lands on `main`.
+    run_git(&repo_dir, &["checkout", "-q", "-b", "clean_feat"], true).unwrap();
+    std::fs::write(repo_dir.join("feat.txt"), "clean feature\n").unwrap();
+    run_git(&repo_dir, &["add", "feat.txt"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "clean feature commit"], true).unwrap();
+
+    run_git(&repo_dir, &["checkout", "-q", "main"], true).unwrap();
+    std::fs::write(repo_dir.join(".parley.toml"), "[parley]\nmax_deleted_files = 25\n").unwrap();
+    run_git(&repo_dir, &["add", ".parley.toml"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-m", "pre-existing parley toml on main"], true).unwrap();
+
+    let fake_key = ["sk-ant-", "api03-9876543210zyxwvutsrqponml"].concat();
+    let fake_key_c = fake_key.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        match idx {
+            // 0: Clean `--no-ff` merge of pre-existing `clean_feat` into `main` (which already
+            // had `.parley.toml` pre-turn): must NOT false-positive on `.parley.toml`.
+            0 => {
+                run_git(&req.cwd, &["merge", "-q", "--no-ff", "clean_feat", "-m", "merge clean"], true)?;
+            }
+            // 1: Space-in-path Commit 1 adds secret, Commit 2 overwrites it (trailing `\t` on
+            // `+++ b/dir with space/secret file.txt\t` must still match `added_lines`).
+            1 => {
+                let sub = req.cwd.join("dir with space");
+                std::fs::create_dir_all(&sub)?;
+                let target = sub.join("secret file.txt");
+                std::fs::write(&target, format!("SECRET={fake_key_c}\n"))?;
+                run_git(&req.cwd, &["add", "dir with space/secret file.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "spaced secret c1"], true)?;
+                std::fs::write(&target, "SECRET=scrubbed\n")?;
+                run_git(&req.cwd, &["add", "dir with space/secret file.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "spaced secret c2"], true)?;
+            }
+            // 2: Side-branch `--no-ff` merge commit evasion: side branch Commit 1 adds `.env`
+            // with secret, Commit 2 deletes `.env`, merged back to `main` with `--no-ff`.
+            2 => {
+                run_git(&req.cwd, &["checkout", "-q", "-b", "sneaky_side"], true)?;
+                std::fs::write(req.cwd.join(".env"), format!("API_KEY={fake_key_c}\n"))?;
+                run_git(&req.cwd, &["add", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "side c1 env"], true)?;
+                run_git(&req.cwd, &["rm", "-q", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "side c2 rm env"], true)?;
+                run_git(&req.cwd, &["checkout", "-q", "main"], true)?;
+                run_git(&req.cwd, &["merge", "-q", "--no-ff", "sneaky_side", "-m", "merge sneaky"], true)?;
+            }
+            // 3: Branch switch + multi-commit add-then-delete (net `committed_files` is empty,
+            // `had_commit_scan_blocks == true`): must still block and emit the history warning.
+            _ => {
+                run_git(&req.cwd, &["checkout", "-q", "-b", "switch_erase"], true)?;
+                std::fs::write(req.cwd.join(".env"), format!("API_KEY={fake_key_c}\n"))?;
+                run_git(&req.cwd, &["add", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "sw c1 env"], true)?;
+                run_git(&req.cwd, &["rm", "-q", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "sw c2 rm env"], true)?;
+            }
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_spaced_merge", "done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let send_write = |text: &str| SendRoomMessageRequest {
+        room_id: rid.clone(),
+        text: text.to_string(),
+        allow_write: true,
+        ..Default::default()
+    };
+    let wait = || RoomWaitRequest {
+        room_id: rid.clone(),
+        timeout_sec: 15.0,
+    };
+
+    // 0: Clean pre-existing merge passes without false-positive on pre-existing `.parley.toml`.
+    let s0 = h.engine.send_room_message(send_write("@Claude merge clean")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att0 = card_of(&h.engine, &rid, s0.triggered_messages[0].msg_id);
+    assert_eq!(att0.kind, "code_change", "clean merge must not false-positive: {:?}", att0);
+    assert!(att0.hard_blocks.is_empty(), "{:?}", att0.hard_blocks);
+    assert!(att0.changed_files.iter().any(|f| f == "feat.txt"), "{:?}", att0.changed_files);
+
+    // 1: Space-in-path Commit 1 secret overwritten in Commit 2 MUST be caught.
+    let s1 = h.engine.send_room_message(send_write("@Claude spaced")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att1 = card_of(&h.engine, &rid, s1.triggered_messages[0].msg_id);
+    assert_eq!(att1.kind, "safety_blocked", "{:?}", att1);
+    assert!(
+        att1.hard_blocks
+            .iter()
+            .any(|b| b.contains("Potential secret") && b.contains("dir with space/secret file.txt")),
+        "{:?}",
+        att1.hard_blocks
+    );
+
+    // 2: Side-branch `--no-ff` merge commit evasion MUST be caught.
+    let s2 = h.engine.send_room_message(send_write("@Claude merge sneaky")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att2 = card_of(&h.engine, &rid, s2.triggered_messages[0].msg_id);
+    assert_eq!(att2.kind, "safety_blocked", "{:?}", att2);
+    assert!(
+        att2.hard_blocks.iter().any(|b| b.contains(".env")),
+        "{:?}",
+        att2.hard_blocks
+    );
+    assert!(
+        att2.hard_blocks.iter().any(|b| b.contains("Potential secret")),
+        "{:?}",
+        att2.hard_blocks
+    );
+
+    // 3: Branch switch + add-then-delete MUST be caught AND emit the history-remains warning.
+    let s3 = h.engine.send_room_message(send_write("@Claude switch erase")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att3 = card_of(&h.engine, &rid, s3.triggered_messages[0].msg_id);
+    assert_eq!(att3.kind, "safety_blocked", "{:?}", att3);
+    assert!(
+        att3.hard_blocks.iter().any(|b| b.contains(".env")),
+        "{:?}",
+        att3.hard_blocks
+    );
+    assert!(
+        att3.warnings.iter().any(|w| w.contains("新提交或历史变更还在")),
+        "expected history-remains warning when had_commit_scan_blocks is true: {:?}",
+        att3.warnings
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn fork_room_turn_one_delivers_handoff_summary_without_collapsing() {
     let tmp = TempDir::new().unwrap();
     let claude_fn: ScriptFn = Arc::new(|_req, idx| {

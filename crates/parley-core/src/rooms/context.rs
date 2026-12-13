@@ -1453,19 +1453,34 @@ fn build_current_state_ledger(
                 }
             }
             if seen_branches.insert(key.clone()) {
-                let status = if att.reverted {
-                    "reverted"
-                } else if att.merged {
-                    "merged"
-                } else if att.edit_mode == RoomEditMode::Isolated {
-                    "unmerged"
+                let is_bare_git_notice = att.edit_mode == RoomEditMode::Direct
+                    && att.total_files == 0
+                    && att.changed_files.is_empty()
+                    && att.direct_commit_range.is_empty()
+                    && !att.warnings.is_empty();
+                if is_bare_git_notice {
+                    let note = truncate_utf8_head_tail(att.warnings[0].trim(), 64, 24);
+                    branch_statuses.push(format!("`{key}` (git notice: {note})"));
                 } else {
-                    "active"
-                };
-                branch_statuses.push(format!(
-                    "`{key}` ({status}, {} files, +{} -{})",
-                    att.total_files, att.total_additions, att.total_deletions
-                ));
+                    let status = if att.reverted {
+                        "reverted"
+                    } else if att.merged {
+                        "merged"
+                    } else if att.edit_mode == RoomEditMode::Isolated {
+                        "unmerged"
+                    } else {
+                        "active"
+                    };
+                    let commits_tag = if att.direct_commit_range.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", commits {}", att.direct_commit_range)
+                    };
+                    branch_statuses.push(format!(
+                        "`{key}` ({status}{commits_tag}, {} files, +{} -{})",
+                        att.total_files, att.total_additions, att.total_deletions
+                    ));
+                }
             }
         } else if att.kind == "safety_blocked"
             && att.unblocked_action.is_empty()
@@ -1524,46 +1539,65 @@ fn format_attachment_tier0(msg: &RoomMessageRecord, command_tail_chars: usize) -
     let mut parts: Vec<String> = Vec::new();
     match att.kind.as_str() {
         "code_change" => {
-            let status = if att.reverted {
-                "reverted"
-            } else if att.unblocked_action == "discard" {
-                "discarded"
-            } else if att.merged {
-                "merged"
-            } else if !att.branch_name.is_empty() {
-                "unmerged"
+            let is_bare_git_notice = att.edit_mode == RoomEditMode::Direct
+                && att.total_files == 0
+                && att.changed_files.is_empty()
+                && att.direct_commit_range.is_empty()
+                && !att.warnings.is_empty();
+            if is_bare_git_notice {
+                let joined = att
+                    .warnings
+                    .iter()
+                    .map(|w| w.trim())
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                parts.push(format!("[Direct workspace git notice: {joined}]"));
             } else {
-                "applied"
-            };
-            let loc = if att.branch_name.is_empty() {
-                att.edit_mode.as_str()
-            } else {
-                att.branch_name.as_str()
-            };
-            let files_preview = att
-                .changed_files
-                .iter()
-                .take(12)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let test_tag = match att.test_exit_code {
-                Some(0) => ", tests: PASSED",
-                Some(code) => {
-                    parts.push(format!("tests: FAILED (exit {code})"));
-                    ""
+                let status = if att.reverted {
+                    "reverted"
+                } else if att.unblocked_action == "discard" {
+                    "discarded"
+                } else if att.merged {
+                    "merged"
+                } else if !att.branch_name.is_empty() {
+                    "unmerged"
+                } else {
+                    "applied"
+                };
+                let loc = if att.branch_name.is_empty() {
+                    att.edit_mode.as_str()
+                } else {
+                    att.branch_name.as_str()
+                };
+                let files_preview = att
+                    .changed_files
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let test_tag = match att.test_exit_code {
+                    Some(0) => ", tests: PASSED",
+                    Some(code) => {
+                        parts.push(format!("tests: FAILED (exit {code})"));
+                        ""
+                    }
+                    None => "",
+                };
+                let mut summary = format!(
+                    "[Code change: {} file(s), +{} -{}, `{loc}` ({status}){test_tag}",
+                    att.total_files, att.total_additions, att.total_deletions
+                );
+                if !att.direct_commit_range.is_empty() {
+                    summary.push_str(&format!(", commits: {}", att.direct_commit_range));
                 }
-                None => "",
-            };
-            let mut summary = format!(
-                "[Code change: {} file(s), +{} -{}, `{loc}` ({status}){test_tag}",
-                att.total_files, att.total_additions, att.total_deletions
-            );
-            if !files_preview.is_empty() {
-                summary.push_str(&format!(", files: {files_preview}"));
+                if !files_preview.is_empty() {
+                    summary.push_str(&format!(", files: {files_preview}"));
+                }
+                summary.push(']');
+                parts.insert(0, summary);
             }
-            summary.push(']');
-            parts.insert(0, summary);
             if !att.test_output.trim().is_empty() {
                 let trimmed = truncate_tail_chars(att.test_output.trim(), command_tail_chars);
                 let fence = markdown_fence_for(&trimmed);
@@ -1596,14 +1630,30 @@ fn format_attachment_brief(msg: &RoomMessageRecord) -> Option<String> {
     let att = msg.attachment.as_ref()?;
     match att.kind.as_str() {
         "code_change" => {
+            let is_bare_git_notice = att.edit_mode == RoomEditMode::Direct
+                && att.total_files == 0
+                && att.changed_files.is_empty()
+                && att.direct_commit_range.is_empty()
+                && !att.warnings.is_empty();
+            if is_bare_git_notice {
+                let note = truncate_utf8_head_tail(att.warnings[0].trim(), 80, 32);
+                return Some(format!("[Direct workspace git notice: {note}]"));
+            }
             let status = if att.reverted {
                 "reverted"
             } else if att.unblocked_action == "discard" {
                 "discarded"
             } else if att.merged {
                 "merged"
+            } else if att.edit_mode == RoomEditMode::Direct {
+                "applied"
             } else {
                 "unmerged"
+            };
+            let commits = if att.direct_commit_range.is_empty() {
+                String::new()
+            } else {
+                format!(", commits: {}", att.direct_commit_range)
             };
             let test = match att.test_exit_code {
                 Some(0) => ", tests passed",
@@ -1611,7 +1661,7 @@ fn format_attachment_brief(msg: &RoomMessageRecord) -> Option<String> {
                 None => "",
             };
             Some(format!(
-                "[Code change: {} file(s), +{} -{}, {status}{test}]",
+                "[Code change: {} file(s), +{} -{}, {status}{commits}{test}]",
                 att.total_files, att.total_additions, att.total_deletions
             ))
         }
@@ -2022,18 +2072,36 @@ fn format_referenced_code_change(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut lines = vec![format!(
-        "[Referenced change from #{msg_id} ({author}): `{loc}`, {} file(s), +{} -{}{}]",
-        att.total_files,
-        att.total_additions,
-        att.total_deletions,
-        if files_list.is_empty() {
-            String::new()
-        } else {
-            format!(", files: {files_list}")
-        },
-        msg_id = target_msg.msg_id
-    )];
+    let mut lines = if att.edit_mode == RoomEditMode::Direct
+        && att.total_files == 0
+        && att.changed_files.is_empty()
+        && att.direct_commit_range.is_empty()
+        && !att.warnings.is_empty()
+    {
+        vec![format!(
+            "[Referenced git notice from #{msg_id} ({author}): {}]",
+            att.warnings.join(" | "),
+            msg_id = target_msg.msg_id
+        )]
+    } else {
+        vec![format!(
+            "[Referenced change from #{msg_id} ({author}): `{loc}`, {} file(s), +{} -{}{}{}]",
+            att.total_files,
+            att.total_additions,
+            att.total_deletions,
+            if att.direct_commit_range.is_empty() {
+                String::new()
+            } else {
+                format!(", commits: {}", att.direct_commit_range)
+            },
+            if files_list.is_empty() {
+                String::new()
+            } else {
+                format!(", files: {files_list}")
+            },
+            msg_id = target_msg.msg_id
+        )]
+    };
 
     let diff_cap = profile
         .max_diff_chars
@@ -2509,5 +2577,52 @@ mod tests {
         assert_eq!(prune_spill_dir(tmp.path(), 0), 1);
         assert!(!p1.is_file());
         assert!(unrelated.is_file());
+    }
+
+    #[test]
+    fn direct_commit_range_and_bare_branch_notice_render_clearly_in_context() {
+        let mut room = sample_room("D:/repo/demo");
+        room.edit_mode = RoomEditMode::Direct;
+
+        let mut commit_card = make_msg(10, RoomSender::Vendor(Vendor::Claude), "Done.");
+        commit_card.attachment = Some(RoomAttachment {
+            kind: "code_change".to_string(),
+            edit_mode: RoomEditMode::Direct,
+            total_files: 1,
+            total_additions: 2,
+            total_deletions: 1,
+            changed_files: vec!["hello.txt".to_string()],
+            direct_commit_range: "1111111111..2222222222".to_string(),
+            ..Default::default()
+        });
+
+        let mut bare_branch = make_msg(11, RoomSender::Vendor(Vendor::Claude), "Switched.");
+        bare_branch.attachment = Some(RoomAttachment {
+            kind: "code_change".to_string(),
+            edit_mode: RoomEditMode::Direct,
+            warnings: vec!["这一轮期间仓库换了分支（`main` → `side`）。".to_string()],
+            ..Default::default()
+        });
+
+        let handoff = build_recovery_handoff(&HandoffInput {
+            room: &room,
+            enabled_members: &[Vendor::Claude, Vendor::Codex],
+            messages: &[commit_card, bare_branch],
+            latest_diff: None,
+            spill_dir: None,
+            target_can_read_files: false,
+            target_vendor: Vendor::Codex,
+            reason: HandoffReason::SessionRecovered,
+        });
+
+        assert!(handoff.text.contains("commits: 1111111111..2222222222"), "{}", handoff.text);
+        assert!(handoff.text.contains("commits 1111111111..2222222222"), "{}", handoff.text);
+        assert!(handoff.text.contains("Direct workspace git notice"), "{}", handoff.text);
+        assert!(handoff.text.contains("`main` → `side`"), "{}", handoff.text);
+        assert!(
+            !handoff.text.contains("[Code change: 0 file(s), +0 -0, `direct` (applied)]"),
+            "bare branch notice must not render as empty applied code change: {}",
+            handoff.text
+        );
     }
 }

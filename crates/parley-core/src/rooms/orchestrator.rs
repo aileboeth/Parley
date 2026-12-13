@@ -703,6 +703,552 @@ fn list_git_tracked_set(repo_path: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// Paths committed in current `HEAD` (excludes newly staged uncommitted files).
+fn list_git_head_tracked_set(repo_path: &Path) -> BTreeSet<String> {
+    let Ok(res) = run_git(
+        repo_path,
+        &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        false,
+    ) else {
+        return BTreeSet::new();
+    };
+    if res.exit_code != 0 {
+        return BTreeSet::new();
+    }
+    res.stdout
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse a Git C-quoted string starting at `"` up to its closing `"`, decoding escape sequences
+/// (`\"`, `\\`, `\t`, `\n`, `\r`, `\a`, `\b`, `\v`, `\f`, and 3-digit octal `\NNN`) into bytes.
+/// Returns `(unquoted, trailing_slice_after_closing_quote)`.
+fn unquote_git_c_string(input: &str) -> Option<(String, &str)> {
+    let b = input.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 1usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                return Some((
+                    String::from_utf8_lossy(&out).into_owned(),
+                    &input[i + 1..],
+                ));
+            }
+            b'\\' => {
+                i += 1;
+                if i >= b.len() {
+                    return None;
+                }
+                match b[i] {
+                    b'a' => {
+                        out.push(0x07);
+                        i += 1;
+                    }
+                    b'b' => {
+                        out.push(0x08);
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 1;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        i += 1;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        i += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let mut val: u32 = 0;
+                        let mut digits = 0usize;
+                        while i < b.len() && digits < 3 && (b'0'..=b'7').contains(&b[i]) {
+                            val = val * 8 + u32::from(b[i] - b'0');
+                            i += 1;
+                            digits += 1;
+                        }
+                        out.push((val & 0xff) as u8);
+                    }
+                    other => {
+                        out.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Extract the repo-relative path from the remainder of a `--no-renames` `diff --git <rest>` line,
+/// supporting both unquoted (`a/<p> b/<p>`) and Git C-quoted (`"a/<p>" "b/<p>"`) headers.
+fn parse_diff_git_header_path(rest: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        let (left, after_left) = unquote_git_c_string(rest)?;
+        let after_sp = after_left.strip_prefix(' ')?;
+        let right = if after_sp.starts_with('"') {
+            unquote_git_c_string(after_sp)?.0
+        } else {
+            after_sp.to_string()
+        };
+        let lp = left.strip_prefix("a/")?;
+        let rp = right.strip_prefix("b/")?;
+        return if lp == rp {
+            Some(rp.to_string())
+        } else {
+            None
+        };
+    }
+    let after_a = rest.strip_prefix("a/")?;
+    if after_a.len() >= 3 && (after_a.len() - 3) % 2 == 0 {
+        let mid = (after_a.len() - 3) / 2;
+        if after_a.is_char_boundary(mid)
+            && after_a.is_char_boundary(mid + 3)
+            && &after_a[mid..mid + 3] == " b/"
+            && &after_a[..mid] == &after_a[mid + 3..]
+        {
+            return Some(after_a[..mid].to_string());
+        }
+    }
+    None
+}
+
+/// Extract the repo-relative path from a unified diff `+++ ...` header line, stripping Git's
+/// trailing `\t` on unquoted paths containing spaces and unquoting C-quoted `+++ "b/..."` headers.
+fn parse_patch_plus_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("+++ ")?;
+    if rest == "/dev/null" {
+        return None;
+    }
+    if rest.starts_with('"') {
+        let (unquoted, _) = unquote_git_c_string(rest)?;
+        return unquoted.strip_prefix("b/").map(str::to_string);
+    }
+    // Git appends a trailing `\t` to unquoted `+++ b/...` headers when the path contains spaces
+    // (filenames with literal tabs are always C-quoted above).
+    let clean = rest.strip_suffix('\t').unwrap_or(rest);
+    clean.strip_prefix("b/").map(str::to_string)
+}
+
+/// Drop file sections from a `--no-renames` unified diff whose path is already covered by
+/// `excluded`, preventing duplicate or contradictory hunks when combining worktree & commit diffs.
+fn filter_unified_diff_excluding_paths(raw_diff: &str, excluded: &BTreeSet<String>) -> String {
+    if raw_diff.trim().is_empty() || excluded.is_empty() {
+        return raw_diff.to_string();
+    }
+    let mut out = String::new();
+    let mut skip = false;
+    for line in raw_diff.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+            skip = parse_diff_git_header_path(rest)
+                .map(|p| excluded.contains(&p))
+                .unwrap_or(false);
+        }
+        if !skip {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Parse NUL-delimited `git diff/log --name-status -z` output without mangling spaces or quotes.
+fn parse_name_status_z_into(
+    stdout: &str,
+    added_or_mod: &mut BTreeSet<String>,
+    deleted: &mut BTreeSet<String>,
+) {
+    let mut tokens = stdout.split('\0');
+    while let Some(raw_code) = tokens.next() {
+        let code = raw_code.trim_matches(|c| c == '\n' || c == '\r');
+        if code.is_empty() {
+            continue;
+        }
+        if code == "D" {
+            if let Some(path) = tokens.next() {
+                if !path.is_empty() {
+                    deleted.insert(path.to_string());
+                }
+            }
+        } else if code.starts_with('R') || code.starts_with('C') {
+            let old_path = tokens.next();
+            let new_path = tokens.next();
+            if code.starts_with('R') {
+                if let Some(old) = old_path.filter(|s| !s.is_empty()) {
+                    deleted.insert(old.to_string());
+                }
+            }
+            if let Some(new) = new_path.filter(|s| !s.is_empty()) {
+                added_or_mod.insert(new.to_string());
+            }
+        } else if matches!(code.as_bytes().first(), Some(b'A' | b'M' | b'T' | b'U')) {
+            if let Some(path) = tokens.next() {
+                if !path.is_empty() {
+                    added_or_mod.insert(path.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn collect_added_lines_from_patch(
+    stdout: &str,
+    added_lines: &mut HashMap<String, String>,
+    per_file_cap: usize,
+) {
+    let mut current_file = String::new();
+    let mut in_hunk = false;
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("diff --git ") {
+            current_file.clear();
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
+            if line.starts_with("+++ ") {
+                current_file = parse_patch_plus_header(line).unwrap_or_default();
+            } else if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if current_file.is_empty() {
+                continue;
+            }
+            let buf = added_lines.entry(current_file.clone()).or_default();
+            if buf.len() < per_file_cap {
+                let remaining = per_file_cap - buf.len();
+                if added.len() + 1 <= remaining {
+                    buf.push_str(added);
+                    buf.push('\n');
+                }
+            }
+        } else if !line.starts_with('-') && !line.starts_with(' ') && !line.starts_with('\\') {
+            in_hunk = false;
+        }
+    }
+}
+
+fn is_safe_relative_git_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty()
+        && !p.is_absolute()
+        && !p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+}
+
+/// Scan commits left in place during a `report_only` Direct Write turn (across intermediate
+/// commits, `--amend`, branch switches, and unborn-repo initial commits) using `scan_direct_paths`
+/// so Commit 1 adding a secret/sensitive file and Commit 2 or an uncommitted edit overwriting or
+/// deleting it cannot evade safety rules.
+fn scan_kept_commit_history(
+    repo_path: &Path,
+    pre_head: Option<&str>,
+    after_head: &str,
+    repo_cfg: &RepoConfig,
+    scratch_dir: &Path,
+) -> Vec<String> {
+    const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    if pre_head == Some(after_head) {
+        return Vec::new();
+    }
+
+    let max_bytes = (repo_cfg.max_file_size_mb * 1024.0 * 1024.0) as u64;
+    let per_file_cap = (max_bytes.min(8 * 1024 * 1024)) as usize;
+
+    let mut hist_added_or_mod = BTreeSet::<String>::new();
+    let mut hist_deleted = BTreeSet::<String>::new();
+    let mut added_lines = HashMap::<String, String>::new();
+
+    let scan_diff_pair = |from: &str,
+                          to: &str,
+                          added_or_mod: &mut BTreeSet<String>,
+                          deleted: &mut BTreeSet<String>,
+                          lines: &mut HashMap<String, String>| {
+        if let Ok(r) = run_git(
+            repo_path,
+            &["diff", "--name-status", "--no-renames", "-z", from, to],
+            false,
+        ) {
+            if r.exit_code == 0 {
+                parse_name_status_z_into(&r.stdout, added_or_mod, deleted);
+            }
+        }
+        if let Ok(r) = run_git(
+            repo_path,
+            &[
+                "diff",
+                "--no-color",
+                "-U0",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                from,
+                to,
+            ],
+            false,
+        ) {
+            if r.exit_code == 0 {
+                collect_added_lines_from_patch(&r.stdout, lines, per_file_cap);
+            }
+        }
+    };
+
+    let scan_log_range = |range: &str,
+                          added_or_mod: &mut BTreeSet<String>,
+                          deleted: &mut BTreeSet<String>,
+                          lines: &mut HashMap<String, String>| {
+        // 1. All non-merge commits reachable in `range` (catches intermediate commits on
+        // merged-in side branches, e.g. Commit 1 add `.env` -> Commit 2 delete -> `--no-ff` merge).
+        if let Ok(r) = run_git(
+            repo_path,
+            &[
+                "log",
+                "--no-merges",
+                "--format=",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                "-n",
+                "64",
+                range,
+            ],
+            false,
+        ) {
+            if r.exit_code == 0 {
+                parse_name_status_z_into(&r.stdout, added_or_mod, deleted);
+            }
+        }
+        if let Ok(r) = run_git(
+            repo_path,
+            &[
+                "log",
+                "--no-merges",
+                "-p",
+                "--no-color",
+                "-U0",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-n",
+                "64",
+                range,
+            ],
+            false,
+        ) {
+            if r.exit_code == 0 {
+                collect_added_lines_from_patch(&r.stdout, lines, per_file_cap);
+            }
+        }
+        // 2. Merge commits along the first-parent line diffed against parent 1 only (catches
+        // evil-merge edits without re-diffing pre-turn parent-1 history).
+        if let Ok(r) = run_git(
+            repo_path,
+            &[
+                "log",
+                "--merges",
+                "--first-parent",
+                "-m",
+                "--format=",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                "-n",
+                "64",
+                range,
+            ],
+            false,
+        ) {
+            if r.exit_code == 0 {
+                parse_name_status_z_into(&r.stdout, added_or_mod, deleted);
+            }
+        }
+        if let Ok(r) = run_git(
+            repo_path,
+            &[
+                "log",
+                "--merges",
+                "--first-parent",
+                "-m",
+                "-p",
+                "--no-color",
+                "-U0",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-n",
+                "64",
+                range,
+            ],
+            false,
+        ) {
+            if r.exit_code == 0 {
+                collect_added_lines_from_patch(&r.stdout, lines, per_file_cap);
+            }
+        }
+    };
+
+    match pre_head {
+        Some(ph) if is_ancestor(repo_path, ph, after_head) => {
+            let range = format!("{ph}..{after_head}");
+            scan_log_range(&range, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+            // Also scan net endpoints in case >64 commits landed during the turn.
+            scan_diff_pair(ph, after_head, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+        }
+        Some(ph) => {
+            // History rewrite (`--amend`, rebase, reset) or switch to a diverged branch:
+            // anchor the first new commit against `ph` so pre-turn commits never false-positive,
+            // then walk any follow-up commits stacked on top of it.
+            scan_diff_pair(ph, after_head, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+            let range = format!("{ph}..{after_head}");
+            let revs: Vec<String> = run_git(
+                repo_path,
+                &["rev-list", "--first-parent", "--reverse", "-n", "64", &range],
+                false,
+            )
+            .ok()
+            .filter(|r| r.exit_code == 0)
+            .map(|r| {
+                r.stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+            if revs.len() > 1 {
+                let first = &revs[0];
+                scan_diff_pair(ph, first, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+                let tail_range = format!("{first}..{after_head}");
+                scan_log_range(&tail_range, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+            }
+        }
+        None => {
+            // Unborn repository gained one or more commits.
+            let revs: Vec<String> = run_git(
+                repo_path,
+                &["rev-list", "--first-parent", "--reverse", "-n", "64", after_head],
+                false,
+            )
+            .ok()
+            .filter(|r| r.exit_code == 0)
+            .map(|r| {
+                r.stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+            let first = revs.first().map(String::as_str).unwrap_or(after_head);
+            scan_diff_pair(
+                EMPTY_TREE_SHA,
+                first,
+                &mut hist_added_or_mod,
+                &mut hist_deleted,
+                &mut added_lines,
+            );
+            if revs.len() > 1 {
+                let tail_range = format!("{first}..{after_head}");
+                scan_log_range(&tail_range, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+            }
+        }
+    }
+
+    if hist_added_or_mod.is_empty() && hist_deleted.is_empty() {
+        return Vec::new();
+    }
+
+    let _ = std::fs::create_dir_all(scratch_dir);
+    let mut blocks = Vec::new();
+
+    if !hist_deleted.is_empty() {
+        let del_vec: Vec<String> = hist_deleted.into_iter().collect();
+        let (del_blocks, _) = scan_direct_paths(scratch_dir, &[], &del_vec, repo_cfg);
+        blocks.extend(del_blocks);
+    }
+
+    for (idx, rel) in hist_added_or_mod.into_iter().enumerate() {
+        let sub = scratch_dir.join(format!("c_{idx}"));
+        let _ = std::fs::create_dir_all(&sub);
+        let text = added_lines.get(&rel).map(String::as_str).unwrap_or("");
+        let mut wrote_exact = false;
+        if !text.is_empty() && is_safe_relative_git_path(&rel) {
+            let dst = sub.join(&rel);
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&dst, text.as_bytes()).is_ok() {
+                wrote_exact = true;
+            }
+        }
+        let (file_blocks, _) = scan_direct_paths(&sub, std::slice::from_ref(&rel), &[], repo_cfg);
+        blocks.extend(file_blocks);
+        if !text.is_empty() && !wrote_exact {
+            let fallback = sub.join("blob.txt");
+            if std::fs::write(&fallback, text.as_bytes()).is_ok() {
+                let (fb_blocks, _) =
+                    scan_direct_paths(&sub, &[String::from("blob.txt")], &[], repo_cfg);
+                let norm = rel.replace('\\', "/");
+                for b in fb_blocks {
+                    blocks.push(b.replace(" in blob.txt", &format!(" in {norm}")));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+
+    let _ = std::fs::remove_dir_all(scratch_dir);
+
+    let mut deduped = Vec::new();
+    for b in blocks {
+        if !deduped.contains(&b) {
+            deduped.push(b);
+        }
+    }
+    deduped
+}
+
 fn run_single_file_diff(
     repo_path: &Path,
     rel_posix: &str,
@@ -842,8 +1388,9 @@ fn apply_direct_revert_manifest(manifest: &DirectRevertManifest) -> (Vec<String>
                     Err(e) => warnings.push(format!("Failed to restore {}: {e}", entry.rel)),
                 }
             } else if entry.was_tracked && !entry.was_dirty_before {
-                // Working tree only when restoring from an older commit: the index stays as
-                // the caller left it (matching HEAD once the turn's commits were undone).
+                // Working tree only when restoring from an older commit: clear any uncommitted
+                // staged edit on this path first (leaving unrelated staged files untouched),
+                // then restore worktree content from `before_rev`.
                 let res = if entry.before_rev.is_empty() {
                     run_git(
                         repo,
@@ -851,6 +1398,7 @@ fn apply_direct_revert_manifest(manifest: &DirectRevertManifest) -> (Vec<String>
                         true,
                     )
                 } else {
+                    let _ = run_git(repo, &["reset", "-q", "HEAD", "--", &entry.rel], false);
                     let source = format!("--source={}", entry.before_rev);
                     run_git(
                         repo,
@@ -3704,9 +4252,12 @@ impl ParleyEngine {
                     let pre_branch_c = direct_pre_branch.clone();
                     let baseline_keys_c: BTreeSet<String> = baseline.keys().cloned().collect();
                     let is_direct_write = mode == RoomTurnMode::Write;
-                    // Settings → "report only": commits / branch changes made while a write
-                    // turn ran may be the user's own (Parley cannot tell), so leave them alone.
-                    let report_only = is_direct_write && !cfg.direct_auto_undo_commits;
+                    // Re-read the live setting at turn end so toggling "report only" while a turn
+                    // is running takes effect immediately for that turn.
+                    let report_only =
+                        is_direct_write && !self.config_snapshot().direct_auto_undo_commits;
+                    let repo_cfg_scan = repo_cfg.clone();
+                    let commit_scan_scratch = room_data_dir.join(format!("commit_scan_{msg_id}"));
                     let (
                         after,
                         committed_files,
@@ -3715,6 +4266,8 @@ impl ParleyEngine {
                         direct_head_hard_block,
                         direct_head_warning,
                         kept_commits,
+                        post_head_tracked,
+                        commit_scan_blocks,
                     ) = tokio::task::spawn_blocking(move || {
                         let mut committed_files: Vec<String> = Vec::new();
                         let mut commit_diff = String::new();
@@ -3722,10 +4275,16 @@ impl ParleyEngine {
                         let mut head_hard_block: Option<String> = None;
                         let mut head_warning: Option<String> = None;
                         let mut kept_commits: Option<KeptTurnCommits> = None;
+                        let mut commit_scan_blocks: Vec<String> = Vec::new();
 
                         const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
                         let ah = resolve_commit(&rp, "HEAD");
                         let ab = get_symbolic_branch(&rp);
+                        let branch_label = |b: &Option<String>| {
+                            b.as_deref()
+                                .map(|s| format!("`{s}`"))
+                                .unwrap_or_else(|| "detached HEAD".to_string())
+                        };
                         if let Some(ref ph) = pre_head_c {
                             if ah.as_deref() != Some(ph.as_str()) || ab != pre_branch_c {
                                 if report_only {
@@ -3737,21 +4296,27 @@ impl ParleyEngine {
                                             let range = format!("{ph}..{ah_sha}");
                                             let paths: Vec<String> = run_git(
                                                 &rp,
-                                                &["diff", "--name-only", "--no-renames", &range],
+                                                &["diff", "--name-only", "--no-renames", "-z", &range],
                                                 false,
                                             )
                                             .ok()
                                             .filter(|r| r.exit_code == 0)
                                             .map(|r| {
                                                 r.stdout
-                                                    .lines()
-                                                    .map(str::trim)
+                                                    .split('\0')
                                                     .filter(|s| !s.is_empty())
                                                     .map(str::to_string)
                                                     .collect()
                                             })
                                             .unwrap_or_default();
                                             committed_files = paths.clone();
+                                            commit_scan_blocks = scan_kept_commit_history(
+                                                &rp,
+                                                Some(ph),
+                                                ah_sha,
+                                                &repo_cfg_scan,
+                                                &commit_scan_scratch,
+                                            );
                                             kept_commits = Some(KeptTurnCommits {
                                                 from: ph.clone(),
                                                 to: ah_sha.clone(),
@@ -3764,9 +4329,63 @@ impl ParleyEngine {
                                                 short(ah_sha),
                                             ));
                                         }
-                                        Some(ref ah_sha) => {
+                                        Some(ref ah_sha) if ah_sha == ph && ab != pre_branch_c => {
                                             head_warning = Some(format!(
-                                                "这一轮期间仓库的分支或提交历史变了（HEAD {} → {}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会碰它，请自己确认。",
+                                                "这一轮期间仓库换了分支（{} → {}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会切回原分支，请自己确认。",
+                                                branch_label(&pre_branch_c),
+                                                branch_label(&ab),
+                                            ));
+                                        }
+                                        Some(ref ah_sha) => {
+                                            let range = format!("{ph}..{ah_sha}");
+                                            committed_files = run_git(
+                                                &rp,
+                                                &["diff", "--name-only", "--no-renames", "-z", &range],
+                                                false,
+                                            )
+                                            .ok()
+                                            .filter(|r| r.exit_code == 0)
+                                            .map(|r| {
+                                                r.stdout
+                                                    .split('\0')
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                            commit_diff = run_git(
+                                                &rp,
+                                                &[
+                                                    "diff",
+                                                    "--no-color",
+                                                    "--binary",
+                                                    "--no-renames",
+                                                    &range,
+                                                ],
+                                                false,
+                                            )
+                                            .ok()
+                                            .filter(|r| r.exit_code == 0)
+                                            .map(|r| r.stdout)
+                                            .unwrap_or_default();
+                                            commit_scan_blocks = scan_kept_commit_history(
+                                                &rp,
+                                                Some(ph),
+                                                ah_sha,
+                                                &repo_cfg_scan,
+                                                &commit_scan_scratch,
+                                            );
+                                            let branch_note = if ab != pre_branch_c {
+                                                format!(
+                                                    "分支 {} → {}，",
+                                                    branch_label(&pre_branch_c),
+                                                    branch_label(&ab),
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
+                                            head_warning = Some(format!(
+                                                "这一轮期间仓库的分支或提交历史变了（{branch_note}HEAD {} → {}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会碰它，请自己确认。",
                                                 short(ph),
                                                 short(ah_sha),
                                             ));
@@ -3885,15 +4504,14 @@ impl ParleyEngine {
                             // Unborn (0-commit) repository gained an initial commit during the turn.
                             let paths: Vec<String> = run_git(
                                 &rp,
-                                &["diff", "--name-only", EMPTY_TREE_SHA, ah_sha],
+                                &["diff", "--name-only", "--no-renames", "-z", EMPTY_TREE_SHA, ah_sha],
                                 false,
                             )
                             .ok()
                             .filter(|r| r.exit_code == 0)
                             .map(|r| {
                                 r.stdout
-                                    .lines()
-                                    .map(str::trim)
+                                    .split('\0')
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_string)
                                     .collect()
@@ -3904,13 +4522,27 @@ impl ParleyEngine {
                                 committed_files = paths;
                                 commit_diff = run_git(
                                     &rp,
-                                    &["diff", "--no-color", "--binary", EMPTY_TREE_SHA, ah_sha],
+                                    &[
+                                        "diff",
+                                        "--no-color",
+                                        "--binary",
+                                        "--no-renames",
+                                        EMPTY_TREE_SHA,
+                                        ah_sha,
+                                    ],
                                     false,
                                 )
                                 .ok()
                                 .filter(|r| r.exit_code == 0)
                                 .map(|r| r.stdout)
                                 .unwrap_or_default();
+                                commit_scan_blocks = scan_kept_commit_history(
+                                    &rp,
+                                    None,
+                                    ah_sha,
+                                    &repo_cfg_scan,
+                                    &commit_scan_scratch,
+                                );
                                 head_warning = Some(format!(
                                     "这一轮期间空仓库有了第一个提交（{}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会撤销它，请自己确认。",
                                     &ah_sha[..ah_sha.len().min(10)],
@@ -3974,10 +4606,11 @@ impl ParleyEngine {
                             }
                         } else if ab != pre_branch_c {
                             if report_only {
-                                head_warning = Some(
-                                    "这一轮期间仓库换了分支。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，请自己确认。"
-                                        .to_string(),
-                                );
+                                head_warning = Some(format!(
+                                    "这一轮期间仓库换了分支（{} → {}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会切回原分支，请自己确认。",
+                                    branch_label(&pre_branch_c),
+                                    branch_label(&ab),
+                                ));
                             } else if is_direct_write {
                                 head_hard_block = Some(
                                     "Direct 模式下检测到未授权的 Git 分支切换。".to_string(),
@@ -3990,6 +4623,19 @@ impl ParleyEngine {
                             }
                         }
 
+                        // If HEAD or branch still differs from pre-turn (left in place), snapshot
+                        // the files committed in current HEAD so reverting uncommitted work after
+                        // a branch switch, history rewrite, or unborn initial commit restores
+                        // tracked files on the new HEAD instead of deleting them.
+                        let final_head = resolve_commit(&rp, "HEAD");
+                        let final_branch = get_symbolic_branch(&rp);
+                        let post_head_tracked =
+                            if final_head != pre_head_c || final_branch != pre_branch_c {
+                                final_head.as_ref().map(|_| list_git_head_tracked_set(&rp))
+                            } else {
+                                None
+                            };
+
                         (
                             worktree_fingerprint(&rp),
                             committed_files,
@@ -3998,11 +4644,15 @@ impl ParleyEngine {
                             head_hard_block,
                             head_warning,
                             kept_commits,
+                            post_head_tracked,
+                            commit_scan_blocks,
                         )
                     })
                     .await
                     .unwrap_or_default();
 
+                    let committed_set: BTreeSet<&str> =
+                        committed_files.iter().map(String::as_str).collect();
                     let mut added_or_modified = Vec::new();
                     let mut deleted = Vec::new();
                     for (rel, hash) in &after {
@@ -4015,7 +4665,7 @@ impl ParleyEngine {
                         }
                     }
                     for rel in baseline.keys() {
-                        if !after.contains_key(rel) {
+                        if !after.contains_key(rel) && !committed_set.contains(rel.as_str()) {
                             if repo_path.join(rel).symlink_metadata().is_ok() {
                                 added_or_modified.push(rel.clone());
                             } else {
@@ -4044,7 +4694,9 @@ impl ParleyEngine {
                         }
                     }
                     for rel in baseline.keys() {
-                        if !after.contains_key(rel) {
+                        // A pre-dirty file that disappeared from `after` because it was committed
+                        // into a kept commit has no uncommitted change left to revert on its own.
+                        if !after.contains_key(rel) && !committed_set.contains(rel.as_str()) {
                             wt_touched.push(rel.clone());
                         }
                     }
@@ -4094,11 +4746,14 @@ impl ParleyEngine {
                         }
 
                         if !reported_files.is_empty() || report_head_move {
+                            let ro_tracked = post_head_tracked
+                                .as_ref()
+                                .unwrap_or(&direct_pre_tracked);
                             let entries = build_direct_revert_entries(
                                 &repo_path,
                                 &wt_touched,
                                 &baseline,
-                                &direct_pre_tracked,
+                                ro_tracked,
                                 &direct_pre_backups,
                             );
                             let mut log_pairs: Vec<(String, ReportedHash)> = entries
@@ -4204,9 +4859,16 @@ impl ParleyEngine {
                     } else if !all_touched.is_empty()
                         || direct_head_hard_block.is_some()
                         || direct_head_warning.is_some()
+                        || !commit_scan_blocks.is_empty()
                     {
                         let (mut hard_blocks, mut scan_warnings) =
                             scan_direct_paths(&repo_path, &added_or_modified, &deleted, &repo_cfg);
+                        let had_commit_scan_blocks = !commit_scan_blocks.is_empty();
+                        for cb in commit_scan_blocks {
+                            if !hard_blocks.contains(&cb) {
+                                hard_blocks.push(cb);
+                            }
+                        }
                         if let Some(hb) = direct_head_hard_block {
                             hard_blocks.insert(0, hb);
                         }
@@ -4226,6 +4888,14 @@ impl ParleyEngine {
                                 "这一轮被拦下时只撤回了没提交的改动，这些提交还在，被拦下的内容可能就在提交里，请自己检查。"
                                     .to_string()
                             });
+                        } else if report_only
+                            && (!committed_files.is_empty() || had_commit_scan_blocks)
+                            && !hard_blocks.is_empty()
+                        {
+                            scan_warnings.push(
+                                "这一轮被拦下时只撤回了没提交的改动，新提交或历史变更还在，被拦下的内容可能就在提交里，请自己检查。"
+                                    .to_string(),
+                            );
                         }
                         let kept_commits = kept_commits.filter(|_| hard_blocks.is_empty());
                         let mut touched_for_card = wt_touched.clone();
@@ -4234,25 +4904,67 @@ impl ParleyEngine {
                             touched_for_card.sort();
                             touched_for_card.dedup();
                         }
-                        let mut entries: Vec<DirectRevertEntry> = build_direct_revert_entries(
-                            &repo_path,
-                            &touched_for_card,
-                            &baseline,
-                            &direct_pre_tracked,
-                            &direct_pre_backups,
-                        );
-                        if let Some(k) = &kept_commits {
-                            for e in &mut entries {
-                                e.before_rev = k.from.clone();
+                        // When commits/branch switches are NOT undone by Revert (`kept_commits` is
+                        // None while HEAD/branch moved), Revert restores uncommitted files against
+                        // the current HEAD rather than the pre-turn branch/tree.
+                        let entries: Vec<DirectRevertEntry> = if let Some(k) = &kept_commits {
+                            let mut es = build_direct_revert_entries(
+                                &repo_path,
+                                &touched_for_card,
+                                &baseline,
+                                &direct_pre_tracked,
+                                &direct_pre_backups,
+                            );
+                            let k_paths: BTreeSet<&str> =
+                                k.paths.iter().map(String::as_str).collect();
+                            for e in &mut es {
+                                // Only paths modified by the kept commits need `before_rev`; pure
+                                // worktree paths stay on `HEAD` so `git checkout HEAD --` also
+                                // clears staged edits/renames cleanly without touching unrelated
+                                // index entries.
+                                if k_paths.contains(e.rel.as_str()) {
+                                    e.before_rev = k.from.clone();
+                                }
                             }
-                        }
+                            es
+                        } else if let Some(ht) = &post_head_tracked {
+                            let mut eff_baseline = baseline.clone();
+                            let mut eff_backups = direct_pre_backups.clone();
+                            // Files that were committed during the turn now belong to HEAD; do not
+                            // revert post-commit edits back to stale pre-commit backups.
+                            for cpath in &committed_files {
+                                eff_baseline.remove(cpath);
+                                eff_backups.remove(cpath);
+                            }
+                            build_direct_revert_entries(
+                                &repo_path,
+                                &touched_for_card,
+                                &eff_baseline,
+                                ht,
+                                &eff_backups,
+                            )
+                        } else {
+                            build_direct_revert_entries(
+                                &repo_path,
+                                &touched_for_card,
+                                &baseline,
+                                &direct_pre_tracked,
+                                &direct_pre_backups,
+                            )
+                        };
 
                         let manifest = DirectRevertManifest {
                             repo_path: room.repo_path.clone(),
                             msg_id,
                             entries: entries.clone(),
-                            commit_from: kept_commits.as_ref().map(|k| k.from.clone()).unwrap_or_default(),
-                            commit_to: kept_commits.as_ref().map(|k| k.to.clone()).unwrap_or_default(),
+                            commit_from: kept_commits
+                                .as_ref()
+                                .map(|k| k.from.clone())
+                                .unwrap_or_default(),
+                            commit_to: kept_commits
+                                .as_ref()
+                                .map(|k| k.to.clone())
+                                .unwrap_or_default(),
                             commit_branch: kept_commits
                                 .as_ref()
                                 .map(|k| k.branch.clone())
@@ -4263,10 +4975,50 @@ impl ParleyEngine {
                                 .unwrap_or_default(),
                         };
 
-                        let raw_diff = if !entries.is_empty() {
+                        // For non-blocked cards that also carry a `commit_diff` (unborn initial
+                        // commit or branch-switch/history-rewrite), diff any path present in both
+                        // `entries` and `committed_files` from pre-turn -> disk once and exclude it
+                        // from `commit_diff` so the card never duplicates hunks. For blocked turns,
+                        // keep `blocked.patch` based strictly on `entries` (against HEAD) so manual
+                        // `ApplyPatch` applies cleanly after uncommitted work is reverted.
+                        let diff_entries: Vec<DirectRevertEntry> =
+                            if hard_blocks.is_empty() && !commit_diff.trim().is_empty() {
+                                entries
+                                    .iter()
+                                    .map(|e| {
+                                        let mut de = e.clone();
+                                        if committed_set.contains(de.rel.as_str()) {
+                                            if let Some(backup) = direct_pre_backups.get(&de.rel) {
+                                                de.existed_before = true;
+                                                de.pre_backup_path = backup.clone();
+                                                de.before_rev.clear();
+                                            } else if let Some(ref ph) = direct_pre_head {
+                                                de.was_tracked =
+                                                    direct_pre_tracked.contains(&de.rel);
+                                                de.existed_before = baseline
+                                                    .get(&de.rel)
+                                                    .map(|h| h != "<missing>")
+                                                    .unwrap_or(de.was_tracked);
+                                                de.pre_backup_path.clear();
+                                                de.before_rev = ph.clone();
+                                            } else {
+                                                de.existed_before = false;
+                                                de.was_tracked = false;
+                                                de.pre_backup_path.clear();
+                                                de.before_rev.clear();
+                                            }
+                                        }
+                                        de
+                                    })
+                                    .collect()
+                            } else {
+                                entries.clone()
+                            };
+
+                        let raw_diff = if !diff_entries.is_empty() {
                             let scratch = room_data_dir.join(format!("diff_tmp_{msg_id}"));
                             let rp_diff = repo_path.clone();
-                            let entries_c = entries.clone();
+                            let entries_c = diff_entries;
                             tokio::task::spawn_blocking(move || {
                                 let d = build_direct_turn_diff(&rp_diff, &entries_c, &scratch);
                                 let _ = std::fs::remove_dir_all(&scratch);
@@ -4313,24 +5065,58 @@ impl ParleyEngine {
                             });
                         } else {
                             let mut raw_diff = raw_diff;
-                            // An unborn repo's first commit, left in place: shown, not revertable.
+                            // Unborn repo initial commit or branch-switch/history-rewrite commit
+                            // diff left in place: shown without duplicating paths already in
+                            // `entries`.
                             if !commit_diff.trim().is_empty() {
-                                if !raw_diff.is_empty() && !raw_diff.ends_with('\n') {
-                                    raw_diff.push('\n');
+                                let entry_paths: BTreeSet<String> = entries
+                                    .iter()
+                                    .map(|e| e.rel.replace('\\', "/"))
+                                    .collect();
+                                let filtered_commit_diff =
+                                    filter_unified_diff_excluding_paths(&commit_diff, &entry_paths);
+                                if !filtered_commit_diff.trim().is_empty() {
+                                    if !raw_diff.is_empty() && !raw_diff.ends_with('\n') {
+                                        raw_diff.push('\n');
+                                    }
+                                    raw_diff.push_str(&filtered_commit_diff);
                                 }
-                                raw_diff.push_str(&commit_diff);
                             }
-                            let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
-                            std::fs::write(&diff_path, raw_diff.as_bytes())?;
-                            let manifest_path =
-                                room_data_dir.join(format!("msg_{msg_id}_revert.json"));
-                            std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
-                            keep_direct_snap = true;
+                            let diff_path_str = if !raw_diff.trim().is_empty() {
+                                let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
+                                std::fs::write(&diff_path, raw_diff.as_bytes())?;
+                                diff_path.to_string_lossy().to_string()
+                            } else {
+                                String::new()
+                            };
+                            let has_revert_target =
+                                !manifest.entries.is_empty() || kept_commits.is_some();
+                            let manifest_path_str = if has_revert_target {
+                                let manifest_path =
+                                    room_data_dir.join(format!("msg_{msg_id}_revert.json"));
+                                std::fs::write(
+                                    &manifest_path,
+                                    serde_json::to_vec_pretty(&manifest)?,
+                                )?;
+                                if manifest
+                                    .entries
+                                    .iter()
+                                    .any(|e| !e.pre_backup_path.is_empty())
+                                {
+                                    keep_direct_snap = true;
+                                }
+                                manifest_path.to_string_lossy().to_string()
+                            } else {
+                                String::new()
+                            };
 
                             let parsed = parse_unified_diff(&raw_diff, 2000);
                             let mut test_exit_code = None;
                             let mut test_output = String::new();
-                            if !repo_cfg.test_cmd.trim().is_empty() && !interrupted {
+                            if !all_touched.is_empty()
+                                && !repo_cfg.test_cmd.trim().is_empty()
+                                && !interrupted
+                            {
                                 let env =
                                     build_seat_env(&cfg.hooks_dir(), vendor.as_str(), port, None)?;
                                 let cmd_str = repo_cfg.test_cmd.clone();
@@ -4363,23 +5149,29 @@ impl ParleyEngine {
                                 test_output = tail_chars(&combined, 12_000);
                             }
 
+                            let diff_stat = if parsed.total_files == 0 && all_touched.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "{} file(s) changed, +{} -{}",
+                                    parsed.total_files,
+                                    parsed.total_additions,
+                                    parsed.total_deletions
+                                )
+                            };
+
                             attachment = Some(RoomAttachment {
                                 kind: "code_change".to_string(),
                                 edit_mode: RoomEditMode::Direct,
                                 repo_path: room.repo_path.clone(),
                                 base_branch: room.base_branch.clone(),
-                                diff_path: diff_path.to_string_lossy().to_string(),
-                                direct_snapshot_path: manifest_path.to_string_lossy().to_string(),
+                                diff_path: diff_path_str,
+                                direct_snapshot_path: manifest_path_str,
                                 total_files: parsed.total_files,
                                 total_additions: parsed.total_additions,
                                 total_deletions: parsed.total_deletions,
                                 changed_files: all_touched,
-                                diff_stat: format!(
-                                    "{} file(s) changed, +{} -{}",
-                                    parsed.total_files,
-                                    parsed.total_additions,
-                                    parsed.total_deletions
-                                ),
+                                diff_stat,
                                 warnings: scan_warnings,
                                 test_exit_code,
                                 test_output,
@@ -5529,5 +6321,110 @@ impl ParleyEngine {
             conflict_files: Vec::new(),
             warnings,
         })
+    }
+}
+
+#[cfg(test)]
+mod direct_commit_helper_tests {
+    use super::*;
+
+    #[test]
+    fn unquote_git_c_string_handles_escapes_and_octal_utf8() {
+        let (s, rest) = unquote_git_c_string(r#""b/dir/quote\"and\\slash\t\344\270\255.txt" tail"#)
+            .expect("must parse C-quoted string");
+        assert_eq!(s, "b/dir/quote\"and\\slash\t中.txt");
+        assert_eq!(rest, " tail");
+    }
+
+    #[test]
+    fn filter_unified_diff_handles_spaces_and_c_quoted_headers_without_dropping_next_hunk() {
+        let raw = concat!(
+            "diff --git a/dir with space/skip me.txt b/dir with space/skip me.txt\n",
+            "--- a/dir with space/skip me.txt\t\n",
+            "+++ b/dir with space/skip me.txt\t\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git \"a/keep\\\"quoted.txt\" \"b/keep\\\"quoted.txt\"\n",
+            "--- \"a/keep\\\"quoted.txt\"\n",
+            "+++ \"b/keep\\\"quoted.txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "diff --git \"a/drop\\\"quoted.txt\" \"b/drop\\\"quoted.txt\"\n",
+            "--- \"a/drop\\\"quoted.txt\"\n",
+            "+++ \"b/drop\\\"quoted.txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-x\n",
+            "+y\n",
+            "diff --git a/plain.txt b/plain.txt\n",
+            "--- a/plain.txt\n",
+            "+++ b/plain.txt\n",
+            "@@ -1 +1 @@\n",
+            "-p\n",
+            "+q\n",
+        );
+        let excluded: BTreeSet<String> = [
+            "dir with space/skip me.txt".to_string(),
+            "drop\"quoted.txt".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let filtered = filter_unified_diff_excluding_paths(raw, &excluded);
+        assert!(!filtered.contains("skip me.txt"), "{filtered}");
+        assert!(!filtered.contains("drop\\\"quoted.txt"), "{filtered}");
+        assert!(
+            filtered.contains("diff --git \"a/keep\\\"quoted.txt\" \"b/keep\\\"quoted.txt\""),
+            "C-quoted section after skipped section must NOT be dropped: {filtered}"
+        );
+        assert!(filtered.contains("+b\n"), "{filtered}");
+        assert!(filtered.contains("diff --git a/plain.txt b/plain.txt"), "{filtered}");
+        assert!(filtered.contains("+q\n"), "{filtered}");
+    }
+
+    #[test]
+    fn collect_added_lines_strips_space_trailing_tab_and_unquotes_c_paths() {
+        let patch = concat!(
+            "diff --git a/dir with space/secret file.txt b/dir with space/secret file.txt\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/dir with space/secret file.txt\t\n",
+            "@@ -0,0 +1 @@\n",
+            "+KEY=123\n",
+            "diff --git \"a/weird\\tfile.txt\" \"b/weird\\tfile.txt\"\n",
+            "--- /dev/null\n",
+            "+++ \"b/weird\\tfile.txt\"\t\n",
+            "@@ -0,0 +1 @@\n",
+            "+VAL=456\n",
+            "diff --git a/gone.txt b/gone.txt\n",
+            "--- a/gone.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+        );
+        let mut map = HashMap::new();
+        collect_added_lines_from_patch(patch, &mut map, 4096);
+        assert_eq!(
+            map.get("dir with space/secret file.txt").map(String::as_str),
+            Some("KEY=123\n"),
+            "{map:?}"
+        );
+        assert_eq!(
+            map.get("weird\tfile.txt").map(String::as_str),
+            Some("VAL=456\n"),
+            "{map:?}"
+        );
+        assert!(!map.contains_key("gone.txt"), "{map:?}");
+    }
+
+    #[test]
+    fn parse_name_status_z_preserves_spaces_and_quotes() {
+        let raw = "A\0dir with space/secret file.txt\0\nD\0 leading_space.txt \0M\0odd\"file.txt\0";
+        let mut added = BTreeSet::new();
+        let mut deleted = BTreeSet::new();
+        parse_name_status_z_into(raw, &mut added, &mut deleted);
+        assert!(added.contains("dir with space/secret file.txt"));
+        assert!(added.contains("odd\"file.txt"));
+        assert!(deleted.contains(" leading_space.txt "));
     }
 }
