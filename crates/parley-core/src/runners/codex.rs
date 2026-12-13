@@ -102,6 +102,7 @@ pub struct CodexUserConfigMeta {
     pub configured_model: String,
     pub model_provider: String,
     pub model_reasoning_effort: String,
+    pub model_catalog_json: String,
     pub custom_provider_ready: bool,
 }
 
@@ -167,12 +168,20 @@ pub fn inspect_codex_user_config(config_path: Option<&Path>) -> CodexUserConfigM
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
             .to_string(),
         model_provider,
         model_reasoning_effort: tbl
             .get("model_reasoning_effort")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
+            .to_string(),
+        model_catalog_json: tbl
+            .get("model_catalog_json")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
             .to_string(),
         custom_provider_ready,
     }

@@ -1,6 +1,7 @@
 //! Claude Code isolated `CLAUDE_CONFIG_DIR` env-block sync (strictly excluding hooks)
 //! and atomic worktree folder pre-trust helper.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -314,6 +315,8 @@ pub fn write_claude_runtime_settings_with_hook(
         for key in [
             "model",
             "modelSettings",
+            "availableModels",
+            "effortLevel",
             "apiKeyHelper",
             "awsAuthRefresh",
             "awsCredentialExport",
@@ -506,6 +509,123 @@ pub fn is_claude_dir_authenticated(claude_dir: &Path, is_isolated: bool) -> bool
         }
     }
     false
+}
+
+/// Sanitized, non-secret model and effort preferences read from Claude Code's `settings.json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClaudeUserSettingsMeta {
+    pub configured_model: String,
+    pub effort_level: String,
+    pub available_models: Vec<String>,
+    pub model_effort_levels: BTreeMap<String, String>,
+}
+
+impl ClaudeUserSettingsMeta {
+    /// Resolve the effective configured effort level, preferring top-level `effortLevel`
+    /// and falling back to `modelSettings.<model>.effortLevel`.
+    pub fn effective_effort(&self, resolved_model_id: Option<&str>) -> String {
+        if !self.effort_level.is_empty() {
+            return self.effort_level.clone();
+        }
+        if let Some(rid) = resolved_model_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((_, eff)) = self
+                .model_effort_levels
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(rid))
+            {
+                return eff.clone();
+            }
+        }
+        let cfg_model = self.configured_model.trim();
+        if !cfg_model.is_empty() {
+            if let Some((_, eff)) = self
+                .model_effort_levels
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(cfg_model))
+            {
+                return eff.clone();
+            }
+            let alias = cfg_model.to_ascii_lowercase();
+            let prefix = format!("claude-{alias}-");
+            if let Some((_, eff)) = self
+                .model_effort_levels
+                .iter()
+                .rev()
+                .find(|(k, _)| k.to_ascii_lowercase().starts_with(&prefix))
+            {
+                return eff.clone();
+            }
+        }
+        String::new()
+    }
+}
+
+/// Read ONLY sanitized non-secret model/effort settings (`model`, `effortLevel`,
+/// `availableModels`, `modelSettings.<id>.effortLevel`) from a Claude `settings.json` file.
+/// Never reads `env`, tokens, credentials, or hooks.
+pub fn inspect_claude_user_settings(settings_path: Option<&Path>) -> ClaudeUserSettingsMeta {
+    let Some(path) = settings_path else {
+        return ClaudeUserSettingsMeta::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ClaudeUserSettingsMeta::default();
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(clean) else {
+        return ClaudeUserSettingsMeta::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return ClaudeUserSettingsMeta::default();
+    };
+
+    let configured_model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let effort_level = obj
+        .get("effortLevel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let mut available_models = Vec::new();
+    if let Some(arr) = obj.get("availableModels").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !available_models
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(s))
+                {
+                    available_models.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    let mut model_effort_levels = BTreeMap::new();
+    if let Some(ms) = obj.get("modelSettings").and_then(Value::as_object) {
+        for (model_id, entry) in ms {
+            if let Some(eff) = entry
+                .as_object()
+                .and_then(|e| e.get("effortLevel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model_effort_levels.insert(model_id.trim().to_string(), eff.to_string());
+            }
+        }
+    }
+
+    ClaudeUserSettingsMeta {
+        configured_model,
+        effort_level,
+        available_models,
+        model_effort_levels,
+    }
 }
 
 /// Best-effort check whether isolated `claude-home` has real login credentials or relay env config.

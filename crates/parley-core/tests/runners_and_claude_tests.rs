@@ -1,23 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tempfile::TempDir;
 
 use parley_core::claude_sync::{
-    claude_trust_project_key, ensure_claude_folder_trusted, is_claude_home_initialized,
-    sync_claude_env_block, write_claude_runtime_settings,
+    claude_trust_project_key, ensure_claude_folder_trusted, inspect_claude_user_settings,
+    is_claude_home_initialized, sync_claude_env_block, write_claude_runtime_settings,
+    ClaudeUserSettingsMeta,
 };
 use parley_core::codex_sync::{extract_codex_config_relative_files, prepare_codex_shadow_home};
 use parley_core::config::ParleyConfig;
+use parley_core::model_catalog::{
+    fold_agy_model_variants, parse_agy_models_json, parse_agy_models_tsv,
+    parse_claude_local_catalog_json, parse_claude_sdk_initialize_response,
+    parse_codex_app_server_model_list, parse_codex_catalog_json, resolve_model_effort_selection,
+    split_saved_model_effort, CatalogSource, ModelCatalogManager, VendorModelCatalog,
+};
 use parley_core::models::{
     BrokenSlotInfo, ClaudeWritePermission, GlobalSettingsUpdate, JobKind, PausedGitOp,
-    RoomWorkspaceHealth, SlotRecoveryResult, Vendor,
+    RoomWorkspaceHealth, SlotRecoveryResult, Vendor, VendorDiagnostic,
 };
 use parley_core::runners::agy::{
     agy_leftover_paths, build_stream_json_stdin, classify_agy_error, cleanup_agy_leftover_files,
-    sanitize_agy_env, AgyRunner, MAX_INLINE_PROMPT_CHARS,
+    parse_agy_login_status_output, sanitize_agy_env, AgyRunner, MAX_INLINE_PROMPT_CHARS,
 };
 use parley_core::runners::claude::{
     apply_claude_extra_allowed_cmds_env, classify_claude_error, discover_claude_binary_in,
@@ -1897,4 +1905,279 @@ fn timeout_config_persistence_agy_ceiling_runner_messages_and_p04_models() {
     let round_rec: SlotRecoveryResult =
         serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
     assert_eq!(round_rec, rec);
+}
+
+#[test]
+fn claude_runtime_settings_syncs_available_models_and_effort_level_and_inspects_meta() {
+    let tmp = TempDir::new().unwrap();
+    let user_settings = tmp.path().join("settings.json");
+    std::fs::write(
+        &user_settings,
+        serde_json::to_string_pretty(&json!({
+            "model": "opus",
+            "effortLevel": "xhigh",
+            "availableModels": ["opus", "sonnet", "claude-haiku-5-5"],
+            "modelSettings": {
+                "claude-opus-5-5": { "effortLevel": "high" }
+            },
+            "env": {
+                "ANTHROPIC_API_KEY": "sk-dummy-never-leaked"
+            },
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "echo nope"}]}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dst = tmp.path().join("runtime-settings.json");
+    write_claude_runtime_settings(&dst, &tmp.path().join("claude-home"), Some(&user_settings), None)
+        .unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dst).unwrap()).unwrap();
+    assert_eq!(parsed["model"], "opus");
+    assert_eq!(parsed["effortLevel"], "xhigh");
+    assert_eq!(
+        parsed["availableModels"],
+        json!(["opus", "sonnet", "claude-haiku-5-5"])
+    );
+    assert!(parsed["hooks"].as_object().unwrap().is_empty());
+
+    let meta = inspect_claude_user_settings(Some(&user_settings));
+    assert_eq!(meta.configured_model, "opus");
+    assert_eq!(meta.effort_level, "xhigh");
+    assert_eq!(
+        meta.available_models,
+        vec!["opus", "sonnet", "claude-haiku-5-5"]
+    );
+    assert_eq!(meta.effective_effort(Some("claude-opus-5-5")), "xhigh");
+
+    // When top-level effortLevel is absent, effective_effort falls back to modelSettings.
+    let meta_fallback = ClaudeUserSettingsMeta {
+        configured_model: "opus".to_string(),
+        effort_level: String::new(),
+        available_models: Vec::new(),
+        model_effort_levels: BTreeMap::from([(
+            "claude-opus-5-5".to_string(),
+            "high".to_string(),
+        )]),
+    };
+    assert_eq!(meta_fallback.effective_effort(None), "high");
+    assert_eq!(
+        meta_fallback.effective_effort(Some("claude-opus-5-5")),
+        "high"
+    );
+}
+
+#[test]
+fn agy_login_status_parser_and_vendor_login_terminal_requests_all_three_vendors() {
+    let (ok, method) = parse_agy_login_status_output(
+        0,
+        &["Signed in as user@example.com (Google OAuth).".to_string()],
+        "",
+    );
+    assert!(ok);
+    assert_eq!(method.as_deref(), Some("google_oauth"));
+
+    let (ok_out, method_out) = parse_agy_login_status_output(1, &[], "Not logged in");
+    assert!(!ok_out);
+    assert_eq!(method_out, None);
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.isolate_claude_home = false;
+
+    let claude_sys = TerminalSpawnRequest::vendor_login(Vendor::Claude, &cfg, Some("claude.exe"));
+    assert_eq!(claude_sys.program.as_deref(), Some("claude.exe"));
+    assert_eq!(claude_sys.args, vec!["auth", "login"]);
+    assert!(!claude_sys.env.contains_key("CLAUDE_CONFIG_DIR"));
+
+    cfg.isolate_claude_home = true;
+    let claude_iso = TerminalSpawnRequest::vendor_login(Vendor::Claude, &cfg, Some("claude.exe"));
+    assert_eq!(claude_iso.args, vec!["auth", "login"]);
+    assert_eq!(
+        claude_iso.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(cfg.claude_home().to_string_lossy().as_ref())
+    );
+
+    let codex_req = TerminalSpawnRequest::vendor_login(Vendor::Codex, &cfg, Some("codex.exe"));
+    assert_eq!(codex_req.program.as_deref(), Some("codex.exe"));
+    assert_eq!(codex_req.args, vec!["login"]);
+    assert!(
+        !codex_req.env.contains_key("CODEX_HOME"),
+        "codex login must write to user's real CODEX_HOME, never shadow home"
+    );
+
+    let agy_req = TerminalSpawnRequest::vendor_login(Vendor::Agy, &cfg, Some("agy.exe"));
+    assert_eq!(agy_req.program.as_deref(), Some("agy.exe"));
+    assert_eq!(agy_req.args, vec!["login"]);
+    assert_eq!(
+        agy_req
+            .env
+            .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            .map(String::as_str),
+        Some("true")
+    );
+}
+
+#[test]
+fn model_catalog_end_to_end_parsers_roundtrip_and_signed_out_agy_skip() {
+    // 1. Claude published-*.json format + availableModels filtering.
+    let published_raw = json!({
+        "document": {
+            "surfaces": {
+                "cc": {
+                    "model_selector_state": [{
+                        "id": "cc",
+                        "model": "claude-sonnet-5-5"
+                    }],
+                    "model_selector_config": [{
+                        "id": "cc",
+                        "models": [
+                            {
+                                "id": "claude-opus-5-5",
+                                "name": "Opus 5.5",
+                                "section": "main",
+                                "runtime": {
+                                    "family": "opus",
+                                    "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                    "default_effort": "medium",
+                                    "max_input_tokens": 1000000
+                                }
+                            },
+                            {
+                                "id": "claude-sonnet-5-5",
+                                "name": "Sonnet 5.5",
+                                "section": "main",
+                                "runtime": {
+                                    "family": "sonnet",
+                                    "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                    "default_effort": "medium",
+                                    "max_input_tokens": 1000000
+                                }
+                            }
+                        ]
+                    }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let claude_cat =
+        parse_claude_local_catalog_json(&published_raw, &ClaudeUserSettingsMeta::default()).unwrap();
+    assert_eq!(claude_cat.source, CatalogSource::LocalCache);
+    assert_eq!(claude_cat.default_model, "Sonnet 5.5");
+    assert!(claude_cat
+        .models
+        .iter()
+        .find(|m| m.id == "sonnet")
+        .unwrap()
+        .is_default);
+
+    // 2. Claude SDK initialize + Codex app-server + Codex catalog JSON + Agy JSON/TSV folding.
+    let sdk_line = json!({
+        "type": "control_response",
+        "response": {
+            "response": {
+                "models": [
+                    {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+                    {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "supportsEffort": true, "supportedEffortLevels": ["low", "high"]}
+                ]
+            }
+        }
+    })
+    .to_string();
+    let sdk_cat =
+        parse_claude_sdk_initialize_response(&sdk_line, &ClaudeUserSettingsMeta::default()).unwrap();
+    assert_eq!(sdk_cat.models.len(), 1);
+    assert_eq!(sdk_cat.models[0].id, "opus");
+    assert_eq!(sdk_cat.models[0].efforts, vec!["low", "high"]);
+
+    let codex_meta = inspect_codex_user_config(None);
+    let _ = codex_meta.model_catalog_json;
+    let cx_meta = parley_core::runners::codex::CodexUserConfigMeta {
+        configured_model: "gpt-custom".to_string(),
+        model_provider: "custom".to_string(),
+        model_reasoning_effort: "xhigh".to_string(),
+        model_catalog_json: "cc-switch-model-catalog.json".to_string(),
+        custom_provider_ready: true,
+    };
+    let cx_cat = parse_codex_catalog_json(
+        r#"{"models":[{"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","priority":5,"supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]}]}"#,
+        &cx_meta,
+        CatalogSource::LocalCache,
+    )
+    .unwrap();
+    assert_eq!(cx_cat.models[0].id, "gpt-custom");
+    assert!(cx_cat.models[0].is_default);
+    assert_eq!(cx_cat.models[1].id, "gpt-6-luna");
+
+    let cx_rpc = parse_codex_app_server_model_list(
+        &json!({"data":[{"id":"gpt-6-luna","model":"gpt-6-luna","displayName":"GPT-6-Luna","isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}]}]}),
+        &cx_meta,
+    )
+    .unwrap();
+    assert_eq!(cx_rpc.models[0].id, "gpt-custom");
+    assert!(cx_rpc.models[0].is_default);
+
+    let agy_entries = parse_agy_models_json(
+        r#"{"command":{"data":{"models":[{"id":"gemini-4-carbon-medium","label":"Gemini 4 Carbon (Medium)"},{"id":"gemini-4-carbon-high","label":"Gemini 4 Carbon (High)"},{"id":"gemini-pro-orchestrator","label":"Orchestrator (Carbon)"}]}}}"#,
+    )
+    .unwrap();
+    assert_eq!(agy_entries.len(), 3);
+    assert_eq!(
+        parse_agy_models_tsv("gemini-4-carbon-high\tGemini 4 Carbon (High)\n").len(),
+        1
+    );
+    let agy_folded = fold_agy_model_variants(&agy_entries);
+    assert_eq!(agy_folded.len(), 2);
+    assert_eq!(
+        resolve_model_effort_selection(&agy_folded[0], "high"),
+        ("gemini-4-carbon-high".to_string(), String::new())
+    );
+    let agy_cat = VendorModelCatalog {
+        vendor: Vendor::Agy,
+        source: CatalogSource::LiveCli,
+        fetched_at: "2026-12-13T07:00:00Z".to_string(),
+        default_model: String::new(),
+        default_effort: String::new(),
+        models: agy_folded,
+        error: String::new(),
+    };
+    assert_eq!(
+        split_saved_model_effort(&agy_cat, "gemini-4-carbon-high", ""),
+        ("gemini-4-carbon-medium".to_string(), "high".to_string())
+    );
+
+    // 3. ModelCatalogManager skips live network probe when Agy diag reports signed out.
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let mgr = ModelCatalogManager::new(Arc::new(RwLock::new(cfg)));
+    let signed_out_diag = VendorDiagnostic {
+        vendor: Vendor::Agy,
+        available: true,
+        binary: "agy.exe".to_string(),
+        hint: String::new(),
+        claude_home: None,
+        auth_initialized: Some(false),
+        login_command: Some("agy login".to_string()),
+        uses_user_config_toml: None,
+        configured_model: None,
+        model_provider: None,
+        model_reasoning_effort: None,
+        isolated_from_ide: Some(true),
+        auth_method: None,
+        plan_tier: None,
+    };
+    let t0 = Instant::now();
+    let agy_res = mgr.refresh_vendor(Vendor::Agy, true, Some(&signed_out_diag));
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "signed-out Agy must skip slow network probe"
+    );
+    assert_eq!(agy_res.source, CatalogSource::Fallback);
+    assert!(!agy_res.models.is_empty());
+    assert!(agy_res.error.to_ascii_lowercase().contains("not signed in"));
 }

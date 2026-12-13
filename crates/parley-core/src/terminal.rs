@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::config::ParleyConfig;
 use crate::error::{ParleyError, Result};
+use crate::models::Vendor;
 use crate::storage::utc_now_iso;
 
 const DEFAULT_SCROLLBACK: usize = 2000;
@@ -96,6 +98,77 @@ impl TerminalSpawnRequest {
     /// Spawn an interactive shell pre-configured for one-time isolated Claude seat login.
     pub fn claude_isolated_login(claude_home: &Path, claude_bin: Option<&str>) -> Self {
         Self::claude_login(Some(claude_home), claude_bin)
+    }
+
+    /// Spawn an interactive `codex login` session in the embedded terminal.
+    ///
+    /// Deliberately does NOT pin `CODEX_HOME` to Parley's shadow home: `prepare_codex_shadow_home`
+    /// syncs `auth.json` from the user's real `$CODEX_HOME` / `~/.codex` into the shadow home.
+    pub fn codex_login(codex_bin: Option<&str>) -> Self {
+        let program = codex_bin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "codex".to_string());
+        Self {
+            cwd: dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            program: Some(program),
+            args: vec!["login".to_string()],
+            env: BTreeMap::new(),
+            cols: 100,
+            rows: 28,
+            label: "Codex Login".to_string(),
+        }
+    }
+
+    /// Spawn an interactive `agy login` session in the embedded terminal with auto-update disabled.
+    pub fn agy_login(agy_bin: Option<&str>) -> Self {
+        let program = agy_bin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "agy".to_string());
+        let mut env = BTreeMap::new();
+        env.insert(
+            "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+            "true".to_string(),
+        );
+        Self {
+            cwd: dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            program: Some(program),
+            args: vec!["login".to_string()],
+            env,
+            cols: 100,
+            rows: 28,
+            label: "Antigravity Login".to_string(),
+        }
+    }
+
+    /// Build the interactive login terminal spawn request for any official vendor CLI.
+    pub fn vendor_login(
+        vendor: Vendor,
+        cfg: &ParleyConfig,
+        bin_override: Option<&str>,
+    ) -> Self {
+        let custom_bin = bin_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match vendor {
+            Vendor::Claude => {
+                let isolated = cfg.isolate_claude_home.then(|| cfg.claude_home());
+                let bin = custom_bin.or_else(crate::runners::claude::find_claude_binary);
+                Self::claude_login(isolated.as_deref(), bin.as_deref())
+            }
+            Vendor::Codex => {
+                let bin = custom_bin.or_else(crate::runners::codex::find_codex_binary);
+                Self::codex_login(bin.as_deref())
+            }
+            Vendor::Agy => {
+                let bin = custom_bin.or_else(crate::runners::agy::find_agy_binary);
+                Self::agy_login(bin.as_deref())
+            }
+        }
     }
 }
 

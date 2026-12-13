@@ -641,7 +641,11 @@ impl AgyRunner {
     }
 }
 
-fn run_agy_helper_bounded(exe: &str, args: &[&str], timeout_sec: f64) -> Result<ProcessResult> {
+pub(crate) fn run_agy_helper_bounded(
+    exe: &str,
+    args: &[&str],
+    timeout_sec: f64,
+) -> Result<ProcessResult> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     sanitize_agy_env(&mut env);
     env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
@@ -663,6 +667,26 @@ fn run_agy_helper_bounded(exe: &str, args: &[&str], timeout_sec: f64) -> Result<
     })
 }
 
+/// Parse the exit code and sanitized output of `agy login --status` into `(logged_in, auth_method)`.
+pub fn parse_agy_login_status_output(
+    exit_code: i32,
+    stdout_lines: &[String],
+    stderr_text: &str,
+) -> (bool, Option<String>) {
+    if exit_code != 0 {
+        return (false, None);
+    }
+    let combined = format!("{}\n{}", stdout_lines.join("\n"), stderr_text).to_ascii_lowercase();
+    let method = if combined.contains("google oauth") || combined.contains("oauth") {
+        Some("google_oauth".to_string())
+    } else if combined.contains("api key") || combined.contains("api_key") {
+        Some("api_key".to_string())
+    } else {
+        None
+    };
+    (true, method)
+}
+
 impl VendorRunner for AgyRunner {
     fn vendor(&self) -> Vendor {
         Vendor::Agy
@@ -670,10 +694,28 @@ impl VendorRunner for AgyRunner {
 
     fn detect(&self) -> VendorDiagnostic {
         let exe = find_agy_binary();
-        let hint = if exe.is_some() {
-            String::new()
+        let (auth_initialized, auth_method) = if let Some(bin) = exe.as_deref() {
+            match run_agy_helper_bounded(bin, &["login", "--status"], 5.0) {
+                Ok(res) if !res.timed_out => {
+                    let (ok, method) = parse_agy_login_status_output(
+                        res.exit_code,
+                        &res.stdout_lines,
+                        &res.stderr_text,
+                    );
+                    (Some(ok), method)
+                }
+                _ => (None, None),
+            }
         } else {
+            (None, None)
+        };
+
+        let hint = if exe.is_none() {
             "Install Antigravity CLI (`agy.exe`).".to_string()
+        } else if auth_initialized == Some(false) {
+            "Antigravity CLI is not logged in yet. Run `agy login`.".to_string()
+        } else {
+            String::new()
         };
         VendorDiagnostic {
             vendor: Vendor::Agy,
@@ -681,14 +723,14 @@ impl VendorRunner for AgyRunner {
             binary: exe.unwrap_or_default(),
             hint,
             claude_home: None,
-            auth_initialized: None,
-            login_command: None,
+            auth_initialized,
+            login_command: Some("agy login".to_string()),
             uses_user_config_toml: None,
             configured_model: None,
             model_provider: None,
             model_reasoning_effort: None,
             isolated_from_ide: Some(true),
-            auth_method: None,
+            auth_method,
             plan_tier: None,
         }
     }

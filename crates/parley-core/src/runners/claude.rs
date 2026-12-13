@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::claude_sync::{
     atomic_write_file, ensure_claude_folder_trusted, has_claude_env_auth,
-    is_claude_dir_authenticated, resolve_active_claude_dir, resolve_source_claude_dir,
-    sync_claude_env_block, write_claude_runtime_settings_with_hook,
+    inspect_claude_user_settings, is_claude_dir_authenticated, resolve_active_claude_dir,
+    resolve_source_claude_dir, sync_claude_env_block, write_claude_runtime_settings_with_hook,
 };
 use crate::config::{normalize_path, strip_verbatim_prefix, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
@@ -1311,7 +1311,7 @@ impl ClaudeRunner {
         self.config.read().expect("claude config lock").clone()
     }
 
-    fn ensure_empty_mcp(&self) -> Result<PathBuf> {
+    pub(crate) fn ensure_empty_mcp(&self) -> Result<PathBuf> {
         let p = self.cfg().schemas_dir().join("empty_mcp.json");
         write_if_changed(&p, "{\"mcpServers\":{}}\n")?;
         Ok(p)
@@ -2033,6 +2033,16 @@ impl VendorRunner for ClaudeRunner {
             format!("Claude Code is not logged in yet. Run once in PowerShell: {login_cmd}")
         };
 
+        let settings_path = reported_home
+            .as_deref()
+            .map(|h| PathBuf::from(h).join("settings.json"))
+            .or_else(|| active_dir.as_deref().map(|d| d.join("settings.json")));
+        let settings_meta = inspect_claude_user_settings(settings_path.as_deref());
+        let configured_model = (!settings_meta.configured_model.is_empty())
+            .then_some(settings_meta.configured_model.clone());
+        let effective_effort = settings_meta.effective_effort(None);
+        let model_reasoning_effort = (!effective_effort.is_empty()).then_some(effective_effort);
+
         VendorDiagnostic {
             vendor: Vendor::Claude,
             available: exe.is_some(),
@@ -2042,9 +2052,9 @@ impl VendorRunner for ClaudeRunner {
             auth_initialized: Some(auth_ready),
             login_command: Some(login_cmd),
             uses_user_config_toml: None,
-            configured_model: None,
+            configured_model,
             model_provider: None,
-            model_reasoning_effort: None,
+            model_reasoning_effort,
             isolated_from_ide: Some(isolate),
             auth_method,
             plan_tier,

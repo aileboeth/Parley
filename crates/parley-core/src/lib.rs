@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod git_ops;
+pub mod model_catalog;
 pub mod models;
 pub mod rooms;
 pub mod runners;
@@ -26,6 +27,7 @@ pub use config::{default_parley_home, normalize_path, repo_slug, ParleyConfig, R
 pub use engine::{ParleyEngine, ENGINE_VERSION};
 pub use error::{ParleyError, Result};
 pub use events::{parse_live_log_line, parse_room_stream_line, EventBus, RoomStreamChunk};
+pub use model_catalog::*;
 pub use models::*;
 pub use rooms::*;
 pub use runners::{
