@@ -18,6 +18,7 @@ pub mod runners;
 pub mod safety;
 pub mod storage;
 pub mod terminal;
+pub mod updater;
 pub mod usage;
 pub mod win_job;
 
@@ -34,4 +35,10 @@ pub use runners::{
 pub use terminal::{
     TermColor, TerminalEvent, TerminalManager, TerminalRow, TerminalScreenSnapshot,
     TerminalSessionInfo, TerminalSpan, TerminalSpawnRequest,
+};
+pub use updater::{
+    cleanup_old_portable_backups, detect_install_kind, is_newer_version, open_external_url,
+    ApplyUpdateResult, InstallKind, StagedUpdate, UpdateAsset, UpdateCheckResult,
+    UpdateDownloadProgress, ISSUES_URL, LATEST_RELEASE_API_URL, RELEASES_URL, REPO_NAME,
+    REPO_OWNER, REPO_URL,
 };

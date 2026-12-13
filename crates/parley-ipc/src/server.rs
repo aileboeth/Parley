@@ -291,6 +291,35 @@ async fn dispatch_request(
             };
             Ok(serde_json::to_value(engine.gc_storage(req).await?)?)
         }
+        "system.update.check" => {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let eng = engine.clone();
+            let res = tokio::task::spawn_blocking(move || eng.check_for_updates(force))
+                .await
+                .map_err(|e| ParleyError::Update(e.to_string()))??;
+            Ok(serde_json::to_value(res)?)
+        }
+        "system.update.download" => {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let eng = engine.clone();
+            let val = tokio::task::spawn_blocking(move || -> parley_core::Result<Value> {
+                let check = eng.check_for_updates(force)?;
+                if !check.update_available {
+                    return Ok(json!({ "check": check, "staged": Value::Null }));
+                }
+                let staged = eng.download_update(&check)?;
+                Ok(json!({ "check": check, "staged": staged }))
+            })
+            .await
+            .map_err(|e| ParleyError::Update(e.to_string()))??;
+            Ok(val)
+        }
         "repos.list" => Ok(json!({ "repos": engine.list_repos()? })),
         "repos.register" => {
             let path = require_str(&params, "path")?;

@@ -35,7 +35,7 @@ use parley_core::{
     DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview, ParleyEngine, ParleyEvent,
     RepoDetail, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord,
     RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, SendRoomMessageRequest,
-    StructuredDiff, UsageSnapshot, Vendor,
+    StructuredDiff, UpdateDownloadProgress, UsageSnapshot, Vendor,
 };
 use serde_json::Value;
 
@@ -406,6 +406,18 @@ impl Workbench {
         wb._tasks.push(event_task);
         wb._tasks.push(tick_task);
 
+        if Self::engine(cx).settings().auto_check_updates {
+            let auto_upd_task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |wb, cx| {
+                    if Self::engine(cx).settings().auto_check_updates {
+                        wb.check_for_updates(false, true, cx);
+                    }
+                });
+            });
+            wb._tasks.push(auto_upd_task);
+        }
+
         wb.load_repos(cx);
         wb.reload_rooms(cx);
         wb.seed_active(cx);
@@ -758,6 +770,13 @@ impl Workbench {
         }
         match kind {
             "job.log_line" => {}
+            "app.update.progress" => {
+                if let Ok(progress) =
+                    serde_json::from_value::<UpdateDownloadProgress>(ev.payload.clone())
+                {
+                    self.on_update_progress(progress, cx);
+                }
+            }
             "repo.updated" => self.load_repos(cx),
             "job.created" | "job.turn_started" | "job.status_changed" | "job.merged" | "job.cleaned" => {
                 self.reload_jobs(cx);

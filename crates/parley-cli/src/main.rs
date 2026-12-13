@@ -14,12 +14,13 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use parley_core::{
-    default_parley_home, normalize_path, CompactMemberResult, ConsultRequest, CreateRoomRequest,
-    DelegateRequest, ForkRoomRequest, JobFilter, JobKind, JobRecord, MergeRequest, ParleyConfig,
-    ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest, RoomDetail, RoomEditMode,
-    RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord, RoomMergeRequest, RoomRecord,
-    RoomSearchRequest, RoomSearchResult, RoomWaitRequest, SendRoomMessageRequest, UnblockAction,
-    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
+    default_parley_home, normalize_path, updater, CompactMemberResult, ConsultRequest,
+    CreateRoomRequest, DelegateRequest, ForkRoomRequest, JobFilter, JobKind, JobRecord,
+    MergeRequest, ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest,
+    RoomDetail, RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord,
+    RoomMergeRequest, RoomRecord, RoomSearchRequest, RoomSearchResult, RoomWaitRequest,
+    SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
+    WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -207,6 +208,18 @@ enum Commands {
         no_branches: bool,
         #[arg(long)]
         no_sessions: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Check GitHub Releases for a newer Parley version (and optionally download + verify SHA-256)
+    Update {
+        /// Bypass short-term update cache and query GitHub Releases immediately
+        #[arg(long)]
+        force: bool,
+        /// Download the matching Windows release asset and verify it against SHA256SUMS.txt
+        #[arg(long)]
+        download: bool,
         #[arg(long)]
         json: bool,
     },
@@ -703,6 +716,35 @@ fn dispatch_standalone<'a>(
             serde_json::to_value(engine.gc_storage(req).await.map_err(map_err)?)
                 .map_err(json_err)
         }),
+        "system.update.check" => Box::pin(async move {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let eng = engine.clone();
+            let res = tokio::task::spawn_blocking(move || eng.check_for_updates(force))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(map_err)?;
+            serde_json::to_value(res).map_err(json_err)
+        }),
+        "system.update.download" => Box::pin(async move {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let eng = engine.clone();
+            tokio::task::spawn_blocking(move || {
+                let check = eng.check_for_updates(force).map_err(map_err)?;
+                if !check.update_available {
+                    return Ok(json!({ "check": check, "staged": Value::Null }));
+                }
+                let staged = eng.download_update(&check).map_err(map_err)?;
+                Ok(json!({ "check": check, "staged": staged }))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }),
         "rooms.create" => {
             let res = serde_json::from_value::<CreateRoomRequest>(params)
                 .map_err(json_err)
@@ -1179,6 +1221,22 @@ fn run_cli() -> i32 {
 async fn async_main(cli: Cli) -> i32 {
     let parley_home = cli.parley_home.unwrap_or_else(default_parley_home);
 
+    // `parley-cli update` works lock-free without requiring the desktop app or --standalone.
+    if let Commands::Update {
+        force: _,
+        download,
+        json: as_json,
+    } = cli.command
+    {
+        return match run_update_cli(parley_home, download, as_json).await {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("[parley error] {msg}");
+                1
+            }
+        };
+    }
+
     let backend = if cli.standalone {
         let cfg = ParleyConfig::new(parley_home);
         match ParleyEngine::open(cfg) {
@@ -1624,6 +1682,7 @@ fn run<'a>(
             }
             Ok(0)
         }
+        Commands::Update { .. } => unreachable!("handled lock-free in async_main"),
         Commands::Room { action } => run_room_command(backend, action).await,
         }
     })
@@ -2301,6 +2360,97 @@ fn run_room_command<'a>(
     })
 }
 
+async fn run_update_cli(
+    parley_home: PathBuf,
+    download: bool,
+    as_json: bool,
+) -> Result<i32, String> {
+    let check = tokio::task::spawn_blocking(updater::check_for_updates_blocking)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let mut staged = None;
+    if download && check.update_available {
+        let updates_dir = ParleyConfig::new(parley_home).updates_dir();
+        let check_cl = check.clone();
+        let quiet = as_json;
+        let dl = tokio::task::spawn_blocking(move || {
+            updater::download_and_verify_update(&check_cl, &updates_dir, false, |p| {
+                if !quiet && p.phase == "downloading" {
+                    if let Some(total) = p.total_bytes.filter(|&t| t > 0) {
+                        let pct = ((p.downloaded_bytes as f64 / total as f64) * 100.0).min(100.0);
+                        eprint!(
+                            "\rDownloading {} ... {:.1}% ({:.2}/{:.2} MB)",
+                            p.asset_name,
+                            pct,
+                            p.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                            total as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                }
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !as_json {
+            eprintln!();
+        }
+        staged = Some(dl);
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "check": check,
+                "staged": staged,
+            }))
+            .unwrap()
+        );
+        return Ok(0);
+    }
+
+    println!(
+        "Parley v{} ({}) · {}",
+        check.current_version,
+        check.install_kind.as_str(),
+        check.repo_url
+    );
+    if check.update_available {
+        println!(
+            "Update available: v{} -> v{} ({})",
+            check.current_version, check.latest_version, check.release_url
+        );
+        if let Some(asset) = &check.asset {
+            println!(
+                "  Asset: {} ({:.2} MB)",
+                asset.name,
+                asset.size as f64 / (1024.0 * 1024.0)
+            );
+        }
+        if !check.release_notes.is_empty() {
+            println!("  Notes:");
+            for line in check.release_notes.lines().take(12) {
+                println!("    {line}");
+            }
+        }
+        if let Some(s) = &staged {
+            println!("  Verified SHA-256: {}", s.sha256);
+            println!("  Saved to: {}", s.file_path);
+        } else {
+            println!("  Run `parley-cli update --download` or update from Parley Settings.");
+        }
+    } else {
+        println!(
+            "Up to date (latest published release: {}).",
+            check.tag_name
+        );
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2697,6 +2847,16 @@ mod tests {
                     force: true
                 }
             } if room_id == "rm_1234"
+        ));
+
+        let upd = parse(&["parley-cli", "update", "--force", "--download", "--json"]).unwrap();
+        assert!(matches!(
+            upd.command,
+            Commands::Update {
+                force: true,
+                download: true,
+                json: true
+            }
         ));
     }
 }

@@ -11,6 +11,8 @@ Download directly from [GitHub Releases](https://github.com/aileboeth/Parley/rel
 - **`Parley-<ver>-x64-setup.exe`** — Standard Windows installer (choose your install folder, desktop/Start Menu shortcuts, optional `parley-cli.exe` on `PATH`, clean uninstall).
 - **`Parley-<ver>-x64-portable.exe`** — Standalone single-file desktop app (double-click to run, no installation needed).
 
+Built-in auto-update checks official GitHub Releases on launch (configurable in Settings → About & updates), matches your installed or portable build, and enforces `SHA256SUMS.txt` SHA-256 verification before installing.
+
 ---
 
 ## Product Red Lines
@@ -77,6 +79,7 @@ parley-cli health
 parley-cli doctor
 parley-cli usage
 parley-cli gc --dry-run
+parley-cli update
 ```
 For Claude Code's isolated Parley seat, click **"在内置终端登录 / Sign in"** in Parley Settings to run `claude /login` in the embedded ConPTY terminal.
 

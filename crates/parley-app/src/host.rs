@@ -67,6 +67,11 @@ impl ParleyHost {
             .send(DesktopCommand::UpdateHotkey(spec.into()));
     }
 
+    /// Ask the GPUI main loop to quit cleanly (triggers `on_app_quit` -> `shutdown_blocking`).
+    pub fn quit_app(&self) {
+        let _ = self.desktop_cmd_tx.send(DesktopCommand::Quit);
+    }
+
     /// Spawn a native Win32 folder picker on Tokio's blocking pool without stalling GPUI.
     pub fn pick_repo_folder(
         &self,

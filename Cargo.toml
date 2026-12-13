@@ -11,6 +11,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/aileboeth/Parley"
 
 [workspace.dependencies]
 parley-core = { path = "crates/parley-core" }
@@ -37,9 +38,13 @@ vt100 = "0.15"
 which = "7"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Desktop shell & GPUI (used only by parley-app)

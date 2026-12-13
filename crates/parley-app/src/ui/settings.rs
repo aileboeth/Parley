@@ -1,10 +1,18 @@
-//! Settings: language, global hotkey (unbound by default), close-to-tray, vendor diagnostics
-//! and the isolated Claude login.
+//! Settings: language, look, global hotkey (unbound by default), close-to-tray,
+//! session hygiene & storage GC, vendor diagnostics, isolated Claude login, and
+//! GitHub Releases auto-update + repository links.
 
-use gpui::{div, prelude::*, px, Context, Entity, FontWeight, SharedString, Subscription, Window};
-use parley_core::{GlobalSettingsUpdate, RoomGcReport, RoomGcRequest, Vendor};
+use gpui::{div, prelude::*, px, relative, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use parley_core::{
+    detect_install_kind, open_external_url, GlobalSettingsUpdate, InstallKind, RoomGcReport,
+    RoomGcRequest, StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor, ENGINE_VERSION,
+    RELEASES_URL, REPO_URL,
+};
 
-use super::components::{brand, button, button_disabled, check_box, glyph, grow, segment, segmented, BtnKind, Tone};
+use super::components::{
+    brand, button, button_disabled, button_icon, callout, check_box, chip, glyph, grow, icon,
+    segment, segmented, BtnKind, Tone,
+};
 // Settings render as the body of the Settings dialog (see room_modal.rs).
 use super::format;
 use super::i18n::Lang;
@@ -13,11 +21,72 @@ use super::theme::{self, c, ThemeKind};
 use super::{Load, Workbench};
 use crate::host::ParleyHost;
 
+#[derive(Clone, Debug)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate(UpdateCheckResult),
+    Available(UpdateCheckResult),
+    Downloading {
+        check: UpdateCheckResult,
+        progress: Option<UpdateDownloadProgress>,
+    },
+    Ready {
+        check: UpdateCheckResult,
+        staged: StagedUpdate,
+        confirm_interrupt: bool,
+    },
+    Applying(String),
+    Failed(String),
+}
+
+impl UpdatePhase {
+    pub fn has_attention(&self) -> bool {
+        matches!(
+            self,
+            UpdatePhase::Available(_)
+                | UpdatePhase::Downloading { .. }
+                | UpdatePhase::Ready { .. }
+        )
+    }
+
+    pub fn rail_banner_label(&self, l: Lang) -> Option<String> {
+        match self {
+            UpdatePhase::Available(c) => Some(match l {
+                Lang::Zh => format!("发现新版本 v{}", c.latest_version),
+                Lang::En => format!("Update v{} available", c.latest_version),
+            }),
+            UpdatePhase::Downloading { check, progress } => {
+                let pct = progress
+                    .as_ref()
+                    .and_then(|p| {
+                        p.total_bytes.filter(|&t| t > 0).map(|t| {
+                            ((p.downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0)
+                        })
+                    })
+                    .map(|v| format!(" {v:.0}%"))
+                    .unwrap_or_default();
+                Some(match l {
+                    Lang::Zh => format!("下载 v{}{pct}…", check.latest_version),
+                    Lang::En => format!("Downloading v{}{pct}…", check.latest_version),
+                })
+            }
+            UpdatePhase::Ready { check, .. } => Some(match l {
+                Lang::Zh => format!("v{} 已就绪，点击安装", check.latest_version),
+                Lang::En => format!("v{} ready to install", check.latest_version),
+            }),
+            _ => None,
+        }
+    }
+}
+
 pub struct SettingsState {
     pub hotkey: Entity<TextInput>,
     pub hotkey_status: Option<(bool, SharedString)>,
     pub gc_busy: bool,
     pub gc_report: Option<RoomGcReport>,
+    pub install_kind: InstallKind,
+    pub update: UpdatePhase,
     _sub: Subscription,
 }
 
@@ -25,7 +94,11 @@ impl SettingsState {
     pub fn new(_window: &mut Window, cx: &mut Context<Workbench>, lang: Lang) -> Self {
         let current = cx.global::<ParleyHost>().engine.settings().global_hotkey;
         let hotkey = cx.new(|cx| {
-            let mut t = TextInput::single(cx, lang.t("例如 Ctrl+Alt+P；留空表示不绑定", "e.g. Ctrl+Alt+P; leave empty to unbind")).mono();
+            let mut t = TextInput::single(
+                cx,
+                lang.t("例如 Ctrl+Alt+P；留空表示不绑定", "e.g. Ctrl+Alt+P; leave empty to unbind"),
+            )
+            .mono();
             t.set_text(current, cx);
             t
         });
@@ -35,7 +108,15 @@ impl SettingsState {
                 wb.apply_hotkey(spec, cx);
             }
         });
-        Self { hotkey, hotkey_status: None, gc_busy: false, gc_report: None, _sub: sub }
+        Self {
+            hotkey,
+            hotkey_status: None,
+            gc_busy: false,
+            gc_report: None,
+            install_kind: detect_install_kind(),
+            update: UpdatePhase::Idle,
+            _sub: sub,
+        }
     }
 }
 
@@ -45,9 +126,14 @@ impl Workbench {
         let l = self.lang;
         let status = match crate::desktop::apply_global_hotkey(cx, &spec) {
             Ok(()) => {
-                let update = GlobalSettingsUpdate { global_hotkey: Some(spec.clone()), ..Default::default() };
+                let update = GlobalSettingsUpdate {
+                    global_hotkey: Some(spec.clone()),
+                    ..Default::default()
+                };
                 match Self::engine(cx).update_settings(update) {
-                    Ok(_) if spec.is_empty() => (true, l.t("已解除全局快捷键。", "Global hotkey unbound.").into()),
+                    Ok(_) if spec.is_empty() => {
+                        (true, l.t("已解除全局快捷键。", "Global hotkey unbound.").into())
+                    }
                     Ok(_) => (true, format!("{} {spec}", l.t("已绑定：", "Bound:")).into()),
                     Err(e) => (false, e.to_string().into()),
                 }
@@ -78,11 +164,457 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn render_settings_body(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = open_external_url(url) {
+            self.notify_user(Tone::Danger, e.to_string());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn check_for_updates(&mut self, force: bool, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.settings.update,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Applying(_)
+        ) {
+            return;
+        }
+        if silent && !matches!(self.settings.update, UpdatePhase::Idle) {
+            return;
+        }
+        if !silent {
+            self.settings.update = UpdatePhase::Checking;
+            cx.notify();
+        }
+        self.run_blocking(
+            cx,
+            move |eng| eng.check_for_updates(force),
+            move |wb, res, _| match res {
+                Ok(check) => {
+                    wb.settings.install_kind = check.install_kind;
+                    if check.update_available {
+                        wb.settings.update = UpdatePhase::Available(check);
+                    } else if !silent || matches!(wb.settings.update, UpdatePhase::Idle) {
+                        wb.settings.update = UpdatePhase::UpToDate(check);
+                    }
+                }
+                Err(e) => {
+                    if silent {
+                        tracing::warn!("Background update check skipped: {e}");
+                    } else {
+                        wb.settings.update = UpdatePhase::Failed(e);
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn on_update_progress(
+        &mut self,
+        progress: UpdateDownloadProgress,
+        cx: &mut Context<Self>,
+    ) {
+        if let UpdatePhase::Downloading {
+            progress: ref mut slot,
+            ..
+        } = self.settings.update
+        {
+            *slot = Some(progress);
+            cx.notify();
+        }
+    }
+
+    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let check = match &self.settings.update {
+            UpdatePhase::Available(c) => c.clone(),
+            _ => return,
+        };
+        self.settings.update = UpdatePhase::Downloading {
+            check: check.clone(),
+            progress: None,
+        };
+        let check_for_done = check.clone();
+        self.run_blocking(
+            cx,
+            move |eng| eng.download_update(&check),
+            move |wb, res, _| match res {
+                Ok(staged) => {
+                    wb.settings.update = UpdatePhase::Ready {
+                        check: check_for_done,
+                        staged,
+                        confirm_interrupt: false,
+                    };
+                }
+                Err(e) => {
+                    wb.settings.update = UpdatePhase::Failed(e);
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn apply_ready_update(&mut self, cx: &mut Context<Self>) {
+        let (staged, already_confirmed) = match &self.settings.update {
+            UpdatePhase::Ready {
+                staged,
+                confirm_interrupt,
+                ..
+            } => (staged.clone(), *confirm_interrupt),
+            _ => return,
+        };
+
+        let has_running = !self.active.is_empty() || !self.active_jobs.is_empty();
+        if has_running && !already_confirmed && staged.install_kind != InstallKind::Dev {
+            if let UpdatePhase::Ready {
+                ref mut confirm_interrupt,
+                ..
+            } = self.settings.update
+            {
+                *confirm_interrupt = true;
+            }
+            cx.notify();
+            return;
+        }
+
+        let l = self.lang;
+        let pid = std::process::id();
+        match Self::engine(cx).apply_staged_update(&staged, pid) {
+            Ok(res) => {
+                if res.should_quit {
+                    self.settings.update = UpdatePhase::Applying(
+                        l.t(
+                            "正在退出并启动更新程序，稍后将自动重新打开 Parley…",
+                            "Closing Parley to apply the verified update and relaunch…",
+                        )
+                        .to_string(),
+                    );
+                    cx.global::<ParleyHost>().quit_app();
+                } else {
+                    self.notify_user(Tone::Success, res.message);
+                }
+            }
+            Err(e) => {
+                self.settings.update = UpdatePhase::Failed(e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let l = self.lang;
+        match &self.settings.update {
+            UpdatePhase::Available(check) => {
+                let release_url = check.release_url.clone();
+                let notes_preview = preview_notes(&check.release_notes, 8);
+                let can_auto_download =
+                    check.asset.is_some() && check.sha256sums_url.is_some();
+                let asset_meta = check.asset.as_ref().map(|a| {
+                    let mb = a.size as f64 / (1024.0 * 1024.0);
+                    format!("{} ({mb:.1} MB)", a.name)
+                });
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .p(px(14.))
+                        .rounded(px(theme::p().R_CARD))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_CONTROL))
+                        .bg(c(theme::p().BLUE_TINT))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon("package", 16., theme::p().BLUE_INK))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(theme::p().TEXT))
+                                        .child(match l {
+                                            Lang::Zh => format!(
+                                                "发现新版本 v{} → v{}",
+                                                check.current_version, check.latest_version
+                                            ),
+                                            Lang::En => format!(
+                                                "Update available: v{} → v{}",
+                                                check.current_version, check.latest_version
+                                            ),
+                                        }),
+                                )
+                                .child(div().flex_1())
+                                .when_some(asset_meta, |d, m| {
+                                    d.child(
+                                        div()
+                                            .font_family(theme::p().FONT_MONO)
+                                            .text_size(px(theme::p().TEXT_XS))
+                                            .text_color(c(theme::p().MUTED))
+                                            .child(m),
+                                    )
+                                }),
+                        )
+                        .when(!notes_preview.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(theme::p().TEXT_SM))
+                                    .text_color(c(theme::p().TEXT_2))
+                                    .child(notes_preview),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .when(can_auto_download, |d| {
+                                    d.child(
+                                        button_icon(
+                                            "upd-download",
+                                            "arrow-down",
+                                            l.t("下载并校验更新", "Download & verify"),
+                                            BtnKind::Primary,
+                                        )
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            wb.start_update_download(cx);
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    button(
+                                        "upd-open-release",
+                                        l.t("查看 Release", "View release"),
+                                        BtnKind::Secondary,
+                                    )
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        wb.open_external(&release_url, cx);
+                                    })),
+                                )
+                                .when(!can_auto_download, |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(theme::p().TEXT_XS))
+                                            .text_color(c(theme::p().MUTED))
+                                            .child(l.t(
+                                                "该版本缺少对应资产或 SHA256SUMS.txt，请前往发布页手动下载。",
+                                                "Matching asset or SHA256SUMS.txt is missing; download from GitHub Releases.",
+                                            )),
+                                    )
+                                }),
+                        ),
+                )
+            }
+            UpdatePhase::Downloading { check, progress } => {
+                let (phase_label, ratio, detail) = match progress {
+                    Some(p) => {
+                        let phase_str = match p.phase.as_str() {
+                            "fetching_checksum" => {
+                                l.t("正在获取 SHA256SUMS.txt…", "Fetching SHA256SUMS.txt…")
+                            }
+                            "verifying" => {
+                                l.t("正在校验 SHA-256 哈希…", "Verifying SHA-256 checksum…")
+                            }
+                            _ => l.t("正在下载更新包…", "Downloading update…"),
+                        };
+                        let r = p
+                            .total_bytes
+                            .filter(|&t| t > 0)
+                            .map(|t| (p.downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0));
+                        let det = match p.total_bytes.filter(|&t| t > 0) {
+                            Some(t) => format!(
+                                "{:.1} / {:.1} MB ({:.0}%)",
+                                p.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                t as f64 / (1024.0 * 1024.0),
+                                r.unwrap_or(0.0) * 100.0
+                            ),
+                            None if p.downloaded_bytes > 0 => format!(
+                                "{:.1} MB",
+                                p.downloaded_bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                            None => String::new(),
+                        };
+                        (phase_str, r.unwrap_or(0.15), det)
+                    }
+                    None => (l.t("准备下载…", "Preparing download…"), 0.08, String::new()),
+                };
+
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(14.))
+                        .rounded(px(theme::p().R_CARD))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_CONTROL))
+                        .bg(c(theme::p().SUBTLE))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(match l {
+                                    Lang::Zh => format!("正在更新到 v{}", check.latest_version),
+                                    Lang::En => format!("Updating to v{}", check.latest_version),
+                                }))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .font_family(theme::p().FONT_MONO)
+                                        .text_size(px(theme::p().TEXT_XS))
+                                        .text_color(c(theme::p().MUTED))
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.))
+                                .rounded(px(3.))
+                                .bg(c(theme::p().SEGMENT_BG))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded(px(3.))
+                                        .bg(c(theme::p().BLUE)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::p().TEXT_SM))
+                                .text_color(c(theme::p().MUTED))
+                                .child(phase_label),
+                        ),
+                )
+            }
+            UpdatePhase::Ready {
+                check,
+                staged,
+                confirm_interrupt,
+            } => {
+                let release_url = check.release_url.clone();
+                let short_sha = staged.sha256.chars().take(12).collect::<String>();
+                let is_dev = staged.install_kind == InstallKind::Dev;
+                let action_label = if is_dev {
+                    l.t("查看校验文件路径", "Show verified path")
+                } else if *confirm_interrupt {
+                    l.t("确认中断回复并立即更新", "Confirm interrupt & update now")
+                } else {
+                    match staged.install_kind {
+                        InstallKind::Installed => l.t("安装更新并重启", "Install & restart"),
+                        InstallKind::Portable => l.t("替换并重启", "Replace & restart"),
+                        InstallKind::Dev => l.t("查看校验文件路径", "Show verified path"),
+                    }
+                };
+                let btn_kind = if *confirm_interrupt {
+                    BtnKind::Confirm
+                } else {
+                    BtnKind::Primary
+                };
+
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .p(px(14.))
+                        .rounded(px(theme::p().R_CARD))
+                        .border_1()
+                        .border_color(c(theme::p().GREEN_LINE))
+                        .bg(c(theme::p().GREEN_TINT))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(glyph("ok", 14.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(theme::p().TEXT))
+                                        .child(match l {
+                                            Lang::Zh => format!(
+                                                "Parley v{} 已下载并通过 SHA-256 校验",
+                                                staged.version
+                                            ),
+                                            Lang::En => format!(
+                                                "Parley v{} downloaded & SHA-256 verified",
+                                                staged.version
+                                            ),
+                                        }),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .font_family(theme::p().FONT_MONO)
+                                        .text_size(px(theme::p().TEXT_XS))
+                                        .text_color(c(theme::p().MUTED))
+                                        .child(format!("sha256:{short_sha}…")),
+                                ),
+                        )
+                        .when(*confirm_interrupt, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(theme::p().TEXT_SM))
+                                    .text_color(c(theme::p().AMBER_INK))
+                                    .child(l.t(
+                                        "当前还有 AI 正在回复，重启会中断进行中的任务；再次点击确认立即更新。",
+                                        "Replies are still running and will be interrupted on restart; click again to proceed.",
+                                    )),
+                            )
+                        })
+                        .when(is_dev, |d| {
+                            d.child(
+                                div()
+                                    .font_family(theme::p().FONT_MONO)
+                                    .text_size(px(theme::p().TEXT_XS))
+                                    .text_color(c(theme::p().TEXT_2))
+                                    .child(staged.file_path.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    button("upd-apply", action_label, btn_kind).on_click(
+                                        cx.listener(|wb, _, _, cx| wb.apply_ready_update(cx)),
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        "upd-ready-release",
+                                        l.t("查看 Release", "View release"),
+                                        BtnKind::Secondary,
+                                    )
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        wb.open_external(&release_url, cx);
+                                    })),
+                                ),
+                        ),
+                )
+            }
+            UpdatePhase::Applying(msg) => Some(callout(
+                Tone::Success,
+                div().text_size(px(theme::p().TEXT_SM)).child(msg.clone()),
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn render_settings_body(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let l = self.lang;
         let host = cx.global::<ParleyHost>();
         let settings = host.engine.settings();
         let pipe = host.pipe_name.clone();
+
+        let update_banner = self.render_update_banner(cx);
 
         let lang_row = div().flex().child(
             segmented()
@@ -245,7 +777,13 @@ impl Workbench {
                 )
             });
 
-        let mut vendors = div().flex().flex_col().rounded(px(theme::p().R_CARD)).border_1().border_color(c(theme::p().BORDER)).overflow_hidden();
+        let mut vendors = div()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::p().R_CARD))
+            .border_1()
+            .border_color(c(theme::p().BORDER))
+            .overflow_hidden();
         match &self.doctor {
             Load::Ready(report) => {
                 for (ix, v) in Vendor::ALL.into_iter().enumerate() {
@@ -270,7 +808,8 @@ impl Workbench {
                     } else {
                         ("ok", l.t("可用", "Ready"))
                     };
-                    let needs_login = v == Vendor::Claude && d.available && d.auth_initialized == Some(false);
+                    let needs_login =
+                        v == Vendor::Claude && d.available && d.auth_initialized == Some(false);
                     vendors = vendors.child(
                         div()
                             .flex()
@@ -309,14 +848,131 @@ impl Workbench {
                     );
                 }
             }
-            Load::Failed(e) => vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().RED_INK)).child(e.clone())),
-            _ => vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().MUTED)).child(l.t("正在检测三家 CLI…", "Checking the three CLIs…"))),
+            Load::Failed(e) => {
+                vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().RED_INK)).child(e.clone()))
+            }
+            _ => {
+                vendors = vendors.child(div().p(px(12.)).text_color(c(theme::p().MUTED)).child(l.t("正在检测三家 CLI…", "Checking the three CLIs…")))
+            }
         }
+
+        let auto_update = settings.auto_check_updates;
+        let kind_label = match self.settings.install_kind {
+            InstallKind::Installed => l.t("安装版", "Installed"),
+            InstallKind::Portable => l.t("便携版", "Portable"),
+            InstallKind::Dev => l.t("开发构建", "Dev build"),
+        };
+        let checking_or_busy = matches!(
+            self.settings.update,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Applying(_)
+        );
+        let update_status_el: Option<gpui::Div> = match &self.settings.update {
+            UpdatePhase::UpToDate(c_res) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().GREEN_INK))
+                    .child(glyph("ok", 13.))
+                    .child(match l {
+                        Lang::Zh => format!("已是最新版本（v{}）", c_res.current_version),
+                        Lang::En => format!("Up to date (v{})", c_res.current_version),
+                    }),
+            ),
+            UpdatePhase::Available(c_res) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().BLUE_INK))
+                    .child(icon("package", 13., theme::p().BLUE_INK))
+                    .child(match l {
+                        Lang::Zh => format!("发现新版本 v{}（可在上方卡片一键下载并校验）", c_res.latest_version),
+                        Lang::En => format!("Update v{} available (use the card above to download & verify)", c_res.latest_version),
+                    }),
+            ),
+            UpdatePhase::Failed(err) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().RED_INK))
+                    .child(glyph("failed", 13.))
+                    .child(format!("{} {err}", l.t("更新检查/下载失败：", "Update failed:"))),
+            ),
+            _ => None,
+        };
+
+        let about_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_family(theme::p().FONT_MONO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Parley v{ENGINE_VERSION}")),
+                    )
+                    .child(chip().child(kind_label))
+                    .child(div().flex_1())
+                    .child(
+                        button("about-repo", l.t("GitHub 仓库", "GitHub Repo"), BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.open_external(REPO_URL, cx))),
+                    )
+                    .child(
+                        button("about-releases", "Releases", BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.open_external(RELEASES_URL, cx))),
+                    ),
+            )
+            .child(
+                check_box(
+                    "auto-check-updates",
+                    auto_update,
+                    l.t(
+                        "启动时静默检查更新（仅访问 GitHub Releases API，下载强制校验 SHA256SUMS.txt，无遥测）",
+                        "Quietly check for updates on launch (GitHub Releases API only, mandatory SHA256SUMS.txt verification, zero telemetry)",
+                    ),
+                )
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    let update = GlobalSettingsUpdate {
+                        auto_check_updates: Some(!auto_update),
+                        ..Default::default()
+                    };
+                    if let Err(e) = Self::engine(cx).update_settings(update) {
+                        wb.notify_user(Tone::Danger, e.to_string());
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(if checking_or_busy {
+                        button_disabled("upd-check", l.t("处理中…", "Working…"))
+                    } else {
+                        button_icon("upd-check", "refresh", l.t("检查更新", "Check for updates"), BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.check_for_updates(true, false, cx)))
+                    })
+                    .when_some(update_status_el, |d, el| d.child(grow().child(el))),
+            );
 
         let env = div()
             .flex()
             .flex_col()
             .gap(px(6.))
+            .child(kv(l.t("当前版本", "Version"), format!("v{ENGINE_VERSION} ({})", self.settings.install_kind.as_str())))
+            .child(kv(l.t("项目仓库", "Repository"), REPO_URL))
             .child(kv(l.t("数据目录", "Data folder"), settings.parley_home.clone()))
             .child(kv(l.t("命名管道", "Named pipe"), format!("{pipe} · {}", if self.ipc_online { l.t("在线", "online") } else { l.t("离线", "offline") })))
             .when_some(self.doctor.ready().map(|d| d.proxy_env.https_proxy.clone()).filter(|p| !p.is_empty()), |d, p| d.child(kv("HTTPS_PROXY", p)));
@@ -327,6 +983,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(26.))
+            .when_some(update_banner, |d, banner| d.child(banner))
             .child(section(l.t("界面语言", "Language"), None, lang_row))
             .child(section(
                 l.t("界面风格", "Look"),
@@ -349,7 +1006,25 @@ impl Workbench {
                 Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),
                 vendors,
             ))
+            .child(section(
+                l.t("关于与更新", "About & updates"),
+                Some(l.t("从官方 GitHub Releases 检测更新，自动匹配当前安装版或便携版资产并强制校验 SHA-256。", "Checks official GitHub Releases, matches your installed or portable build, and enforces SHA-256 verification.")),
+                about_row,
+            ))
             .child(section(l.t("运行环境", "Environment"), None, env))
+    }
+}
+
+fn preview_notes(raw: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() <= max_lines {
+        lines.join("\n")
+    } else {
+        format!("{}\n…", lines[..max_lines].join("\n"))
     }
 }
 

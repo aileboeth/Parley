@@ -6,6 +6,7 @@ ManifestDPIAware true
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "Sections.nsh"
 
 !ifndef PRODUCT_VERSION
   !define PRODUCT_VERSION "0.1.0"
@@ -78,11 +79,21 @@ Section "$(STR_SEC_CORE)" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
 
-  ; Ensure Parley.exe is not locked before overwriting
+  ; Ensure Parley.exe is not locked before overwriting (with bounded retries in /S silent upgrades)
+  StrCpy $R9 0
   retry_copy:
     ClearErrors
     File "${BINARY_DIR}\Parley.exe"
     IfErrors 0 copy_ok
+    IfSilent 0 copy_prompt
+      IntOp $R9 $R9 + 1
+      IntCmp $R9 10 copy_abort copy_wait copy_abort
+    copy_wait:
+      Sleep 500
+      Goto retry_copy
+    copy_abort:
+      Abort
+    copy_prompt:
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(STR_CLOSE_RUNNING)" IDRETRY retry_copy
     Abort
   copy_ok:
@@ -114,14 +125,42 @@ Section "$(STR_SEC_CORE)" SecCore
 SectionEnd
 
 Section "$(STR_SEC_DESKTOP)" SecDesktop
+  IfSilent 0 create_desktop
+    ClearErrors
+    ReadRegDWORD $0 HKCU "${APP_REG_KEY}" "DesktopShortcut"
+    IfErrors create_desktop
+    IntCmp $0 0 skip_desktop create_desktop create_desktop
+  create_desktop:
   CreateShortcut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\Parley.exe" "" "$INSTDIR\Parley.exe" 0
+  WriteRegDWORD HKCU "${APP_REG_KEY}" "DesktopShortcut" 1
+  skip_desktop:
 SectionEnd
 
 Section "$(STR_SEC_PATH)" SecPath
+  IfSilent 0 add_path
+    ClearErrors
+    ReadRegDWORD $0 HKCU "${APP_REG_KEY}" "AddedToPath"
+    IfErrors add_path
+    IntCmp $0 0 skip_path add_path add_path
+  add_path:
   ; Safely append $INSTDIR to HKCU\Environment\Path via PowerShell (avoids NSIS 1024-char string truncation).
   nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$d = \"$INSTDIR\".TrimEnd(\"\\\"); $$p = [Environment]::GetEnvironmentVariable(\"Path\", \"User\"); $$items = @(); if ($$p) { $$items = $$p.Split(\";\") | Where-Object { $$_ -and $$_.Trim() -ne \"\" } }; if (-not ($$items | Where-Object { $$_.TrimEnd(\"\\\").ToLowerInvariant() -eq $$d.ToLowerInvariant() })) { $$items += $$d; [Environment]::SetEnvironmentVariable(\"Path\", ($$items -join \";\"), \"User\") }"'
   WriteRegDWORD HKCU "${APP_REG_KEY}" "AddedToPath" 1
+  skip_path:
 SectionEnd
+
+Function .onInstSuccess
+  IfSilent done_prefs
+    SectionGetFlags ${SecDesktop} $0
+    IntOp $0 $0 & ${SF_SELECTED}
+    IntCmp $0 0 0 +2 +2
+      WriteRegDWORD HKCU "${APP_REG_KEY}" "DesktopShortcut" 0
+    SectionGetFlags ${SecPath} $0
+    IntOp $0 $0 & ${SF_SELECTED}
+    IntCmp $0 0 0 +2 +2
+      WriteRegDWORD HKCU "${APP_REG_KEY}" "AddedToPath" 0
+  done_prefs:
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "$(STR_DESC_CORE)"

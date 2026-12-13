@@ -980,3 +980,31 @@ async fn delegate_follow_up_never_writes_back_a_dead_session_id() {
     assert_eq!(runs.load(Ordering::SeqCst), 3);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn health_exposes_repository_and_auto_update_setting_persists() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("parley-home");
+
+    let engine = ParleyEngine::open(ParleyConfig::new(home.clone())).unwrap();
+    let health = engine.health().unwrap();
+    assert_eq!(health.repository, parley_core::REPO_URL);
+    assert!(engine.settings().auto_check_updates);
+
+    let updated = engine
+        .update_settings(parley_core::GlobalSettingsUpdate {
+            auto_check_updates: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!updated.auto_check_updates);
+    engine.shutdown().await;
+    drop(engine);
+
+    let reloaded = ParleyEngine::open(ParleyConfig::new(home)).unwrap();
+    assert!(
+        !reloaded.settings().auto_check_updates,
+        "auto_check_updates=false must persist across restarts"
+    );
+    reloaded.shutdown().await;
+}

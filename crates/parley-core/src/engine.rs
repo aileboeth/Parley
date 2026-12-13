@@ -43,6 +43,10 @@ use crate::runners::{TurnRequest, VendorRunner};
 use crate::safety::stage_scan_and_commit;
 use crate::storage::{utc_now_iso, JobUpdate, NewJobRecord, Storage, TurnFinish};
 use crate::terminal::TerminalManager;
+use crate::updater::{
+    apply_staged_update as apply_staged_update_impl, check_for_updates_blocking,
+    download_and_verify_update, ApplyUpdateResult, StagedUpdate, UpdateCheckResult, REPO_URL,
+};
 use crate::usage::UsageMonitor;
 use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
 
@@ -253,6 +257,7 @@ pub(crate) struct EngineInner {
     pub(crate) room_controls: Mutex<HashMap<String, Arc<RoomControl>>>,
     pub(crate) cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(crate) bg_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    pub(crate) update_cache: Mutex<Option<(Instant, UpdateCheckResult)>>,
     pub(crate) state_notify: Notify,
 }
 
@@ -307,6 +312,7 @@ impl ParleyEngine {
                 room_controls: Mutex::new(HashMap::new()),
                 cancel_flags: Mutex::new(HashMap::new()),
                 bg_tasks: Mutex::new(HashMap::new()),
+                update_cache: Mutex::new(None),
                 state_notify: Notify::new(),
             }),
         };
@@ -472,6 +478,7 @@ impl ParleyEngine {
         Ok(HealthSnapshot {
             ok: true,
             version: ENGINE_VERSION.to_string(),
+            repository: REPO_URL.to_string(),
             pid: std::process::id(),
             parley_home: cfg.parley_home.to_string_lossy().to_string(),
             head_seq: self.inner.events.head_seq(),
@@ -565,6 +572,9 @@ impl ParleyEngine {
             if let Some(notify) = req.notify_on_complete {
                 cfg.notify_on_complete = notify;
             }
+            if let Some(auto_upd) = req.auto_check_updates {
+                cfg.auto_check_updates = auto_upd;
+            }
             if let Some(iso) = req.isolate_codex_home {
                 cfg.isolate_codex_home = iso;
             }
@@ -589,6 +599,59 @@ impl ParleyEngine {
             .events
             .emit("settings.updated", serde_json::to_value(&snap)?, "");
         Ok(snap)
+    }
+
+    /// Check GitHub Releases for a newer Parley version (caches results for 10 minutes unless `force`).
+    pub fn check_for_updates(&self, force: bool) -> Result<UpdateCheckResult> {
+        const CACHE_TTL: Duration = Duration::from_secs(600);
+        if !force {
+            let guard = self.inner.update_cache.lock().expect("update_cache lock");
+            if let Some((at, cached)) = guard.as_ref() {
+                if at.elapsed() < CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let res = check_for_updates_blocking()?;
+        {
+            let mut guard = self.inner.update_cache.lock().expect("update_cache lock");
+            *guard = Some((Instant::now(), res.clone()));
+        }
+        if let Ok(payload) = serde_json::to_value(&res) {
+            self.inner
+                .events
+                .emit_ephemeral("app.update.checked", payload, "");
+        }
+        Ok(res)
+    }
+
+    /// Download the matching update asset and strictly verify it against `SHA256SUMS.txt`.
+    /// Streams ephemeral `app.update.progress` events for UI progress bars.
+    pub fn download_update(&self, check: &UpdateCheckResult) -> Result<StagedUpdate> {
+        let updates_root = self.config_snapshot().updates_dir();
+        let events = self.inner.events.clone();
+        let staged = download_and_verify_update(check, &updates_root, false, move |progress| {
+            if let Ok(val) = serde_json::to_value(&progress) {
+                events.emit_ephemeral("app.update.progress", val, "");
+            }
+        })?;
+        if let Ok(val) = serde_json::to_value(&staged) {
+            self.inner
+                .events
+                .emit_ephemeral("app.update.ready", val, "");
+        }
+        Ok(staged)
+    }
+
+    /// Re-verify and launch the detached updater helper so it can apply `staged` right after
+    /// `parent_pid` exits cleanly.
+    pub fn apply_staged_update(
+        &self,
+        staged: &StagedUpdate,
+        parent_pid: u32,
+    ) -> Result<ApplyUpdateResult> {
+        let updates_root = self.config_snapshot().updates_dir();
+        apply_staged_update_impl(staged, &updates_root, parent_pid)
     }
 
     // --- Repository Management ---

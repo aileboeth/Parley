@@ -76,6 +76,7 @@ fn show_main_window(cx: &mut App, ipc_online: bool) {
 
 fn main() {
     init_tracing();
+    parley_core::cleanup_old_portable_backups();
 
     let headless_ipc_only = std::env::args().any(|a| a == "--headless-ipc-only");
 

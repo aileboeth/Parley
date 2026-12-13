@@ -241,6 +241,8 @@ pub struct SettingsSnapshot {
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
     #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
     pub isolate_codex_home: bool,
     #[serde(default = "default_agy_window")]
     pub agy_context_window_tokens: u64,
@@ -278,6 +280,8 @@ pub struct GlobalSettingsUpdate {
     #[serde(default)]
     pub notify_on_complete: Option<bool>,
     #[serde(default)]
+    pub auto_check_updates: Option<bool>,
+    #[serde(default)]
     pub isolate_codex_home: Option<bool>,
     #[serde(default)]
     pub agy_context_window_tokens: Option<u64>,
@@ -293,6 +297,8 @@ pub struct GlobalSettingsUpdate {
 pub struct HealthSnapshot {
     pub ok: bool,
     pub version: String,
+    #[serde(default)]
+    pub repository: String,
     pub pid: u32,
     pub parley_home: String,
     pub head_seq: i64,

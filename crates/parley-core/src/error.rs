@@ -27,6 +27,9 @@ pub enum ParleyError {
     #[error("Terminal error: {0}")]
     Terminal(String),
 
+    #[error("Update error: {0}")]
+    Update(String),
+
     #[error("Cancelled: {0}")]
     Cancelled(String),
 

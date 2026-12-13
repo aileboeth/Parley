@@ -2,18 +2,31 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn parse_numeric_version(ver: &str) -> (u16, u16, u16, u16) {
+    let core = ver.split(['-', '+']).next().unwrap_or("0.0.0");
+    let mut parts = core.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    let build = parts.next().unwrap_or(0);
+    (major, minor, patch, build)
+}
+
+fn rc_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\"\"")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/parley.ico");
-    println!("cargo:rerun-if-changed=assets/parley.rc");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let rc_file = manifest_dir.join("assets").join("parley.rc");
     let ico_file = manifest_dir.join("assets").join("parley.ico");
-    if !rc_file.is_file() || !ico_file.is_file() {
+    if !ico_file.is_file() {
         return;
     }
 
@@ -22,8 +35,50 @@ fn main() {
         return;
     };
 
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let (v1, v2, v3, v4) = parse_numeric_version(&version);
+    let ico_escaped = rc_escape(&ico_file.to_string_lossy());
+    let ver_escaped = rc_escape(&version);
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let rc_file = out_dir.join("parley.rc");
     let res_file = out_dir.join("parley.res");
+
+    let rc_content = format!(
+        "#pragma code_page(65001)\r\n\
+         \r\n\
+         1 ICON \"{ico_escaped}\"\r\n\
+         \r\n\
+         1 VERSIONINFO\r\n\
+         FILEVERSION {v1},{v2},{v3},{v4}\r\n\
+         PRODUCTVERSION {v1},{v2},{v3},{v4}\r\n\
+         FILEOS 0x40004\r\n\
+         FILETYPE 0x1\r\n\
+         BEGIN\r\n\
+           BLOCK \"StringFileInfo\"\r\n\
+           BEGIN\r\n\
+             BLOCK \"040904B0\"\r\n\
+             BEGIN\r\n\
+               VALUE \"CompanyName\", \"Parley\"\r\n\
+               VALUE \"FileDescription\", \"Parley - Native Multi-AI Group Chat Coding Workbench\"\r\n\
+               VALUE \"FileVersion\", \"{ver_escaped}\"\r\n\
+               VALUE \"InternalName\", \"Parley\"\r\n\
+               VALUE \"OriginalFilename\", \"Parley.exe\"\r\n\
+               VALUE \"ProductName\", \"Parley\"\r\n\
+               VALUE \"ProductVersion\", \"{ver_escaped}\"\r\n\
+             END\r\n\
+           END\r\n\
+           BLOCK \"VarFileInfo\"\r\n\
+           BEGIN\r\n\
+             VALUE \"Translation\", 0x0409, 1200\r\n\
+           END\r\n\
+         END\r\n"
+    );
+
+    if let Err(e) = std::fs::write(&rc_file, rc_content) {
+        println!("cargo:warning=failed to write generated parley.rc ({e}); continuing without embedded icon");
+        return;
+    }
 
     let status = Command::new(&rc_exe)
         .arg("/nologo")

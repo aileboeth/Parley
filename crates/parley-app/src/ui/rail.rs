@@ -3,7 +3,7 @@
 //! replying), archived rooms, vendor status lines and the terminal / settings triggers.
 
 use gpui::{div, prelude::*, px, Context, FontWeight, SharedString, Window};
-use parley_core::{RoomRecord, Vendor};
+use parley_core::{RoomRecord, Vendor, ENGINE_VERSION};
 
 use super::components::{brand, icon, kbd, live_dot, parley_mark, tip};
 use super::format;
@@ -207,6 +207,34 @@ impl Workbench {
             )
             .child(div().id("room-list").flex_1().min_h(px(0.)).overflow_y_scroll().child(list))
             .child(self.render_vendor_list(cx))
+            .when_some(self.settings.update.rail_banner_label(l), |d, label| {
+                d.child(
+                    div()
+                        .id("rail-update-banner")
+                        .mb(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(theme::p().R_CONTROL))
+                        .bg(c(theme::p().BLUE_TINT))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_CONTROL))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(theme::p().BLUE_INK))
+                        .hover(|s| s.bg(c(theme::p().HOVER)))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.modal = Some(Modal::Settings);
+                            wb.load_doctor(cx);
+                            cx.notify();
+                        }))
+                        .child(icon("package", 13., theme::p().BLUE_INK))
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(label)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -216,11 +244,39 @@ impl Workbench {
                     .border_t_1()
                     .border_color(c(theme::p().BORDER))
                     .child(footer_btn("foot-term", "term", l.t("终端", "Terminal"), self.terminal_open).on_click(cx.listener(|wb, _, window, cx| wb.toggle_terminal(window, cx))))
-                    .child(footer_btn("foot-settings", "settings", l.t("设置", "Settings"), matches!(self.modal, Some(Modal::Settings))).on_click(cx.listener(|wb, _, _, cx| {
-                        wb.modal = Some(Modal::Settings);
-                        wb.load_doctor(cx);
-                        cx.notify();
-                    }))),
+                    .child(
+                        footer_btn("foot-settings", "settings", l.t("设置", "Settings"), matches!(self.modal, Some(Modal::Settings)))
+                            .when(self.settings.update.has_attention(), |d| {
+                                d.child(div().size(px(6.)).flex_none().rounded_full().bg(c(theme::p().BLUE)))
+                            })
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.modal = Some(Modal::Settings);
+                                wb.load_doctor(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("foot-version")
+                            .px(px(6.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::p().R_CONTROL))
+                            .cursor_pointer()
+                            .font_family(theme::p().FONT_MONO)
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().FAINT))
+                            .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT_2)))
+                            .tooltip(tip(format!("Parley v{ENGINE_VERSION} · {}", l.t("检查更新与关于", "Updates & About"))))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.modal = Some(Modal::Settings);
+                                wb.load_doctor(cx);
+                                cx.notify();
+                            }))
+                            .child(format!("v{ENGINE_VERSION}")),
+                    ),
             )
     }
 

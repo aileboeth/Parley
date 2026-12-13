@@ -357,6 +357,10 @@ pub fn default_notify_on_complete() -> bool {
     true
 }
 
+pub fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// Global Parley runtime configuration rooted at `PARLEY_HOME`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -369,6 +373,8 @@ pub struct ParleyConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_notify_on_complete")]
     pub notify_on_complete: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     #[serde(default = "default_isolate_codex_home")]
     pub isolate_codex_home: bool,
     #[serde(default = "default_agy_context_window_tokens")]
@@ -391,6 +397,7 @@ impl Default for ParleyConfig {
             global_hotkey: String::new(),
             minimize_to_tray: true,
             notify_on_complete: default_notify_on_complete(),
+            auto_check_updates: default_auto_check_updates(),
             isolate_codex_home: default_isolate_codex_home(),
             agy_context_window_tokens: default_agy_context_window_tokens(),
             agy_auto_rollover_ratio: default_agy_auto_rollover_ratio(),
@@ -419,6 +426,7 @@ struct DesktopConfigSection {
     global_hotkey: Option<String>,
     minimize_to_tray: Option<bool>,
     notify_on_complete: Option<bool>,
+    auto_check_updates: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -482,6 +490,10 @@ impl ParleyConfig {
 
     pub fn spills_dir(&self) -> PathBuf {
         self.data_dir().join("spills")
+    }
+
+    pub fn updates_dir(&self) -> PathBuf {
+        self.data_dir().join("updates")
     }
 
     pub fn schemas_dir(&self) -> PathBuf {
@@ -575,6 +587,9 @@ impl ParleyConfig {
             if let Some(notify) = desktop.notify_on_complete {
                 self.notify_on_complete = notify;
             }
+            if let Some(auto_upd) = desktop.auto_check_updates {
+                self.auto_check_updates = auto_upd;
+            }
         }
         if let Some(v) = parsed
             .runtime
@@ -628,6 +643,7 @@ impl ParleyConfig {
         lines.push(format!("global_hotkey = {}", toml_str(&self.global_hotkey)));
         lines.push(format!("minimize_to_tray = {}", self.minimize_to_tray));
         lines.push(format!("notify_on_complete = {}", self.notify_on_complete));
+        lines.push(format!("auto_check_updates = {}", self.auto_check_updates));
         lines.push(String::new());
 
         lines.push("[runtime]".to_string());
@@ -685,6 +701,7 @@ impl ParleyConfig {
             global_hotkey: self.global_hotkey.clone(),
             minimize_to_tray: self.minimize_to_tray,
             notify_on_complete: self.notify_on_complete,
+            auto_check_updates: self.auto_check_updates,
             isolate_codex_home: self.isolate_codex_home,
             agy_context_window_tokens: self.agy_context_window_tokens,
             agy_auto_rollover_ratio: self.agy_auto_rollover_ratio,
