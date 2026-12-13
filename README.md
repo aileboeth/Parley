@@ -10,7 +10,6 @@ Download directly from [GitHub Releases](https://github.com/aileboeth/Parley/rel
 
 - **`Parley-<ver>-x64-setup.exe`** — Standard Windows installer (choose your install folder, desktop/Start Menu shortcuts, optional `parley-cli.exe` on `PATH`, clean uninstall).
 - **`Parley-<ver>-x64-portable.exe`** — Standalone single-file desktop app (double-click to run, no installation needed).
-- **`parley-cli-<ver>-x64.exe`** *(optional)* — Standalone CLI binary for terminal/automation use.
 
 ---
 

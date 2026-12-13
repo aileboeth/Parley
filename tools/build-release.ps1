@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Build Parley Windows x64 release artifacts (NSIS setup installer, standalone portable desktop exe,
-    standalone CLI exe, and SHA256SUMS.txt) into dist\release-<version>\.
+    and SHA256SUMS.txt) into dist\release-<version>\.
 #>
 [CmdletBinding()]
 param(
@@ -51,10 +51,8 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $SetupExe = Join-Path $OutDir "Parley-$Version-x64-setup.exe"
 $PortableExe = Join-Path $OutDir "Parley-$Version-x64-portable.exe"
-$StandaloneCliExe = Join-Path $OutDir "parley-cli-$Version-x64.exe"
 
 Copy-Item $DesktopExe $PortableExe -Force
-Copy-Item $CliExe $StandaloneCliExe -Force
 
 # Locate NSIS makensis.exe (PATH, standard installs, or cached Tauri NSIS)
 function Find-MakeNsis {
@@ -92,7 +90,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $ShaPath = Join-Path $OutDir 'SHA256SUMS.txt'
 $shaLines = @()
-foreach ($file in @($SetupExe, $PortableExe, $StandaloneCliExe)) {
+foreach ($file in @($SetupExe, $PortableExe)) {
     $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
     $name = Split-Path $file -Leaf
     $shaLines += "$hash  $name"
@@ -100,6 +98,6 @@ foreach ($file in @($SetupExe, $PortableExe, $StandaloneCliExe)) {
 [System.IO.File]::WriteAllText($ShaPath, ($shaLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "[parley] Release artifacts ready in ${OutDir}:"
-Get-Item $SetupExe, $PortableExe, $StandaloneCliExe, $ShaPath |
+Get-Item $SetupExe, $PortableExe, $ShaPath |
     Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} |
     Format-Table -AutoSize
