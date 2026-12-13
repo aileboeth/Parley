@@ -1658,6 +1658,14 @@ impl ParleyEngine {
                 "None of the mentioned or selected AI members are enabled in this room".to_string(),
             ));
         }
+        // Direct mode shares one working tree: several members would implement the same
+        // request one after another on top of each other's edits.
+        if req.allow_write && room.edit_mode == RoomEditMode::Direct && targets.len() > 1 {
+            return Err(ParleyError::InvalidInput(
+                "In a direct-edit room only one member may edit code per message: @mention exactly one (e.g. @Claude), or switch the room to isolated branches to let several try in parallel."
+                    .to_string(),
+            ));
+        }
 
         let mode = if req.allow_write {
             RoomTurnMode::Write

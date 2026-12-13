@@ -1213,7 +1213,28 @@ impl Workbench {
             );
         }
 
-        let can_send = !empty && !archived && !targets.is_empty();
+        // Direct edit shares one working tree: one member edits per message.
+        let direct_multi = on && direct && targets.len() > 1;
+        if direct_multi {
+            toolbar = toolbar.child(
+                div()
+                    .id("direct-one-hint")
+                    .flex()
+                    .flex_shrink(1.)
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().RED_INK))
+                    .tooltip(tip(l.t(
+                        "直接改模式共用一个工作区，几位成员会在彼此的改动上依次再实现一遍。想让几家各写一版，把群切到「隔离分支」。",
+                        "Direct edit shares one working tree; several members would re-implement on top of each other. Switch the room to isolated branches to let several try.",
+                    )))
+                    .child(icon("alert", 12., theme::p().RED_INK))
+                    .child(div().truncate().child(l.t("直接改时只能 @ 一位成员", "Direct edit: @ one member"))),
+            );
+        }
+        let can_send = !empty && !archived && !targets.is_empty() && !direct_multi;
         toolbar = toolbar
             .child(div().flex_1())
             .child(div().flex().flex_none().items_center().gap(px(4.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(kbd("Ctrl")).child(kbd("Enter")).child(l.t("发送", "send")))

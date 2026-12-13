@@ -993,6 +993,57 @@ async fn isolated_write_turn_flags_uncommitted_work_it_cannot_see() {
     h.engine.shutdown().await;
 }
 
+/// Regression (review 2026-12-13): "allow code edits" without an @ in a Direct room made all
+/// members implement the same request one after another in the shared working tree.
+#[tokio::test]
+async fn direct_room_write_needs_exactly_one_member() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let send = |text: &str, allow_write: bool| SendRoomMessageRequest {
+        room_id: rid.clone(),
+        text: text.to_string(),
+        allow_write,
+        ..Default::default()
+    };
+
+    let err = h.engine.send_room_message(send("implement it", true)).await.unwrap_err();
+    assert!(err.to_string().contains("only one member"), "{err}");
+    assert!(h.engine.send_room_message(send("@Claude @Codex implement it", true)).await.is_err());
+    assert_eq!(
+        h.engine.get_room_detail(&rid, 10, None).unwrap().messages.len(),
+        0,
+        "a rejected send leaves nothing in the timeline"
+    );
+
+    // One member may write; everyone may still discuss.
+    let ok = h.engine.send_room_message(send("@Claude implement it", true)).await.unwrap();
+    assert_eq!(ok.targets, vec![Vendor::Claude]);
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    let ok = h.engine.send_room_message(send("thoughts?", false)).await.unwrap();
+    assert_eq!(ok.targets.len(), 3);
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    h.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_room_safety_block_and_manual_unblock_apply_patch() {
     let tmp = TempDir::new().unwrap();

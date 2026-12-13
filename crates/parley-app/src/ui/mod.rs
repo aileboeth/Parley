@@ -1243,6 +1243,17 @@ impl Workbench {
             self.clear_context_for_room(room_id, vendor, cx);
             return;
         }
+        if self.allow_write && rv.is_bound() && rv.room.edit_mode == parley_core::RoomEditMode::Direct && self.composer_targets(cx).0.len() > 1 {
+            self.notify_user(
+                Tone::Warn,
+                l.t(
+                    "直接改模式下，一条消息只能让一位成员改代码：用 @ 指定一位（比如 @Claude）。",
+                    "In a direct-edit room one member edits per message: @mention exactly one (e.g. @Claude).",
+                ),
+            );
+            cx.notify();
+            return;
+        }
         let files: Vec<String> = self.attach_files.iter().filter(|f| text.contains(f.as_str())).cloned().collect();
         let req = SendRoomMessageRequest {
             room_id: rv.room.room_id.clone(),
