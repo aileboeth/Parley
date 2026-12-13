@@ -1,7 +1,7 @@
 //! Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) managed process-tree runner
 //! with wall-clock timeout, atomic cancellation, and live UTF-8 stdout streaming.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -17,6 +17,13 @@ use crate::error::Result;
 /// before terminating remaining grandchildren in the Win32 Job Object.
 /// Prevents losing trailing NDJSON lines to exit-vs-EOF pipe races.
 pub const EXIT_STREAM_DRAIN_MS: u64 = 1_000;
+
+/// Upper bound on in-memory stdout lines retained per subprocess (log file & live callbacks
+/// still receive every line; line 0 + newest tail are preserved so init & result events survive).
+pub const MAX_CAPTURED_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Upper bound on in-memory stderr retained per subprocess (keeps newest tail).
+pub const MAX_CAPTURED_STDERR_BYTES: usize = 4 * 1024 * 1024;
 
 /// Creation flags used for headless subprocesses on Windows:
 /// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` (never `DETACHED_PROCESS`).
@@ -65,16 +72,23 @@ mod win_impl {
 
     pub struct WinJobHandle {
         handle: Option<HANDLE>,
+        assigned: bool,
     }
 
     impl WinJobHandle {
         pub fn new() -> Self {
             unsafe {
                 let Ok(h) = CreateJobObjectW(None, None) else {
-                    return Self { handle: None };
+                    return Self {
+                        handle: None,
+                        assigned: false,
+                    };
                 };
                 if h.is_invalid() {
-                    return Self { handle: None };
+                    return Self {
+                        handle: None,
+                        assigned: false,
+                    };
                 }
                 let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
                 // Intentionally omit JOB_OBJECT_LIMIT_BREAKAWAY_OK so child tools
@@ -87,23 +101,39 @@ mod win_impl {
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
                 if ok.is_ok() {
-                    Self { handle: Some(h) }
+                    Self {
+                        handle: Some(h),
+                        assigned: false,
+                    }
                 } else {
                     let _ = CloseHandle(h);
-                    Self { handle: None }
+                    Self {
+                        handle: None,
+                        assigned: false,
+                    }
                 }
             }
         }
 
-        pub fn assign(&self, child: &Child) -> bool {
+        pub fn assign(&mut self, child: &Child) -> bool {
             let Some(h) = self.handle else {
                 return false;
             };
             let proc_handle = HANDLE(child.as_raw_handle());
-            unsafe { AssignProcessToJobObject(h, proc_handle).is_ok() }
+            let ok = unsafe { AssignProcessToJobObject(h, proc_handle).is_ok() };
+            self.assigned = ok;
+            ok
+        }
+
+        #[cfg(test)]
+        pub fn is_assigned(&self) -> bool {
+            self.assigned
         }
 
         pub fn terminate(&self, exit_code: u32) -> bool {
+            if !self.assigned {
+                return false;
+            }
             let Some(h) = self.handle else {
                 return false;
             };
@@ -131,7 +161,11 @@ mod win_impl {
         pub fn new() -> Self {
             Self
         }
-        pub fn assign(&self, _child: &Child) -> bool {
+        pub fn assign(&mut self, _child: &Child) -> bool {
+            false
+        }
+        #[cfg(test)]
+        pub fn is_assigned(&self) -> bool {
             false
         }
         pub fn terminate(&self, _exit_code: u32) -> bool {
@@ -163,6 +197,120 @@ fn kill_tree(child: &mut Child, job: &WinJobHandle) {
     {
         let _ = job;
         let _ = child.kill();
+    }
+}
+
+fn truncate_str_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
+}
+
+/// Bounded in-memory stdout line buffer that preserves the first line (e.g. `init`/`thread.started`)
+/// plus the newest tail up to `max_bytes`, preventing runaway output from exhausting memory.
+pub(crate) struct BoundedStdoutBuffer {
+    first_line: Option<String>,
+    tail: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl BoundedStdoutBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            first_line: None,
+            tail: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn push(&mut self, line: String) {
+        let stored = if line.len() > self.max_bytes {
+            truncate_str_tail(&line, self.max_bytes)
+        } else {
+            line
+        };
+        let len = stored.len();
+        if self.first_line.is_none() {
+            self.total_bytes = len;
+            self.first_line = Some(stored);
+            return;
+        }
+        while !self.tail.is_empty() && self.total_bytes.saturating_add(len) > self.max_bytes {
+            if let Some(evicted) = self.tail.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        // If even `first_line + stored` exceeds `max_bytes`, trim/replace first_line only when needed.
+        if self.total_bytes.saturating_add(len) > self.max_bytes {
+            let budget_for_first = self.max_bytes.saturating_sub(len);
+            if let Some(first) = self.first_line.take() {
+                self.total_bytes = self.total_bytes.saturating_sub(first.len());
+                if budget_for_first > 0 {
+                    let trimmed = truncate_str_tail(&first, budget_for_first);
+                    self.total_bytes = self.total_bytes.saturating_add(trimmed.len());
+                    self.first_line = Some(trimmed);
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.tail.push_back(stored);
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.tail.len() + usize::from(self.first_line.is_some()));
+        if let Some(first) = self.first_line {
+            out.push(first);
+        }
+        out.extend(self.tail);
+        out
+    }
+}
+
+/// Bounded in-memory stderr buffer retaining the newest `max_bytes`.
+pub(crate) struct BoundedStderrBuffer {
+    chunks: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl BoundedStderrBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: String) {
+        let stored = if chunk.len() > self.max_bytes {
+            truncate_str_tail(&chunk, self.max_bytes)
+        } else {
+            chunk
+        };
+        let len = stored.len();
+        while !self.chunks.is_empty() && self.total_bytes.saturating_add(len) > self.max_bytes {
+            if let Some(evicted) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.chunks.push_back(stored);
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        let mut out = String::with_capacity(self.total_bytes);
+        for c in self.chunks {
+            out.push_str(&c);
+        }
+        out
     }
 }
 
@@ -231,7 +379,7 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         None
     };
 
-    let job = WinJobHandle::new();
+    let mut job = WinJobHandle::new();
     let mut child = cmd.spawn()?;
     let _ = job.assign(&child);
 
@@ -251,7 +399,7 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
     let stdout_done = Arc::new(AtomicBool::new(false));
     let stdout_done_flag = stdout_done.clone();
     let t_out = thread::spawn(move || {
-        let mut lines = Vec::new();
+        let mut captured = BoundedStdoutBuffer::new(MAX_CAPTURED_STDOUT_BYTES);
         let mut log_fh = log_file;
         if let Some(stdout) = child_stdout {
             let mut reader = BufReader::new(stdout);
@@ -274,21 +422,21 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
                         if let Some(cb) = &on_line {
                             cb(line_no, &line);
                         }
-                        lines.push(line);
+                        captured.push(line);
                     }
                     Err(_) => break,
                 }
             }
         }
         stdout_done_flag.store(true, Ordering::SeqCst);
-        lines
+        captured.into_vec()
     });
 
     let child_stderr = child.stderr.take();
     let stderr_done = Arc::new(AtomicBool::new(false));
     let stderr_done_flag = stderr_done.clone();
     let t_err = thread::spawn(move || {
-        let mut chunks = Vec::new();
+        let mut captured = BoundedStderrBuffer::new(MAX_CAPTURED_STDERR_BYTES);
         if let Some(stderr) = child_stderr {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
@@ -297,14 +445,14 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
                 match reader.read_until(b'\n', &mut buf) {
                     Ok(0) => break,
                     Ok(_) => {
-                        chunks.push(String::from_utf8_lossy(&buf).into_owned());
+                        captured.push(String::from_utf8_lossy(&buf).into_owned());
                     }
                     Err(_) => break,
                 }
             }
         }
         stderr_done_flag.store(true, Ordering::SeqCst);
-        chunks.concat()
+        captured.into_string()
     });
 
     let timeout = Duration::from_secs_f64(opts.timeout_sec.max(1.0));
@@ -374,4 +522,48 @@ pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> 
         cancelled,
         duration_sec,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unassigned_job_handle_reports_not_assigned_and_terminate_returns_false() {
+        let job = WinJobHandle::new();
+        assert!(!job.is_assigned());
+        assert!(
+            !job.terminate(1),
+            "unassigned Job Object must return false so kill_tree falls back to taskkill"
+        );
+    }
+
+    #[test]
+    fn bounded_stdout_buffer_preserves_first_line_and_newest_tail() {
+        let mut buf = BoundedStdoutBuffer::new(30);
+        buf.push("init-12345".to_string()); // 10 bytes (first_line)
+        buf.push("mid-aaaaaa".to_string()); // 10 bytes
+        buf.push("mid-bbbbbb".to_string()); // 10 bytes -> total 30
+        buf.push("end-cccccc".to_string()); // 10 bytes -> evicts mid-aaaaaa
+        buf.push("end-dddddd".to_string()); // 10 bytes -> evicts mid-bbbbbb
+
+        let lines = buf.into_vec();
+        assert_eq!(lines, vec!["init-12345", "end-cccccc", "end-dddddd"]);
+    }
+
+    #[test]
+    fn bounded_buffers_handle_multibyte_utf8_truncation_safely() {
+        let mut out = BoundedStdoutBuffer::new(10);
+        out.push("你好世界测试数据".to_string());
+        let lines = out.into_vec();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= 10);
+
+        let mut err = BoundedStderrBuffer::new(10);
+        err.push("错误一".to_string());
+        err.push("错误二错误三".to_string());
+        let text = err.into_string();
+        assert!(text.len() <= 10);
+        assert!(text.ends_with("错误三"));
+    }
 }

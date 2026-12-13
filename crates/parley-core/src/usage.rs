@@ -9,7 +9,7 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::models::{AgyQuotaRow, AgyUsageSnapshot, UsageSnapshot};
-use crate::runners::agy::find_agy_binary;
+use crate::runners::agy::{find_agy_binary, sanitize_agy_env};
 use crate::storage::{utc_now_iso, Storage};
 use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
 
@@ -93,7 +93,10 @@ impl UsageMonitor {
             },
             Some(exe) => {
                 let mut env: HashMap<String, String> = std::env::vars().collect();
+                sanitize_agy_env(&mut env);
+                env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
                 env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+                #[cfg(not(windows))]
                 env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
                 let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
                 match run_process_in_job(RunProcessOptions {

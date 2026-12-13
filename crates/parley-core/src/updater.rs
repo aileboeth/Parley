@@ -563,8 +563,12 @@ fn parse_and_validate_url(raw: &str, allow_local_http: bool) -> Result<ParsedUrl
 
 fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
     let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
+    if (loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://"))
+        || (loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+    {
         loc.to_string()
+    } else if let Some(rest) = loc.strip_prefix("//") {
+        format!("{}://{}", base.scheme, rest)
     } else if loc.starts_with('/') {
         let default_port = if base.scheme == "https" { 443 } else { 80 };
         if base.port == default_port {
@@ -573,13 +577,23 @@ fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
             format!("{}://{}:{}{}", base.scheme, base.host, base.port, loc)
         }
     } else {
-        format!(
-            "{}://{}:{}/{}",
-            base.scheme,
-            base.host,
-            base.port,
-            loc.trim_start_matches('/')
-        )
+        let default_port = if base.scheme == "https" { 443 } else { 80 };
+        if base.port == default_port {
+            format!(
+                "{}://{}/{}",
+                base.scheme,
+                base.host,
+                loc.trim_start_matches('/')
+            )
+        } else {
+            format!(
+                "{}://{}:{}/{}",
+                base.scheme,
+                base.host,
+                base.port,
+                loc.trim_start_matches('/')
+            )
+        }
     }
 }
 
@@ -938,6 +952,40 @@ fn sanitize_path_segment(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+fn is_symlink_or_reparse_update(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_is_strictly_under(child: &Path, root: &Path) -> bool {
+    let child_norm = crate::config::normalize_path(child);
+    let root_norm = crate::config::normalize_path(root);
+    if cfg!(windows) {
+        let c = child_norm.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let r = root_norm
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        !r.is_empty() && c.starts_with(&format!("{r}/"))
+    } else {
+        child_norm.starts_with(&root_norm) && child_norm != root_norm
+    }
+}
+
 /// Re-verify the staged binary's SHA-256 and spawn a detached updater helper that waits for
 /// `parent_pid` to exit cleanly before applying the update and relaunching Parley.
 pub fn apply_staged_update(
@@ -946,9 +994,14 @@ pub fn apply_staged_update(
     parent_pid: u32,
 ) -> Result<ApplyUpdateResult> {
     let file_path = PathBuf::from(&staged.file_path);
-    if !file_path.is_file() {
+    if !file_path.is_file() || is_symlink_or_reparse_update(&file_path) {
         return Err(ParleyError::Update(
             "Staged update file no longer exists; please download again.".to_string(),
+        ));
+    }
+    if !updates_root.is_dir() || !path_is_strictly_under(&file_path, updates_root) {
+        return Err(ParleyError::Update(
+            "Refusing to apply staged update outside the Parley updates directory.".to_string(),
         ));
     }
 
@@ -1273,6 +1326,38 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Set a string-valued WinHTTP option (`WINHTTP_OPTION_PROXY_USERNAME` / `PASSWORD`).
+///
+/// Microsoft WinHTTP specifies `dwBufferLength` in **UTF-16 characters** (not bytes) for string
+/// options, whereas `windows::Win32::Networking::WinHttp::WinHttpSetOption` passes a `&[u8]`
+/// byte length. Calling the raw Win32 ABI with the UTF-16 code-unit count avoids a 2x heap
+/// over-read and corrupted proxy credentials.
+#[cfg(windows)]
+unsafe fn winhttp_set_wide_string_option(
+    handle: *mut std::ffi::c_void,
+    option: u32,
+    value: &str,
+) -> bool {
+    #[link(name = "winhttp")]
+    extern "system" {
+        #[link_name = "WinHttpSetOption"]
+        fn winhttp_set_option_raw(
+            h_internet: *mut std::ffi::c_void,
+            dw_option: u32,
+            lp_buffer: *const std::ffi::c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+    }
+    let wide = to_wide(value);
+    let char_len = wide.len().saturating_sub(1) as u32;
+    winhttp_set_option_raw(
+        handle,
+        option,
+        wide.as_ptr() as *const std::ffi::c_void,
+        char_len,
+    ) != 0
+}
+
 fn http_get_to_writer<W, F>(
     initial_url: &str,
     accept: &str,
@@ -1481,19 +1566,17 @@ where
                 Some(&policy.to_ne_bytes()),
             );
             if let Some(u) = proxy_user.as_deref() {
-                let u_bytes: Vec<u8> = u.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-                let _ = WinHttpSetOption(
-                    Some(h_request.0 as *const c_void),
+                let _ = winhttp_set_wide_string_option(
+                    h_request.0,
                     WINHTTP_OPTION_PROXY_USERNAME,
-                    Some(&u_bytes),
+                    u,
                 );
             }
             if let Some(p) = proxy_pass.as_deref() {
-                let p_bytes: Vec<u8> = p.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-                let _ = WinHttpSetOption(
-                    Some(h_request.0 as *const c_void),
+                let _ = winhttp_set_wide_string_option(
+                    h_request.0,
                     WINHTTP_OPTION_PROXY_PASSWORD,
-                    Some(&p_bytes),
+                    p,
                 );
             }
         }
@@ -1646,8 +1729,76 @@ where
     Err(ParleyError::Update("Redirect loop exceeded limit".to_string()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CurlHttpHeaders {
+    status: u16,
+    location: Option<String>,
+    content_length: Option<u64>,
+    is_proxy_connect: bool,
+}
+
+fn find_header_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..buf.len() {
+        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, 4));
+        }
+        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\n\n" {
+            return Some((i, 2));
+        }
+    }
+    None
+}
+
+fn parse_curl_header_block(block: &[u8]) -> Result<CurlHttpHeaders> {
+    let text = String::from_utf8_lossy(block);
+    let mut lines = text.lines();
+    let status_line = lines
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| ParleyError::Update("Empty HTTP response header from curl".to_string()))?;
+    if !status_line.to_ascii_uppercase().starts_with("HTTP/") {
+        return Err(ParleyError::Update(format!(
+            "Malformed HTTP status line from curl: {status_line}"
+        )));
+    }
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            ParleyError::Update(format!("Invalid HTTP status code from curl: {status_line}"))
+        })?;
+    let is_proxy_connect =
+        status == 200 && status_line.to_ascii_lowercase().contains("connection established");
+
+    let mut location: Option<String> = None;
+    let mut content_length: Option<u64> = None;
+    for raw_line in lines {
+        let line = raw_line.trim();
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("location") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    location = Some(v.to_string());
+                }
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = val.trim().parse::<u64>() {
+                    content_length = (n > 0).then_some(n);
+                }
+            }
+        }
+    }
+    Ok(CurlHttpHeaders {
+        status,
+        location,
+        content_length,
+        is_proxy_connect,
+    })
+}
+
 fn curl_get_to_writer<W, F>(
-    url: &str,
+    initial_url: &str,
     accept: &str,
     proxy_url: &str,
     max_bytes: u64,
@@ -1660,8 +1811,30 @@ where
     F: FnMut(u64, Option<u64>),
 {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
 
+    struct ChildGuard(Option<Child>);
+    impl ChildGuard {
+        fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.0
+                .take()
+                .expect("curl child already waited")
+                .wait()
+        }
+        fn kill_and_wait(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
     let curl_bin = if cfg!(windows) {
         std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -1671,82 +1844,212 @@ where
         PathBuf::from("curl")
     };
 
-    let mut cmd = Command::new(&curl_bin);
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--max-redirs",
-        "5",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "600",
-        "--user-agent",
-        &format!("Parley/{ENGINE_VERSION}"),
-        "--header",
-        &format!("Accept: {accept}"),
-        "--header",
-        "X-GitHub-Api-Version: 2022-11-28",
-        "--proxy",
-        proxy_url,
-    ]);
-    if !allow_local_http {
-        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
-    }
-    cmd.arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut current_url = initial_url.to_string();
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    for redirect_idx in 0..=MAX_REDIRECTS {
+        let parsed = parse_and_validate_url(&current_url, allow_local_http)?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ParleyError::Update(format!("Failed spawning curl.exe for SOCKS proxy: {e}")))?;
-
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ParleyError::Update("Failed capturing curl stdout".to_string()))?;
-    let mut stderr = child.stderr.take();
-
-    let mut buf = [0u8; 64 * 1024];
-    let mut downloaded: u64 = 0;
-    loop {
-        let n = stdout.read(&mut buf)?;
-        if n == 0 {
-            break;
+        let mut cmd = Command::new(&curl_bin);
+        // Never pass `--location`: every redirect hop MUST be validated by `parse_and_validate_url`
+        // (matching WinHTTP's manual redirect policy and host allowlist).
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--include",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "600",
+            "--user-agent",
+            &format!("Parley/{ENGINE_VERSION}"),
+            "--header",
+            &format!("Accept: {accept}"),
+            "--header",
+            "X-GitHub-Api-Version: 2022-11-28",
+        ]);
+        if !proxy_url.is_empty() {
+            cmd.args(["--proxy", proxy_url]);
+        } else if allow_local_http {
+            cmd.args(["--noproxy", "*"]);
         }
-        downloaded += n as u64;
-        if downloaded > max_bytes {
-            let _ = child.kill();
+        if !allow_local_http {
+            cmd.args(["--proto", "=https"]);
+        }
+        cmd.arg("--")
+            .arg(&current_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            ParleyError::Update(format!("Failed spawning curl.exe for SOCKS proxy: {e}"))
+        })?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ParleyError::Update("Failed capturing curl stdout".to_string()))?;
+        let stderr = child.stderr.take();
+        // Drain stderr concurrently on a background thread so a noisy stderr never deadlocks the pipe.
+        let stderr_thread = std::thread::spawn(move || {
+            let mut err_buf = Vec::new();
+            if let Some(mut s) = stderr {
+                let mut limited = s.by_ref().take(64 * 1024);
+                let _ = limited.read_to_end(&mut err_buf);
+                let mut sink = [0u8; 4096];
+                while let Ok(n) = s.read(&mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&err_buf).into_owned()
+        });
+        let mut guard = ChildGuard(Some(child));
+
+        // Read HTTP header blocks before streaming any body bytes to `writer`.
+        let mut hdr_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 64 * 1024];
+        let (headers, initial_body): (CurlHttpHeaders, Vec<u8>) = loop {
+            if let Some((end_idx, sep_len)) = find_header_delimiter(&hdr_buf) {
+                let parsed_hdr = parse_curl_header_block(&hdr_buf[..end_idx])?;
+                let remainder = hdr_buf[end_idx + sep_len..].to_vec();
+                if (100..200).contains(&parsed_hdr.status) || parsed_hdr.is_proxy_connect {
+                    hdr_buf = remainder;
+                    continue;
+                }
+                break (parsed_hdr, remainder);
+            }
+            if hdr_buf.len() >= MAX_HEADER_BYTES {
+                guard.kill_and_wait();
+                let _ = stderr_thread.join();
+                return Err(ParleyError::Update(
+                    "HTTP response headers exceeded maximum allowed size".to_string(),
+                ));
+            }
+            let n = stdout.read(&mut chunk)?;
+            if n == 0 {
+                let status = guard.wait_exit()?;
+                let err_text = stderr_thread.join().unwrap_or_default();
+                return Err(ParleyError::Update(format!(
+                    "curl download failed ({}): {}",
+                    status,
+                    err_text.trim()
+                )));
+            }
+            hdr_buf.extend_from_slice(&chunk[..n]);
+        };
+
+        if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
+            guard.kill_and_wait();
+            let _ = stderr_thread.join();
+            if redirect_idx == MAX_REDIRECTS {
+                return Err(ParleyError::Update(
+                    "Too many HTTP redirects while fetching update".to_string(),
+                ));
+            }
+            let Some(loc) = headers.location else {
+                return Err(ParleyError::Update(format!(
+                    "HTTP {} redirect missing Location header",
+                    headers.status
+                )));
+            };
+            current_url = resolve_redirect_url(&parsed, &loc);
+            continue;
+        }
+
+        if headers.status == 404 {
+            guard.kill_and_wait();
+            let _ = stderr_thread.join();
+            return Err(ParleyError::Update(
+                "No published GitHub Release found yet (HTTP 404)".to_string(),
+            ));
+        }
+        if headers.status == 403 || headers.status == 429 {
+            guard.kill_and_wait();
+            let _ = stderr_thread.join();
             return Err(ParleyError::Update(format!(
-                "Download exceeded maximum allowed size ({max_bytes} bytes)"
+                "GitHub API rate limit reached (HTTP {}); please try again later",
+                headers.status
             )));
         }
-        writer.write_all(&buf[..n])?;
-        on_progress(downloaded, None);
+        if headers.status != 200 {
+            guard.kill_and_wait();
+            let _ = stderr_thread.join();
+            return Err(ParleyError::Update(format!(
+                "Unexpected HTTP {} from {}",
+                headers.status, parsed.host
+            )));
+        }
+
+        if let Some(total) = headers.content_length {
+            if total > max_bytes {
+                guard.kill_and_wait();
+                let _ = stderr_thread.join();
+                return Err(ParleyError::Update(format!(
+                    "Remote payload too large ({total} bytes > limit {max_bytes})"
+                )));
+            }
+        }
+
+        let mut downloaded: u64 = 0;
+        if !initial_body.is_empty() {
+            downloaded += initial_body.len() as u64;
+            if downloaded > max_bytes {
+                guard.kill_and_wait();
+                let _ = stderr_thread.join();
+                return Err(ParleyError::Update(format!(
+                    "Download exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+            if let Err(e) = writer.write_all(&initial_body) {
+                guard.kill_and_wait();
+                let _ = stderr_thread.join();
+                return Err(e.into());
+            }
+            on_progress(downloaded, headers.content_length);
+        }
+
+        loop {
+            let n = stdout.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            downloaded += n as u64;
+            if downloaded > max_bytes {
+                guard.kill_and_wait();
+                let _ = stderr_thread.join();
+                return Err(ParleyError::Update(format!(
+                    "Download exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+            if let Err(e) = writer.write_all(&chunk[..n]) {
+                guard.kill_and_wait();
+                let _ = stderr_thread.join();
+                return Err(e.into());
+            }
+            on_progress(downloaded, headers.content_length);
+        }
+
+        let status = guard.wait_exit()?;
+        let err_text = stderr_thread.join().unwrap_or_default();
+        if !status.success() {
+            return Err(ParleyError::Update(format!(
+                "curl download failed ({}): {}",
+                status,
+                err_text.trim()
+            )));
+        }
+        return Ok(());
     }
 
-    let status = child.wait()?;
-    if !status.success() {
-        let mut err_text = String::new();
-        if let Some(ref mut s) = stderr {
-            let _ = s.read_to_string(&mut err_text);
-        }
-        return Err(ParleyError::Update(format!(
-            "curl download failed ({}): {}",
-            status,
-            err_text.trim()
-        )));
-    }
-    Ok(())
+    Err(ParleyError::Update("Redirect loop exceeded limit".to_string()))
 }
 
 #[cfg(test)]
@@ -2050,5 +2353,117 @@ mod tests {
             .exists());
 
         drop(server);
+    }
+
+    #[test]
+    fn redirect_resolution_handles_case_protocol_relative_and_default_ports() {
+        let base = parse_and_validate_url("https://github.com/aileboeth/Parley/releases/latest", false).unwrap();
+        assert_eq!(
+            resolve_redirect_url(&base, "HTTPS://objects.githubusercontent.com/pkg.exe"),
+            "HTTPS://objects.githubusercontent.com/pkg.exe"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "//objects.githubusercontent.com/pkg.exe"),
+            "https://objects.githubusercontent.com/pkg.exe"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "/aileboeth/Parley/releases/tag/v0.2.0"),
+            "https://github.com/aileboeth/Parley/releases/tag/v0.2.0"
+        );
+        // Verify resolved protocol-relative URL validates against trusted host allowlist
+        let resolved = resolve_redirect_url(&base, "//evil.example.com/pwn.exe");
+        assert!(parse_and_validate_url(&resolved, false).is_err());
+    }
+
+    #[test]
+    fn parse_curl_header_block_handles_redirects_and_tunnel_preamble() {
+        let proxy_hdr = b"HTTP/1.1 200 Connection established\r\n\r\n";
+        let h = parse_curl_header_block(proxy_hdr).unwrap();
+        assert_eq!(h.status, 200);
+        assert!(h.is_proxy_connect);
+        assert!(h.location.is_none());
+        assert!(h.content_length.is_none());
+
+        let redir_hdr = b"HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/a.exe\r\nContent-Length: 0\r\n\r\n";
+        let h2 = parse_curl_header_block(redir_hdr).unwrap();
+        assert_eq!(h2.status, 302);
+        assert!(!h2.is_proxy_connect);
+        assert_eq!(h2.location.as_deref(), Some("https://evil.example.com/a.exe"));
+        assert!(h2.content_length.is_none());
+    }
+
+    #[test]
+    fn curl_transport_blocks_untrusted_redirect_host() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        if !std::path::Path::new(r"C:\Windows\System32\curl.exe").is_file()
+            && which::which("curl").is_err()
+        {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/evil-redirect", addr.port());
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/pwn.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let mut sink = Vec::new();
+        let err = curl_get_to_writer(
+            &url,
+            "application/octet-stream",
+            "",
+            1024 * 1024,
+            true,
+            &mut |_, _| {},
+            &mut sink,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Blocked untrusted update host") || msg.contains("evil.example.com"),
+            "Expected untrusted redirect host error, got: {msg}"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn apply_staged_update_rejects_file_outside_updates_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let updates_root = tmp.path().join("updates");
+        std::fs::create_dir_all(&updates_root).unwrap();
+        let outside = tmp.path().join("outside-installer.exe");
+        std::fs::write(&outside, b"MZfake").unwrap();
+        let sha = compute_file_sha256(&outside).unwrap();
+
+        let staged = StagedUpdate {
+            version: "0.2.0".to_string(),
+            install_kind: InstallKind::Installed,
+            asset_name: "Parley-0.2.0-x64-setup.exe".to_string(),
+            file_path: outside.to_string_lossy().to_string(),
+            sha256: sha,
+            size_bytes: 6,
+        };
+        let err = apply_staged_update(&staged, &updates_root, std::process::id()).unwrap_err();
+        assert!(
+            err.to_string().contains("outside the Parley updates directory"),
+            "unexpected error: {err}"
+        );
     }
 }

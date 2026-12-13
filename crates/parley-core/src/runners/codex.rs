@@ -2,14 +2,16 @@
 //! with universal Codex Shadow Home isolation, accurate OpenAI token accounting
 //! (non-double-counted `cached_input_tokens`), and typed session error classification.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::codex_sync::{prepare_codex_shadow_home, resolve_source_codex_home};
-use crate::config::ParleyConfig;
+use crate::config::{normalize_path, ParleyConfig};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
@@ -22,6 +24,37 @@ use crate::win_job::{run_process_in_job, ProcessCommand, ProcessResult, RunProce
 
 /// Safe per-section byte budget for Codex `developer_instructions` (below Codex's 4KB truncation cap).
 pub const MAX_CODEX_DEVELOPER_INSTRUCTIONS_BYTES: usize = 3_900;
+
+/// Validate a Codex thread/session ID before passing it to `codex delete --force -- <id>`.
+pub fn is_safe_codex_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 128
+        && !sid.starts_with('-')
+        && !sid.contains("..")
+        && sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Mirror `prepare_codex_shadow_home`'s isolation check so `cleanup_session` targets the exact
+/// same Codex home directory that `run_turn` actually used (instead of assuming `codex-home`
+/// being an existing directory implies isolation was active).
+pub fn should_use_codex_shadow_home(cfg: &ParleyConfig, source_override: Option<&Path>) -> bool {
+    if !cfg.isolate_codex_home {
+        return false;
+    }
+    let shadow_home = cfg.codex_home();
+    if !shadow_home.is_dir() {
+        return false;
+    }
+    let source = source_override
+        .map(PathBuf::from)
+        .or_else(|| resolve_source_codex_home(&shadow_home));
+    match source {
+        Some(src) if src.is_dir() => normalize_path(&src) != normalize_path(&shadow_home),
+        _ => false,
+    }
+}
 
 /// Locate `codex.exe` from PATH or dynamically from the Windows `OpenAI.Codex` AppX package.
 pub fn find_codex_binary() -> Option<String> {
@@ -335,9 +368,16 @@ impl CodexRunner {
             argv.push("-m".to_string());
             argv.push(req.model.clone());
         }
-        if !req.effort.is_empty() {
+        let effort = req.effort.trim();
+        if !effort.is_empty() {
+            if effort.chars().any(|c| c.is_control()) {
+                return Err(ParleyError::InvalidInput(
+                    "Invalid Codex reasoning effort value".to_string(),
+                ));
+            }
+            let encoded_effort = serde_json::to_string(effort)?;
             argv.push("-c".to_string());
-            argv.push(format!("model_reasoning_effort=\"{}\"", req.effort));
+            argv.push(format!("model_reasoning_effort={encoded_effort}"));
         }
         if let Some(sf) = schema_file {
             argv.push("--output-schema".to_string());
@@ -544,32 +584,39 @@ impl VendorRunner for CodexRunner {
         {
             (Some(true), Some("chatgpt".to_string()))
         } else if let Some(bin) = exe.as_deref() {
-            let mut cmd = Command::new(bin);
-            cmd.args(["login", "status"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            match cmd.output() {
-                Ok(out) if out.status.success() => (Some(true), Some("chatgpt".to_string())),
-                Ok(out) => {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                    .to_ascii_lowercase();
+            let mut env: HashMap<String, String> = std::env::vars().collect();
+            sanitize_claude_env(&mut env);
+            env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
+            env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            match run_process_in_job(RunProcessOptions {
+                cmd: ProcessCommand::Argv(vec![
+                    bin.to_string(),
+                    "login".to_string(),
+                    "status".to_string(),
+                ]),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 5.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            }) {
+                Ok(res) if !res.timed_out && res.exit_code == 0 => {
+                    (Some(true), Some("chatgpt".to_string()))
+                }
+                Ok(res) if !res.timed_out => {
+                    let combined =
+                        format!("{}\n{}", res.stdout_lines.join("\n"), res.stderr_text)
+                            .to_ascii_lowercase();
                     if combined.contains("not logged in") {
                         (Some(false), None)
                     } else {
                         (None, None)
                     }
                 }
-                Err(_) => (None, None),
+                _ => (None, None),
             }
         } else {
             (None, None)
@@ -610,11 +657,22 @@ impl VendorRunner for CodexRunner {
             Some(s) => Some(self.write_schema_file(req.kind.as_str(), s)?),
             None => None,
         };
-        let last_msg_file = req
-            .log_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!("turn_{}_last.txt", req.turn_no));
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let last_msg_dir = req.log_path.parent().unwrap_or_else(|| Path::new("."));
+        let _ = std::fs::create_dir_all(last_msg_dir);
+        let last_msg_file = last_msg_dir.join(format!(
+            "turn_{}_last_{}.txt",
+            req.turn_no,
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&last_msg_file);
+        let _last_msg_guard = TempFileGuard(last_msg_file.clone());
 
         let argv = self.build_argv(req, schema_file.as_deref(), &last_msg_file)?;
         let mut env = build_seat_env(
@@ -651,19 +709,8 @@ impl VendorRunner for CodexRunner {
     }
 
     fn cleanup_session(&self, session_id: &str, _worktree_path: Option<&Path>) -> CleanupResult {
-        let Some(exe) = self.binary() else {
-            return CleanupResult {
-                cleaned: false,
-                reason: "codex binary not found".to_string(),
-                session_id: session_id.to_string(),
-                removed: Vec::new(),
-                errors: Vec::new(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-            };
-        };
-        if session_id.trim().is_empty() {
+        let sid = session_id.trim();
+        if sid.is_empty() {
             return CleanupResult {
                 cleaned: true,
                 reason: "no session_id to delete".to_string(),
@@ -675,53 +722,98 @@ impl VendorRunner for CodexRunner {
                 stderr: String::new(),
             };
         }
+        if !is_safe_codex_session_id(sid) {
+            return CleanupResult {
+                cleaned: false,
+                reason: format!("Refused: unexpected codex session id {sid:?}"),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+        }
+        let Some(exe) = self.binary() else {
+            return CleanupResult {
+                cleaned: false,
+                reason: "codex binary not found".to_string(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+        };
 
-        let mut cmd = Command::new(&exe);
-        cmd.args(["delete", "--force", session_id])
-            .env("NO_PROXY", "127.0.0.1,localhost,::1")
-            .env("no_proxy", "127.0.0.1,localhost,::1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        sanitize_claude_env(&mut env);
+        env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
+        env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
 
         let cfg = self.cfg();
-        let shadow_home = cfg.codex_home();
-        if cfg.isolate_codex_home && shadow_home.is_dir() {
-            cmd.env("CODEX_HOME", &shadow_home);
+        if should_use_codex_shadow_home(&cfg, None) {
+            env.retain(|k, _| !k.eq_ignore_ascii_case("CODEX_HOME"));
+            env.insert(
+                "CODEX_HOME".to_string(),
+                cfg.codex_home().to_string_lossy().to_string(),
+            );
         }
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-
-        match cmd.output() {
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                CleanupResult {
-                    cleaned: code == 0,
-                    reason: String::new(),
-                    session_id: session_id.to_string(),
-                    removed: Vec::new(),
-                    errors: Vec::new(),
-                    exit_code: Some(code),
-                    stdout: String::from_utf8_lossy(&out.stdout)
-                        .trim()
-                        .chars()
-                        .take(300)
-                        .collect(),
-                    stderr: String::from_utf8_lossy(&out.stderr)
-                        .trim()
-                        .chars()
-                        .take(300)
-                        .collect(),
-                }
-            }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match run_process_in_job(RunProcessOptions {
+            cmd: ProcessCommand::Argv(vec![
+                exe,
+                "delete".to_string(),
+                "--force".to_string(),
+                "--".to_string(),
+                sid.to_string(),
+            ]),
+            cwd: &cwd,
+            env: &env,
+            stdin_text: None,
+            timeout_sec: 15.0,
+            log_path: None,
+            cancel: None,
+            on_stdout_line: None,
+        }) {
+            Ok(res) if res.timed_out => CleanupResult {
+                cleaned: false,
+                reason: "codex delete timed out after 15s".to_string(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: vec!["codex delete timed out after 15s".to_string()],
+                exit_code: Some(res.exit_code),
+                stdout: res
+                    .stdout_lines
+                    .join("\n")
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect(),
+                stderr: res.stderr_text.trim().chars().take(300).collect(),
+            },
+            Ok(res) => CleanupResult {
+                cleaned: res.exit_code == 0,
+                reason: String::new(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: Some(res.exit_code),
+                stdout: res
+                    .stdout_lines
+                    .join("\n")
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect(),
+                stderr: res.stderr_text.trim().chars().take(300).collect(),
+            },
             Err(e) => CleanupResult {
                 cleaned: false,
                 reason: e.to_string(),
-                session_id: session_id.to_string(),
+                session_id: sid.to_string(),
                 removed: Vec::new(),
                 errors: vec![e.to_string()],
                 exit_code: None,

@@ -641,3 +641,106 @@ fn win_job_flags_and_trailing_stdout_drain() {
     assert_eq!(res.exit_code, 0);
     assert!(res.stdout_lines.iter().any(|l| l.contains("\"seq\":3")));
 }
+
+#[test]
+fn copy_bootstrap_files_rejects_traversal_and_non_ignored_files() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    // Add `.env.local` to .gitignore, keep `plain.txt` non-ignored, and put a file outside repo.
+    std::fs::write(repo.join(".gitignore"), "ignored_cache/\n.env.local\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "ignore env local"], true).unwrap();
+
+    std::fs::write(repo.join(".env.local"), "LOCAL_PORT=9999\n").unwrap();
+    std::fs::write(repo.join("plain.txt"), "not ignored\n").unwrap();
+    std::fs::write(tmp.path().join("outside_secret.txt"), "outside\n").unwrap();
+
+    let mut rcfg = RepoConfig::default();
+    rcfg.bootstrap_files = vec![
+        "../outside_secret.txt".to_string(),
+        "plain.txt".to_string(),
+        ".env.local".to_string(),
+    ];
+
+    let prep = wm
+        .prepare_branch_for_turn(&cfg, &repo, "claude", "parley/boot-test", "main", true, &rcfg)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(prep.worktree_path.join(".env.local")).unwrap(),
+        "LOCAL_PORT=9999\n"
+    );
+    assert!(
+        !prep.worktree_path.join("plain.txt").exists(),
+        "non-gitignored bootstrap file must NOT be copied into a fresh slot"
+    );
+    assert!(
+        !prep.worktree_path.join("outside_secret.txt").exists(),
+        "path traversal outside repo must be rejected"
+    );
+    assert!(
+        get_dirty_files(&prep.worktree_path).unwrap().is_empty(),
+        "fresh slot must remain clean after copying gitignored bootstrap files"
+    );
+}
+
+#[test]
+fn overlay_working_tree_preserves_non_utf8_bytes_and_no_implicit_lockfile_install() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let storage = Arc::new(Storage::open(cfg.db_path(), cfg.jobs_dir()).unwrap());
+    let wm = WorktreeManager::new(storage);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_repo(&repo);
+
+    // Commit a lockfile AND a binary/non-UTF-8 file; default RepoConfig has empty install_cmds,
+    // so preparing a branch must NEVER run an implicit package installer.
+    std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+    std::fs::write(repo.join("gbk.txt"), b"ascii-init\n").unwrap();
+    run_git(&repo, &["add", "-A"], true).unwrap();
+    run_git(&repo, &["commit", "-m", "add lockfile and gbk"], true).unwrap();
+
+    let rcfg = RepoConfig::default();
+    assert!(rcfg.install_cmds.is_empty());
+    let prep = wm
+        .prepare_branch_for_turn(&cfg, &repo, "codex", "parley/no-auto-install", "main", true, &rcfg)
+        .unwrap();
+    assert!(
+        !prep.worktree_path.join("node_modules").exists(),
+        "must not auto-execute implicit npm ci when install_cmds is empty"
+    );
+
+    // Modify gbk.txt with raw non-UTF-8 GBK bytes (no trailing LF so Windows core.autocrlf
+    // does not alter line endings) and verify the non-UTF-8 bytes survive losslessly (no U+FFFD).
+    let raw_bytes: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, 0xFF, 0xFE];
+    std::fs::write(repo.join("gbk.txt"), &raw_bytes).unwrap();
+    let snap = wm
+        .prepare_readonly_snapshot(
+            &cfg,
+            &repo,
+            "codex",
+            &parley_core::git_ops::SnapshotBase::WorkingTree,
+        )
+        .unwrap();
+    assert!(
+        snap.warnings.is_empty(),
+        "unexpected overlay warnings: {:?}",
+        snap.warnings
+    );
+    assert_eq!(
+        std::fs::read(snap.path.join("gbk.txt")).unwrap(),
+        raw_bytes,
+        "non-UTF-8 tracked edits must overlay losslessly without UTF-8 replacement corruption"
+    );
+}

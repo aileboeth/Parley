@@ -99,7 +99,7 @@ process.stdin.on('end', () => {
       deny('Parley read-only turn: empty shell command blocked.');
       return;
     }
-    const forbidden = /(?:[<>|&;\r\n`]|\$\(|--output\b|\bgit\s+(?:-c\b|--config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
+    const forbidden = /(?:[<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\b|--config(?:-env)?\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
     if (forbidden.test(cmd)) {
       deny('Parley read-only turn: write-capable, piped, or chained shell command blocked.');
       return;
@@ -175,7 +175,7 @@ if tool in {"Bash", "PowerShell"}:
     if not cmd:
         deny("Parley read-only turn: empty shell command blocked.")
     forbidden = re.compile(
-        r"(?:[<>|&;\r\n`]|\$\(|--output\b|\bgit\s+(?:-c\b|--config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
+        r"(?:[<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\b|--config(?:-env)?\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
         re.IGNORECASE,
     )
     if forbidden.search(cmd):
@@ -231,7 +231,7 @@ if ($tool -in @("Bash", "PowerShell")) {
   if ([string]::IsNullOrEmpty($cmd)) {
     Deny "Parley read-only turn: empty shell command blocked."
   }
-  if ($cmd -match '(?i)(?:[<>|&;\r\n`]|\$\(|--output\b|\bgit\s+(?:-c\b|--config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
+  if ($cmd -match '(?i)(?:[<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\b|--config(?:-env)?\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
     Deny "Parley read-only turn: write-capable, piped, or chained shell command blocked."
   }
   $lower = $cmd.ToLowerInvariant()
@@ -895,6 +895,37 @@ impl ClaudeRunner {
         Ok(dest)
     }
 
+    /// Materialize Parley's managed runtime `--settings` file for isolated Claude home turns
+    /// (paired with `--setting-sources ""`), carrying the synced `env`/provider settings from
+    /// `<claude_home>/settings.json` while preventing untrusted repository `.claude/settings.json`
+    /// hooks from executing, and optionally attaching Parley's `PreToolUse` read-only guard.
+    pub fn ensure_isolated_runtime_settings(&self, attach_readonly_guard: bool) -> Result<PathBuf> {
+        let _guard = readonly_hook_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cfg = self.cfg();
+        let hooks_dir = cfg.hooks_dir();
+        let guard_cmd = if attach_readonly_guard {
+            Some(self.ensure_readonly_guard_cmd()?)
+        } else {
+            None
+        };
+        let filename = if attach_readonly_guard {
+            "claude-isolated-settings-ro.json"
+        } else {
+            "claude-isolated-settings.json"
+        };
+        let dest = hooks_dir.join(filename);
+        let isolated_src = cfg.claude_home().join("settings.json");
+        let _ = write_claude_runtime_settings(
+            &dest,
+            &cfg.claude_home(),
+            Some(&isolated_src),
+            guard_cmd.as_deref(),
+        )?;
+        Ok(dest)
+    }
+
     pub fn build_argv(&self, req: &TurnRequest, assigned_session_id: &str) -> Result<Vec<String>> {
         self.build_argv_with_managed_mcp_path(
             req,
@@ -957,8 +988,21 @@ impl ClaudeRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            argv.push("--append-system-prompt".to_string());
-            argv.push(sp.to_string());
+            if is_cmd_shim(Path::new(&argv[0])) && sp.contains(['\n', '\r']) {
+                // Rust on Windows rejects newline characters in `.cmd`/`.bat` arguments
+                // (CVE-2024-24576). Stage multiline prompts in a file and pass
+                // `--append-system-prompt-file` instead.
+                let spills_dir = self.cfg().spills_dir();
+                std::fs::create_dir_all(&spills_dir)?;
+                let sp_file = spills_dir
+                    .join(format!("claude_sysprompt_{}.txt", Uuid::new_v4().simple()));
+                atomic_write_file(&sp_file, sp.as_bytes())?;
+                argv.push("--append-system-prompt-file".to_string());
+                argv.push(sp_file.to_string_lossy().to_string());
+            } else {
+                argv.push("--append-system-prompt".to_string());
+                argv.push(sp.to_string());
+            }
         }
 
         if req.is_ephemeral() {
@@ -975,16 +1019,19 @@ impl ClaudeRunner {
         let isolate = cfg.isolate_claude_home;
         let need_ro_hook = !req.disable_all_tools && req.readonly;
 
-        if !isolate {
-            // System Default mode (Orca-style): reuse the user's real Claude Code login directly
-            // without duplicating OAuth tokens, while suppressing user hooks & plugins via
-            // `--setting-sources ""` and injecting ONLY sanitized runtime settings via `--settings`.
-            argv.push("--setting-sources".to_string());
-            argv.push(String::new());
-            let runtime_settings = self.ensure_runtime_settings(need_ro_hook)?;
-            argv.push("--settings".to_string());
-            argv.push(runtime_settings.to_string_lossy().to_string());
-        }
+        // ALWAYS pass `--setting-sources ""` in BOTH System Default and Isolated modes so
+        // untrusted repositories can never execute `.claude/settings.json` / `.claude/settings.local.json`
+        // hooks (even when `ensure_claude_folder_trusted` is enabled). Safe runtime settings
+        // (`env`, provider config, and Parley's PreToolUse read-only guard) arrive solely via `--settings`.
+        argv.push("--setting-sources".to_string());
+        argv.push(String::new());
+        let runtime_settings = if isolate {
+            self.ensure_isolated_runtime_settings(need_ro_hook)?
+        } else {
+            self.ensure_runtime_settings(need_ro_hook)?
+        };
+        argv.push("--settings".to_string());
+        argv.push(runtime_settings.to_string_lossy().to_string());
 
         if req.disable_all_tools {
             // Pure-chat room: permanently zero tools; never toggles to write mode.
@@ -1005,11 +1052,6 @@ impl ClaudeRunner {
                 "--permission-prompts".to_string(),
                 "none".to_string(),
             ]);
-            if isolate && req.readonly {
-                let ro_settings = self.ensure_readonly_hook_settings()?;
-                argv.push("--settings".to_string());
-                argv.push(ro_settings.to_string_lossy().to_string());
-            }
         }
 
         if !req.model.is_empty() {
@@ -1406,14 +1448,31 @@ impl VendorRunner for ClaudeRunner {
             Uuid::new_v4().to_string()
         };
 
-        let argv = self.build_argv(req, &assigned_sid)?;
-        let mut extra: Vec<(&str, String)> = Vec::new();
-        if isolate {
-            extra.push((
-                "CLAUDE_CONFIG_DIR",
-                claude_home.to_string_lossy().to_string(),
-            ));
+        struct TempFileGuard(Option<PathBuf>);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
         }
+
+        let argv = self.build_argv(req, &assigned_sid)?;
+        let staged_sysprompt = argv
+            .windows(2)
+            .find(|w| w[0] == "--append-system-prompt-file")
+            .map(|w| PathBuf::from(&w[1]));
+        let _sysprompt_guard = TempFileGuard(staged_sysprompt);
+
+        let mut env = build_seat_env(
+            &cfg.hooks_dir(),
+            self.vendor().as_str(),
+            req.port,
+            None,
+        )?;
+        sanitize_claude_env(&mut env);
+        // Always scrub any inherited PARLEY_READONLY_EXTRA_ALLOWED_CMDS before conditionally setting it.
+        env.retain(|k, _| !k.eq_ignore_ascii_case("PARLEY_READONLY_EXTRA_ALLOWED_CMDS"));
         if req.readonly && !req.extra_allowed_cmds.is_empty() {
             let joined = req
                 .extra_allowed_cmds
@@ -1423,17 +1482,9 @@ impl VendorRunner for ClaudeRunner {
                 .collect::<Vec<_>>()
                 .join("\x1f");
             if !joined.is_empty() {
-                extra.push(("PARLEY_READONLY_EXTRA_ALLOWED_CMDS", joined));
+                env.insert("PARLEY_READONLY_EXTRA_ALLOWED_CMDS".to_string(), joined);
             }
         }
-
-        let mut env = build_seat_env(
-            &cfg.hooks_dir(),
-            self.vendor().as_str(),
-            req.port,
-            (!extra.is_empty()).then_some(extra.as_slice()),
-        )?;
-        sanitize_claude_env(&mut env);
         if isolate {
             // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
             env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));

@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -424,6 +423,16 @@ impl AgyRunner {
     }
 
     pub fn parse_stream_json(proc_res: &ProcessResult, fallback_session_id: &str) -> TurnResult {
+        Self::parse_stream_json_with_observed(proc_res, fallback_session_id).0
+    }
+
+    /// Like [`Self::parse_stream_json`], also returning the raw `observed_conv_id` emitted by
+    /// `agy` even when the turn failed/timed out/cancelled so ephemeral runs can still clean up
+    /// the created conversation on disk without exposing a dead session ID to callers.
+    pub fn parse_stream_json_with_observed(
+        proc_res: &ProcessResult,
+        fallback_session_id: &str,
+    ) -> (TurnResult, Option<String>) {
         let mut observed_conv_id: Option<String> = None;
         let mut response_text = String::new();
         let mut deltas: Vec<String> = Vec::new();
@@ -581,52 +590,56 @@ impl AgyRunner {
             String::new()
         } else if !ok && fallback_session_id.is_empty() {
             String::new()
-        } else if let Some(cid) = observed_conv_id {
-            cid
+        } else if let Some(ref cid) = observed_conv_id {
+            cid.clone()
         } else if ok {
             fallback_session_id.to_string()
         } else {
             String::new()
         };
 
-        TurnResult {
-            ok,
-            exit_code: proc_res.exit_code,
-            timed_out: proc_res.timed_out,
-            session_id,
-            raw_text,
-            structured,
-            input_tokens,
-            cache_read_tokens,
-            output_tokens,
-            duration_sec: proc_res.duration_sec,
-            error: error_msg,
-            session_error_kind,
-            last_turn_context_tokens,
-            cache_creation_tokens: None,
-        }
+        (
+            TurnResult {
+                ok,
+                exit_code: proc_res.exit_code,
+                timed_out: proc_res.timed_out,
+                session_id,
+                raw_text,
+                structured,
+                input_tokens,
+                cache_read_tokens,
+                output_tokens,
+                duration_sec: proc_res.duration_sec,
+                error: error_msg,
+                session_error_kind,
+                last_turn_context_tokens,
+                cache_creation_tokens: None,
+            },
+            observed_conv_id,
+        )
     }
 }
 
-fn configure_agy_helper_cmd(exe: &str, args: &[&str]) -> Command {
+fn run_agy_helper_bounded(exe: &str, args: &[&str], timeout_sec: f64) -> Result<ProcessResult> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     sanitize_agy_env(&mut env);
+    env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
     env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
-    env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
 
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .env_clear()
-        .envs(&env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(exe.to_string());
+    argv.extend(args.iter().map(|s| (*s).to_string()));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_process_in_job(RunProcessOptions {
+        cmd: ProcessCommand::Argv(argv),
+        cwd: &cwd,
+        env: &env,
+        stdin_text: None,
+        timeout_sec,
+        log_path: None,
+        cancel: None,
+        on_stdout_line: None,
+    })
 }
 
 impl VendorRunner for AgyRunner {
@@ -689,9 +702,20 @@ impl VendorRunner for AgyRunner {
             on_stdout_line: req.on_stdout_line.clone(),
         })?;
 
-        let result = Self::parse_stream_json(&proc_res, &req.session_id);
-        if req.is_ephemeral() && !result.session_id.is_empty() {
-            let _ = self.cleanup_session(&result.session_id, None);
+        let (mut result, observed_conv_id) =
+            Self::parse_stream_json_with_observed(&proc_res, &req.session_id);
+        if req.is_ephemeral() {
+            let cleanup_id = if !result.session_id.is_empty() {
+                Some(result.session_id.clone())
+            } else {
+                observed_conv_id
+            };
+            if let Some(cid) = cleanup_id {
+                let _ = self.cleanup_session(&cid, None);
+            }
+            if !result.ok {
+                result.session_id.clear();
+            }
         }
         Ok(result)
     }
@@ -733,28 +757,37 @@ impl VendorRunner for AgyRunner {
         };
 
         // Call `agy conversations compact -y <id>` with NO trailing instruction text.
-        let mut cmd = configure_agy_helper_cmd(&exe, &["conversations", "compact", "-y", sid]);
-        match cmd.output() {
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                CompactResult {
-                    supported: true,
-                    compacted: code == 0,
-                    session_id: sid.to_string(),
-                    exit_code: Some(code),
-                    stdout: String::from_utf8_lossy(&out.stdout)
-                        .trim()
-                        .chars()
-                        .take(300)
-                        .collect(),
-                    stderr: String::from_utf8_lossy(&out.stderr)
-                        .trim()
-                        .chars()
-                        .take(300)
-                        .collect(),
-                    reason: String::new(),
-                }
-            }
+        match run_agy_helper_bounded(&exe, &["conversations", "compact", "-y", sid], 60.0) {
+            Ok(res) if res.timed_out => CompactResult {
+                supported: true,
+                compacted: false,
+                session_id: sid.to_string(),
+                exit_code: Some(res.exit_code),
+                stdout: res
+                    .stdout_lines
+                    .join("\n")
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect(),
+                stderr: res.stderr_text.trim().chars().take(300).collect(),
+                reason: "agy conversations compact timed out after 60s".to_string(),
+            },
+            Ok(res) => CompactResult {
+                supported: true,
+                compacted: res.exit_code == 0,
+                session_id: sid.to_string(),
+                exit_code: Some(res.exit_code),
+                stdout: res
+                    .stdout_lines
+                    .join("\n")
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect(),
+                stderr: res.stderr_text.trim().chars().take(300).collect(),
+                reason: String::new(),
+            },
             Err(e) => CompactResult {
                 supported: true,
                 compacted: false,
@@ -801,22 +834,30 @@ impl VendorRunner for AgyRunner {
         let mut cli_ok = false;
 
         if let Some(exe) = find_agy_binary() {
-            let mut cmd = configure_agy_helper_cmd(&exe, &["conversations", "clean", "-y", sid]);
-            match cmd.output() {
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1);
-                    exit_code = Some(code);
-                    cli_ok = code == 0;
-                    stdout = String::from_utf8_lossy(&out.stdout)
+            match run_agy_helper_bounded(&exe, &["conversations", "clean", "-y", sid], 20.0) {
+                Ok(res) if res.timed_out => {
+                    exit_code = Some(res.exit_code);
+                    reason = "agy conversations clean timed out after 20s".to_string();
+                    stdout = res
+                        .stdout_lines
+                        .join("\n")
                         .trim()
                         .chars()
                         .take(300)
                         .collect();
-                    stderr = String::from_utf8_lossy(&out.stderr)
+                    stderr = res.stderr_text.trim().chars().take(300).collect();
+                }
+                Ok(res) => {
+                    exit_code = Some(res.exit_code);
+                    cli_ok = res.exit_code == 0;
+                    stdout = res
+                        .stdout_lines
+                        .join("\n")
                         .trim()
                         .chars()
                         .take(300)
                         .collect();
+                    stderr = res.stderr_text.trim().chars().take(300).collect();
                 }
                 Err(e) => {
                     reason = e.to_string();

@@ -475,9 +475,21 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
     .unwrap();
     assert_eq!(rw_settings_val["hooks"], json!({}));
 
-    // Opt-in isolated mode omits `--setting-sources` and passes `--settings` only on RO turns.
+    // Opt-in isolated mode ALSO passes `--setting-sources ""` and managed `--settings` on both
+    // RO and RW turns so untrusted repo `.claude/settings*.json` hooks can never execute, while
+    // preserving the isolated `claude_home/settings.json` `env` block.
     let mut iso_cfg = cfg.clone();
     iso_cfg.isolate_claude_home = true;
+    std::fs::create_dir_all(iso_cfg.claude_home()).unwrap();
+    std::fs::write(
+        iso_cfg.claude_home().join("settings.json"),
+        serde_json::json!({
+            "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:9999" },
+            "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo user-hook" }] }] }
+        })
+        .to_string(),
+    )
+    .unwrap();
     let iso_runner = ClaudeRunner::new(iso_cfg);
     let iso_ro = iso_runner
         .build_argv_for_binary(
@@ -495,9 +507,47 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
             &present_managed,
         )
         .unwrap();
-    assert!(flag_val(&iso_ro, "--setting-sources").is_none());
-    assert!(flag_val(&iso_ro, "--settings").is_some());
-    assert!(flag_val(&iso_rw, "--settings").is_none());
+    assert_eq!(flag_val(&iso_ro, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&iso_rw, "--setting-sources").as_deref(), Some(""));
+    let iso_ro_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&iso_ro, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let iso_rw_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&iso_rw, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        iso_ro_settings["env"]["ANTHROPIC_BASE_URL"],
+        "http://127.0.0.1:9999"
+    );
+    assert!(iso_ro_settings["hooks"]["PreToolUse"].is_array());
+    assert_eq!(
+        iso_rw_settings["env"]["ANTHROPIC_BASE_URL"],
+        "http://127.0.0.1:9999"
+    );
+    assert_eq!(iso_rw_settings["hooks"], json!({}));
+
+    // 2b. `.cmd` shim with multiline system_prompt uses `--append-system-prompt-file` so cmd.exe
+    // never truncates or executes lines after `\n`.
+    let mut multiline_req = sample_turn_request(Vendor::Claude, tmp.path());
+    multiline_req.readonly = true;
+    multiline_req.system_prompt = Some("Line 1\nLine 2 & calc.exe".to_string());
+    let cmd_argv = runner
+        .build_argv_for_binary(
+            r"C:\tools\claude.cmd".to_string(),
+            &multiline_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+        )
+        .unwrap();
+    assert!(flag_val(&cmd_argv, "--append-system-prompt").is_none());
+    let prompt_file = PathBuf::from(flag_val(&cmd_argv, "--append-system-prompt-file").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&prompt_file).unwrap(),
+        "Line 1\nLine 2 & calc.exe"
+    );
+    let _ = std::fs::remove_file(&prompt_file);
 
     // 3. Ephemeral session flag passes --no-session-persistence.
     let mut eph_req = sample_turn_request(Vendor::Claude, tmp.path());
@@ -549,7 +599,8 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
                 ["hookSpecificOutput"]["permissionDecision"],
             "deny"
         );
-        // Write-capable, piped, single-&, --output, and mutating git branch commands must be denied.
+        // Write-capable, piped, single-&, --output, mutating git branch, and code-executing
+        // rg/git flags (--pre, --pre-glob, --ext-diff, --textconv, --config-env) must be denied.
         for blocked_cmd in [
             "rm -rf src",
             "git status | python -c \"print(1)\"",
@@ -557,6 +608,12 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
             "git diff --output=evil.txt",
             "git branch -D main",
             "git branch new-br",
+            "rg --pre sh foo",
+            "rg --pre=sh foo",
+            "rg --pre-glob *.rs foo",
+            "git diff --ext-diff",
+            "git show --textconv HEAD:README.md",
+            "git --config-env=core.pager=EVIL status",
         ] {
             let payload = json!({
                 "tool_name": "Bash",

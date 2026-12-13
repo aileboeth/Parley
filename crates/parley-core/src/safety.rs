@@ -8,7 +8,7 @@ use regex::Regex;
 
 use crate::config::RepoConfig;
 use crate::error::Result;
-use crate::git_ops::{run_git, run_git_with_fallback_identity};
+use crate::git_ops::{run_git, run_git_bytes, run_git_with_fallback_identity};
 
 const ALLOWED_ENV_NAMES: &[&str] = &[
     ".env.example",
@@ -26,8 +26,29 @@ fn sensitive_filename_patterns() -> &'static [Regex] {
             Regex::new(r"(?i)\.(pem|key|p12|pfx|jks)$").unwrap(),
             // Parley runs its commands outside the agents' sandboxes: agents never edit it.
             Regex::new(r"(?i)(^|/)\.parley\.toml$").unwrap(),
+            // Agent harness config files that can register hooks/MCP/providers outside Parley's control.
+            Regex::new(r"(?i)(^|/)\.claude/settings(?:\.[^/]+)?\.json$").unwrap(),
+            Regex::new(r"(?i)(^|/)\.codex/config\.toml$").unwrap(),
         ]
     })
+}
+
+fn protected_config_patterns() -> &'static [Regex] {
+    static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        vec![
+            Regex::new(r"(?i)(^|/)\.parley\.toml$").unwrap(),
+            Regex::new(r"(?i)(^|/)\.claude/settings(?:\.[^/]+)?\.json$").unwrap(),
+            Regex::new(r"(?i)(^|/)\.codex/config\.toml$").unwrap(),
+        ]
+    })
+}
+
+fn is_protected_config_file(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    protected_config_patterns()
+        .iter()
+        .any(|pat| pat.is_match(&norm))
 }
 
 fn secret_content_patterns() -> &'static [(&'static str, Regex)] {
@@ -76,14 +97,15 @@ pub struct SafetyVerdict {
     pub worktree_reset_ok: bool,
 }
 
-fn is_sensitive_file(rel_posix: &str) -> bool {
-    let name = rel_posix.rsplit('/').next().unwrap_or(rel_posix).to_lowercase();
+fn is_sensitive_file(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let name = norm.rsplit('/').next().unwrap_or(&norm).to_lowercase();
     if ALLOWED_ENV_NAMES.contains(&name.as_str()) {
         return false;
     }
     sensitive_filename_patterns()
         .iter()
-        .any(|pat| pat.is_match(rel_posix))
+        .any(|pat| pat.is_match(&norm))
 }
 
 fn matches_allowed(rel_posix: &str, allowed_paths: &[String]) -> bool {
@@ -113,50 +135,66 @@ fn matches_allowed(rel_posix: &str, allowed_paths: &[String]) -> bool {
     false
 }
 
-    pub fn is_sensitive_path(rel_posix: &str) -> bool {
-        is_sensitive_file(rel_posix)
+pub fn is_sensitive_path(rel_posix: &str) -> bool {
+    is_sensitive_file(rel_posix)
+}
+
+/// Scan a specific set of modified/added/deleted paths directly on disk (used by direct-edit
+/// room mode without touching the user's git staging area).
+pub fn scan_direct_paths(
+    repo_path: &Path,
+    added_or_modified: &[String],
+    deleted: &[String],
+    repo_cfg: &RepoConfig,
+) -> (Vec<String>, Vec<String>) {
+    let mut hard_blocks = Vec::new();
+    let warnings = Vec::new();
+
+    for rel in added_or_modified {
+        let norm = rel.replace('\\', "/");
+        if is_sensitive_file(&norm) {
+            hard_blocks.push(format!("Sensitive file modified: {norm}"));
+        }
     }
 
-    /// Scan a specific set of modified/added/deleted paths directly on disk (used by direct-edit
-    /// room mode without touching the user's git staging area).
-    pub fn scan_direct_paths(
-        repo_path: &Path,
-        added_or_modified: &[String],
-        deleted: &[String],
-        repo_cfg: &RepoConfig,
-    ) -> (Vec<String>, Vec<String>) {
-        let mut hard_blocks = Vec::new();
-        let warnings = Vec::new();
-
-        for rel in added_or_modified {
-            let norm = rel.replace('\\', "/");
-            if is_sensitive_file(&norm) {
-                hard_blocks.push(format!("Sensitive file modified: {norm}"));
-            }
+    for rel in deleted {
+        let norm = rel.replace('\\', "/");
+        if is_protected_config_file(&norm) {
+            hard_blocks.push(format!("Protected config file deleted: {norm}"));
         }
+    }
 
-        if deleted.len() > repo_cfg.max_deleted_files {
-            hard_blocks.push(format!(
-                "Deleted {} files (threshold: {})",
-                deleted.len(),
-                repo_cfg.max_deleted_files
-            ));
-        }
+    if deleted.len() > repo_cfg.max_deleted_files {
+        hard_blocks.push(format!(
+            "Deleted {} files (threshold: {})",
+            deleted.len(),
+            repo_cfg.max_deleted_files
+        ));
+    }
 
-        let max_bytes = (repo_cfg.max_file_size_mb * 1024.0 * 1024.0) as u64;
-        for rel in added_or_modified {
-            let fpath = repo_path.join(rel);
-            if let Ok(meta) = std::fs::metadata(&fpath) {
-                if meta.is_file() && meta.len() > max_bytes {
+    let max_bytes = (repo_cfg.max_file_size_mb * 1024.0 * 1024.0) as u64;
+    // Scan all files up to the configured `max_file_size_mb` (capped at 64 MiB for memory safety)
+    // so 2–5 MiB text files are never silently skipped.
+    let secret_scan_cap = max_bytes.min(64 * 1024 * 1024);
+    for rel in added_or_modified {
+        let fpath = repo_path.join(rel);
+        let mut size_ok_for_scan = false;
+        if let Ok(meta) = std::fs::metadata(&fpath) {
+            if meta.is_file() {
+                if meta.len() > max_bytes {
                     let mb = meta.len() as f64 / (1024.0 * 1024.0);
                     hard_blocks.push(format!(
                         "File exceeds {:.1} MB limit: {} ({:.2} MB)",
                         repo_cfg.max_file_size_mb, rel, mb
                     ));
+                } else if meta.len() <= secret_scan_cap {
+                    size_ok_for_scan = true;
                 }
             }
+        }
+        if size_ok_for_scan {
             if let Ok(bytes) = std::fs::read(&fpath) {
-                if bytes.len() <= 2 * 1024 * 1024 && !bytes.contains(&0) {
+                if !bytes.contains(&0) {
                     let text = String::from_utf8_lossy(&bytes);
                     'lines: for line in text.lines() {
                         for (label, pat) in secret_content_patterns() {
@@ -172,9 +210,10 @@ fn matches_allowed(rel_posix: &str, allowed_paths: &[String]) -> bool {
                 }
             }
         }
-
-        (hard_blocks, warnings)
     }
+
+    (hard_blocks, warnings)
+}
 
 /// Strictly executes: `git add -A` -> scan `git diff --cached` -> block+patch+reset OR commit.
 #[allow(clippy::too_many_arguments)]
@@ -190,7 +229,11 @@ pub fn stage_scan_and_commit(
 ) -> Result<SafetyVerdict> {
     run_git(worktree_path, &["add", "-A"], true)?;
 
-    let ns = run_git(worktree_path, &["diff", "--cached", "--name-status"], true)?;
+    let ns = run_git(
+        worktree_path,
+        &["diff", "--cached", "--name-status", "--no-renames"],
+        true,
+    )?;
     let entries: Vec<&str> = ns
         .stdout
         .lines()
@@ -220,7 +263,10 @@ pub fn stage_scan_and_commit(
             continue;
         }
         let status_code = parts[0];
-        if status_code.starts_with('R') && parts.len() >= 3 {
+        if (status_code.starts_with('R') || status_code.starts_with('C')) && parts.len() >= 3 {
+            if status_code.starts_with('R') {
+                deleted_files.push(parts[1].to_string());
+            }
             let p = parts[2].to_string();
             staged_files.push(p.clone());
             added_or_modified.push(p);
@@ -242,6 +288,13 @@ pub fn stage_scan_and_commit(
         let norm = rel.replace('\\', "/");
         if is_sensitive_file(&norm) {
             hard_blocks.push(format!("Sensitive file staged: {norm}"));
+        }
+    }
+
+    for rel in &deleted_files {
+        let norm = rel.replace('\\', "/");
+        if is_protected_config_file(&norm) {
+            hard_blocks.push(format!("Protected config file deleted: {norm}"));
         }
     }
 
@@ -269,7 +322,15 @@ pub fn stage_scan_and_commit(
 
     let diff_res = run_git(
         worktree_path,
-        &["diff", "--cached", "--no-color", "-U0"],
+        &[
+            "diff",
+            "--cached",
+            "--no-color",
+            "-U0",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ],
         false,
     )?;
     let mut current_file = String::new();
@@ -315,8 +376,19 @@ pub fn stage_scan_and_commit(
     if !hard_blocks.is_empty() {
         std::fs::create_dir_all(job_dir)?;
         let patch_path = job_dir.join("blocked.patch");
-        let patch_res = run_git(worktree_path, &["diff", "--cached", "--binary"], false)?;
-        std::fs::write(&patch_path, patch_res.stdout.as_bytes())?;
+        let (_, patch_bytes, _) = run_git_bytes(
+            worktree_path,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+            false,
+        )?;
+        std::fs::write(&patch_path, &patch_bytes)?;
 
         // Clean non-ignored untracked files only (-fd, NEVER -fdx!)
         let reset_ok = run_git(worktree_path, &["reset", "--hard", "HEAD"], true).is_ok()

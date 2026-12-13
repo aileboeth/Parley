@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+use crate::claude_sync::atomic_write_file;
 use crate::error::{ParleyError, Result};
 use crate::models::{RoutingRule, SettingsSnapshot};
 
@@ -267,20 +269,37 @@ impl RepoConfig {
         self
     }
 
+    /// Parse and strictly validate `.parley.toml` bytes (UTF-8, valid TOML, valid field types).
+    pub fn parse_and_validate_bytes(bytes: &[u8]) -> std::result::Result<Self, String> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|e| format!("invalid UTF-8: {e}"))?;
+        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let value = toml::from_str::<toml::Value>(stripped)
+            .map_err(|e| format!("TOML syntax error: {e}"))?;
+        let has_parley_table = value
+            .as_table()
+            .map(|t| t.contains_key("parley"))
+            .unwrap_or(false);
+        if has_parley_table {
+            let wrapper = toml::from_str::<RepoConfigWrapper>(stripped)
+                .map_err(|e| format!("invalid [parley] section: {e}"))?;
+            let cfg = wrapper
+                .parley
+                .ok_or_else(|| "missing [parley] table".to_string())?;
+            Ok(cfg.sanitized())
+        } else {
+            toml::from_str::<RepoConfig>(stripped)
+                .map(RepoConfig::sanitized)
+                .map_err(|e| format!("invalid config fields: {e}"))
+        }
+    }
+
     pub fn load(repo_path: &Path) -> Self {
         let cfg_file = repo_path.join(".parley.toml");
-        let Ok(raw) = std::fs::read_to_string(&cfg_file) else {
+        let Ok(bytes) = std::fs::read(&cfg_file) else {
             return Self::default();
         };
-        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        if let Ok(wrapper) = toml::from_str::<RepoConfigWrapper>(stripped) {
-            if let Some(cfg) = wrapper.parley {
-                return cfg.sanitized();
-            }
-        }
-        toml::from_str::<RepoConfig>(stripped)
-            .map(RepoConfig::sanitized)
-            .unwrap_or_default()
+        Self::parse_and_validate_bytes(&bytes).unwrap_or_default()
     }
 
     pub fn to_toml_string(&self) -> String {
@@ -317,9 +336,9 @@ impl RepoConfig {
                 continue;
             }
             lines.push(String::new());
-            lines.push(format!("[parley.vendor_models.{}]", vendor));
+            lines.push(format!("[parley.vendor_models.{}]", toml_str(vendor)));
             for (k, v) in opts {
-                lines.push(format!("{} = {}", k, toml_str(v)));
+                lines.push(format!("{} = {}", toml_str(k), toml_str(v)));
             }
         }
 
@@ -328,7 +347,7 @@ impl RepoConfig {
 
     pub fn save(&self, repo_path: &Path) -> Result<PathBuf> {
         let cfg_file = repo_path.join(".parley.toml");
-        std::fs::write(&cfg_file, self.to_toml_string())?;
+        atomic_write_file(&cfg_file, self.to_toml_string().as_bytes())?;
         Ok(cfg_file)
     }
 
@@ -340,33 +359,73 @@ impl RepoConfig {
             || !self.review_extra_allowed_cmds.is_empty()
     }
 
-    fn without_commands(mut self) -> Self {
+    /// Strip all commands and reset sensitive safety/worktree knobs (`bootstrap_files`,
+    /// `lockfiles`, `max_deleted_files`, `max_file_size_mb`) to safe defaults for untrusted repos.
+    pub fn without_commands(mut self) -> Self {
+        let defaults = Self::default();
         self.test_cmd = String::new();
         self.install_cmds = BTreeMap::new();
         self.review_extra_allowed_cmds = Vec::new();
+        self.bootstrap_files = default_bootstrap_files();
+        self.lockfiles = Vec::new();
+        self.max_deleted_files = defaults.max_deleted_files;
+        self.max_file_size_mb = defaults.max_file_size_mb;
         self
     }
 
-    /// The repository's config for running turns and jobs. Commands from `.parley.toml` are
-    /// kept only when the user trusted that exact file content (a cloned repository, or an agent
-    /// that edited the file, must not get commands run outside the sandbox); otherwise they are
-    /// dropped and a warning says so.
+    /// The repository's config for running turns and jobs. Commands (and safety-sensitive fields)
+    /// from `.parley.toml` are kept only when the user trusted that exact file content; otherwise
+    /// they are dropped/reset to safe defaults and a warning says so when commands were requested.
+    ///
+    /// Reads `.parley.toml` once and both hashes and parses that exact buffer (TOCTOU-free).
     pub fn load_for_run(parley: &ParleyConfig, repo_path: &Path) -> (Self, Option<String>) {
-        let cfg = Self::load(repo_path);
-        if !cfg.has_commands() {
+        let cfg_file = repo_path.join(".parley.toml");
+        let bytes = match std::fs::read(&cfg_file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(e) => {
+                return (
+                    Self::default().without_commands(),
+                    Some(format!(
+                        "无法读取仓库的 .parley.toml（{e}），已改用默认安全配置并跳过其中的命令。"
+                    )),
+                );
+            }
+        };
+
+        let fingerprint = repo_config_sha256(&bytes);
+        let cfg = match Self::parse_and_validate_bytes(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    Self::default().without_commands(),
+                    Some(format!(
+                        "仓库的 .parley.toml 格式无效（{e}），已改用默认安全配置并跳过其中的命令。"
+                    )),
+                );
+            }
+        };
+
+        let trusted = is_fingerprint_trusted(parley, repo_path, &fingerprint);
+        if trusted {
             return (cfg, None);
         }
-        let trust = repo_config_trust(parley, repo_path);
-        if trust.trusted {
-            return (cfg, None);
+
+        let had_commands = cfg.has_commands();
+        let safe = cfg.without_commands();
+        if had_commands {
+            (
+                safe,
+                Some(
+                    "仓库的 .parley.toml 要求 Parley 运行命令（test_cmd / install_cmds / 额外放行的命令），这份配置你还没信任过（或信任后被改过），所以这次没有用它们。到群设置里看过内容再点「信任」。"
+                        .to_string(),
+                ),
+            )
+        } else {
+            (safe, None)
         }
-        (
-            cfg.without_commands(),
-            Some(
-                "仓库的 .parley.toml 要求 Parley 运行命令（test_cmd / install_cmds / 额外放行的命令），这份配置你还没信任过（或信任后被改过），所以这次没有用它们。到群设置里看过内容再点「信任」。"
-                    .to_string(),
-            ),
-        )
     }
 }
 
@@ -385,6 +444,14 @@ pub struct RepoConfigTrust {
     pub test_cmd: String,
     pub install_cmds: BTreeMap<String, String>,
     pub review_extra_allowed_cmds: Vec<String>,
+    /// Present when `.parley.toml` exists on disk but could not be read or parsed as valid TOML.
+    #[serde(default)]
+    pub parse_error: Option<String>,
+}
+
+fn trust_store_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn trust_store_path(parley: &ParleyConfig) -> PathBuf {
@@ -400,51 +467,159 @@ fn trust_key(repo_path: &Path) -> String {
     }
 }
 
-fn load_trust_store(parley: &ParleyConfig) -> BTreeMap<String, String> {
-    std::fs::read_to_string(trust_store_path(parley))
+fn load_trust_store_strict(parley: &ParleyConfig) -> Result<BTreeMap<String, String>> {
+    let path = trust_store_path(parley);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+    if clean.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str::<BTreeMap<String, String>>(clean).map_err(|e| {
+        ParleyError::InvalidInput(format!(
+            "Refusing to overwrite corrupted trust store {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn is_fingerprint_trusted(parley: &ParleyConfig, repo_path: &Path, fingerprint: &str) -> bool {
+    if fingerprint.is_empty() {
+        return false;
+    }
+    let _guard = trust_store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_trust_store_strict(parley)
         .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .and_then(|store| store.get(&trust_key(repo_path)).cloned())
+        .map(|stored| stored == fingerprint)
+        .unwrap_or(false)
 }
 
-fn repo_config_fingerprint(repo_path: &Path) -> Option<String> {
+/// Compute lowercase hex SHA-256 of raw `.parley.toml` bytes.
+pub fn repo_config_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(repo_path.join(".parley.toml")).ok()?;
-    Some(format!("{:x}", Sha256::digest(&bytes)))
+    format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Whether the commands in `<repo>/.parley.toml` may run, and what they are.
-pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigTrust {
-    let cfg = RepoConfig::load(repo_path);
-    let fingerprint = repo_config_fingerprint(repo_path).unwrap_or_default();
-    let trusted = !fingerprint.is_empty()
-        && load_trust_store(parley).get(&trust_key(repo_path)) == Some(&fingerprint);
+fn build_trust_snapshot(
+    repo_path: &Path,
+    cfg: RepoConfig,
+    fingerprint: String,
+    trusted: bool,
+    parse_error: Option<String>,
+) -> RepoConfigTrust {
     RepoConfigTrust {
         repo_path: repo_path.to_string_lossy().to_string(),
-        exists: !fingerprint.is_empty(),
-        has_commands: cfg.has_commands(),
-        trusted,
+        exists: true,
+        has_commands: parse_error.is_none() && cfg.has_commands(),
+        trusted: parse_error.is_none() && trusted,
         fingerprint,
-        test_cmd: cfg.test_cmd,
-        install_cmds: cfg.install_cmds,
-        review_extra_allowed_cmds: cfg.review_extra_allowed_cmds,
+        test_cmd: if parse_error.is_none() {
+            cfg.test_cmd
+        } else {
+            String::new()
+        },
+        install_cmds: if parse_error.is_none() {
+            cfg.install_cmds
+        } else {
+            BTreeMap::new()
+        },
+        review_extra_allowed_cmds: if parse_error.is_none() {
+            cfg.review_extra_allowed_cmds
+        } else {
+            Vec::new()
+        },
+        parse_error,
     }
 }
 
+/// Whether the commands in `<repo>/.parley.toml` may run, and what they are.
+///
+/// Reads `.parley.toml` once so the returned commands and `fingerprint` always describe the exact
+/// same bytes (TOCTOU-free).
+pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigTrust {
+    let cfg_file = repo_path.join(".parley.toml");
+    let bytes = match std::fs::read(&cfg_file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return RepoConfigTrust {
+                repo_path: repo_path.to_string_lossy().to_string(),
+                exists: false,
+                ..Default::default()
+            };
+        }
+        Err(e) => {
+            return RepoConfigTrust {
+                repo_path: repo_path.to_string_lossy().to_string(),
+                exists: cfg_file.exists(),
+                parse_error: Some(format!("Failed to read .parley.toml: {e}")),
+                ..Default::default()
+            };
+        }
+    };
+
+    let fingerprint = repo_config_sha256(&bytes);
+    let (cfg, parse_error) = match RepoConfig::parse_and_validate_bytes(&bytes) {
+        Ok(c) => (c, None),
+        Err(err) => (RepoConfig::default(), Some(err)),
+    };
+    let trusted = parse_error.is_none() && is_fingerprint_trusted(parley, repo_path, &fingerprint);
+    build_trust_snapshot(repo_path, cfg, fingerprint, trusted, parse_error)
+}
+
+/// Trust the exact validated bytes written for `<repo>/.parley.toml` (e.g. from `update_repo_config`),
+/// avoiding any disk re-read TOCTOU window.
+pub fn trust_repo_config_bytes(
+    parley: &ParleyConfig,
+    repo_path: &Path,
+    bytes: &[u8],
+) -> Result<RepoConfigTrust> {
+    let cfg = RepoConfig::parse_and_validate_bytes(bytes).map_err(|e| {
+        ParleyError::InvalidInput(format!("Cannot trust invalid .parley.toml: {e}"))
+    })?;
+    let current = repo_config_sha256(bytes);
+
+    let _guard = trust_store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_trust_store_strict(parley)?;
+    store.insert(trust_key(repo_path), current.clone());
+    let path = trust_store_path(parley);
+    let serialized = serde_json::to_vec_pretty(&store)?;
+    atomic_write_file(&path, &serialized)?;
+    Ok(build_trust_snapshot(repo_path, cfg, current, true, None))
+}
+
 /// Trust the current content of `<repo>/.parley.toml`. With `expected_fingerprint`, refuse
-/// when the file changed after the user looked at it.
+/// whenever the file does not match that exact SHA-256 (including an empty string).
 pub fn trust_repo_config(
     parley: &ParleyConfig,
     repo_path: &Path,
     expected_fingerprint: Option<&str>,
 ) -> Result<RepoConfigTrust> {
-    let Some(current) = repo_config_fingerprint(repo_path) else {
-        return Err(ParleyError::NotFound(format!(
-            "{} has no .parley.toml",
-            repo_path.display()
-        )));
+    let cfg_file = repo_path.join(".parley.toml");
+    let bytes = match std::fs::read(&cfg_file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ParleyError::NotFound(format!(
+                "{} has no .parley.toml",
+                repo_path.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
     };
-    if let Some(expected) = expected_fingerprint.filter(|s| !s.is_empty()) {
+
+    let cfg = RepoConfig::parse_and_validate_bytes(&bytes).map_err(|e| {
+        ParleyError::InvalidInput(format!("Cannot trust invalid .parley.toml: {e}"))
+    })?;
+    let current = repo_config_sha256(&bytes);
+
+    if let Some(expected) = expected_fingerprint {
         if expected != current {
             return Err(ParleyError::Conflict(
                 ".parley.toml changed after you reviewed it; look at it again before trusting"
@@ -452,14 +627,16 @@ pub fn trust_repo_config(
             ));
         }
     }
-    let mut store = load_trust_store(parley);
-    store.insert(trust_key(repo_path), current);
+
+    let _guard = trust_store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_trust_store_strict(parley)?;
+    store.insert(trust_key(repo_path), current.clone());
     let path = trust_store_path(parley);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
-    Ok(repo_config_trust(parley, repo_path))
+    let serialized = serde_json::to_vec_pretty(&store)?;
+    atomic_write_file(&path, &serialized)?;
+    Ok(build_trust_snapshot(repo_path, cfg, current, true, None))
 }
 
 pub fn default_isolate_codex_home() -> bool {
@@ -809,7 +986,7 @@ impl ParleyConfig {
 
         lines.push("[vendor_ports]".to_string());
         for (v, port) in &self.vendor_ports {
-            lines.push(format!("{} = {}", v, port));
+            lines.push(format!("{} = {}", toml_str(v), port));
         }
 
         for (v, opts) in &self.default_vendor_models {
@@ -817,10 +994,10 @@ impl ParleyConfig {
                 continue;
             }
             lines.push(String::new());
-            lines.push(format!("[vendor_models.{}]", v));
+            lines.push(format!("[vendor_models.{}]", toml_str(v)));
             for (k, val) in opts {
                 if !val.trim().is_empty() {
-                    lines.push(format!("{} = {}", k, toml_str(val.trim())));
+                    lines.push(format!("{} = {}", toml_str(k), toml_str(val.trim())));
                 }
             }
         }
@@ -834,8 +1011,7 @@ impl ParleyConfig {
         }
 
         let target = self.global_config_path();
-        std::fs::write(&target, lines.join("\n") + "\n")
-            .map_err(|e| ParleyError::Io(e))?;
+        atomic_write_file(&target, (lines.join("\n") + "\n").as_bytes())?;
         Ok(target)
     }
 

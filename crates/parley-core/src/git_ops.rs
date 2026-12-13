@@ -2,8 +2,9 @@
 //! lockfile hash sync, and non-invasive `GIT_CONFIG_COUNT=2` push blocking.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -21,16 +22,6 @@ pub struct GitOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-}
-
-fn default_lockfile_install_cmd(name: &str) -> Option<&'static [&'static str]> {
-    match name {
-        "package-lock.json" => Some(&["npm", "ci"]),
-        "pnpm-lock.yaml" => Some(&["pnpm", "install", "--frozen-lockfile"]),
-        "yarn.lock" => Some(&["yarn", "install", "--frozen-lockfile"]),
-        "uv.lock" => Some(&["uv", "sync"]),
-        _ => None,
-    }
 }
 
 /// Create the global seat-only pre-push rejection hook (never modifies any target repo).
@@ -72,28 +63,33 @@ pub fn build_seat_env(
     ensure_pre_push_hook(hooks_dir)?;
     let mut env: HashMap<String, String> = std::env::vars().collect();
     remove_env_key_ci(&mut env, "GIT_ASK_YESNO");
-    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
-    env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
+    set_env_key_canonical(&mut env, "NO_PROXY", "127.0.0.1,localhost,::1".to_string());
+    #[cfg(not(windows))]
+    {
+        env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
+    }
     set_env_key_canonical(&mut env, "GIT_TERMINAL_PROMPT", "0".to_string());
-    env.insert("PYTHONUTF8".to_string(), "1".to_string());
-    env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
-    env.insert("PARLEY_SEAT".to_string(), vendor.to_string());
-    env.insert("PORT".to_string(), port.to_string());
-    env.insert("GIT_CONFIG_COUNT".to_string(), "2".to_string());
-    env.insert("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string());
-    env.insert(
-        "GIT_CONFIG_VALUE_0".to_string(),
+    set_env_key_canonical(&mut env, "PYTHONUTF8", "1".to_string());
+    set_env_key_canonical(&mut env, "PYTHONIOENCODING", "utf-8".to_string());
+    set_env_key_canonical(&mut env, "PARLEY_SEAT", vendor.to_string());
+    set_env_key_canonical(&mut env, "PORT", port.to_string());
+    set_env_key_canonical(&mut env, "GIT_CONFIG_COUNT", "2".to_string());
+    set_env_key_canonical(&mut env, "GIT_CONFIG_KEY_0", "core.hooksPath".to_string());
+    set_env_key_canonical(
+        &mut env,
+        "GIT_CONFIG_VALUE_0",
         to_posix_string(&normalize_path(hooks_dir)),
     );
-    env.insert(
-        "GIT_CONFIG_KEY_1".to_string(),
+    set_env_key_canonical(
+        &mut env,
+        "GIT_CONFIG_KEY_1",
         "credential.helper".to_string(),
     );
-    env.insert("GIT_CONFIG_VALUE_1".to_string(), String::new());
+    set_env_key_canonical(&mut env, "GIT_CONFIG_VALUE_1", String::new());
 
     if let Some(pairs) = extra {
         for (k, v) in pairs {
-            env.insert((*k).to_string(), v.clone());
+            set_env_key_canonical(&mut env, k, v.clone());
         }
     }
     Ok(env)
@@ -143,6 +139,7 @@ fn has_nonempty_env_ci(key: &str) -> bool {
 pub fn build_local_git_env(readonly: bool) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     remove_env_key_ci(&mut env, "GIT_ASK_YESNO");
+    remove_env_key_ci(&mut env, "GIT_EXTERNAL_DIFF");
     for ps in PATHSPEC_ENV_VARS {
         remove_env_key_ci(&mut env, ps);
     }
@@ -171,7 +168,8 @@ fn is_readonly_git_args(args: &[&str]) -> bool {
         }
         return match tok {
             "status" | "diff" | "rev-parse" | "show-ref" | "for-each-ref" | "ls-files"
-            | "symbolic-ref" | "merge-tree" | "log" | "show" => true,
+            | "symbolic-ref" | "merge-tree" | "log" | "show" | "merge-base" | "rev-list"
+            | "check-ignore" => true,
             "config" => args[idx + 1..]
                 .iter()
                 .any(|a| matches!(*a, "--get" | "--get-all" | "-l" | "--list")),
@@ -285,13 +283,12 @@ fn wait_for_index_lock(cwd: &Path) -> IndexLockWaitOutcome {
     wait_for_index_lock_with_budget(cwd, INDEX_LOCK_MAX_WAIT_MS, INDEX_LOCK_POLL_MS)
 }
 
-fn run_git_inner(
+fn run_git_raw_inner(
     cwd: &Path,
     args: &[&str],
-    check: bool,
     readonly: bool,
     extra_env: Option<&[(&str, &str)]>,
-) -> Result<GitOutput> {
+) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     if !readonly {
         let _ = wait_for_index_lock(cwd);
     }
@@ -304,13 +301,56 @@ fn run_git_inner(
     }
 
     let mut cmd = Command::new("git");
-    cmd.arg("-c").arg("core.quotepath=false");
+    cmd.arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("diff.noprefix=false")
+        .arg("-c")
+        .arg("diff.mnemonicPrefix=false");
     #[cfg(windows)]
     {
         cmd.arg("-c").arg("core.longpaths=true");
     }
-    cmd.args(args)
-        .current_dir(cwd)
+    // Disable user-configured `diff.external` on `git diff` commands without setting an empty
+    // `diff.external=""` (which Git treats as invoking an external diff command named `""`).
+    let mut diff_cmd_idx = None;
+    {
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let tok = args[idx];
+            if tok == "--" {
+                break;
+            }
+            if tok == "-c" || tok == "-C" || tok == "--git-dir" || tok == "--work-tree" {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            if tok == "diff" {
+                diff_cmd_idx = Some(idx);
+            }
+            break;
+        }
+    }
+    if let Some(di) = diff_cmd_idx {
+        let already_has_flag = args[di + 1..]
+            .iter()
+            .take_while(|a| **a != "--")
+            .any(|a| *a == "--no-ext-diff");
+        if already_has_flag {
+            cmd.args(args);
+        } else {
+            cmd.args(&args[..=di]);
+            cmd.arg("--no-ext-diff");
+            cmd.args(&args[di + 1..]);
+        }
+    } else {
+        cmd.args(args);
+    }
+    cmd.current_dir(cwd)
         .env_clear()
         .envs(&env)
         .stdin(Stdio::null())
@@ -328,8 +368,19 @@ fn run_git_inner(
     })?;
 
     let exit_code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((exit_code, output.stdout, output.stderr))
+}
+
+fn run_git_inner(
+    cwd: &Path,
+    args: &[&str],
+    check: bool,
+    readonly: bool,
+    extra_env: Option<&[(&str, &str)]>,
+) -> Result<GitOutput> {
+    let (exit_code, raw_stdout, raw_stderr) = run_git_raw_inner(cwd, args, readonly, extra_env)?;
+    let stdout = String::from_utf8_lossy(&raw_stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&raw_stderr).into_owned();
 
     if check && exit_code != 0 {
         let detail = if !stderr.trim().is_empty() {
@@ -350,6 +401,28 @@ fn run_git_inner(
         stdout,
         stderr,
     })
+}
+
+/// Execute `git` with hardened diff/env flags and return raw stdout bytes (lossless for
+/// non-UTF-8 files such as GBK/GB18030/Latin-1 when producing patches).
+pub fn run_git_bytes(cwd: &Path, args: &[&str], check: bool) -> Result<(i32, Vec<u8>, String)> {
+    let readonly = is_readonly_git_args(args);
+    let (exit_code, raw_stdout, raw_stderr) = run_git_raw_inner(cwd, args, readonly, None)?;
+    let stderr = String::from_utf8_lossy(&raw_stderr).into_owned();
+    if check && exit_code != 0 {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            String::from_utf8_lossy(&raw_stdout).trim().to_string()
+        };
+        return Err(ParleyError::Git(format!(
+            "git {} failed (rc={}): {}",
+            args.join(" "),
+            exit_code,
+            detail
+        )));
+    }
+    Ok((exit_code, raw_stdout, stderr))
 }
 
 /// Execute `git -c core.quotepath=false <args>` in hardened orchestrator environment.
@@ -432,6 +505,20 @@ pub fn get_current_branch(repo_path: &Path) -> Result<String> {
         return Ok(sha.stdout.trim().to_string());
     }
     Ok(branch)
+}
+
+/// Returns the short symbolic branch name (`Some("main")`) if `HEAD` is on a branch (including
+/// unborn branches with 0 commits), or `None` when `HEAD` is detached or unreadable.
+pub fn get_symbolic_branch(repo_path: &Path) -> Option<String> {
+    run_git(
+        repo_path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        false,
+    )
+    .ok()
+    .filter(|r| r.exit_code == 0)
+    .map(|r| r.stdout.trim().to_string())
+    .filter(|s| !s.is_empty())
 }
 
 pub fn get_head_sha(repo_path: &Path) -> String {
@@ -560,6 +647,23 @@ pub fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> bool {
     )
     .map(|r| r.exit_code == 0)
     .unwrap_or(false)
+}
+
+/// Number of commits reachable from `target_ref` that are not reachable from `base_branch`.
+/// Fails closed (returns `Err`) when git cannot resolve either revision instead of returning `0`.
+pub fn branch_ahead_count_checked(
+    repo_path: &Path,
+    base_branch: &str,
+    target_ref: &str,
+) -> Result<usize> {
+    let range = format!("{base_branch}..{target_ref}");
+    let out = run_git(repo_path, &["rev-list", "--count", &range], true)?;
+    out.stdout.trim().parse::<usize>().map_err(|e| {
+        ParleyError::Git(format!(
+            "Unexpected output from `git rev-list --count {range}` ({:?}): {e}",
+            out.stdout.trim()
+        ))
+    })
 }
 
 pub fn branch_exists(repo_path: &Path, branch_name: &str) -> bool {
@@ -700,7 +804,39 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+const FINGERPRINT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+fn fingerprint_disk_entry(full_path: &Path) -> String {
+    match std::fs::symlink_metadata(full_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "<missing>".to_string(),
+        Err(_) => "<unreadable>".to_string(),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return "<symlink>".to_string();
+            }
+            if meta.is_dir() {
+                return "<dir>".to_string();
+            }
+            if meta.len() > FINGERPRINT_MAX_BYTES {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                return format!("<large:{}:{mtime_ns}>", meta.len());
+            }
+            match std::fs::read(full_path) {
+                Ok(bytes) => sha256_hex(&bytes),
+                Err(_) => "<unreadable>".to_string(),
+            }
+        }
+    }
+}
+
 /// Hash every file `git status` reports as changed or untracked (paths relative to `path`).
+/// Preserves rename sources (`ORIG_PATH` in `-z` output) so direct-mode diffs and reverts
+/// never lose renamed-away files.
 pub(crate) fn worktree_fingerprint(path: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(res) = run_git(
@@ -717,18 +853,24 @@ pub(crate) fn worktree_fingerprint(path: &Path) -> BTreeMap<String, String> {
         }
         let code = &entry[..2];
         let rel = &entry[3..];
-        if code.starts_with('R') || code.starts_with('C') {
-            // `-z` puts the rename source in the next field.
-            let _ = entries.next();
-        }
+        let is_rename = code.contains('R');
+        let is_copy = code.contains('C');
+        let orig_path = if is_rename || is_copy {
+            // `-z` puts the rename/copy source in the next NUL-delimited field.
+            entries.next()
+        } else {
+            None
+        };
         if code == "??" && is_ignorable_agy_empty_dir(path, rel) {
             continue;
         }
-        let hash = match std::fs::read(path.join(rel)) {
-            Ok(bytes) => sha256_hex(&bytes),
-            Err(_) => "<missing>".to_string(),
-        };
-        out.insert(rel.to_string(), hash);
+        out.insert(rel.to_string(), fingerprint_disk_entry(&path.join(rel)));
+        if is_rename {
+            if let Some(orig) = orig_path.filter(|s| !s.is_empty()) {
+                out.entry(orig.to_string())
+                    .or_insert_with(|| fingerprint_disk_entry(&path.join(orig)));
+            }
+        }
     }
     out
 }
@@ -832,14 +974,57 @@ impl WorktreeManager {
 
     fn copy_bootstrap_files(&self, repo_path: &Path, wt_path: &Path, rel_paths: &[String]) {
         let canonical_root = normalize_path(repo_path);
+        let canonical_wt = normalize_path(wt_path);
         for rel in rel_paths {
-            let src = normalize_path(&canonical_root.join(rel));
+            let trimmed = rel.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('/')
+                || trimmed.starts_with('\\')
+                || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+            {
+                continue;
+            }
+            let rel_norm = trimmed.replace('\\', "/");
+            let rel_p = Path::new(&rel_norm);
+            if rel_p.is_absolute()
+                || rel_p.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                continue;
+            }
+            let src_raw = canonical_root.join(rel_p);
+            let Ok(src_meta) = std::fs::symlink_metadata(&src_raw) else {
+                continue;
+            };
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                continue;
+            }
+            let src = normalize_path(&src_raw);
             if !src.starts_with(&canonical_root) || !src.is_file() {
                 continue;
             }
-            let dst = wt_path.join(rel);
+            // Only copy gitignored files: tracked or non-ignored files would immediately dirty the
+            // fresh worktree slot and block turns.
+            let ignored = run_git(&canonical_root, &["check-ignore", "-q", "--", &rel_norm], false)
+                .map(|r| r.exit_code == 0)
+                .unwrap_or(false);
+            if !ignored {
+                continue;
+            }
+            let dst = canonical_wt.join(rel_p);
+            if !dst.starts_with(&canonical_wt) {
+                continue;
+            }
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
+                let parent_canon = normalize_path(parent);
+                if !parent_canon.starts_with(&canonical_wt) {
+                    continue;
+                }
             }
             let _ = std::fs::copy(&src, &dst);
         }
@@ -909,10 +1094,10 @@ impl WorktreeManager {
     /// (left uncommitted, so `git diff` there shows the same thing as in the repository) and
     /// non-ignored untracked files copied over.
     pub(crate) fn overlay_working_tree(&self, repo: &Path, snap: &Path, warnings: &mut Vec<String>) {
-        if let Ok(diff) = run_git(repo, &["diff", "HEAD", "--binary"], false) {
-            if diff.exit_code == 0 && !diff.stdout.trim().is_empty() {
+        if let Ok((exit_code, raw_patch, _)) = run_git_bytes(repo, &["diff", "HEAD", "--binary"], false) {
+            if exit_code == 0 && !raw_patch.iter().all(|b| b.is_ascii_whitespace()) {
                 let patch_path = snap.with_extension("overlay.patch");
-                let applied = std::fs::write(&patch_path, diff.stdout.as_bytes())
+                let applied = std::fs::write(&patch_path, &raw_patch)
                     .map_err(|e| e.to_string())
                     .and_then(|_| {
                         let p = patch_path.to_string_lossy().to_string();
@@ -996,6 +1181,30 @@ impl WorktreeManager {
         is_new_job: bool,
         repo_cfg: &RepoConfig,
     ) -> Result<PreparedWorktree> {
+        self.prepare_branch_for_turn_with_cancel(
+            config,
+            repo_path,
+            vendor,
+            branch_name,
+            base_branch,
+            is_new_job,
+            repo_cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_branch_for_turn_with_cancel(
+        &self,
+        config: &ParleyConfig,
+        repo_path: &Path,
+        vendor: &str,
+        branch_name: &str,
+        base_branch: &str,
+        is_new_job: bool,
+        repo_cfg: &RepoConfig,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<PreparedWorktree> {
         let slot = self.ensure_slot(config, repo_path, vendor, base_branch, repo_cfg)?;
         let wt_path = PathBuf::from(&slot.worktree_path);
         let port = slot.port;
@@ -1015,6 +1224,12 @@ impl WorktreeManager {
         let _ = is_new_job;
         if branch_exists(repo_path, branch_name) {
             run_git(&wt_path, &["switch", branch_name], true)?;
+            // If the branch has no unmerged commits of its own (e.g. created by an earlier
+            // read-only turn or already merged with `--keep-branch`), advance it to the current
+            // `base_branch` so commits the user just made or merged are immediately visible.
+            if branch_ahead_count_checked(repo_path, base_branch, branch_name).ok() == Some(0) {
+                run_git(&wt_path, &["reset", "--hard", "--quiet", base_branch], true)?;
+            }
         } else {
             run_git(&wt_path, &["switch", "-c", branch_name, base_branch], true)?;
         }
@@ -1026,6 +1241,7 @@ impl WorktreeManager {
             &slot.lockfile_hashes,
             repo_cfg,
             port,
+            cancel,
         )?;
 
         Ok(PreparedWorktree {
@@ -1037,6 +1253,7 @@ impl WorktreeManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_lockfiles_if_changed(
         &self,
         repo_path: &Path,
@@ -1045,7 +1262,13 @@ impl WorktreeManager {
         old_hashes: &BTreeMap<String, String>,
         repo_cfg: &RepoConfig,
         port: u16,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Vec<String>> {
+        // Never run unsandboxed package-manager installs unless the repository explicitly declared
+        // trusted `install_cmds` in `.parley.toml` (gated by `RepoConfig::load_for_run`).
+        if repo_cfg.install_cmds.is_empty() {
+            return Ok(Vec::new());
+        }
         let new_hashes = compute_lockfile_hashes(wt_path, &repo_cfg.lockfiles);
         let changed: Vec<String> = new_hashes
             .iter()
@@ -1057,12 +1280,11 @@ impl WorktreeManager {
         }
 
         let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
-        env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+        set_env_key_canonical(&mut env, "NO_PROXY", "127.0.0.1,localhost,::1".to_string());
+        set_env_key_canonical(&mut env, "GIT_TERMINAL_PROMPT", "0".to_string());
 
         // Lockfiles recorded as synced afterwards: unchanged ones, installed ones, and ones no
-        // install command applies to. A missing tool or a failed install keeps the old hash
-        // so the next turn retries instead of silently running without dependencies.
+        // install command applies to. A failed install keeps the old hash so the next turn retries.
         let mut synced: BTreeMap<String, String> = new_hashes
             .iter()
             .filter(|(rel, _)| !changed.contains(rel))
@@ -1090,23 +1312,9 @@ impl WorktreeManager {
 
             let proc_cmd = if let Some(cmd_str) = custom_cmd {
                 ProcessCommand::Shell(cmd_str.clone())
-            } else if let Some(default_argv) = default_lockfile_install_cmd(lf_name) {
-                if which::which(default_argv[0]).is_err() {
-                    keep_old(rel, &mut synced);
-                    continue;
-                }
-                #[cfg(windows)]
-                {
-                    let mut argv = vec!["cmd".to_string(), "/c".to_string()];
-                    argv.extend(default_argv.iter().map(|s| (*s).to_string()));
-                    ProcessCommand::Argv(argv)
-                }
-                #[cfg(not(windows))]
-                {
-                    ProcessCommand::Argv(default_argv.iter().map(|s| (*s).to_string()).collect())
-                }
             } else {
-                // No install command applies to this lockfile type: nothing to retry.
+                // No trusted custom install command applies to this lockfile: do not run implicit
+                // unsandboxed package managers (`npm ci`, `uv sync`, etc.).
                 synced.insert(rel.clone(), new_hashes[rel].clone());
                 continue;
             };
@@ -1118,10 +1326,10 @@ impl WorktreeManager {
                 stdin_text: None,
                 timeout_sec: 300.0,
                 log_path: None,
-                cancel: None,
+                cancel: cancel.clone(),
                 on_stdout_line: None,
             })
-            .map(|res| res.exit_code == 0 && !res.timed_out)
+            .map(|res| res.exit_code == 0 && !res.timed_out && !res.cancelled)
             .unwrap_or(false);
             if ok {
                 installed.push(rel.clone());
@@ -1325,7 +1533,7 @@ impl WorktreeManager {
         let args: Vec<&str> = if no_ff {
             vec!["merge", "--no-ff", "-m", &msg, merge_ref]
         } else {
-            vec!["merge", merge_ref]
+            vec!["merge", "--no-edit", merge_ref]
         };
 
         let res = run_git_with_fallback_identity(repo_path, &args, false)?;
