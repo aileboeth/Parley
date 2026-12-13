@@ -1943,7 +1943,7 @@ async fn custom_system_prompt_l2_state_delta_and_vendor_stats_include_rooms() {
 }
 
 #[tokio::test]
-async fn direct_readonly_violation_reverts_only_turn_changes() {
+async fn direct_readonly_violation_is_reported_and_reverted_only_on_demand() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     std::fs::create_dir_all(&repo_dir).unwrap();
@@ -1971,15 +1971,87 @@ async fn direct_readonly_violation_reverts_only_turn_changes() {
     send_and_wait(&h.engine, &rid, "just read the code").await;
 
     let detail = h.engine.get_room_detail(&rid, 10, None).unwrap();
-    let att = detail.messages.last().unwrap().attachment.clone().expect("violation card");
+    let msg = detail.messages.last().unwrap().clone();
+    let att = msg.attachment.clone().expect("violation card");
     assert_eq!(att.kind, "readonly_violation");
-    assert!(att.reverted);
+    assert!(!att.reverted, "a read-only turn must never revert on its own");
+    assert_eq!(att.changed_files.len(), 3);
+    assert!(!att.direct_snapshot_path.is_empty(), "card offers an on-demand revert");
+    // Nothing was touched behind the user's back.
+    assert_eq!(std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(), "agy scribble\n");
+    assert!(repo_dir.join("agy_new.txt").exists());
+    // The card's diff shows exactly what changed during the turn.
+    let diff = h.engine.get_room_message_diff(&rid, msg.msg_id).unwrap();
+    assert_eq!(diff.total_files, 3);
+
+    // On demand, revert restores the pre-turn state (keeping the user's pre-turn edit).
+    let rev = h.engine.revert_room_message(&rid, msg.msg_id).await.unwrap();
+    assert!(rev.reverted);
     assert_eq!(std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(), "initial line\n");
     assert_eq!(
         std::fs::read_to_string(repo_dir.join("user_work.txt")).unwrap(),
         "base user file\nmine\n"
     );
     assert!(!repo_dir.join("agy_new.txt").exists());
+    h.engine.shutdown().await;
+}
+
+/// Regression (review 2026-12-13): a user editing a clean tracked file in their editor while a
+/// Direct-mode read-only reply is running lost that edit to `git checkout HEAD`, and a file
+/// they created was deleted. Parallel read-only siblings also each reported the same change.
+#[tokio::test]
+async fn direct_readonly_turn_keeps_concurrent_user_edits_and_reports_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    // Agy's turn is where the "user" types into the editor (the runner cannot tell either).
+    let repo_c = repo_dir.clone();
+    let agy_fn: ScriptFn = Arc::new(move |_req, _| {
+        std::fs::write(repo_c.join("hello.txt"), "initial line\nuser typed this\n")?;
+        std::fs::write(repo_c.join("notes.md"), "user's new file\n")?;
+        Ok(ok_turn(Vendor::Agy, "sid_agy_ro", "answered"))
+    });
+    // Claude finishes later, after Agy's turn has reported the change.
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        std::thread::sleep(Duration::from_millis(900));
+        Ok(ok_turn(Vendor::Claude, "sid_claude_ro", "answered too"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "explain the layout").await;
+
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\nuser typed this\n",
+        "the user's edit must survive the read-only turn"
+    );
+    assert!(repo_dir.join("notes.md").exists(), "the user's new file must survive");
+
+    let detail = h.engine.get_room_detail(&rid, 20, None).unwrap();
+    let cards: Vec<_> = detail
+        .messages
+        .iter()
+        .filter(|m| {
+            m.attachment
+                .as_ref()
+                .map(|a| a.kind == "readonly_violation")
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(cards.len(), 1, "one change, one card across parallel siblings");
+    assert_eq!(cards[0].sender, RoomSender::Vendor(Vendor::Agy));
     h.engine.shutdown().await;
 }
 
@@ -2082,6 +2154,9 @@ async fn direct_readonly_revert_respects_user_deleted_tracked_file() {
         .room
         .room_id;
     send_and_wait(&h.engine, &rid, "read only please").await;
+    let msg = h.engine.get_room_detail(&rid, 10, None).unwrap().messages.last().unwrap().clone();
+    let rev = h.engine.revert_room_message(&rid, msg.msg_id).await.unwrap();
+    assert!(rev.reverted);
     assert!(
         !repo_dir.join("hello.txt").exists(),
         "user's pending deletion must be preserved, not restored from HEAD"

@@ -31,7 +31,11 @@ impl Workbench {
                 Some(theme::p().AMBER_TINT),
                 theme::p().AMBER_INK,
                 icon("alert", 14., theme::p().AMBER_INK).into_any_element(),
-                l.t("只读讨论里有文件被改动", "Files changed during a read-only turn").into(),
+                if att.edit_mode == RoomEditMode::Direct && !att.reverted {
+                    l.t("只读讨论期间工作区有文件变了（没有自动撤回）", "Files changed during a read-only turn (not reverted)").into()
+                } else {
+                    l.t("只读讨论里有文件被改动", "Files changed during a read-only turn").into()
+                },
             ),
             _ if att.edit_mode == RoomEditMode::Direct => (
                 None,
@@ -260,7 +264,12 @@ impl Workbench {
                     row = row.child(self.merge_controls(id, att, cx));
                 }
             }
-            "code_change" => {
+            // Direct-edit turns, and direct read-only turns that left changes behind (never
+            // reverted automatically: they may be the user's own edits), revert on demand.
+            "code_change" | "readonly_violation"
+                if att.kind == "code_change" || (att.edit_mode == RoomEditMode::Direct && !att.direct_snapshot_path.is_empty()) =>
+            {
+                let violation = att.kind == "readonly_violation";
                 row = row.child(div().flex_1());
                 if let Some(s) = state {
                     row = row.child(s);
@@ -272,8 +281,19 @@ impl Workbench {
                         Lang::Zh => format!("{} 在本轮后又有新改动；确认强制覆盖撤回？", conflicts.join("、")),
                         Lang::En => format!("{} changed after this turn; force overwrite revert?", conflicts.join(", ")),
                     };
+                    let confirm_text = if violation {
+                        l.t(
+                            "把这些文件恢复到本轮开始前的样子？本轮期间你自己在编辑器里的改动也会一起撤掉。",
+                            "Restore these files to how they were before the turn? Edits you made yourself during the turn are undone too.",
+                        )
+                    } else {
+                        l.t(
+                            "把这一轮改过的文件恢复到本轮开始前的样子？本轮开始前你没提交的改动会保留。",
+                            "Restore the files this turn touched to how they were before it? Uncommitted edits you had before the turn stay.",
+                        )
+                    };
                     row = row
-                        .when(confirming, |d| d.child(div().text_color(c(theme::p().MUTED)).child(l.t("把这一轮改过的文件恢复原样？你自己的改动不受影响。", "Restore the files this turn touched? Your own edits stay."))))
+                        .when(confirming, |d| d.child(div().text_color(c(theme::p().MUTED)).child(confirm_text)))
                         .when(forcing, |d| d.child(div().text_color(c(theme::p().AMBER_INK)).child(force_hint)))
                         .child(
                             (if confirming || forcing { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::p().RED_TEXT)) })
@@ -298,6 +318,8 @@ impl Workbench {
                                     l.t("仍然强制撤回", "Force revert")
                                 } else if confirming {
                                     l.t("确认撤回", "Confirm revert")
+                                } else if violation {
+                                    l.t("撤回这些改动", "Revert these changes")
                                 } else {
                                     l.t("撤回本轮", "Revert this turn")
                                 }),
@@ -562,7 +584,12 @@ fn card_state(att: &RoomAttachment, l: Lang) -> Option<AnyElement> {
         }, theme::p().TEXT_2));
     }
     if att.reverted {
-        return Some(line("cancelled", l.t("这一轮已撤回", "This turn was reverted").to_string(), theme::p().MUTED));
+        let text = if att.kind == "readonly_violation" {
+            l.t("这些改动已撤回", "These changes were reverted")
+        } else {
+            l.t("这一轮已撤回", "This turn was reverted")
+        };
+        return Some(line("cancelled", text.to_string(), theme::p().MUTED));
     }
     match att.unblocked_action.as_str() {
         "discard" => Some(line("cancelled", l.t("已丢弃", "Discarded").to_string(), theme::p().MUTED)),

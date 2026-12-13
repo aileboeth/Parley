@@ -472,32 +472,37 @@ fn revert_dir_to_baseline(root: &Path, before: &HashMap<String, Vec<u8>>) -> Vec
     touched
 }
 
-/// Recent read-only Direct-mode reverts per repository (`repo_slug` -> rel path -> when).
-fn direct_ro_revert_log() -> &'static Mutex<HashMap<String, HashMap<String, Instant>>> {
-    static LOG: std::sync::OnceLock<Mutex<HashMap<String, HashMap<String, Instant>>>> =
+/// Content hash of a reported file (`None` = unreadable or too large to hash).
+type ReportedHash = Option<String>;
+
+/// Recent read-only Direct-mode findings per repository
+/// (`repo_slug` -> rel path -> (when reported, content hash at that moment)).
+fn direct_ro_report_log() -> &'static Mutex<HashMap<String, HashMap<String, (Instant, ReportedHash)>>> {
+    static LOG: std::sync::OnceLock<Mutex<HashMap<String, HashMap<String, (Instant, ReportedHash)>>>> =
         std::sync::OnceLock::new();
     LOG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn direct_ro_reverted_since(repo_key: &str, since: Instant) -> BTreeSet<String> {
-    let log = direct_ro_revert_log().lock().expect("direct revert log lock");
+/// Files a parallel read-only sibling already reported after `since`, with the content it saw.
+fn direct_ro_reported_since(repo_key: &str, since: Instant) -> HashMap<String, ReportedHash> {
+    let log = direct_ro_report_log().lock().expect("direct report log lock");
     log.get(repo_key)
         .map(|m| {
             m.iter()
-                .filter(|(_, at)| **at >= since)
-                .map(|(rel, _)| rel.clone())
+                .filter(|(_, (at, _))| *at >= since)
+                .map(|(rel, (_, hash))| (rel.clone(), hash.clone()))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn record_direct_ro_reverts(repo_key: &str, rels: &[String]) {
+fn record_direct_ro_reports(repo_key: &str, reports: &[(String, ReportedHash)]) {
     let now = Instant::now();
-    let mut log = direct_ro_revert_log().lock().expect("direct revert log lock");
+    let mut log = direct_ro_report_log().lock().expect("direct report log lock");
     let entry = log.entry(repo_key.to_string()).or_default();
-    entry.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
-    for rel in rels {
-        entry.insert(rel.clone(), now);
+    entry.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(3600));
+    for (rel, hash) in reports {
+        entry.insert(rel.clone(), (now, hash.clone()));
     }
 }
 
@@ -3207,50 +3212,95 @@ impl ParleyEngine {
                 all_touched.extend(deleted.clone());
 
                 if mode == RoomTurnMode::Readonly {
-                    // Files a concurrent sibling read-only turn already reverted after this turn
-                    // started differ from our baseline only because of that revert: skip them.
-                    let sibling_reverted = direct_ro_reverted_since(&repo_key, turn_started_at);
-                    all_touched.retain(|rel| !sibling_reverted.contains(rel));
-                    if !all_touched.is_empty() {
-                        // Revert ONLY files touched during this read-only turn, restoring the
-                        // user's own pre-existing uncommitted edits from pre-turn backups.
+                    // The working tree is shared with the user: a file that changed while this
+                    // turn ran may be the agent's write OR the user's own edit in their editor,
+                    // and Parley cannot tell them apart. Never revert on its own (that silently
+                    // destroyed the user's work); report the change with a saved diff and a
+                    // conflict-guarded one-click revert instead.
+                    //
+                    // A parallel read-only sibling may already have reported the same change
+                    // (same content): skip it so one change yields one card.
+                    let reported = direct_ro_reported_since(&repo_key, turn_started_at);
+                    all_touched.retain(|rel| match reported.get(rel) {
+                        Some(hash) => disk_file_hash_or_missing(&repo_path.join(rel)) != *hash,
+                        None => true,
+                    });
+                    let snap_dir = room_data_dir.join("snapshots").join(format!("msg_{msg_id}"));
+                    if all_touched.is_empty() {
+                        let _ = std::fs::remove_dir_all(&snap_dir);
+                    } else {
+                        let entries = build_direct_revert_entries(
+                            &repo_path,
+                            &all_touched,
+                            &baseline,
+                            &direct_pre_tracked,
+                            &direct_pre_backups,
+                        );
+                        record_direct_ro_reports(
+                            &repo_key,
+                            &entries
+                                .iter()
+                                .map(|e| (e.rel.clone(), e.after_hash.clone()))
+                                .collect::<Vec<_>>(),
+                        );
                         let manifest = DirectRevertManifest {
                             repo_path: room.repo_path.clone(),
                             msg_id,
-                            entries: build_direct_revert_entries(
-                                &repo_path,
-                                &all_touched,
-                                &baseline,
-                                &direct_pre_tracked,
-                                &direct_pre_backups,
-                            ),
+                            entries: entries.clone(),
                         };
-                        let (_, _, rev_warns) = tokio::task::spawn_blocking(move || {
-                            apply_direct_revert_manifest(&manifest)
+                        let scratch = room_data_dir.join(format!("diff_tmp_{msg_id}"));
+                        let rp_diff = repo_path.clone();
+                        let raw_diff = tokio::task::spawn_blocking(move || {
+                            let d = build_direct_turn_diff(&rp_diff, &entries, &scratch);
+                            let _ = std::fs::remove_dir_all(&scratch);
+                            d
                         })
                         .await
+                        .ok()
+                        .and_then(|r| r.ok())
                         .unwrap_or_default();
-                        record_direct_ro_reverts(&repo_key, &all_touched);
+                        let parsed = parse_unified_diff(&raw_diff, 2000);
+
                         let mut warns = vec![format!(
-                            "直改房间只读讨论中 {} 改动了 {} 个文件，已仅回滚本轮改动（保留你原有的未提交修改）。",
-                            vendor.display_name(),
-                            all_touched.len()
+                            "只读讨论期间工作区里有 {} 个文件变了。可能是 {} 越权写入，也可能是你自己在编辑器里改的，Parley 分不出来，所以没有自动撤回。确认是 AI 改的，再点「撤回这些改动」。",
+                            all_touched.len(),
+                            vendor.display_name()
                         )];
-                        warns.extend(rev_warns);
+                        let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
+                        let diff_saved = std::fs::write(&diff_path, raw_diff.as_bytes()).is_ok();
+                        let manifest_path =
+                            room_data_dir.join(format!("msg_{msg_id}_revert.json"));
+                        let manifest_saved = serde_json::to_vec_pretty(&manifest)
+                            .ok()
+                            .map(|bytes| std::fs::write(&manifest_path, bytes).is_ok())
+                            .unwrap_or(false);
+                        if !manifest_saved {
+                            warns.push("撤回清单没能写入磁盘，这张卡片无法一键撤回。".to_string());
+                        }
                         attachment = Some(RoomAttachment {
                             kind: "readonly_violation".to_string(),
                             edit_mode: RoomEditMode::Direct,
                             repo_path: room.repo_path.clone(),
                             base_branch: room.base_branch.clone(),
+                            diff_path: if diff_saved {
+                                diff_path.to_string_lossy().to_string()
+                            } else {
+                                String::new()
+                            },
+                            direct_snapshot_path: if manifest_saved {
+                                manifest_path.to_string_lossy().to_string()
+                            } else {
+                                String::new()
+                            },
+                            total_files: parsed.total_files,
+                            total_additions: parsed.total_additions,
+                            total_deletions: parsed.total_deletions,
                             changed_files: all_touched.clone(),
-                            reverted: true,
+                            reverted: false,
                             warnings: warns,
                             ..Default::default()
                         });
                     }
-                    let _ = std::fs::remove_dir_all(
-                        room_data_dir.join("snapshots").join(format!("msg_{msg_id}")),
-                    );
                 } else if !all_touched.is_empty() {
                     let entries: Vec<DirectRevertEntry> = build_direct_revert_entries(
                         &repo_path,
