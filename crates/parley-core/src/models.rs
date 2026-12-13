@@ -254,6 +254,8 @@ pub struct SettingsSnapshot {
     pub events_max_rows: usize,
     #[serde(default = "default_spill_days")]
     pub spill_ttl_days: u64,
+    #[serde(default = "default_true")]
+    pub direct_auto_undo_commits: bool,
 }
 
 fn default_agy_window() -> u64 {
@@ -295,6 +297,8 @@ pub struct GlobalSettingsUpdate {
     pub events_max_rows: Option<usize>,
     #[serde(default)]
     pub spill_ttl_days: Option<u64>,
+    #[serde(default)]
+    pub direct_auto_undo_commits: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

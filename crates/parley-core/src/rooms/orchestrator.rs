@@ -201,13 +201,39 @@ struct DirectRevertEntry {
     /// subsequent user/turn edits before reverting an older turn.
     #[serde(default)]
     after_hash: Option<String>,
+    /// Commit holding the pre-turn content of a file that was clean before the turn. Empty =
+    /// `HEAD` (the usual case). Set when commits landed during the turn and were left in place:
+    /// `HEAD` then already holds the turn's own content.
+    #[serde(default)]
+    before_rev: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DirectRevertManifest {
     repo_path: String,
     msg_id: i64,
     entries: Vec<DirectRevertEntry>,
+    /// Commits that landed on the branch during the turn and were left in place (the
+    /// "report only" setting): reverting the card moves the branch back from `commit_to` to
+    /// `commit_from`, provided it still sits at `commit_to` on `commit_branch` ("" = detached).
+    #[serde(default)]
+    commit_from: String,
+    #[serde(default)]
+    commit_to: String,
+    #[serde(default)]
+    commit_branch: String,
+    #[serde(default)]
+    commit_paths: Vec<String>,
+}
+
+/// Commits that moved the branch forward during a direct write turn and were left in place.
+#[derive(Debug, Clone, Default)]
+struct KeptTurnCommits {
+    from: String,
+    to: String,
+    /// Branch the turn started on ("" = detached HEAD).
+    branch: String,
+    paths: Vec<String>,
 }
 
 fn short_room_id() -> String {
@@ -609,6 +635,7 @@ fn build_direct_revert_entries(
                 pre_backup_path: pre_backups.get(rel).cloned().unwrap_or_default(),
                 was_dirty_before: baseline.contains_key(rel),
                 after_hash,
+                before_rev: String::new(),
             }
         })
         .collect()
@@ -771,7 +798,8 @@ fn build_direct_turn_diff(
         } else if !entry.pre_backup_path.is_empty() && Path::new(&entry.pre_backup_path).is_file() {
             Some(PathBuf::from(&entry.pre_backup_path))
         } else if entry.was_tracked {
-            let spec = format!("HEAD:{rel_posix}");
+            let rev = if entry.before_rev.is_empty() { "HEAD" } else { entry.before_rev.as_str() };
+            let spec = format!("{rev}:{rel_posix}");
             if let Ok((0, stdout, _)) = run_git_bytes(repo_path, &["show", &spec], false) {
                 let _ = std::fs::write(&temp_head, &stdout);
                 Some(temp_head.clone())
@@ -814,18 +842,31 @@ fn apply_direct_revert_manifest(manifest: &DirectRevertManifest) -> (Vec<String>
                     Err(e) => warnings.push(format!("Failed to restore {}: {e}", entry.rel)),
                 }
             } else if entry.was_tracked && !entry.was_dirty_before {
-                match run_git(
-                    repo,
-                    &[
-                        "-c",
-                        "core.autocrlf=false",
-                        "checkout",
-                        "HEAD",
-                        "--",
-                        &entry.rel,
-                    ],
-                    true,
-                ) {
+                // Working tree only when restoring from an older commit: the index stays as
+                // the caller left it (matching HEAD once the turn's commits were undone).
+                let res = if entry.before_rev.is_empty() {
+                    run_git(
+                        repo,
+                        &["-c", "core.autocrlf=false", "checkout", "HEAD", "--", &entry.rel],
+                        true,
+                    )
+                } else {
+                    let source = format!("--source={}", entry.before_rev);
+                    run_git(
+                        repo,
+                        &[
+                            "-c",
+                            "core.autocrlf=false",
+                            "restore",
+                            &source,
+                            "--worktree",
+                            "--",
+                            &entry.rel,
+                        ],
+                        true,
+                    )
+                };
+                match res {
                     Ok(_) => restored.push(entry.rel.clone()),
                     Err(e) => warnings.push(format!("Failed to git checkout {}: {e}", entry.rel)),
                 }
@@ -876,6 +917,38 @@ fn apply_direct_revert_manifest(manifest: &DirectRevertManifest) -> (Vec<String>
     }
 
     (restored, deleted, warnings)
+}
+
+/// Before reverting a direct-edit card whose turn left commits in place, move the branch back
+/// over them (soft: the files are restored afterwards from the manifest). Returns a warning
+/// instead when the branch moved on since the turn; then only the files are restored.
+fn undo_direct_turn_commits(manifest: &DirectRevertManifest) -> Option<String> {
+    if manifest.commit_from.is_empty() || manifest.commit_to.is_empty() {
+        return None;
+    }
+    let repo = Path::new(&manifest.repo_path);
+    let short = |s: &str| s[..s.len().min(10)].to_string();
+    let range = format!("{}..{}", short(&manifest.commit_from), short(&manifest.commit_to));
+    let head = resolve_commit(repo, "HEAD");
+    let branch = get_symbolic_branch(repo).unwrap_or_default();
+    if head.as_deref() != Some(manifest.commit_to.as_str()) || branch != manifest.commit_branch {
+        return Some(format!(
+            "这一轮期间多出来的提交（{range}）没有撤销：之后分支又变了。文件已经恢复成这一轮之前的样子，作为未提交的改动留着。"
+        ));
+    }
+    let reset_ok = run_git(repo, &["reset", "--soft", "-q", &manifest.commit_from], false)
+        .map(|r| r.exit_code == 0)
+        .unwrap_or(false);
+    if !reset_ok {
+        return Some(format!(
+            "这一轮期间多出来的提交（{range}）没能撤销。文件已经恢复成这一轮之前的样子，作为未提交的改动留着。"
+        ));
+    }
+    // The index still holds the undone commits' content: put those paths back to `HEAD`.
+    for p in &manifest.commit_paths {
+        let _ = run_git(repo, &["reset", "-q", "--", p], false);
+    }
+    None
 }
 
 /// What merging an isolated change card merges: the card's own commit (plus any earlier
@@ -3631,6 +3704,9 @@ impl ParleyEngine {
                     let pre_branch_c = direct_pre_branch.clone();
                     let baseline_keys_c: BTreeSet<String> = baseline.keys().cloned().collect();
                     let is_direct_write = mode == RoomTurnMode::Write;
+                    // Settings → "report only": commits / branch changes made while a write
+                    // turn ran may be the user's own (Parley cannot tell), so leave them alone.
+                    let report_only = is_direct_write && !cfg.direct_auto_undo_commits;
                     let (
                         after,
                         committed_files,
@@ -3638,19 +3714,71 @@ impl ParleyEngine {
                         head_moved_sha,
                         direct_head_hard_block,
                         direct_head_warning,
+                        kept_commits,
                     ) = tokio::task::spawn_blocking(move || {
                         let mut committed_files: Vec<String> = Vec::new();
                         let mut commit_diff = String::new();
                         let mut head_moved_sha: Option<String> = None;
                         let mut head_hard_block: Option<String> = None;
                         let mut head_warning: Option<String> = None;
+                        let mut kept_commits: Option<KeptTurnCommits> = None;
 
                         const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
                         let ah = resolve_commit(&rp, "HEAD");
                         let ab = get_symbolic_branch(&rp);
                         if let Some(ref ph) = pre_head_c {
                             if ah.as_deref() != Some(ph.as_str()) || ab != pre_branch_c {
-                                if is_direct_write {
+                                if report_only {
+                                    let short = |s: &str| s[..s.len().min(10)].to_string();
+                                    match ah {
+                                        Some(ref ah_sha)
+                                            if ab == pre_branch_c && is_ancestor(&rp, ph, ah_sha) =>
+                                        {
+                                            let range = format!("{ph}..{ah_sha}");
+                                            let paths: Vec<String> = run_git(
+                                                &rp,
+                                                &["diff", "--name-only", "--no-renames", &range],
+                                                false,
+                                            )
+                                            .ok()
+                                            .filter(|r| r.exit_code == 0)
+                                            .map(|r| {
+                                                r.stdout
+                                                    .lines()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                            committed_files = paths.clone();
+                                            kept_commits = Some(KeptTurnCommits {
+                                                from: ph.clone(),
+                                                to: ah_sha.clone(),
+                                                branch: ab.clone().unwrap_or_default(),
+                                                paths,
+                                            });
+                                            head_warning = Some(format!(
+                                                "这一轮期间仓库多了新提交（{}..{}）。可能是 AI 自己提交的，也可能是你在别处提交的，Parley 分不出来，所以没有动它。",
+                                                short(ph),
+                                                short(ah_sha),
+                                            ));
+                                        }
+                                        Some(ref ah_sha) => {
+                                            head_warning = Some(format!(
+                                                "这一轮期间仓库的分支或提交历史变了（HEAD {} → {}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会碰它，请自己确认。",
+                                                short(ph),
+                                                short(ah_sha),
+                                            ));
+                                        }
+                                        None => {
+                                            head_warning = Some(
+                                                "这一轮期间仓库的 HEAD 变了，Parley 没有动它，请自己确认。"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                } else if is_direct_write {
                                     if let Some(ref ah_sha) = ah {
                                         let range = format!("{ph}..{ah_sha}");
                                         let paths: Vec<String> = run_git(
@@ -3771,7 +3899,23 @@ impl ParleyEngine {
                                     .collect()
                             })
                             .unwrap_or_default();
-                            if is_direct_write {
+                            if report_only {
+                                // Report only: list and scan the first commit, leave it in place.
+                                committed_files = paths;
+                                commit_diff = run_git(
+                                    &rp,
+                                    &["diff", "--no-color", "--binary", EMPTY_TREE_SHA, ah_sha],
+                                    false,
+                                )
+                                .ok()
+                                .filter(|r| r.exit_code == 0)
+                                .map(|r| r.stdout)
+                                .unwrap_or_default();
+                                head_warning = Some(format!(
+                                    "这一轮期间空仓库有了第一个提交（{}）。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，「撤回本轮」也不会撤销它，请自己确认。",
+                                    &ah_sha[..ah_sha.len().min(10)],
+                                ));
+                            } else if is_direct_write {
                                 if ab == pre_branch_c
                                     && run_git(&rp, &["update-ref", "-d", "HEAD"], false)
                                         .map(|r| r.exit_code == 0)
@@ -3829,7 +3973,12 @@ impl ParleyEngine {
                                 ));
                             }
                         } else if ab != pre_branch_c {
-                            if is_direct_write {
+                            if report_only {
+                                head_warning = Some(
+                                    "这一轮期间仓库换了分支。可能是 AI 做的，也可能是你自己做的，Parley 没有动它，请自己确认。"
+                                        .to_string(),
+                                );
+                            } else if is_direct_write {
                                 head_hard_block = Some(
                                     "Direct 模式下检测到未授权的 Git 分支切换。".to_string(),
                                 );
@@ -3848,6 +3997,7 @@ impl ParleyEngine {
                             head_moved_sha,
                             head_hard_block,
                             head_warning,
+                            kept_commits,
                         )
                     })
                     .await
@@ -4009,6 +4159,7 @@ impl ParleyEngine {
                                     repo_path: room.repo_path.clone(),
                                     msg_id,
                                     entries,
+                                    ..Default::default()
                                 };
                                 let ok = serde_json::to_vec_pretty(&manifest)
                                     .ok()
@@ -4050,19 +4201,66 @@ impl ParleyEngine {
                                 ..Default::default()
                             });
                         }
-                    } else if !all_touched.is_empty() || direct_head_hard_block.is_some() {
-                        let entries: Vec<DirectRevertEntry> = build_direct_revert_entries(
+                    } else if !all_touched.is_empty()
+                        || direct_head_hard_block.is_some()
+                        || direct_head_warning.is_some()
+                    {
+                        let (mut hard_blocks, mut scan_warnings) =
+                            scan_direct_paths(&repo_path, &added_or_modified, &deleted, &repo_cfg);
+                        if let Some(hb) = direct_head_hard_block {
+                            hard_blocks.insert(0, hb);
+                        }
+                        if let Some(hw) = direct_head_warning {
+                            scan_warnings.push(hw);
+                        }
+                        scan_warnings.extend(pre_warnings);
+
+                        // Commits left in place ("report only"): the card covers them too, so
+                        // its diff and revert start from the commit the turn began on. A held
+                        // (blocked) turn only reverts uncommitted work and never moves the branch.
+                        if kept_commits.is_some() {
+                            scan_warnings.push(if hard_blocks.is_empty() {
+                                "这些提交里的改动已经算进这张卡片。确认是 AI 做的，点「撤回本轮」会连提交一起撤销。"
+                                    .to_string()
+                            } else {
+                                "这一轮被拦下时只撤回了没提交的改动，这些提交还在，被拦下的内容可能就在提交里，请自己检查。"
+                                    .to_string()
+                            });
+                        }
+                        let kept_commits = kept_commits.filter(|_| hard_blocks.is_empty());
+                        let mut touched_for_card = wt_touched.clone();
+                        if let Some(k) = &kept_commits {
+                            touched_for_card.extend(k.paths.iter().cloned());
+                            touched_for_card.sort();
+                            touched_for_card.dedup();
+                        }
+                        let mut entries: Vec<DirectRevertEntry> = build_direct_revert_entries(
                             &repo_path,
-                            &wt_touched,
+                            &touched_for_card,
                             &baseline,
                             &direct_pre_tracked,
                             &direct_pre_backups,
                         );
+                        if let Some(k) = &kept_commits {
+                            for e in &mut entries {
+                                e.before_rev = k.from.clone();
+                            }
+                        }
 
                         let manifest = DirectRevertManifest {
                             repo_path: room.repo_path.clone(),
                             msg_id,
                             entries: entries.clone(),
+                            commit_from: kept_commits.as_ref().map(|k| k.from.clone()).unwrap_or_default(),
+                            commit_to: kept_commits.as_ref().map(|k| k.to.clone()).unwrap_or_default(),
+                            commit_branch: kept_commits
+                                .as_ref()
+                                .map(|k| k.branch.clone())
+                                .unwrap_or_default(),
+                            commit_paths: kept_commits
+                                .as_ref()
+                                .map(|k| k.paths.clone())
+                                .unwrap_or_default(),
                         };
 
                         let raw_diff = if !entries.is_empty() {
@@ -4079,16 +4277,6 @@ impl ParleyEngine {
                         } else {
                             String::new()
                         };
-
-                        let (mut hard_blocks, mut scan_warnings) =
-                            scan_direct_paths(&repo_path, &added_or_modified, &deleted, &repo_cfg);
-                        if let Some(hb) = direct_head_hard_block {
-                            hard_blocks.insert(0, hb);
-                        }
-                        if let Some(hw) = direct_head_warning {
-                            scan_warnings.push(hw);
-                        }
-                        scan_warnings.extend(pre_warnings);
 
                         if !hard_blocks.is_empty() {
                             let blocked_path =
@@ -4124,6 +4312,14 @@ impl ParleyEngine {
                                 ..Default::default()
                             });
                         } else {
+                            let mut raw_diff = raw_diff;
+                            // An unborn repo's first commit, left in place: shown, not revertable.
+                            if !commit_diff.trim().is_empty() {
+                                if !raw_diff.is_empty() && !raw_diff.ends_with('\n') {
+                                    raw_diff.push('\n');
+                                }
+                                raw_diff.push_str(&commit_diff);
+                            }
                             let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
                             std::fs::write(&diff_path, raw_diff.as_bytes())?;
                             let manifest_path =
@@ -4187,6 +4383,16 @@ impl ParleyEngine {
                                 warnings: scan_warnings,
                                 test_exit_code,
                                 test_output,
+                                direct_commit_range: kept_commits
+                                    .as_ref()
+                                    .map(|k| {
+                                        format!(
+                                            "{}..{}",
+                                            &k.from[..k.from.len().min(10)],
+                                            &k.to[..k.to.len().min(10)]
+                                        )
+                                    })
+                                    .unwrap_or_default(),
                                 ..Default::default()
                             });
                         }
@@ -5284,10 +5490,16 @@ impl ParleyEngine {
             }
         }
 
-        let (restored_files, deleted_files, warnings) =
-            tokio::task::spawn_blocking(move || apply_direct_revert_manifest(&manifest))
-                .await
-                .map_err(|e| ParleyError::Git(format!("revert join error: {e}")))?;
+        let (restored_files, deleted_files, warnings) = tokio::task::spawn_blocking(move || {
+            let commit_warning = undo_direct_turn_commits(&manifest);
+            let (restored, deleted, mut warnings) = apply_direct_revert_manifest(&manifest);
+            if let Some(w) = commit_warning {
+                warnings.insert(0, w);
+            }
+            (restored, deleted, warnings)
+        })
+        .await
+        .map_err(|e| ParleyError::Git(format!("revert join error: {e}")))?;
 
         att.reverted = true;
         let updated = self

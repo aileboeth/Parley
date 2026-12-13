@@ -2,7 +2,7 @@
 //! session hygiene & storage GC, vendor diagnostics, isolated Claude login, and
 //! GitHub Releases auto-update + repository links.
 
-use gpui::{div, prelude::*, px, relative, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use parley_core::{
     detect_install_kind, open_external_url, GlobalSettingsUpdate, InstallKind, RoomGcReport,
     RoomGcRequest, StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor, ENGINE_VERSION,
@@ -711,6 +711,42 @@ impl Workbench {
                 })),
             );
 
+        let auto_undo = settings.direct_auto_undo_commits;
+        let set_auto_undo = |on: bool| {
+            move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if on == auto_undo {
+                    return;
+                }
+                let update = GlobalSettingsUpdate { direct_auto_undo_commits: Some(on), ..Default::default() };
+                if let Err(e) = Self::engine(cx).update_settings(update) {
+                    wb.notify_user(Tone::Danger, e.to_string());
+                }
+                cx.notify();
+            }
+        };
+        let direct_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div().flex().child(
+                    segmented()
+                        .child(segment("direct-undo", l.t("自动撤销", "Undo them"), auto_undo).on_click(cx.listener(set_auto_undo(true))))
+                        .child(segment("direct-report", l.t("只提醒", "Only report them"), !auto_undo).on_click(cx.listener(set_auto_undo(false)))),
+                ),
+            )
+            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(if auto_undo {
+                l.t(
+                    "这一轮里多出来的提交会被自动撤掉，改动留在工作区，照常扫描，也能一键撤回。AI 干活时你不碰电脑，选这个。",
+                    "Commits made during the turn are undone; the changes stay in your working tree, get scanned and can be reverted in one click. Pick this if you leave the computer alone while the AI works.",
+                )
+            } else {
+                l.t(
+                    "这一轮里多出来的提交和分支变化都不动，只在卡片上提醒；点「撤回本轮」会连提交一起撤销。你会一边看 AI 干活一边自己提交或切分支，选这个。",
+                    "Commits and branch changes made during the turn are left alone and flagged on the card; \"Revert turn\" undoes the commits too. Pick this if you commit or switch branches yourself while the AI works.",
+                )
+            }));
+
         let isolate_codex = settings.isolate_codex_home;
         let isolate_claude = settings.isolate_claude_home;
         let gc_busy = self.settings.gc_busy;
@@ -1042,6 +1078,14 @@ impl Workbench {
                 hotkey_row,
             ))
             .child(section(l.t("关闭窗口与提醒", "Window & alerts"), None, tray_row))
+            .child(section(
+                l.t("直改模式：改代码期间出现的提交", "Direct edit: commits made during a turn"),
+                Some(l.t(
+                    "直改模式下，AI 改代码的这一轮里仓库要是多了新提交，Parley 分不出是 AI 做的还是你做的。",
+                    "In a direct-edit room Parley cannot tell whether a commit made during a write turn came from the AI or from you.",
+                )),
+                direct_row,
+            ))
             .child(section(
                 l.t("会话隔离与存储清理", "Session hygiene & GC"),
                 Some(l.t("管理 Claude / Codex 目录隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Claude / Codex home isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),

@@ -334,13 +334,26 @@ impl Workbench {
                                 "把这些文件恢复到本轮开始前的样子？本轮期间你自己在编辑器里的改动也会一起撤掉。",
                                 "Restore these files to how they were before the turn? Edits you made yourself during the turn are undone too.",
                             )
+                            .to_string()
+                        } else if !att.direct_commit_range.is_empty() {
+                            match l {
+                                Lang::Zh => format!(
+                                    "把这一轮改过的文件恢复到本轮开始前的样子，并撤销这一轮期间多出来的提交（{}）？本轮开始前你没提交的改动会保留。",
+                                    att.direct_commit_range
+                                ),
+                                Lang::En => format!(
+                                    "Restore the files this turn touched to how they were before it, and undo the commits made during it ({})? Uncommitted edits you had before the turn stay.",
+                                    att.direct_commit_range
+                                ),
+                            }
                         } else {
                             l.t(
                                 "把这一轮改过的文件恢复到本轮开始前的样子？本轮开始前你没提交的改动会保留。",
                                 "Restore the files this turn touched to how they were before it? Uncommitted edits you had before the turn stay.",
                             )
+                            .to_string()
                         };
-                        confirm_bar = Some((theme::p().MUTED, confirm_text.to_string()));
+                        confirm_bar = Some((theme::p().MUTED, confirm_text));
                     } else if forcing {
                         let conflicts = self.conflict_revert_files.get(&id).cloned().unwrap_or_default();
                         let force_hint = match l {

@@ -300,6 +300,10 @@ pub struct RoomAttachment {
     pub diff_path: String,
     #[serde(default)]
     pub direct_snapshot_path: String,
+    /// Direct cards made with the "report only" setting: commits that landed during the turn
+    /// and were left in place (`from..to`, short SHAs). Reverting the card undoes them too.
+    #[serde(default)]
+    pub direct_commit_range: String,
     #[serde(default)]
     pub reverted: bool,
     #[serde(default)]

@@ -3168,6 +3168,136 @@ async fn direct_self_commit_is_scanned_in_write_and_reported_without_revert_in_r
 }
 
 #[tokio::test]
+async fn direct_report_only_setting_keeps_turn_commits_and_revert_undoes_them() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let head_initial = parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        match idx {
+            // A commit lands during the turn (the AI's or the user's: Parley cannot tell),
+            // plus an uncommitted new file.
+            0 | 1 => {
+                std::fs::write(req.cwd.join("hello.txt"), "committed during turn\n")?;
+                run_git(&req.cwd, &["add", "hello.txt"], true)?;
+                run_git(&req.cwd, &["commit", "-m", "commit during turn"], true)?;
+                if idx == 0 {
+                    std::fs::write(req.cwd.join("notes.txt"), "uncommitted note\n")?;
+                }
+            }
+            // Only a branch switch, no file touched.
+            _ => {
+                run_git(&req.cwd, &["checkout", "-q", "-b", "side"], true)?;
+            }
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_rep", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let snap = h
+        .engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!snap.direct_auto_undo_commits);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let send_write = |text: &str| SendRoomMessageRequest {
+        room_id: rid.clone(),
+        text: text.to_string(),
+        allow_write: true,
+        ..Default::default()
+    };
+    let wait = || RoomWaitRequest {
+        room_id: rid.clone(),
+        timeout_sec: 15.0,
+    };
+
+    // 1. The commit is left in place, but the card covers it and its revert undoes it.
+    let s1 = h.engine.send_room_message(send_write("@Claude edit")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let m1 = s1.triggered_messages[0].msg_id;
+    let att1 = card_of(&h.engine, &rid, m1);
+    assert_eq!(att1.kind, "code_change");
+    let head_after_1 = parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap();
+    assert_ne!(head_after_1, head_initial, "report only: the commit must stay");
+    assert!(!att1.direct_commit_range.is_empty());
+    assert!(att1.changed_files.iter().any(|f| f == "hello.txt"));
+    assert!(att1.changed_files.iter().any(|f| f == "notes.txt"));
+    let diff1 = std::fs::read_to_string(&att1.diff_path).unwrap();
+    assert!(diff1.contains("+committed during turn"), "{diff1}");
+    assert!(diff1.contains("-initial line"), "diff must start before the commit: {diff1}");
+    assert!(att1.warnings.iter().any(|w| w.contains("新提交")), "{:?}", att1.warnings);
+
+    let rev1 = h.engine.revert_room_message(&rid, m1).await.unwrap();
+    assert!(rev1.reverted, "{:?}", rev1.warnings);
+    assert!(rev1.warnings.is_empty(), "{:?}", rev1.warnings);
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_initial,
+        "revert undoes the commit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\n"
+    );
+    assert!(!repo_dir.join("notes.txt").exists());
+    assert!(get_dirty_files(&repo_dir).unwrap().is_empty());
+
+    // 2. The branch moves on after the turn: revert restores the files but leaves history alone.
+    let s2 = h.engine.send_room_message(send_write("@Claude edit again")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let m2 = s2.triggered_messages[0].msg_id;
+    assert!(!card_of(&h.engine, &rid, m2).direct_commit_range.is_empty());
+    std::fs::write(repo_dir.join("user_work.txt"), "later user commit\n").unwrap();
+    run_git(&repo_dir, &["commit", "-q", "-am", "later user commit"], true).unwrap();
+    let head_later = parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap();
+    let rev2 = h.engine.revert_room_message(&rid, m2).await.unwrap();
+    assert!(rev2.reverted);
+    assert!(rev2.warnings.iter().any(|w| w.contains("没有撤销")), "{:?}", rev2.warnings);
+    assert_eq!(
+        parley_core::git_ops::resolve_commit(&repo_dir, "HEAD").unwrap(),
+        head_later,
+        "history the user built on top stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "initial line\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("user_work.txt")).unwrap(),
+        "later user commit\n"
+    );
+    run_git(&repo_dir, &["checkout", "-q", "--", "."], true).unwrap();
+
+    // 3. A bare branch switch still gets a card with a warning, and is not switched back.
+    let s3 = h.engine.send_room_message(send_write("@Claude branch")).await.unwrap();
+    h.engine.wait_for_room(wait()).await.unwrap();
+    let att3 = card_of(&h.engine, &rid, s3.triggered_messages[0].msg_id);
+    assert_eq!(att3.kind, "code_change");
+    assert!(att3.direct_commit_range.is_empty());
+    assert!(att3.warnings.iter().any(|w| w.contains("分支")), "{:?}", att3.warnings);
+    assert_eq!(
+        parley_core::git_ops::get_symbolic_branch(&repo_dir).as_deref(),
+        Some("side")
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn fork_room_turn_one_delivers_handoff_summary_without_collapsing() {
     let tmp = TempDir::new().unwrap();
     let claude_fn: ScriptFn = Arc::new(|_req, idx| {

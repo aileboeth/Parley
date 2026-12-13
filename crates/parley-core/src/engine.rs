@@ -644,6 +644,9 @@ impl ParleyEngine {
             if let Some(ttl) = req.spill_ttl_days {
                 cfg.spill_ttl_days = ttl.clamp(1, 365);
             }
+            if let Some(undo) = req.direct_auto_undo_commits {
+                cfg.direct_auto_undo_commits = undo;
+            }
             cfg.save_global_overrides()?;
             cfg.settings_snapshot()
         };

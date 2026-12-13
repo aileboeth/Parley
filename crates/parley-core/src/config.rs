@@ -697,6 +697,15 @@ pub struct ParleyConfig {
     pub events_max_rows: usize,
     #[serde(default = "default_spill_ttl_days")]
     pub spill_ttl_days: u64,
+    /// Direct-edit write turns: when the branch moved forward during the turn, undo those
+    /// commits so they are scanned and revertable (true), or leave them in place and only
+    /// report them, because they may be the user's own (false).
+    #[serde(default = "default_direct_auto_undo_commits")]
+    pub direct_auto_undo_commits: bool,
+}
+
+pub fn default_direct_auto_undo_commits() -> bool {
+    true
 }
 
 impl Default for ParleyConfig {
@@ -716,6 +725,7 @@ impl Default for ParleyConfig {
             agy_auto_rollover_ratio: default_agy_auto_rollover_ratio(),
             events_max_rows: default_events_max_rows(),
             spill_ttl_days: default_spill_ttl_days(),
+            direct_auto_undo_commits: default_direct_auto_undo_commits(),
         }
     }
 }
@@ -727,12 +737,18 @@ struct GlobalConfigFile {
     routing_table: Option<Vec<RoutingRule>>,
     desktop: Option<DesktopConfigSection>,
     runtime: Option<RuntimeConfigSection>,
+    rooms: Option<RoomsConfigSection>,
     isolate_codex_home: Option<bool>,
     isolate_claude_home: Option<bool>,
     agy_context_window_tokens: Option<u64>,
     agy_auto_rollover_ratio: Option<f32>,
     events_max_rows: Option<usize>,
     spill_ttl_days: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RoomsConfigSection {
+    direct_auto_undo_commits: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -956,6 +972,9 @@ impl ParleyConfig {
         {
             self.spill_ttl_days = v.clamp(1, 365);
         }
+        if let Some(v) = parsed.rooms.as_ref().and_then(|r| r.direct_auto_undo_commits) {
+            self.direct_auto_undo_commits = v;
+        }
     }
 
     pub fn save_global_overrides(&self) -> Result<PathBuf> {
@@ -982,6 +1001,13 @@ impl ParleyConfig {
         ));
         lines.push(format!("events_max_rows = {}", self.events_max_rows));
         lines.push(format!("spill_ttl_days = {}", self.spill_ttl_days));
+        lines.push(String::new());
+
+        lines.push("[rooms]".to_string());
+        lines.push(format!(
+            "direct_auto_undo_commits = {}",
+            self.direct_auto_undo_commits
+        ));
         lines.push(String::new());
 
         lines.push("[vendor_ports]".to_string());
@@ -1031,6 +1057,7 @@ impl ParleyConfig {
             agy_auto_rollover_ratio: self.agy_auto_rollover_ratio,
             events_max_rows: self.events_max_rows,
             spill_ttl_days: self.spill_ttl_days,
+            direct_auto_undo_commits: self.direct_auto_undo_commits,
         }
     }
 
