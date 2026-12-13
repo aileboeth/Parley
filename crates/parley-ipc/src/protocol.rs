@@ -94,8 +94,11 @@ pub fn pipe_name_for_home(parley_home: &Path) -> String {
 
 pub fn normalize_pipe_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with(r"\\.\pipe\") {
-        trimmed.to_string()
+    if trimmed
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
+    {
+        format!(r"\\.\pipe\{}", &trimmed[9..])
     } else {
         format!(r"\\.\pipe\{trimmed}")
     }

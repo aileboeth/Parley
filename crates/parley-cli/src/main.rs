@@ -63,16 +63,19 @@ enum Commands {
 
     /// List or register git repositories
     Repos {
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["trust_status", "trust"])]
         add: Option<PathBuf>,
         #[arg(long, default_value = "")]
         name: String,
         /// Show whether this repository's .parley.toml commands may run
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["add", "trust"])]
         trust_status: Option<PathBuf>,
         /// Trust the commands in this repository's .parley.toml as they are now
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["add", "trust_status"])]
         trust: Option<PathBuf>,
+        /// Optional SHA-256 fingerprint from `--trust-status` to guard against TOCTOU edits
+        #[arg(long, requires = "trust", conflicts_with_all = ["add", "trust_status"])]
+        fingerprint: Option<String>,
     },
 
     /// Delegate a coding task (or follow up in the same native session with --job)
@@ -613,19 +616,33 @@ fn dispatch_standalone<'a>(
         }
         "repos.trust_status" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("");
-            let res = engine
-                .repo_config_trust(path)
-                .map_err(map_err)
-                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            let res = if path.trim().is_empty() {
+                Err("Missing required string `path`".to_string())
+            } else {
+                engine
+                    .repo_config_trust(path)
+                    .map_err(map_err)
+                    .and_then(|v| serde_json::to_value(v).map_err(json_err))
+            };
             Box::pin(std::future::ready(res))
         }
         "repos.trust" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("");
-            let fingerprint = params.get("fingerprint").and_then(Value::as_str);
-            let res = engine
-                .trust_repo_config(path, fingerprint)
-                .map_err(map_err)
-                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            let fp_res: Result<Option<&str>, String> = match params.get("fingerprint") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(_) => Err("`fingerprint` must be a string".to_string()),
+            };
+            let res = if path.trim().is_empty() {
+                Err("Missing required string `path`".to_string())
+            } else {
+                fp_res.and_then(|fingerprint| {
+                    engine
+                        .trust_repo_config(path, fingerprint)
+                        .map_err(map_err)
+                        .and_then(|v| serde_json::to_value(v).map_err(json_err))
+                })
+            };
             Box::pin(std::future::ready(res))
         }
         "delegate" => Box::pin(async move {
@@ -1154,10 +1171,12 @@ fn format_job_brief(job: &JobRecord, verbose: bool) -> String {
     lines.join("\n")
 }
 
-/// Normalize `-` appearing in any position for `delegate`/`consult` into `--stdin`
-/// so PowerShell 5.1 piping (`"prompt" | parley delegate codex --repo . -`) always parses cleanly.
+/// Normalize `-` appearing in any position for `delegate`, `consult`, and `room send` into
+/// `--stdin` so PowerShell 5.1 piping (`"prompt" | parley delegate codex --repo . -`) always
+/// parses cleanly without corrupting unrelated subcommands like `parley room search -`.
 fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
     let mut subcmd = String::new();
+    let mut subcmd_idx = 0usize;
     let mut i = 1;
     while i < raw.len() {
         let tok = raw[i].as_str();
@@ -1173,9 +1192,35 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
             continue;
         }
         subcmd = tok.to_string();
+        subcmd_idx = i;
         break;
     }
-    if subcmd != "delegate" && subcmd != "consult" && subcmd != "room" {
+    let accepts_stdin_dash = if subcmd == "delegate" || subcmd == "consult" {
+        true
+    } else if subcmd == "room" {
+        let mut room_action = String::new();
+        let mut j = subcmd_idx + 1;
+        while j < raw.len() {
+            let tok = raw[j].as_str();
+            if matches!(tok, "--parley-home" | "--pipe") {
+                j += 2;
+                continue;
+            }
+            if tok.starts_with("--parley-home=")
+                || tok.starts_with("--pipe=")
+                || tok == "--standalone"
+            {
+                j += 1;
+                continue;
+            }
+            room_action = tok.to_string();
+            break;
+        }
+        room_action == "send"
+    } else {
+        false
+    };
+    if !accepts_stdin_dash {
         return raw;
     }
 
@@ -1207,10 +1252,20 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
     ];
     let mut out = Vec::with_capacity(raw.len());
     let mut skip_next = false;
+    let mut after_double_dash = false;
     for tok in raw {
+        if after_double_dash {
+            out.push(tok);
+            continue;
+        }
         if skip_next {
             out.push(tok);
             skip_next = false;
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            out.push(tok);
             continue;
         }
         if value_flags.contains(&tok.as_str()) {
@@ -1330,17 +1385,35 @@ fn run<'a>(
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
-        Commands::Repos { add, name, trust_status, trust } => {
+        Commands::Repos {
+            add,
+            name,
+            trust_status,
+            trust,
+            fingerprint,
+        } => {
+            let require_non_empty_path = |p: &Path, flag: &str| -> Result<String, String> {
+                if p.as_os_str().to_string_lossy().trim().is_empty() {
+                    return Err(format!("{flag} requires a non-empty repository path"));
+                }
+                Ok(normalize_path(p).to_string_lossy().to_string())
+            };
             if let Some(path) = trust_status {
-                let abs = normalize_path(&path).to_string_lossy().to_string();
-                let res = backend.call("repos.trust_status", json!({ "path": abs })).await?;
+                let abs = require_non_empty_path(&path, "--trust-status")?;
+                let res = backend
+                    .call("repos.trust_status", json!({ "path": abs }))
+                    .await?;
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else if let Some(path) = trust {
-                let abs = normalize_path(&path).to_string_lossy().to_string();
-                let res = backend.call("repos.trust", json!({ "path": abs })).await?;
+                let abs = require_non_empty_path(&path, "--trust")?;
+                let payload = match fingerprint {
+                    Some(fp) => json!({ "path": abs, "fingerprint": fp }),
+                    None => json!({ "path": abs }),
+                };
+                let res = backend.call("repos.trust", payload).await?;
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else if let Some(path) = add {
-                let abs = normalize_path(&path).to_string_lossy().to_string();
+                let abs = require_non_empty_path(&path, "--add")?;
                 let res = backend
                     .call("repos.register", json!({ "path": abs, "name": name }))
                     .await?;
@@ -2203,32 +2276,41 @@ fn run_room_command<'a>(
                 .await?;
             if let Some(engine) = backend.standalone_engine() {
                 if !as_json {
-                    eprintln!("[parley] --standalone: waiting for retried reply in `{room_id}`...");
+                    eprintln!("[parley] --standalone: waiting for retried reply in `{room_id}` (Ctrl+C stops)...");
                 }
-                let settled = engine
-                    .wait_for_room(RoomWaitRequest {
-                        room_id: room_id.clone(),
-                        timeout_sec: 0.0,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if as_json {
-                    println!("{}", serde_json::to_string_pretty(&settled).unwrap());
-                } else {
-                    for m in settled.latest_messages.into_iter().rev().take(3).rev() {
-                        println!(
-                            "\n[#{id} {sender} · {status}]\n{body}",
-                            id = m.msg_id,
-                            sender = m.sender.display_label(),
-                            status = m.status,
-                            body = m.content_md
-                        );
+                let wait_fut = engine.wait_for_room(RoomWaitRequest {
+                    room_id: room_id.clone(),
+                    timeout_sec: 0.0,
+                });
+                tokio::select! {
+                    r = wait_fut => {
+                        let settled = r.map_err(|e| e.to_string())?;
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&settled).unwrap());
+                        } else {
+                            for m in settled.latest_messages.into_iter().rev().take(3).rev() {
+                                println!(
+                                    "\n[#{id} {sender} · {status}]\n{body}",
+                                    id = m.msg_id,
+                                    sender = m.sender.display_label(),
+                                    status = m.status,
+                                    body = m.content_md
+                                );
+                            }
+                        }
+                        Ok(0)
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = engine.stop_room(&room_id).await;
+                        engine.shutdown().await;
+                        eprintln!("[parley] room stopped");
+                        Ok(130)
                     }
                 }
             } else {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                Ok(0)
             }
-            Ok(0)
         }
         RoomCommands::Clear {
             room_id,
@@ -2910,6 +2992,95 @@ mod tests {
                 force: true,
                 download: true,
                 json: true
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_repos_trust_flags_and_conflicts() {
+        let trust = parse(&[
+            "parley",
+            "repos",
+            "--trust",
+            "C:\\repo",
+            "--fingerprint",
+            "abcdef1234",
+        ])
+        .unwrap();
+        match trust.command {
+            Commands::Repos {
+                add,
+                trust_status,
+                trust,
+                fingerprint,
+                ..
+            } => {
+                assert!(add.is_none());
+                assert!(trust_status.is_none());
+                assert_eq!(trust, Some(PathBuf::from("C:\\repo")));
+                assert_eq!(fingerprint.as_deref(), Some("abcdef1234"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --fingerprint requires --trust and conflicts with --trust-status / --add
+        assert!(parse(&["parley", "repos", "--fingerprint", "abc"]).is_err());
+        assert!(parse(&[
+            "parley",
+            "repos",
+            "--trust-status",
+            "C:\\repo",
+            "--fingerprint",
+            "abc"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "parley",
+            "repos",
+            "--add",
+            "C:\\repo",
+            "--fingerprint",
+            "abc"
+        ])
+        .is_err());
+        // Mutually exclusive repo actions
+        assert!(parse(&["parley", "repos", "--add", ".", "--trust", "."]).is_err());
+        assert!(parse(&["parley", "repos", "--trust", ".", "--trust-status", "."]).is_err());
+        assert!(parse(&["parley", "repos", "--add", ".", "--trust-status", "."]).is_err());
+    }
+
+    #[test]
+    fn normalize_stdin_dash_only_rewrites_prompt_subcommands() {
+        // `room search -` must NOT turn `-` into `--stdin`
+        let search = parse(&["parley", "room", "search", "-"]).unwrap();
+        assert!(matches!(
+            search.command,
+            Commands::Room {
+                action: RoomCommands::Search { ref query, .. }
+            } if query == "-"
+        ));
+
+        // `room send rm_1 -` DOES turn `-` into `--stdin`
+        let send = parse(&["parley", "room", "send", "rm_1", "-"]).unwrap();
+        assert!(matches!(
+            send.command,
+            Commands::Room {
+                action: RoomCommands::Send {
+                    ref room_id,
+                    stdin: true,
+                    ..
+                }
+            } if room_id == "rm_1"
+        ));
+
+        // `room --standalone send rm_1 -` also rewrites `-`
+        let send_standalone =
+            parse(&["parley", "room", "--standalone", "send", "rm_1", "-"]).unwrap();
+        assert!(send_standalone.standalone);
+        assert!(matches!(
+            send_standalone.command,
+            Commands::Room {
+                action: RoomCommands::Send { stdin: true, .. }
             }
         ));
     }

@@ -582,3 +582,180 @@ async fn named_pipe_ipc_phase_b_clear_fork_search_file_and_settings() {
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_hardening_pipe_case_trust_validation_oversized_line_and_event_dedup() {
+    use parley_ipc::normalize_pipe_name;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    // 1. normalize_pipe_name handles case-insensitive `\\.\PIPE\` prefix without doubling it.
+    assert_eq!(
+        normalize_pipe_name(r"\\.\PIPE\my-custom-pipe"),
+        r"\\.\pipe\my-custom-pipe"
+    );
+    assert_eq!(
+        normalize_pipe_name("plain-pipe"),
+        r"\\.\pipe\plain-pipe"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("trust-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.name", "Trust"], true).unwrap();
+    run_git(&repo_dir, &["config", "user.email", "trust@parley.local"], true).unwrap();
+    std::fs::write(repo_dir.join(".parley.toml"), "test_cmd = \"cargo test\"\n").unwrap();
+    run_git(&repo_dir, &["add", "-A"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "init"], true).unwrap();
+
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe.clone());
+
+    // 2. repos.trust_status + repos.trust strict fingerprint validation
+    let status = client
+        .call("repos.trust_status", json!({ "path": repo_dir.to_string_lossy() }))
+        .await
+        .unwrap();
+    assert_eq!(status["exists"], true);
+    assert_eq!(status["trusted"], false);
+    let fp = status["fingerprint"].as_str().unwrap().to_string();
+    assert!(!fp.is_empty());
+
+    // Non-string fingerprint (integer) must be rejected instead of silently treated as None.
+    assert!(
+        client
+            .call(
+                "repos.trust",
+                json!({ "path": repo_dir.to_string_lossy(), "fingerprint": 12345 })
+            )
+            .await
+            .is_err(),
+        "non-string fingerprint must fail"
+    );
+    // Empty string fingerprint must be rejected with conflict.
+    assert!(
+        client
+            .call(
+                "repos.trust",
+                json!({ "path": repo_dir.to_string_lossy(), "fingerprint": "" })
+            )
+            .await
+            .is_err(),
+        "empty string fingerprint must fail"
+    );
+    // Matching fingerprint succeeds.
+    let trusted = client
+        .call(
+            "repos.trust",
+            json!({ "path": repo_dir.to_string_lossy(), "fingerprint": fp }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trusted["trusted"], true);
+
+    // 3. Oversized IPC line (>16 MiB) is rejected cleanly and subsequent requests still succeed.
+    {
+        let stream = ClientOptions::new().open(&pipe).unwrap();
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let huge = vec![b'x'; 16 * 1024 * 1024 + 64];
+        let _ = write_half.write_all(&huge).await;
+        let _ = write_half.write_all(b"\n").await;
+        let _ = write_half.flush().await;
+        let mut reader = BufReader::new(read_half);
+        let mut resp_line = String::new();
+        let n = reader.read_line(&mut resp_line).await.unwrap();
+        assert!(n > 0);
+        let resp: Value = serde_json::from_str(resp_line.trim()).unwrap();
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("maximum line length"));
+    }
+    let health_after = client.call("health", Value::Null).await.unwrap();
+    assert_eq!(health_after["ok"], true);
+
+    // 4. events.subscribe deduplicates replayed vs live broadcast events (strictly increasing seq)
+    //    while preserving ephemeral (seq == None) events.
+    {
+        // Anchor `since_seq` after setup events (e.g. engine/repo setup) so replay only includes
+        // our test events.
+        let before_seq = engine.events().head_seq();
+        engine.events().emit("test.first", json!({ "n": 1 }), "job_dedup");
+        let stream = ClientOptions::new().open(&pipe).unwrap();
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let sub_req = json!({
+            "id": 99,
+            "method": "events.subscribe",
+            "params": { "since_seq": before_seq, "job_id": "job_dedup" }
+        });
+        write_half
+            .write_all(format!("{sub_req}\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+
+        let mut reader = BufReader::new(read_half);
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).await.unwrap();
+        let ack: Value = serde_json::from_str(ack_line.trim()).unwrap();
+        assert_eq!(ack["ok"], true);
+
+        // Emit one ephemeral event and one durable event right after subscribe ack.
+        // Even if `test.second` lands before `replay_since` completes (entering both replay and `rx`),
+        // server-side seq deduplication guarantees it is delivered exactly once.
+        engine
+            .events()
+            .emit_ephemeral("test.delta", json!({ "d": "hi" }), "job_dedup");
+        engine
+            .events()
+            .emit("test.second", json!({ "n": 2 }), "job_dedup");
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let mut ev_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut ev_line),
+            )
+            .await
+            .expect("timed out waiting for event")
+            .unwrap();
+            let ev: Value = serde_json::from_str(ev_line.trim()).unwrap();
+            received.push(ev["event"].clone());
+        }
+
+        // No 4th duplicate frame should arrive.
+        let mut extra = String::new();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                reader.read_line(&mut extra),
+            )
+            .await
+            .is_err(),
+            "unexpected duplicate event frame: {extra}"
+        );
+
+        let durable: Vec<&Value> = received.iter().filter(|e| e["seq"].is_i64()).collect();
+        let ephemeral: Vec<&Value> = received.iter().filter(|e| e["seq"].is_null()).collect();
+        assert_eq!(durable.len(), 2, "expected 2 unique durable events: {received:?}");
+        assert_eq!(ephemeral.len(), 1, "expected 1 ephemeral event: {received:?}");
+        assert_eq!(durable[0]["type"], "test.first");
+        assert_eq!(durable[1]["type"], "test.second");
+        assert_eq!(ephemeral[0]["type"], "test.delta");
+        let s1 = durable[0]["seq"].as_i64().unwrap();
+        let s2 = durable[1]["seq"].as_i64().unwrap();
+        assert!(
+            s2 > s1,
+            "durable event seqs must be strictly increasing without duplicates: {s1}, {s2}"
+        );
+    }
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

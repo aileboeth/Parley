@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -17,9 +17,10 @@ use parley_core::{
     WaitRequest,
 };
 
-#[cfg(not(windows))]
-use crate::protocol::IpcError;
-use crate::protocol::{IpcEventFrame, IpcRequest, IpcResponse, IpcResult};
+use crate::protocol::{IpcError, IpcEventFrame, IpcRequest, IpcResponse, IpcResult};
+
+/// Maximum incoming IPC JSON line length (16 MiB) to prevent memory exhaustion on a rogue client.
+const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Desktop-only commands (`app.show`) that the engine itself cannot serve.
 /// Receives the command name (`"show"`); returns `true` when it was handled.
@@ -56,6 +57,7 @@ pub fn start_named_pipe_server_with_hook(
 
     let initial_server = ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .create(&pipe_name)?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -74,7 +76,10 @@ pub fn start_named_pipe_server_with_hook(
                     match res {
                         Ok(()) => {
                             let connected = server;
-                            match ServerOptions::new().create(&pipe_for_loop) {
+                            match ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create(&pipe_for_loop)
+                            {
                                 Ok(next) => server = next,
                                 Err(err) => {
                                     warn!("Failed to create next pipe instance for {}: {}", pipe_for_loop, err);
@@ -117,6 +122,32 @@ pub fn start_named_pipe_server_with_hook(
     ))
 }
 
+enum BoundedLineRead {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+async fn read_bounded_line<R>(reader: &mut BufReader<R>, max_bytes: usize) -> IpcResult<BoundedLineRead>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let n = {
+        let mut limited = reader.take((max_bytes + 1) as u64);
+        limited.read_until(b'\n', &mut buf).await?
+    };
+    if n == 0 {
+        return Ok(BoundedLineRead::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLineRead::TooLong);
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|e| IpcError::Protocol(format!("Invalid UTF-8 in IPC request: {e}")))?;
+    Ok(BoundedLineRead::Line(line))
+}
+
 async fn handle_connection<S>(
     stream: S,
     engine: ParleyEngine,
@@ -127,14 +158,26 @@ where
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
+        let line = match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES).await {
+            Ok(BoundedLineRead::Eof) => break,
+            Ok(BoundedLineRead::Line(l)) => l,
+            Ok(BoundedLineRead::TooLong) => {
+                let resp = IpcResponse::err(
+                    0,
+                    format!("IPC request exceeds maximum line length ({MAX_IPC_LINE_BYTES} bytes)"),
+                );
+                let _ = write_json_line(&mut write_half, &resp).await;
+                break;
+            }
+            Err(IpcError::Protocol(msg)) => {
+                let resp = IpcResponse::err(0, msg);
+                let _ = write_json_line(&mut write_half, &resp).await;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -170,12 +213,16 @@ where
             );
             write_json_line(&mut write_half, &ack).await?;
 
+            let mut last_sent_seq: Option<i64> = since_seq;
             if let Some(since) = since_seq {
                 if let Ok(replayed) = engine
                     .events()
                     .replay_since(since, job_id_filter.as_deref())
                 {
                     for ev in replayed {
+                        if let Some(seq) = ev.seq {
+                            last_sent_seq = Some(last_sent_seq.map_or(seq, |prev| prev.max(seq)));
+                        }
                         write_json_line(&mut write_half, &IpcEventFrame { event: ev }).await?;
                     }
                 }
@@ -184,10 +231,18 @@ where
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
+                        if let (Some(seq), Some(last)) = (ev.seq, last_sent_seq) {
+                            if seq <= last {
+                                continue;
+                            }
+                        }
                         if let Some(ref f) = job_id_filter {
                             if !ev.job_id.is_empty() && &ev.job_id != f {
                                 continue;
                             }
+                        }
+                        if let Some(seq) = ev.seq {
+                            last_sent_seq = Some(last_sent_seq.map_or(seq, |prev| prev.max(seq)));
                         }
                         if write_json_line(&mut write_half, &IpcEventFrame { event: ev })
                             .await
@@ -320,26 +375,53 @@ async fn dispatch_request(
             .map_err(|e| ParleyError::Update(e.to_string()))??;
             Ok(val)
         }
-        "repos.list" => Ok(json!({ "repos": engine.list_repos()? })),
+        "repos.list" => {
+            let eng = engine.clone();
+            let repos = tokio::task::spawn_blocking(move || eng.list_repos())
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(json!({ "repos": repos }))
+        }
         "repos.register" => {
-            let path = require_str(&params, "path")?;
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            Ok(serde_json::to_value(engine.register_repo(path, name)?)?)
+            let path = require_str(&params, "path")?.to_string();
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let eng = engine.clone();
+            let rec = tokio::task::spawn_blocking(move || eng.register_repo(&path, &name))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(rec)?)
         }
         "repos.get" => {
-            let repo_id = require_str(&params, "repo_id")?;
-            Ok(serde_json::to_value(engine.get_repo(repo_id)?)?)
+            let repo_id = require_str(&params, "repo_id")?.to_string();
+            let eng = engine.clone();
+            let rec = tokio::task::spawn_blocking(move || eng.get_repo(&repo_id))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(rec)?)
         }
         "repos.delete" => {
-            let repo_id = require_str(&params, "repo_id")?;
-            let deleted = engine.delete_repo(repo_id)?;
+            let repo_id = require_str(&params, "repo_id")?.to_string();
+            let id_for_call = repo_id.clone();
+            let eng = engine.clone();
+            let deleted = tokio::task::spawn_blocking(move || eng.delete_repo(&id_for_call))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
             Ok(json!({ "deleted": deleted, "repo_id": repo_id }))
         }
         "repos.config.update" => {
             let repo_id = require_str(&params, "repo_id")?.to_string();
             let cfg_val = params.get("config").cloned().unwrap_or(Value::Null);
             let cfg: RepoConfig = serde_json::from_value(cfg_val)?;
-            let (path, saved) = engine.update_repo_config(&repo_id, cfg)?;
+            let id_for_call = repo_id.clone();
+            let eng = engine.clone();
+            let (path, saved) =
+                tokio::task::spawn_blocking(move || eng.update_repo_config(&id_for_call, cfg))
+                    .await
+                    .map_err(|e| ParleyError::Runner(e.to_string()))??;
             Ok(json!({
                 "repo_id": repo_id,
                 "config_path": path.to_string_lossy(),
@@ -347,22 +429,48 @@ async fn dispatch_request(
             }))
         }
         "repos.trust_status" => {
-            let path = require_str(&params, "path")?;
-            Ok(serde_json::to_value(engine.repo_config_trust(path)?)?)
+            let path = require_str(&params, "path")?.to_string();
+            let eng = engine.clone();
+            let status = tokio::task::spawn_blocking(move || eng.repo_config_trust(&path))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(status)?)
         }
         "repos.trust" => {
-            let path = require_str(&params, "path")?;
-            let fingerprint = params.get("fingerprint").and_then(Value::as_str);
-            Ok(serde_json::to_value(engine.trust_repo_config(path, fingerprint)?)?)
+            let path = require_str(&params, "path")?.to_string();
+            let fingerprint = match params.get("fingerprint") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err(ParleyError::InvalidInput(
+                        "`fingerprint` must be a string".to_string(),
+                    ));
+                }
+            };
+            let eng = engine.clone();
+            let status = tokio::task::spawn_blocking(move || {
+                eng.trust_repo_config(&path, fingerprint.as_deref())
+            })
+            .await
+            .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(status)?)
         }
         "repos.files" => {
-            let repo_id = require_str(&params, "repo_id")?;
-            let q = params.get("q").and_then(Value::as_str).unwrap_or("");
+            let repo_id = require_str(&params, "repo_id")?.to_string();
+            let q = params
+                .get("q")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let limit = params
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(300) as usize;
-            Ok(serde_json::to_value(engine.list_repo_files(repo_id, q, limit)?)?)
+            let eng = engine.clone();
+            let files = tokio::task::spawn_blocking(move || eng.list_repo_files(&repo_id, &q, limit))
+                .await
+                .map_err(|e| ParleyError::Runner(e.to_string()))??;
+            Ok(serde_json::to_value(files)?)
         }
         "delegate" => {
             let req: DelegateRequest = serde_json::from_value(params)?;

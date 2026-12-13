@@ -4,9 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::protocol::{IpcError, IpcRequest, IpcResponse, IpcResult};
+
+/// Maximum response line length accepted by the client (64 MiB).
+const MAX_IPC_RESPONSE_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -66,14 +69,24 @@ impl IpcClient {
         write_half.write_all(&bytes).await?;
         write_half.flush().await?;
 
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
+        let reader = BufReader::new(read_half);
+        let mut buf = Vec::new();
+        let n = {
+            let mut limited = reader.take((MAX_IPC_RESPONSE_LINE_BYTES + 1) as u64);
+            limited.read_until(b'\n', &mut buf).await?
+        };
         if n == 0 {
             return Err(IpcError::Protocol(
                 "IPC server closed connection before responding".to_string(),
             ));
         }
+        if buf.len() > MAX_IPC_RESPONSE_LINE_BYTES {
+            return Err(IpcError::Protocol(format!(
+                "IPC response exceeds maximum line length ({MAX_IPC_RESPONSE_LINE_BYTES} bytes)"
+            )));
+        }
+        let line = String::from_utf8(buf)
+            .map_err(|e| IpcError::Protocol(format!("Invalid UTF-8 in IPC response: {e}")))?;
 
         let resp: IpcResponse = serde_json::from_str(line.trim())?;
         if resp.ok {
