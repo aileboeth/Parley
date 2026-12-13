@@ -255,6 +255,9 @@ pub struct Workbench {
     pub(crate) attach_files: Vec<String>,
     pub(crate) drafts: HashMap<String, String>,
     pub(crate) repo_files: HashMap<String, Load<Rc<Vec<String>>>>,
+    /// Uncommitted entries in a bound repository's working tree (repo path → count), checked
+    /// when code edits are switched on: isolated write turns cannot see them.
+    pub(crate) repo_dirty: HashMap<String, usize>,
 
     // message & card state
     pub(crate) expanded_steps: HashSet<i64>,
@@ -348,6 +351,7 @@ impl Workbench {
             attach_files: Vec::new(),
             drafts: HashMap::new(),
             repo_files: HashMap::new(),
+            repo_dirty: HashMap::new(),
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),
@@ -683,6 +687,7 @@ impl Workbench {
                     self.expanded_tests.clear();
                     self.prefs.last_room = Some(id);
                     self.prefs.save(&self.parley_home);
+                    self.refresh_repo_dirty(cx);
                 }
                 self.update_placeholder(cx);
             }
@@ -880,6 +885,9 @@ impl Workbench {
                 }
                 if kind == "room.message.finished" {
                     self.reload_jobs(cx);
+                    if here {
+                        self.refresh_repo_dirty(cx);
+                    }
                     if let Some(v) = finished_vendor {
                         let unfocused = cx.active_window().is_none();
                         if !here {
@@ -1111,6 +1119,26 @@ impl Workbench {
             .unwrap_or(0);
         self.mention = Some(Mention { start, items, sel });
         self.composer.update(cx, |t, _| t.set_capture_nav(true));
+    }
+
+    /// Count the open room's uncommitted changes when code edits are on in an isolated room
+    /// (its write turns branch off committed history and cannot see them).
+    pub(crate) fn refresh_repo_dirty(&mut self, cx: &mut Context<Self>) {
+        let Some(rv) = self.room.as_ref() else { return };
+        if !self.allow_write || !rv.is_bound() || rv.room.edit_mode != parley_core::RoomEditMode::Isolated {
+            return;
+        }
+        let repo = rv.room.repo_path.clone();
+        let path = repo.clone();
+        self.run_blocking(
+            cx,
+            move |_| parley_core::git_ops::get_dirty_files(std::path::Path::new(&path)),
+            move |wb, res: Result<Vec<String>, String>, _| {
+                if let Ok(files) = res {
+                    wb.repo_dirty.insert(repo, files.len());
+                }
+            },
+        );
     }
 
     fn load_repo_files(&mut self, repo: String, cx: &mut Context<Self>) {

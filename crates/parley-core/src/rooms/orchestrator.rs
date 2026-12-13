@@ -2538,6 +2538,9 @@ impl ParleyEngine {
         let mut pre_warnings: Vec<String> = Vec::new();
         // Isolated write turns: branch tip before the turn (the card's diff covers this turn only).
         let mut isolated_turn_base = String::new();
+        // Isolated write turns: told to the agent when the user's main working tree has
+        // uncommitted changes the branch (cut from committed history) does not contain.
+        let mut isolated_dirty_note: Option<String> = None;
 
         let turn_started_at = Instant::now();
         let target_cwd: PathBuf = if is_pure_chat {
@@ -2558,13 +2561,14 @@ impl ParleyEngine {
             let rcfg = repo_cfg.clone();
 
             if mode == RoomTurnMode::Write {
-                let (prep, start_sha) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let base_c = base.clone();
+                let (prep, start_sha, main_dirty) = tokio::task::spawn_blocking(move || -> Result<_> {
                     let prep = eng.inner.worktrees.prepare_branch_for_turn(
                         &cfg_c,
                         &rp,
                         vendor.as_str(),
                         &br,
-                        &base,
+                        &base_c,
                         false,
                         &rcfg,
                     )?;
@@ -2572,12 +2576,29 @@ impl ParleyEngine {
                         .stdout
                         .trim()
                         .to_string();
-                    Ok((prep, sha))
+                    let dirty = get_dirty_files(&rp).unwrap_or_default();
+                    Ok((prep, sha, dirty))
                 })
                 .await
                 .map_err(|e| ParleyError::Git(format!("worktree join error: {e}")))??;
                 port = prep.port;
                 isolated_turn_base = start_sha;
+                if !main_dirty.is_empty() {
+                    // Read-only turns overlay the user's working tree into the slot; a write
+                    // turn works on the branch alone, so those edits are invisible here.
+                    let sample: Vec<&str> = main_dirty.iter().take(5).map(String::as_str).collect();
+                    let more = if main_dirty.len() > 5 { ", …" } else { "" };
+                    pre_warnings.push(format!(
+                        "这一轮开始时，你的主仓库有 {} 个未提交改动（{}{more}）。隔离分支是从已提交的 `{base}` 切出来的，这一轮看不到它们。",
+                        main_dirty.len(),
+                        sample.join("、"),
+                    ));
+                    isolated_dirty_note = Some(format!(
+                        "[Parley note: this write turn runs on branch `{branch_name}`, cut from the committed `{base}`. The user's main working tree has {} uncommitted change(s) ({}{more}) that are NOT present here. If the task depends on them, say so instead of guessing their content.]",
+                        main_dirty.len(),
+                        sample.join(", "),
+                    ));
+                }
                 prep.worktree_path
             } else {
                 // Readonly in isolated mode: KEEP the exact same worktree slot cwd so native
@@ -2917,7 +2938,10 @@ impl ParleyEngine {
                 },
                 vendor,
                 cwd: target_cwd.clone(),
-                prompt: built.user_prompt,
+                prompt: match &isolated_dirty_note {
+                    Some(note) => format!("{}\n\n{note}", built.user_prompt),
+                    None => built.user_prompt,
+                },
                 log_path: log_path.clone(),
                 port,
                 timeout_sec: timeout,
@@ -3126,7 +3150,7 @@ impl ParleyEngine {
                     turn_base_sha: isolated_turn_base.clone(),
                     changed_files: verdict.staged_files,
                     hard_blocks: verdict.hard_blocks,
-                    warnings: verdict.warnings,
+                    warnings: verdict.warnings.into_iter().chain(pre_warnings.clone()).collect(),
                     blocked_patch_path: blocked_dest.to_string_lossy().to_string(),
                     ..Default::default()
                 });
@@ -3197,7 +3221,7 @@ impl ParleyEngine {
                     total_deletions: parsed.total_deletions,
                     changed_files: verdict.staged_files,
                     diff_stat,
-                    warnings: verdict.warnings,
+                    warnings: verdict.warnings.into_iter().chain(pre_warnings.clone()).collect(),
                     test_exit_code,
                     test_output,
                     ..Default::default()

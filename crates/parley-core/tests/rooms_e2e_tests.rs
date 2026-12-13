@@ -959,6 +959,40 @@ async fn isolated_change_can_be_discarded_with_later_turns_and_overlay_returns()
     h.engine.shutdown().await;
 }
 
+/// Regression (review 2026-12-13): read-only turns overlay the user's uncommitted work into the
+/// member's slot, write turns do not, and nobody was told. The agent implemented against a
+/// different version of the files than the one it had just discussed.
+#[tokio::test]
+async fn isolated_write_turn_flags_uncommitted_work_it_cannot_see() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    std::fs::write(repo_dir.join("user_work.txt"), "base user file\nhalf-done refactor\n").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("feature.txt"), "x\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_dirty", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let (rid, cards) = isolated_write_turns(&h.engine, &repo_dir, 1).await;
+
+    let att = card_of(&h.engine, &rid, cards[0]);
+    assert!(
+        att.warnings.iter().any(|w| w.contains("未提交改动") && w.contains("user_work.txt")),
+        "card warns about the uncommitted work: {:?}",
+        att.warnings
+    );
+    let prompt = h.recorded.lock().unwrap().last().unwrap().prompt.clone();
+    assert!(prompt.contains("uncommitted change(s)") && prompt.contains("user_work.txt"));
+
+    // A clean main repo adds no note.
+    run_git(&repo_dir, &["checkout", "--", "user_work.txt"], true).unwrap();
+    let (rid2, cards2) = isolated_write_turns(&h.engine, &repo_dir, 1).await;
+    assert!(card_of(&h.engine, &rid2, cards2[0]).warnings.iter().all(|w| !w.contains("未提交改动")));
+    h.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_room_safety_block_and_manual_unblock_apply_patch() {
     let tmp = TempDir::new().unwrap();

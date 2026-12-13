@@ -1152,6 +1152,7 @@ impl Workbench {
                 .when(can_write, |d| {
                     d.cursor_pointer().on_click(cx.listener(|wb, _, _, cx| {
                         wb.allow_write = !wb.allow_write;
+                        wb.refresh_repo_dirty(cx);
                         cx.notify();
                     }))
                 })
@@ -1180,9 +1181,35 @@ impl Workbench {
                     }))
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         wb.allow_write = !sticky;
+                        wb.refresh_repo_dirty(cx);
                         wb.patch_room(UpdateRoomRequest { write_lock_sticky: Some(!sticky), ..Default::default() }, cx);
                     }))
                     .child(icon(if sticky { "lock" } else { "unlock" }, 13., if sticky { theme::p().AMBER_INK } else { theme::p().ICON })),
+            );
+        }
+        // Isolated write turns branch off committed history: say so when the user has
+        // uncommitted work the agent will not see.
+        let dirty = self.repo_dirty.get(&rv.room.repo_path).copied().unwrap_or(0);
+        if on && !direct && dirty > 0 {
+            toolbar = toolbar.child(
+                div()
+                    .id("dirty-hint")
+                    .flex()
+                    .flex_shrink(1.)
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().AMBER_INK))
+                    .tooltip(tip(l.t(
+                        "改代码的这一轮在独立分支上进行，分支是从已提交的代码切出来的，看不到你还没提交的改动。需要的话先提交，或者换成「直接改」。",
+                        "Edits run on a separate branch cut from committed code, so they cannot see your uncommitted changes. Commit first if they matter, or switch the room to direct edit.",
+                    )))
+                    .child(icon("alert", 12., theme::p().AMBER_INK))
+                    .child(div().truncate().child(match l {
+                        super::i18n::Lang::Zh => format!("有 {dirty} 个未提交改动，这一轮看不到"),
+                        super::i18n::Lang::En => format!("{dirty} uncommitted changes won't be visible"),
+                    })),
             );
         }
 
