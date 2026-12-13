@@ -289,6 +289,16 @@ fn run_git_raw_inner(
     readonly: bool,
     extra_env: Option<&[(&str, &str)]>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    run_git_raw_inner_stdin(cwd, args, readonly, extra_env, None)
+}
+
+fn run_git_raw_inner_stdin(
+    cwd: &Path,
+    args: &[&str],
+    readonly: bool,
+    extra_env: Option<&[(&str, &str)]>,
+    stdin_data: Option<&[u8]>,
+) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     if !readonly {
         let _ = wait_for_index_lock(cwd);
     }
@@ -353,7 +363,7 @@ fn run_git_raw_inner(
     cmd.current_dir(cwd)
         .env_clear()
         .envs(&env)
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -363,9 +373,28 @@ fn run_git_raw_inner(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    let output = cmd.output().map_err(|e| {
-        ParleyError::Git(format!("Failed to execute git {}: {}", args.join(" "), e))
-    })?;
+    let exec_err =
+        |e: std::io::Error| ParleyError::Git(format!("Failed to execute git {}: {}", args.join(" "), e));
+    let output = match stdin_data {
+        None => cmd.output().map_err(exec_err)?,
+        Some(data) => {
+            let mut child = cmd.spawn().map_err(exec_err)?;
+            // Feed stdin from its own thread while `wait_with_output` drains stdout/stderr, so
+            // neither side can block on a full pipe; dropping the handle sends EOF.
+            let writer = child.stdin.take().map(|mut sin| {
+                let data = data.to_vec();
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = sin.write_all(&data);
+                })
+            });
+            let out = child.wait_with_output().map_err(exec_err)?;
+            if let Some(w) = writer {
+                let _ = w.join();
+            }
+            out
+        }
+    };
 
     let exit_code = output.status.code().unwrap_or(-1);
     Ok((exit_code, output.stdout, output.stderr))
@@ -429,6 +458,19 @@ pub fn run_git_bytes(cwd: &Path, args: &[&str], check: bool) -> Result<(i32, Vec
 pub fn run_git(cwd: &Path, args: &[&str], check: bool) -> Result<GitOutput> {
     let readonly = is_readonly_git_args(args);
     run_git_inner(cwd, args, check, readonly, None)
+}
+
+/// Like [`run_git`] (never checks the exit code), feeding `input` on stdin: for `--stdin`
+/// commands whose argument list (one revision per ref, say) could outgrow a command line.
+pub fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<GitOutput> {
+    let readonly = is_readonly_git_args(args);
+    let (exit_code, raw_stdout, raw_stderr) =
+        run_git_raw_inner_stdin(cwd, args, readonly, None, Some(input))?;
+    Ok(GitOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&raw_stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw_stderr).into_owned(),
+    })
 }
 
 fn git_config_value_present(cwd: &Path, key: &str) -> bool {

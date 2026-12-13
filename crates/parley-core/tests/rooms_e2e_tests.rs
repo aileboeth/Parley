@@ -5152,3 +5152,136 @@ async fn isolated_deleted_branch_and_unborn_head_recover_and_thinking_flushes_on
     assert_eq!(m4.attachment.as_ref().unwrap().kind, "code_change");
     h.engine.shutdown().await;
 }
+
+/// Report only is for people who commit or switch branches themselves while the AI works.
+/// Switching to a branch that already existed is not the turn's work: it must not be scanned,
+/// listed or blocked (which would also revert the AI's edits), whether that branch is ahead of
+/// the old one or has diverged from it. Commits made during the turn are still scanned.
+#[tokio::test]
+async fn direct_report_only_switch_to_existing_branch_is_not_scanned_but_new_commits_are() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let commit_all = |msg: &str| {
+        run_git(&repo_dir, &["add", "-A"], true).unwrap();
+        run_git(&repo_dir, &["commit", "-q", "-m", msg], true).unwrap();
+    };
+    // The user's own branches, all made before the turns. `old_feat` forks from `init`,
+    // `main` then moves on (diverged), and `ahead_feat` is cut from main's new tip (ahead).
+    run_git(&repo_dir, &["checkout", "-q", "-b", "old_feat"], true).unwrap();
+    std::fs::write(repo_dir.join(".env"), "LOCAL_ONLY=1\n").unwrap();
+    for i in 0..30 {
+        std::fs::write(repo_dir.join(format!("feat_{i}.txt")), "x\n").unwrap();
+    }
+    commit_all("old feature work");
+    run_git(&repo_dir, &["checkout", "-q", "main"], true).unwrap();
+    for i in 0..30 {
+        std::fs::write(repo_dir.join(format!("main_{i}.txt")), "y\n").unwrap();
+    }
+    commit_all("main moves on");
+    run_git(&repo_dir, &["checkout", "-q", "-b", "ahead_feat"], true).unwrap();
+    std::fs::write(repo_dir.join(".env"), "LOCAL_ONLY=2\n").unwrap();
+    commit_all("ahead feature work");
+    run_git(&repo_dir, &["checkout", "-q", "main"], true).unwrap();
+
+    let fake_key = ["sk-ant-", "api03-1122334455abcdefghijklmnop"].concat();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        match idx {
+            // The AI edits a file while the user switches to an existing branch.
+            0 => {
+                std::fs::write(req.cwd.join("hello.txt"), "ai edit 0\n")?;
+                run_git(&req.cwd, &["checkout", "-q", "ahead_feat"], true)?;
+            }
+            1 => {
+                std::fs::write(req.cwd.join("hello.txt"), "ai edit 1\n")?;
+                run_git(&req.cwd, &["checkout", "-q", "old_feat"], true)?;
+            }
+            // Back to (diverged) `main`, then a new commit with a secret: still caught.
+            _ => {
+                run_git(&req.cwd, &["checkout", "-q", "main"], true)?;
+                std::fs::write(req.cwd.join(".env"), format!("API_KEY={fake_key}\n"))?;
+                run_git(&req.cwd, &["add", ".env"], true)?;
+                run_git(&req.cwd, &["commit", "-q", "-m", "env with key"], true)?;
+            }
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_switch_existing", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            direct_auto_undo_commits: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let turn = |text: &'static str| {
+        let engine = &h.engine;
+        let rid = rid.clone();
+        async move {
+            let s = engine
+                .send_room_message(SendRoomMessageRequest {
+                    room_id: rid.clone(),
+                    text: text.to_string(),
+                    allow_write: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            engine
+                .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+                .await
+                .unwrap();
+            card_of(engine, &rid, s.triggered_messages[0].msg_id)
+        }
+    };
+    let branch = || parley_core::git_ops::get_symbolic_branch(&repo_dir);
+    let hello = || std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap();
+
+    for (text, to, edit) in [
+        ("@Claude edit (ahead)", "ahead_feat", "ai edit 0\n"),
+        ("@Claude edit (diverged)", "old_feat", "ai edit 1\n"),
+    ] {
+        let att = turn(text).await;
+        assert_eq!(att.kind, "code_change", "{text}: {:?} {:?}", att.hard_blocks, att.warnings);
+        assert!(att.hard_blocks.is_empty(), "{text}: {:?}", att.hard_blocks);
+        assert_eq!(att.changed_files, vec!["hello.txt".to_string()], "{text}");
+        assert!(att.direct_commit_range.is_empty(), "{text}");
+        assert!(
+            att.warnings.iter().any(|w| w.contains(&format!("→ `{to}`"))),
+            "{text}: {:?}",
+            att.warnings
+        );
+        assert_eq!(branch().as_deref(), Some(to), "{text}");
+        assert_eq!(hello(), edit, "{text}: the AI's edit must stay");
+    }
+
+    let att = turn("@Claude commit").await;
+    assert_eq!(att.kind, "safety_blocked", "{att:?}");
+    assert!(
+        att.hard_blocks.iter().any(|b| b.contains(".env")),
+        "{:?}",
+        att.hard_blocks
+    );
+    assert!(
+        !att.hard_blocks.iter().any(|b| b.contains("Deleted")),
+        "{:?}",
+        att.hard_blocks
+    );
+    assert!(
+        !att.changed_files.iter().any(|f| f.starts_with("feat_") || f.starts_with("main_")),
+        "only the new commit's files: {:?}",
+        att.changed_files
+    );
+    h.engine.shutdown().await;
+}

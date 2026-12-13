@@ -24,7 +24,8 @@ use crate::git_ops::{
     branch_ahead_count_checked, branch_exists, build_seat_env, delete_branch_if_exists,
     detach_worktree_from_branch, get_current_branch, get_dirty_files, get_symbolic_branch,
     is_ancestor, list_parley_branches, resolve_commit, run_git, run_git_bytes,
-    run_git_with_fallback_identity, validate_git_repo, worktree_fingerprint, WorktreeManager,
+    run_git_with_fallback_identity, run_git_with_stdin, validate_git_repo, worktree_fingerprint,
+    WorktreeManager,
 };
 use crate::models::{
     CleanupResult, JobKind, MergePreview, MergeResult, StructuredDiff, UnblockAction, Vendor,
@@ -975,19 +976,108 @@ fn is_safe_relative_git_path(rel: &str) -> bool {
         })
 }
 
-/// Scan commits left in place during a `report_only` Direct Write turn (across intermediate
-/// commits, `--amend`, branch switches, and unborn-repo initial commits) using `scan_direct_paths`
-/// so Commit 1 adding a secret/sensitive file and Commit 2 or an uncommitted edit overwriting or
-/// deleting it cannot evade safety rules.
+/// Every ref tip (branches, remotes, tags, stash) plus `HEAD`, deduplicated: the commits that
+/// already existed when a direct turn started. See [`list_new_commits`].
+fn list_ref_tips(repo_path: &Path) -> Vec<String> {
+    let mut tips = BTreeSet::new();
+    if let Ok(r) = run_git(repo_path, &["for-each-ref", "--format=%(objectname)"], false) {
+        if r.exit_code == 0 {
+            tips.extend(
+                r.stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    if let Some(h) = resolve_commit(repo_path, "HEAD") {
+        tips.insert(h);
+    }
+    tips.into_iter().collect()
+}
+
+/// The commits reachable from `after_head` that no ref (nor `HEAD`) reached before the turn:
+/// the commits made during it, by the AI or by the user. Switching to a branch, resetting, or
+/// fast-forwarding onto commits that already existed yields none. If git cannot answer, falls
+/// back to everything after `pre_head` (or all of `after_head`'s history in an unborn repo).
+fn list_new_commits(
+    repo_path: &Path,
+    after_head: &str,
+    pre_ref_tips: &[String],
+    pre_head: Option<&str>,
+) -> Vec<String> {
+    let parse = |stdout: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // On stdin: a repo can have more refs than fit on a command line.
+    let mut input = format!("{after_head}\n");
+    for tip in pre_ref_tips {
+        input.push('^');
+        input.push_str(tip);
+        input.push('\n');
+    }
+    if let Ok(r) = run_git_with_stdin(
+        repo_path,
+        &["rev-list", "--ignore-missing", "--stdin"],
+        input.as_bytes(),
+    ) {
+        if r.exit_code == 0 {
+            return parse(&r.stdout);
+        }
+    }
+    let not_pre = pre_head.map(|ph| format!("^{ph}"));
+    let mut args = vec!["rev-list", after_head];
+    if let Some(np) = not_pre.as_deref() {
+        args.push(np);
+    }
+    run_git(repo_path, &args, false)
+        .ok()
+        .filter(|r| r.exit_code == 0)
+        .map(|r| parse(&r.stdout))
+        .unwrap_or_default()
+}
+
+/// The last commit on `after_head`'s first-parent line that is not in `new_commits` (it existed
+/// before the turn): diffing from it to `after_head` shows what the turn's commits changed on
+/// the current line. `None` when the whole line is new (an unborn repo's first commits):
+/// diff from the empty tree.
+fn pre_existing_base(repo_path: &Path, after_head: &str, new_commits: &[String]) -> Option<String> {
+    let new_set: BTreeSet<&str> = new_commits.iter().map(String::as_str).collect();
+    let n = (new_commits.len() + 1).to_string();
+    let line = run_git(
+        repo_path,
+        &["rev-list", "--first-parent", "-n", &n, after_head],
+        false,
+    )
+    .ok()
+    .filter(|r| r.exit_code == 0)
+    .map(|r| r.stdout)
+    .unwrap_or_default();
+    line.lines()
+        .map(str::trim)
+        .find(|c| !c.is_empty() && !new_set.contains(c))
+        .map(str::to_string)
+}
+
+/// Scan the commits made during a `report_only` Direct Write turn (`new_commits`, from
+/// [`list_new_commits`]) with `scan_direct_paths`, one commit at a time, so a secret or a
+/// sensitive file added in one commit and removed in the next, or on a side branch merged with
+/// `--no-ff`, is still caught. Merge commits count against their first parent only. Commits that
+/// already existed before the turn (a branch the user switched to, a fast-forward onto one) are
+/// not the turn's work and are not scanned.
 fn scan_kept_commit_history(
     repo_path: &Path,
-    pre_head: Option<&str>,
-    after_head: &str,
+    new_commits: &[String],
     repo_cfg: &RepoConfig,
     scratch_dir: &Path,
 ) -> Vec<String> {
-    const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    if pre_head == Some(after_head) {
+    if new_commits.is_empty() {
         return Vec::new();
     }
 
@@ -998,199 +1088,34 @@ fn scan_kept_commit_history(
     let mut hist_deleted = BTreeSet::<String>::new();
     let mut added_lines = HashMap::<String, String>::new();
 
-    let scan_diff_pair = |from: &str,
-                          to: &str,
-                          added_or_mod: &mut BTreeSet<String>,
-                          deleted: &mut BTreeSet<String>,
-                          lines: &mut HashMap<String, String>| {
-        if let Ok(r) = run_git(
-            repo_path,
-            &["diff", "--name-status", "--no-renames", "-z", from, to],
-            false,
-        ) {
+    let input: String = new_commits.iter().map(|c| format!("{c}\n")).collect();
+    for merges in [false, true] {
+        // `--no-walk`: exactly the listed commits, each diffed against its (first) parent.
+        let mut base: Vec<&str> = vec!["log", "--no-walk=unsorted", "--stdin", "--format="];
+        if merges {
+            base.extend(["--merges", "-m", "--first-parent"]);
+        } else {
+            base.push("--no-merges");
+        }
+        let mut name_status = base.clone();
+        name_status.extend(["--name-status", "--no-renames", "-z"]);
+        if let Ok(r) = run_git_with_stdin(repo_path, &name_status, input.as_bytes()) {
             if r.exit_code == 0 {
-                parse_name_status_z_into(&r.stdout, added_or_mod, deleted);
+                parse_name_status_z_into(&r.stdout, &mut hist_added_or_mod, &mut hist_deleted);
             }
         }
-        if let Ok(r) = run_git(
-            repo_path,
-            &[
-                "diff",
-                "--no-color",
-                "-U0",
-                "--no-renames",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                from,
-                to,
-            ],
-            false,
-        ) {
+        let mut patch = base;
+        patch.extend([
+            "-p",
+            "--no-color",
+            "-U0",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
+        if let Ok(r) = run_git_with_stdin(repo_path, &patch, input.as_bytes()) {
             if r.exit_code == 0 {
-                collect_added_lines_from_patch(&r.stdout, lines, per_file_cap);
-            }
-        }
-    };
-
-    let scan_log_range = |range: &str,
-                          added_or_mod: &mut BTreeSet<String>,
-                          deleted: &mut BTreeSet<String>,
-                          lines: &mut HashMap<String, String>| {
-        // 1. All non-merge commits reachable in `range` (catches intermediate commits on
-        // merged-in side branches, e.g. Commit 1 add `.env` -> Commit 2 delete -> `--no-ff` merge).
-        if let Ok(r) = run_git(
-            repo_path,
-            &[
-                "log",
-                "--no-merges",
-                "--format=",
-                "--name-status",
-                "--no-renames",
-                "-z",
-                "-n",
-                "64",
-                range,
-            ],
-            false,
-        ) {
-            if r.exit_code == 0 {
-                parse_name_status_z_into(&r.stdout, added_or_mod, deleted);
-            }
-        }
-        if let Ok(r) = run_git(
-            repo_path,
-            &[
-                "log",
-                "--no-merges",
-                "-p",
-                "--no-color",
-                "-U0",
-                "--no-renames",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-n",
-                "64",
-                range,
-            ],
-            false,
-        ) {
-            if r.exit_code == 0 {
-                collect_added_lines_from_patch(&r.stdout, lines, per_file_cap);
-            }
-        }
-        // 2. Merge commits along the first-parent line diffed against parent 1 only (catches
-        // evil-merge edits without re-diffing pre-turn parent-1 history).
-        if let Ok(r) = run_git(
-            repo_path,
-            &[
-                "log",
-                "--merges",
-                "--first-parent",
-                "-m",
-                "--format=",
-                "--name-status",
-                "--no-renames",
-                "-z",
-                "-n",
-                "64",
-                range,
-            ],
-            false,
-        ) {
-            if r.exit_code == 0 {
-                parse_name_status_z_into(&r.stdout, added_or_mod, deleted);
-            }
-        }
-        if let Ok(r) = run_git(
-            repo_path,
-            &[
-                "log",
-                "--merges",
-                "--first-parent",
-                "-m",
-                "-p",
-                "--no-color",
-                "-U0",
-                "--no-renames",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-n",
-                "64",
-                range,
-            ],
-            false,
-        ) {
-            if r.exit_code == 0 {
-                collect_added_lines_from_patch(&r.stdout, lines, per_file_cap);
-            }
-        }
-    };
-
-    match pre_head {
-        Some(ph) if is_ancestor(repo_path, ph, after_head) => {
-            let range = format!("{ph}..{after_head}");
-            scan_log_range(&range, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
-            // Also scan net endpoints in case >64 commits landed during the turn.
-            scan_diff_pair(ph, after_head, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
-        }
-        Some(ph) => {
-            // History rewrite (`--amend`, rebase, reset) or switch to a diverged branch:
-            // anchor the first new commit against `ph` so pre-turn commits never false-positive,
-            // then walk any follow-up commits stacked on top of it.
-            scan_diff_pair(ph, after_head, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
-            let range = format!("{ph}..{after_head}");
-            let revs: Vec<String> = run_git(
-                repo_path,
-                &["rev-list", "--first-parent", "--reverse", "-n", "64", &range],
-                false,
-            )
-            .ok()
-            .filter(|r| r.exit_code == 0)
-            .map(|r| {
-                r.stdout
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-            if revs.len() > 1 {
-                let first = &revs[0];
-                scan_diff_pair(ph, first, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
-                let tail_range = format!("{first}..{after_head}");
-                scan_log_range(&tail_range, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
-            }
-        }
-        None => {
-            // Unborn repository gained one or more commits.
-            let revs: Vec<String> = run_git(
-                repo_path,
-                &["rev-list", "--first-parent", "--reverse", "-n", "64", after_head],
-                false,
-            )
-            .ok()
-            .filter(|r| r.exit_code == 0)
-            .map(|r| {
-                r.stdout
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-            let first = revs.first().map(String::as_str).unwrap_or(after_head);
-            scan_diff_pair(
-                EMPTY_TREE_SHA,
-                first,
-                &mut hist_added_or_mod,
-                &mut hist_deleted,
-                &mut added_lines,
-            );
-            if revs.len() > 1 {
-                let tail_range = format!("{first}..{after_head}");
-                scan_log_range(&tail_range, &mut hist_added_or_mod, &mut hist_deleted, &mut added_lines);
+                collect_added_lines_from_patch(&r.stdout, &mut added_lines, per_file_cap);
             }
         }
     }
@@ -3269,6 +3194,7 @@ impl ParleyEngine {
         let mut direct_pre_backups: HashMap<String, String> = HashMap::new();
         let mut direct_pre_head: Option<String> = None;
         let mut direct_pre_branch: Option<String> = None;
+        let mut direct_pre_ref_tips: Vec<String> = Vec::new();
         let mut direct_snap_dir: Option<PathBuf> = None;
         let mut pre_warnings: Vec<String> = Vec::new();
         // Isolated write turns: branch tip before the turn (the card's diff covers this turn only).
@@ -3400,9 +3326,10 @@ impl ParleyEngine {
             direct_snap_dir = Some(snap_dir.clone());
             // Pre-turn backups are taken for BOTH write and read-only turns so an unexpected
             // read-only mutation can be reverted precisely without touching the user's own edits.
-            let (base_fp, tracked, backups, pre_head, pre_branch, warns) =
+            let (base_fp, tracked, backups, (pre_head, pre_ref_tips), pre_branch, warns) =
                 tokio::task::spawn_blocking(move || -> Result<_> {
                     let pre_head = resolve_commit(&rp, "HEAD");
+                    let pre_ref_tips = list_ref_tips(&rp);
                     let pre_branch = get_symbolic_branch(&rp);
                     let fp = worktree_fingerprint(&rp);
                     let mut backups = HashMap::new();
@@ -3435,7 +3362,7 @@ impl ParleyEngine {
                             }
                         }
                     }
-                    Ok((fp, tracked, backups, pre_head, pre_branch, warns))
+                    Ok((fp, tracked, backups, (pre_head, pre_ref_tips), pre_branch, warns))
                 })
                 .await
                 .map_err(|e| ParleyError::Git(format!("direct snapshot join error: {e}")))??;
@@ -3444,6 +3371,7 @@ impl ParleyEngine {
             direct_pre_tracked = tracked;
             direct_pre_backups = backups;
             direct_pre_head = pre_head;
+            direct_pre_ref_tips = pre_ref_tips;
             direct_pre_branch = pre_branch;
             pre_warnings.extend(warns);
             repo_path.clone()
@@ -4250,6 +4178,7 @@ impl ParleyEngine {
                     let rp = repo_path.clone();
                     let pre_head_c = direct_pre_head.clone();
                     let pre_branch_c = direct_pre_branch.clone();
+                    let pre_tips_c = direct_pre_ref_tips.clone();
                     let baseline_keys_c: BTreeSet<String> = baseline.keys().cloned().collect();
                     let is_direct_write = mode == RoomTurnMode::Write;
                     // Re-read the live setting at turn end so toggling "report only" while a turn
@@ -4310,10 +4239,14 @@ impl ParleyEngine {
                                             })
                                             .unwrap_or_default();
                                             committed_files = paths.clone();
+                                            // Revert undoes the whole range (a fast-forward
+                                            // included), but only commits made during the turn
+                                            // are the turn's work to scan.
+                                            let new_commits =
+                                                list_new_commits(&rp, ah_sha, &pre_tips_c, Some(ph));
                                             commit_scan_blocks = scan_kept_commit_history(
                                                 &rp,
-                                                Some(ph),
-                                                ah_sha,
+                                                &new_commits,
                                                 &repo_cfg_scan,
                                                 &commit_scan_scratch,
                                             );
@@ -4337,44 +4270,53 @@ impl ParleyEngine {
                                             ));
                                         }
                                         Some(ref ah_sha) => {
-                                            let range = format!("{ph}..{ah_sha}");
-                                            committed_files = run_git(
-                                                &rp,
-                                                &["diff", "--name-only", "--no-renames", "-z", &range],
-                                                false,
-                                            )
-                                            .ok()
-                                            .filter(|r| r.exit_code == 0)
-                                            .map(|r| {
-                                                r.stdout
-                                                    .split('\0')
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(str::to_string)
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
-                                            commit_diff = run_git(
-                                                &rp,
-                                                &[
-                                                    "diff",
-                                                    "--no-color",
-                                                    "--binary",
-                                                    "--no-renames",
-                                                    &range,
-                                                ],
-                                                false,
-                                            )
-                                            .ok()
-                                            .filter(|r| r.exit_code == 0)
-                                            .map(|r| r.stdout)
-                                            .unwrap_or_default();
-                                            commit_scan_blocks = scan_kept_commit_history(
-                                                &rp,
-                                                Some(ph),
-                                                ah_sha,
-                                                &repo_cfg_scan,
-                                                &commit_scan_scratch,
-                                            );
+                                            // Only commits made during the turn: switching to a
+                                            // branch that already existed is not a change to
+                                            // list, show or scan (its files differ, but nobody
+                                            // wrote them now).
+                                            let new_commits =
+                                                list_new_commits(&rp, ah_sha, &pre_tips_c, Some(ph));
+                                            if !new_commits.is_empty() {
+                                                let base = pre_existing_base(&rp, ah_sha, &new_commits)
+                                                    .unwrap_or_else(|| EMPTY_TREE_SHA.to_string());
+                                                committed_files = run_git(
+                                                    &rp,
+                                                    &["diff", "--name-only", "--no-renames", "-z", &base, ah_sha],
+                                                    false,
+                                                )
+                                                .ok()
+                                                .filter(|r| r.exit_code == 0)
+                                                .map(|r| {
+                                                    r.stdout
+                                                        .split('\0')
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_string)
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                                commit_diff = run_git(
+                                                    &rp,
+                                                    &[
+                                                        "diff",
+                                                        "--no-color",
+                                                        "--binary",
+                                                        "--no-renames",
+                                                        &base,
+                                                        ah_sha,
+                                                    ],
+                                                    false,
+                                                )
+                                                .ok()
+                                                .filter(|r| r.exit_code == 0)
+                                                .map(|r| r.stdout)
+                                                .unwrap_or_default();
+                                                commit_scan_blocks = scan_kept_commit_history(
+                                                    &rp,
+                                                    &new_commits,
+                                                    &repo_cfg_scan,
+                                                    &commit_scan_scratch,
+                                                );
+                                            }
                                             let branch_note = if ab != pre_branch_c {
                                                 format!(
                                                     "分支 {} → {}，",
@@ -4536,10 +4478,10 @@ impl ParleyEngine {
                                 .filter(|r| r.exit_code == 0)
                                 .map(|r| r.stdout)
                                 .unwrap_or_default();
+                                let new_commits = list_new_commits(&rp, ah_sha, &pre_tips_c, None);
                                 commit_scan_blocks = scan_kept_commit_history(
                                     &rp,
-                                    None,
-                                    ah_sha,
+                                    &new_commits,
                                     &repo_cfg_scan,
                                     &commit_scan_scratch,
                                 );
