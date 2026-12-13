@@ -139,18 +139,33 @@ mod win_desktop {
             let Some(mgr) = self.hotkey_manager.as_ref() else {
                 return Err("Global hotkey manager is unavailable".to_string());
             };
-            if let Some(prev) = self.registered_hotkey.take() {
-                let _ = mgr.unregister(prev);
-            }
             let trimmed = spec.trim();
             if trimmed.is_empty() {
+                if let Some(prev) = self.registered_hotkey.take() {
+                    let _ = mgr.unregister(prev);
+                }
                 info!("Global hotkey unbound");
                 return Ok(());
             }
+            // Parse before unregistering the currently working hotkey so invalid specs
+            // never leave the user without a binding.
             let parsed = HotKey::from_str(trimmed)
                 .map_err(|e| format!("Invalid hotkey `{trimmed}`: {e}"))?;
-            mgr.register(parsed)
-                .map_err(|e| format!("Could not register hotkey `{trimmed}`: {e}"))?;
+            if self.registered_hotkey == Some(parsed) {
+                return Ok(());
+            }
+            let prev = self.registered_hotkey.take();
+            if let Some(old) = prev {
+                let _ = mgr.unregister(old);
+            }
+            if let Err(e) = mgr.register(parsed) {
+                if let Some(old) = prev {
+                    if mgr.register(old).is_ok() {
+                        self.registered_hotkey = Some(old);
+                    }
+                }
+                return Err(format!("Could not register hotkey `{trimmed}`: {e}"));
+            }
             info!("Registered global hotkey: {trimmed}");
             self.registered_hotkey = Some(parsed);
             Ok(())

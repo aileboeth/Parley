@@ -49,7 +49,7 @@ impl Workbench {
         for (ix, f) in diff.files.iter().enumerate() {
             let on = ix == sel;
             let name = f.path.rsplit(['/', '\\']).next().unwrap_or(&f.path).to_string();
-            let dir = f.path.strip_suffix(&name).unwrap_or("").trim_end_matches('/').to_string();
+            let dir = f.path.strip_suffix(&name).unwrap_or("").trim_end_matches(['/', '\\']).to_string();
             let (state, state_color) = file_state(&f.status, l);
             files = files.child(
                 div()

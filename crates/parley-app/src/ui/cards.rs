@@ -60,7 +60,7 @@ impl Workbench {
             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(theme::p().TEXT_MD)).text_color(c(head_ink)).child(head_text));
         if att.kind == "code_change" && att.edit_mode == RoomEditMode::Isolated && !att.branch_name.is_empty() {
             head = head
-                .child(code(att.branch_name.clone()))
+                .child(code(att.branch_name.clone()).min_w(px(0.)).max_w(px(280.)).truncate())
                 .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::p().FAINT)).child(format!("→ {}", att.base_branch))));
         }
         head = head.child(div().flex_1());
@@ -68,6 +68,7 @@ impl Workbench {
         if files > 0 {
             head = head.child(div().flex_none().text_color(c(theme::p().MUTED)).child(match l {
                 Lang::Zh => format!("{files} 个文件"),
+                Lang::En if files == 1 => "1 file".to_string(),
                 Lang::En => format!("{files} files"),
             }));
         }
@@ -223,7 +224,8 @@ impl Workbench {
         let id = m.rec.msg_id;
         let author = m.vendor();
         let archived = rv.room.archived;
-        let mut row = div().flex().items_center().gap(px(6.)).text_size(px(theme::p().TEXT_SM));
+        let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).w_full().min_w(px(0.)).text_size(px(theme::p().TEXT_SM));
+        let mut confirm_bar: Option<(u32, String)> = None;
 
         if !in_drawer {
             let label = if att.kind == "safety_blocked" { l.t("查看补丁", "View patch") } else { l.t("查看 Diff", "View diff") };
@@ -237,11 +239,22 @@ impl Workbench {
 
         let state = card_state(att, l);
         let busy = |what: &'static str| self.busy.contains(&(id, what));
+        let cancel_confirm_btn = |cx: &mut Context<Self>| {
+            small_btn("confirm-cancel", true)
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    wb.conflict_revert_files.remove(&id);
+                    wb.set_confirm(None);
+                    cx.notify();
+                }))
+                .child(l.t("取消", "Cancel"))
+        };
 
         match att.kind.as_str() {
             "code_change" if att.edit_mode == RoomEditMode::Isolated => {
                 let discarded = att.unblocked_action == "discard";
-                if let (Some(a), false) = (author, archived || att.merged || discarded) {
+                let settled = att.merged || discarded;
+                let confirming = !archived && !settled && self.confirm == Some((id, "discard_change"));
+                if let (Some(a), false) = (author, archived || settled || confirming) {
                     for other in rv.enabled_members().into_iter().filter(|v| *v != a) {
                         row = row.child(
                             small_btn(("review", other as usize), false)
@@ -258,34 +271,40 @@ impl Workbench {
                         );
                     }
                 }
-                row = row.child(div().flex_1());
+                row = row.child(div().flex_1().min_w(px(6.)));
                 // A held patch you applied ("apply_patch") is still waiting to be merged.
-                let settled = att.merged || discarded;
                 if let (true, Some(s)) = (settled, state) {
                     row = row.child(s);
                 } else if !archived && !settled {
-                    let confirming = self.confirm == Some((id, "discard_change"));
-                    row = row
-                        .when(confirming, |d| {
-                            d.child(div().text_color(c(theme::p().MUTED)).child(l.t(
+                    let discarding = busy("discard");
+                    if confirming {
+                        confirm_bar = Some((
+                            theme::p().MUTED,
+                            l.t(
                                 "丢弃这一轮的改动？之后叠在它上面的轮次也会一起丢弃。",
                                 "Discard this turn's change? Later turns stacked on it go too.",
-                            )))
-                        })
+                            )
+                            .to_string(),
+                        ));
+                    }
+                    row = row
+                        .when(confirming && !discarding, |d| d.child(cancel_confirm_btn(cx)))
                         .child(
                             (if confirming { small_solid("discard-change", true) } else { small_btn("discard-change", true).text_color(c(theme::p().RED_TEXT)) })
                                 .tooltip(tip(l.t("不要这次改动：把这家的分支退回到这一轮之前", "Reject this change: move the member's branch back to before this turn")))
                                 .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.busy.contains(&(id, "discard")) {
+                                        return;
+                                    }
                                     if wb.confirm == Some((id, "discard_change")) {
-                                        wb.confirm = None;
+                                        wb.set_confirm(None);
                                         wb.discard_change(id, cx);
                                     } else {
-                                        wb.confirm = Some((id, "discard_change"));
+                                        wb.set_confirm(Some((id, "discard_change")));
                                     }
-                                    wb.remeasure_msg(id);
                                     cx.notify();
                                 }))
-                                .child(if busy("discard") {
+                                .child(if discarding {
                                     l.t("正在丢弃…", "Discarding…")
                                 } else if confirming {
                                     l.t("确认丢弃", "Confirm discard")
@@ -302,49 +321,56 @@ impl Workbench {
                 if att.kind == "code_change" || (att.edit_mode == RoomEditMode::Direct && !att.direct_snapshot_path.is_empty()) =>
             {
                 let violation = att.kind == "readonly_violation";
-                row = row.child(div().flex_1());
+                row = row.child(div().flex_1().min_w(px(6.)));
                 if let Some(s) = state {
                     row = row.child(s);
                 } else if !archived {
+                    let reverting = busy("revert");
                     let confirming = self.confirm == Some((id, "revert"));
                     let forcing = self.confirm == Some((id, "force_revert"));
-                    let conflicts = self.conflict_revert_files.get(&id).cloned().unwrap_or_default();
-                    let force_hint = match l {
-                        Lang::Zh => format!("{} 在本轮后又有新改动；确认强制覆盖撤回？", conflicts.join("、")),
-                        Lang::En => format!("{} changed after this turn; force overwrite revert?", conflicts.join(", ")),
-                    };
-                    let confirm_text = if violation {
-                        l.t(
-                            "把这些文件恢复到本轮开始前的样子？本轮期间你自己在编辑器里的改动也会一起撤掉。",
-                            "Restore these files to how they were before the turn? Edits you made yourself during the turn are undone too.",
-                        )
-                    } else {
-                        l.t(
-                            "把这一轮改过的文件恢复到本轮开始前的样子？本轮开始前你没提交的改动会保留。",
-                            "Restore the files this turn touched to how they were before it? Uncommitted edits you had before the turn stay.",
-                        )
-                    };
+                    if confirming {
+                        let confirm_text = if violation {
+                            l.t(
+                                "把这些文件恢复到本轮开始前的样子？本轮期间你自己在编辑器里的改动也会一起撤掉。",
+                                "Restore these files to how they were before the turn? Edits you made yourself during the turn are undone too.",
+                            )
+                        } else {
+                            l.t(
+                                "把这一轮改过的文件恢复到本轮开始前的样子？本轮开始前你没提交的改动会保留。",
+                                "Restore the files this turn touched to how they were before it? Uncommitted edits you had before the turn stay.",
+                            )
+                        };
+                        confirm_bar = Some((theme::p().MUTED, confirm_text.to_string()));
+                    } else if forcing {
+                        let conflicts = self.conflict_revert_files.get(&id).cloned().unwrap_or_default();
+                        let force_hint = match l {
+                            Lang::Zh => format!("{} 在本轮后又有新改动；确认强制覆盖撤回？", conflicts.join("、")),
+                            Lang::En => format!("{} changed after this turn; force overwrite revert?", conflicts.join(", ")),
+                        };
+                        confirm_bar = Some((theme::p().AMBER_INK, force_hint));
+                    }
                     row = row
-                        .when(confirming, |d| d.child(div().text_color(c(theme::p().MUTED)).child(confirm_text)))
-                        .when(forcing, |d| d.child(div().text_color(c(theme::p().AMBER_INK)).child(force_hint)))
+                        .when((confirming || forcing) && !reverting, |d| d.child(cancel_confirm_btn(cx)))
                         .child(
                             (if confirming || forcing { small_solid("revert", true) } else { small_btn("revert", true).text_color(c(theme::p().RED_TEXT)) })
                                 .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.busy.contains(&(id, "revert")) {
+                                        return;
+                                    }
                                     if wb.confirm == Some((id, "force_revert")) {
-                                        wb.confirm = None;
+                                        wb.set_confirm(None);
                                         wb.conflict_revert_files.remove(&id);
                                         wb.revert_turn(id, true, cx);
                                     } else if wb.confirm == Some((id, "revert")) {
-                                        wb.confirm = None;
+                                        wb.set_confirm(None);
                                         wb.revert_turn(id, false, cx);
                                     } else {
-                                        wb.confirm = Some((id, "revert"));
+                                        wb.set_confirm(Some((id, "revert")));
                                     }
-                                    wb.remeasure_msg(id);
                                     cx.notify();
                                 }))
                                 .child(icon("rotate-ccw", 12., if confirming || forcing { theme::p().ON_INK } else { theme::p().RED_TEXT }))
-                                .child(if busy("revert") {
+                                .child(if reverting {
                                     l.t("正在撤回…", "Reverting…")
                                 } else if forcing {
                                     l.t("仍然强制撤回", "Force revert")
@@ -359,40 +385,86 @@ impl Workbench {
                 }
             }
             "safety_blocked" => {
-                row = row.child(div().flex_1());
+                row = row.child(div().flex_1().min_w(px(6.)));
                 if let Some(s) = state {
                     row = row.child(s);
                 } else if !archived {
+                    let discarding = busy("unblock_discard");
+                    let applying = busy("unblock_apply");
+                    let any_unblock = discarding || applying;
                     let confirming = self.confirm == Some((id, "apply"));
+                    if confirming {
+                        confirm_bar = Some((
+                            theme::p().RED_INK,
+                            l.t(
+                                "确认你看过补丁，且被拦下的内容可以提交？",
+                                "Reviewed the patch and the flagged content is safe to keep?",
+                            )
+                            .to_string(),
+                        ));
+                    }
                     row = row
-                        .child(
-                            small_btn("discard", true)
-                                .on_click(cx.listener(move |wb, _, _, cx| wb.unblock(id, UnblockAction::Discard, cx)))
-                                .child(if busy("unblock") { l.t("处理中…", "Working…") } else { l.t("丢弃", "Discard") }),
-                        )
-                        .when(confirming, |d| d.child(div().text_color(c(theme::p().RED_INK)).child(l.t("确认你看过补丁，且被拦下的内容可以提交？", "Reviewed the patch and the flagged content is safe to keep?"))))
+                        .when(!confirming, |d| {
+                            d.child(
+                                small_btn("discard", true)
+                                    .on_click(cx.listener(move |wb, _, _, cx| wb.unblock(id, UnblockAction::Discard, cx)))
+                                    .child(if discarding { l.t("处理中…", "Working…") } else { l.t("丢弃", "Discard") }),
+                            )
+                        })
+                        .when(confirming && !any_unblock, |d| d.child(cancel_confirm_btn(cx)))
                         .child(
                             (if confirming { small_solid("apply", true) } else { small_btn("apply", false) })
                                 .tooltip(tip(l.t("人工放行：把被拦下的补丁照原样应用", "Apply the held patch as it is")))
                                 .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if wb.busy.contains(&(id, "unblock_discard")) || wb.busy.contains(&(id, "unblock_apply")) {
+                                        return;
+                                    }
                                     if wb.confirm == Some((id, "apply")) {
-                                        wb.confirm = None;
+                                        wb.set_confirm(None);
                                         wb.unblock(id, UnblockAction::ApplyPatch, cx);
                                     } else {
-                                        wb.confirm = Some((id, "apply"));
+                                        wb.set_confirm(Some((id, "apply")));
                                     }
-                                    wb.remeasure_msg(id);
                                     cx.notify();
                                 }))
-                                .child(if confirming { l.t("确认放行", "Confirm apply") } else { l.t("人工放行", "Apply anyway") }),
+                                .child(if applying {
+                                    l.t("放行中…", "Applying…")
+                                } else if confirming {
+                                    l.t("确认放行", "Confirm apply")
+                                } else {
+                                    l.t("人工放行", "Apply anyway")
+                                }),
                         );
                 }
             }
             _ => {
-                row = row.child(div().flex_1());
+                row = row.child(div().flex_1().min_w(px(6.))).when_some(state, |d, s| d.child(s));
             }
         }
-        row.into_any_element()
+        if let Some((ink, msg)) = confirm_bar {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(ink))
+                        .child(div().pt(px(2.)).child(icon("alert", 12., ink)))
+                        .child(div().flex_1().min_w(px(0.)).child(msg)),
+                )
+                .child(row)
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     fn merge_controls(&self, id: i64, att: &RoomAttachment, cx: &mut Context<Self>) -> AnyElement {
@@ -408,9 +480,12 @@ impl Workbench {
             Some(Load::Loading) => div().text_color(c(theme::p().MUTED)).child(l.t("正在检查能否干净合并…", "Checking for a clean merge…")).into_any_element(),
             Some(Load::Failed(e)) => div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .child(div().max_w(px(360.)).truncate().text_color(c(theme::p().RED_INK)).child(e.clone()))
+                .min_w(px(0.))
+                .max_w_full()
+                .child(div().id("preview-err").min_w(px(0.)).max_w(px(320.)).truncate().tooltip(tip(e.clone())).text_color(c(theme::p().RED_INK)).child(e.clone()))
                 .child(small_btn("preview-retry", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("重试", "Retry")))
                 .into_any_element(),
             Some(Load::Ready(p)) => {
@@ -418,8 +493,11 @@ impl Workbench {
                     let target = if p.target_branch.is_empty() { base } else { p.target_branch.clone() };
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.))
+                        .min_w(px(0.))
+                        .max_w_full()
                         .child(
                             div()
                                 .flex()
@@ -447,6 +525,7 @@ impl Workbench {
                         )
                         .into_any_element()
                 } else {
+                    let dirty_n = p.dirty_files.len();
                     let why = if p.has_conflicts {
                         match l {
                             Lang::Zh => format!("和 {} 有冲突：{}", p.target_branch, p.conflict_files.join("、")),
@@ -454,8 +533,9 @@ impl Workbench {
                         }
                     } else if !p.main_is_clean {
                         match l {
-                            Lang::Zh => format!("主仓库有 {} 个未提交的改动，先处理再合并", p.dirty_files.len()),
-                            Lang::En => format!("The main repository has {} uncommitted changes; handle them first", p.dirty_files.len()),
+                            Lang::Zh => format!("主仓库有 {dirty_n} 个未提交的改动，先处理再合并"),
+                            Lang::En if dirty_n == 1 => "The main repository has 1 uncommitted change; handle it first".to_string(),
+                            Lang::En => format!("The main repository has {dirty_n} uncommitted changes; handle them first"),
                         }
                     } else if !p.on_base_branch {
                         match l {
@@ -467,10 +547,13 @@ impl Workbench {
                     };
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.))
+                        .min_w(px(0.))
+                        .max_w_full()
                         .child(glyph("review", 13.))
-                        .child(div().max_w(px(420.)).truncate().text_color(c(theme::p().AMBER_INK)).child(why))
+                        .child(div().id("preview-why").min_w(px(0.)).max_w(px(340.)).truncate().tooltip(tip(why.clone())).text_color(c(theme::p().AMBER_INK)).child(why))
                         .child(small_btn("preview-again", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("再检查", "Check again")))
                         .into_any_element()
                 }
@@ -511,8 +594,9 @@ impl Workbench {
         let room_check = room.clone();
         self.busy.insert((id, "merge"));
         let req = RoomMergeRequest { no_ff: true, delete_branch: true };
-        self.run_async(cx, async move { engine.merge_room_message(&room, id, req).await }, move |wb, res, _| {
+        self.run_async(cx, async move { engine.merge_room_message(&room, id, req).await }, move |wb, res, cx| {
             wb.busy.remove(&(id, "merge"));
+            let ok = res.is_ok();
             match res {
                 Ok(r) => {
                     let mut text = match l {
@@ -530,6 +614,9 @@ impl Workbench {
             if wb.current_room_id() == Some(room_check.as_str()) {
                 wb.previews.remove(&id);
                 wb.remeasure_msg(id);
+                if ok {
+                    wb.refresh_repo_dirty(cx);
+                }
             }
         });
         cx.notify();
@@ -537,18 +624,22 @@ impl Workbench {
 
     fn revert_turn(&mut self, id: i64, force: bool, cx: &mut Context<Self>) {
         let l = self.lang;
+        if self.busy.contains(&(id, "revert")) {
+            return;
+        }
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
         let room_check = room.clone();
         self.busy.insert((id, "revert"));
         self.run_async(
             cx,
             async move { engine.revert_room_message_with_options(&room, id, force).await },
-            move |wb, res, _| {
+            move |wb, res, cx| {
                 wb.busy.remove(&(id, "revert"));
+                let mut reverted_ok = false;
                 match res {
                     Ok(r) if !r.reverted && !r.conflict_files.is_empty() => {
                         wb.conflict_revert_files.insert(id, r.conflict_files.clone());
-                        wb.confirm = Some((id, "force_revert"));
+                        wb.set_confirm(Some((id, "force_revert")));
                         wb.notify_user(
                             Tone::Warn,
                             match l {
@@ -558,13 +649,21 @@ impl Workbench {
                         );
                     }
                     Ok(r) if r.warnings.is_empty() => {
+                        reverted_ok = r.reverted;
                         wb.conflict_revert_files.remove(&id);
                         wb.notify_user(Tone::Success, match l {
                             Lang::Zh => format!("已撤回：恢复 {} 个文件，删除 {} 个新文件。", r.restored_files.len(), r.deleted_files.len()),
-                            Lang::En => format!("Reverted: {} files restored, {} new files removed.", r.restored_files.len(), r.deleted_files.len()),
+                            Lang::En => format!(
+                                "Reverted: {} {} restored, {} new {} removed.",
+                                r.restored_files.len(),
+                                if r.restored_files.len() == 1 { "file" } else { "files" },
+                                r.deleted_files.len(),
+                                if r.deleted_files.len() == 1 { "file" } else { "files" },
+                            ),
                         });
                     }
                     Ok(r) => {
+                        reverted_ok = r.reverted;
                         wb.conflict_revert_files.remove(&id);
                         wb.notify_user(Tone::Warn, r.warnings.join(" "));
                     }
@@ -572,9 +671,13 @@ impl Workbench {
                 }
                 if wb.current_room_id() == Some(room_check.as_str()) {
                     wb.remeasure_msg(id);
+                    if reverted_ok {
+                        wb.refresh_repo_dirty(cx);
+                    }
                 }
             },
         );
+        cx.notify();
     }
 
     fn discard_change(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -585,13 +688,16 @@ impl Workbench {
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
         let room_check = room.clone();
         self.busy.insert((id, "discard"));
-        self.run_async(cx, async move { engine.discard_room_message(&room, id).await }, move |wb, res, _| {
+        self.run_async(cx, async move { engine.discard_room_message(&room, id).await }, move |wb, res, cx| {
             wb.busy.remove(&(id, "discard"));
+            let ok = res.is_ok();
             match res {
                 Ok(r) => {
+                    let count = r.discarded_msg_ids.len().max(1);
                     let mut text = match l {
-                        Lang::Zh => format!("已丢弃 {} 条改动。", r.discarded_msg_ids.len().max(1)),
-                        Lang::En => format!("Discarded {} change(s).", r.discarded_msg_ids.len().max(1)),
+                        Lang::Zh => format!("已丢弃 {count} 条改动。"),
+                        Lang::En if count == 1 => "Discarded 1 change.".to_string(),
+                        Lang::En => format!("Discarded {count} changes."),
                     };
                     if !r.warnings.is_empty() {
                         text.push(' ');
@@ -604,19 +710,26 @@ impl Workbench {
             if wb.current_room_id() == Some(room_check.as_str()) {
                 wb.previews.remove(&id);
                 wb.remeasure_msg(id);
+                if ok {
+                    wb.refresh_repo_dirty(cx);
+                }
             }
         });
         cx.notify();
     }
 
     fn unblock(&mut self, id: i64, action: UnblockAction, cx: &mut Context<Self>) {
-        if self.busy.contains(&(id, "unblock")) {
+        if self.busy.contains(&(id, "unblock_discard")) || self.busy.contains(&(id, "unblock_apply")) {
             return;
         }
+        let busy_key = match action {
+            UnblockAction::Discard => "unblock_discard",
+            UnblockAction::ApplyPatch => "unblock_apply",
+        };
         let Some((room, engine)) = self.room_and_engine(cx) else { return };
-        self.busy.insert((id, "unblock"));
+        self.busy.insert((id, busy_key));
         self.run_async(cx, async move { engine.unblock_room_message(&room, id, action).await }, move |wb, res, _| {
-            wb.busy.remove(&(id, "unblock"));
+            wb.busy.remove(&(id, busy_key));
             match res {
                 Ok(rec) => {
                     if let Some(rv) = wb.room.as_mut().filter(|rv| rv.room.room_id == rec.room_id) {

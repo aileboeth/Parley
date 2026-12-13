@@ -201,7 +201,9 @@ impl TextInput {
         self.content = text.into();
         let end = self.content.len();
         self.selected_range = end..end;
+        self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll = Point::default();
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -402,6 +404,9 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        if self.capture_nav {
+            cx.emit(InputEvent::Changed);
+        }
         cx.notify();
     }
 

@@ -260,6 +260,10 @@ pub struct Workbench {
     pub(crate) repo_dirty: HashMap<String, usize>,
     /// Whether a repository's `.parley.toml` commands may run (repo path → trust state).
     pub(crate) repo_trust: HashMap<String, Load<parley_core::config::RepoConfigTrust>>,
+    /// Repositories currently executing a `.parley.toml` trust request.
+    pub(crate) repo_trust_busy: HashSet<String>,
+    /// Inline trust errors shown inside the `.parley.toml` block in the room modal.
+    pub(crate) repo_trust_error: HashMap<String, SharedString>,
 
     // message & card state
     pub(crate) expanded_steps: HashSet<i64>,
@@ -355,6 +359,8 @@ impl Workbench {
             repo_files: HashMap::new(),
             repo_dirty: HashMap::new(),
             repo_trust: HashMap::new(),
+            repo_trust_busy: HashSet::new(),
+            repo_trust_error: HashMap::new(),
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),
@@ -511,6 +517,28 @@ impl Workbench {
         self.notice = Some(Notice { tone, text: text.into() });
     }
 
+    pub(crate) fn set_confirm(&mut self, next: Option<(i64, &'static str)>) {
+        let prev = self.confirm.map(|(id, _)| id);
+        self.confirm = next;
+        if let Some(old_id) = prev {
+            if Some(old_id) != next.map(|(id, _)| id) {
+                self.remeasure_msg(old_id);
+            }
+        }
+        if let Some((new_id, _)) = next {
+            self.remeasure_msg(new_id);
+        }
+    }
+
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::Settings);
+        self.load_doctor(cx);
+        // Move focus off the composer so keystrokes/Ctrl+Enter never leak behind Settings
+        // and Escape hits Workbench::on_close_overlay immediately.
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     // --- loading ---
 
     pub(crate) fn load_repos(&mut self, cx: &mut Context<Self>) {
@@ -583,6 +611,9 @@ impl Workbench {
     fn resync(&mut self, cx: &mut Context<Self>) {
         self.reload_rooms(cx);
         self.active.clear();
+        self.auto.clear();
+        self.live_buffers.clear();
+        self.stopping_rooms.clear();
         self.seed_active(cx);
         if let Some(id) = self.room.as_ref().map(|r| r.room.room_id.clone()) {
             self.load_room(id, false, cx);
@@ -686,8 +717,10 @@ impl Workbench {
                     self.drawer = None;
                     self.previews.clear();
                     self.confirm = None;
+                    self.conflict_revert_files.clear();
                     self.expanded_steps.clear();
                     self.expanded_tests.clear();
+                    self.expanded_forks.clear();
                     self.prefs.last_room = Some(id);
                     self.prefs.save(&self.parley_home);
                     self.refresh_repo_dirty(cx);
@@ -993,6 +1026,7 @@ impl Workbench {
                         }
                         if mode_changed {
                             self.allow_write = false;
+                            self.refresh_repo_dirty(cx);
                         }
                         self.update_placeholder(cx);
                     }
@@ -1047,10 +1081,15 @@ impl Workbench {
             }
             InputEvent::Submit => self.send(cx),
             InputEvent::Cancel => {
-                if self.mention.is_some() {
+                if self.modal.is_some() {
+                    self.try_close_modal(cx);
+                    return;
+                } else if self.mention.is_some() {
                     self.close_mention(cx);
                 } else if self.drawer.is_some() {
                     self.drawer = None;
+                } else if self.confirm.is_some() {
+                    self.set_confirm(None);
                 }
                 cx.notify();
             }
@@ -1136,9 +1175,12 @@ impl Workbench {
         self.run_blocking(
             cx,
             move |_| parley_core::git_ops::get_dirty_files(std::path::Path::new(&path)),
-            move |wb, res: Result<Vec<String>, String>, _| {
-                if let Ok(files) = res {
+            move |wb, res: Result<Vec<String>, String>, _| match res {
+                Ok(files) => {
                     wb.repo_dirty.insert(repo, files.len());
+                }
+                Err(_) => {
+                    wb.repo_dirty.remove(&repo);
                 }
             },
         );
@@ -1246,7 +1288,19 @@ impl Workbench {
             self.clear_context_for_room(room_id, vendor, cx);
             return;
         }
-        if self.allow_write && rv.is_bound() && rv.room.edit_mode == parley_core::RoomEditMode::Direct && self.composer_targets(cx).0.len() > 1 {
+        let (targets, _) = self.composer_targets(cx);
+        if targets.is_empty() {
+            self.notify_user(
+                Tone::Warn,
+                l.t(
+                    "没有能回复的成员（被 @ 的成员在这个群里已停用）。",
+                    "No enabled member can reply to the @mentions in this message.",
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        if self.allow_write && rv.is_bound() && rv.room.edit_mode == parley_core::RoomEditMode::Direct && targets.len() > 1 {
             self.notify_user(
                 Tone::Warn,
                 l.t(
@@ -1258,6 +1312,8 @@ impl Workbench {
             return;
         }
         let files: Vec<String> = self.attach_files.iter().filter(|f| text.contains(f.as_str())).cloned().collect();
+        let restore_allow_write = self.allow_write;
+        let restore_files = self.attach_files.clone();
         let req = SendRoomMessageRequest {
             room_id: rv.room.room_id.clone(),
             text: text.clone(),
@@ -1274,11 +1330,11 @@ impl Workbench {
         if !sticky {
             self.allow_write = false;
         }
-        self.dispatch(req, Some(text), cx);
+        self.dispatch(req, Some((text, restore_allow_write, restore_files)), cx);
     }
 
-    /// Send a request; on failure put the text back into an empty composer.
-    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<String>, cx: &mut Context<Self>) {
+    /// Send a request; on failure put the text, write toggle and attached files back into an empty composer.
+    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<(String, bool, Vec<String>)>, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
         let room_id = req.room_id.clone();
         self.run_async(cx, async move { engine.send_room_message(req).await }, move |wb, res, cx| match res {
@@ -1297,9 +1353,11 @@ impl Workbench {
             }
             Err(e) => {
                 wb.notify_user(Tone::Danger, e);
-                if let Some(text) = restore {
+                if let Some((text, allow_write, attach_files)) = restore {
                     if wb.composer.read(cx).text().is_empty() && wb.current_room_id() == Some(room_id.as_str()) {
                         wb.composer.update(cx, |t, cx| t.set_text(text, cx));
+                        wb.allow_write = allow_write;
+                        wb.attach_files = attach_files;
                     }
                 }
             }
@@ -1369,6 +1427,9 @@ impl Workbench {
     }
 
     pub(crate) fn retry_message(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        if self.busy.contains(&(msg_id, "retry")) {
+            return;
+        }
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let room_check = room_id.clone();
         let engine = Self::engine(cx);
@@ -1465,11 +1526,15 @@ impl Workbench {
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some() {
-            self.modal = None;
+            if !self.try_close_modal(cx) {
+                return;
+            }
         } else if self.drawer.is_some() {
             self.drawer = None;
         } else if self.mention.is_some() {
             self.close_mention(cx);
+        } else if self.confirm.is_some() {
+            self.set_confirm(None);
         } else {
             cx.propagate();
             return;
@@ -1480,16 +1545,19 @@ impl Workbench {
     }
 }
 
-/// `(start of '@', text after it)` when the caret sits right after `@word` (no spaces).
+/// `(start of '@', text after it)` when the caret sits right after `@word` or `＠word` (no spaces).
 pub(crate) fn mention_token(text: &str, caret: usize) -> Option<(usize, String)> {
     let caret = caret.min(text.len());
     if !text.is_char_boundary(caret) {
         return None;
     }
     let before = &text[..caret];
-    let at = before.rfind('@')?;
-    let query = &before[at + 1..];
-    if query.chars().any(|ch| ch.is_whitespace() || ch == '@') || query.chars().count() > 80 {
+    let (at, at_ch) = before
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| ch == '@' || ch == '＠')?;
+    let query = &before[at + at_ch.len_utf8()..];
+    if query.chars().any(|ch| ch.is_whitespace() || ch == '@' || ch == '＠') || query.chars().count() > 80 {
         return None;
     }
     let prev_ok = before[..at].chars().next_back().map(|ch| ch.is_whitespace() || !ch.is_ascii_alphanumeric()).unwrap_or(true);
@@ -1521,11 +1589,7 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|wb, _: &ToggleTerminal, window, cx| wb.toggle_terminal(window, cx)))
-            .on_action(cx.listener(|wb, _: &ShowSettings, _, cx| {
-                wb.modal = Some(Modal::Settings);
-                wb.load_doctor(cx);
-                cx.notify();
-            }))
+            .on_action(cx.listener(|wb, _: &ShowSettings, window, cx| wb.open_settings(window, cx)))
             .on_action(cx.listener(|wb, _: &StopRoom, _, cx| wb.stop_room(cx)))
             .on_action(cx.listener(Self::on_close_overlay))
             .relative()
@@ -1538,6 +1602,7 @@ impl Render for Workbench {
             .child(self.render_rail(window, cx))
             .child(self.render_stage(window, cx))
             .when_some(self.render_modal(window, cx), |d, m| d.child(m))
+            .when_some(self.render_notice(cx), |d, n| d.child(n))
     }
 }
 
@@ -1549,6 +1614,7 @@ mod tests {
     fn mention_token_needs_word_start() {
         assert_eq!(mention_token("你好 @co", "你好 @co".len()), Some((7, "co".into())));
         assert_eq!(mention_token("你好 @co", 9), Some((7, "c".into())));
+        assert_eq!(mention_token("你好 ＠cl", "你好 ＠cl".len()), Some((7, "cl".into())));
         assert_eq!(mention_token("@", 1), Some((0, String::new())));
         assert_eq!(mention_token("mail a@b", 8), None);
         assert_eq!(mention_token("@codex 看看", "@codex 看看".len()), None);

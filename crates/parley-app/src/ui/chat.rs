@@ -103,7 +103,6 @@ impl Workbench {
         if self.room.is_some() {
             stage = stage
                 .child(self.render_header(cx))
-                .when_some(self.render_notice(cx), |d, n| d.child(n))
                 .child(self.render_timeline(cx))
                 .child(self.render_composer(window, cx));
         } else {
@@ -138,29 +137,39 @@ impl Workbench {
         let notice = self.notice.as_ref()?;
         Some(
             div()
+                .absolute()
+                .top(px(60.))
+                .left_0()
+                .right_0()
                 .flex()
                 .justify_center()
                 .px(px(24.))
-                .pt(px(10.))
                 .child(
-                    div().w_full().max_w(px(COL)).child(callout(
-                        notice.tone,
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(8.))
-                            .child(div().id("notice-text").flex_1().min_w(px(0.)).max_h(px(132.)).overflow_y_scroll().child(notice.text.clone()))
-                            .child(
-                                div()
-                                    .id("notice-close")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                        wb.notice = None;
-                                        cx.notify();
-                                    }))
-                                    .child(icon("x", 14., theme::p().MUTED)),
-                            ),
-                    )),
+                    div()
+                        .id("notice-card")
+                        .occlude()
+                        .w_full()
+                        .max_w(px(COL))
+                        .rounded(px(theme::p().R_CARD))
+                        .shadow_md()
+                        .child(callout(
+                            notice.tone,
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .child(div().id("notice-text").flex_1().min_w(px(0.)).max_h(px(132.)).overflow_y_scroll().child(notice.text.clone()))
+                                .child(
+                                    div()
+                                        .id("notice-close")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            wb.notice = None;
+                                            cx.notify();
+                                        }))
+                                        .child(icon("x", 14., theme::p().MUTED)),
+                                ),
+                        )),
                 )
                 .into_any_element(),
         )
@@ -172,7 +181,6 @@ impl Workbench {
             .flex_1()
             .flex()
             .flex_col()
-            .when_some(self.render_notice(cx), |d, n| d.child(n))
             .child(
                 div()
                     .flex_1()
@@ -240,12 +248,14 @@ impl Workbench {
                 .child(
                     super::components::chip()
                         .id("repo-chip")
+                        .flex_shrink(1.)
+                        .min_w(px(0.))
                         .tooltip(tip(path))
-                        .child(div().size(px(7.)).rounded(px(2.)).bg(c(theme::swatch(&name))))
-                        .child(name)
+                        .child(div().size(px(7.)).flex_none().rounded(px(2.)).bg(c(theme::swatch(&name))))
+                        .child(div().min_w(px(0.)).max_w(px(140.)).truncate().child(name))
                         .when(!room.base_branch.is_empty(), |d| {
-                            d.child(div().text_color(c(theme::p().FAINT)).child("·"))
-                                .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).child(room.base_branch.clone()))
+                            d.child(div().flex_none().text_color(c(theme::p().FAINT)).child("·"))
+                                .child(div().min_w(px(0.)).max_w(px(90.)).truncate().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).child(room.base_branch.clone()))
                         }),
                 )
                 .child({
@@ -267,34 +277,35 @@ impl Workbench {
             bar = bar.child(super::components::chip().child(icon("message", 12., theme::p().ICON)).child(l.t("纯讨论", "Discussion only")));
         }
 
-        bar = bar.child(div().flex_1());
+        bar = bar.child(div().flex_1().min_w(px(4.)));
 
         if let Some(a) = &auto {
             let next = a.next_vendor.map(format::member_name).unwrap_or("");
+            let auto_label = match l {
+                super::i18n::Lang::Zh if !next.is_empty() => format!("自动 {}/{} · {next} 回复中", a.round, a.max_rounds.max(a.round)),
+                super::i18n::Lang::Zh => format!("自动互聊 第 {}/{} 轮", a.round, a.max_rounds.max(a.round)),
+                super::i18n::Lang::En if !next.is_empty() => format!("Auto {}/{} · {next}", a.round, a.max_rounds.max(a.round)),
+                super::i18n::Lang::En => format!("Auto-chat {}/{}", a.round, a.max_rounds.max(a.round)),
+            };
             bar = bar.child(
                 div()
+                    .id("auto-status-pill")
                     .flex()
-                    .flex_none()
+                    .flex_shrink(1.)
+                    .min_w(px(0.))
+                    .max_w(px(220.))
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(6.))
                     .h(px(26.))
-                    .px(px(10.))
+                    .px(px(9.))
                     .rounded(px(theme::p().R_CONTROL))
                     .bg(c(theme::p().BLUE_TINT))
                     .text_color(c(theme::p().BLUE_INK))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
+                    .tooltip(tip(auto_label.clone()))
                     .child(icon("repeat", 14., theme::p().BLUE_INK))
-                    .child(match l {
-                        super::i18n::Lang::Zh => format!("自动互聊 第 {}/{} 轮", a.round, a.max_rounds.max(a.round)),
-                        super::i18n::Lang::En => format!("Auto-chat round {}/{}", a.round, a.max_rounds.max(a.round)),
-                    })
-                    .when(!next.is_empty(), |d| {
-                        d.child(div().font_weight(FontWeight::NORMAL).text_size(px(theme::p().TEXT_SM)).child(match l {
-                            super::i18n::Lang::Zh => format!("· {next} 回复中"),
-                            super::i18n::Lang::En => format!("· {next} replying"),
-                        }))
-                    }),
+                    .child(div().min_w(px(0.)).truncate().child(auto_label)),
             );
         } else if !replying.is_empty() {
             bar = bar.child(
@@ -413,7 +424,7 @@ impl Workbench {
                 .child(switch(auto_on, true))
                 .child(l.t("自动互聊", "Auto-chat")),
         );
-        if auto_on {
+        if auto_on && auto.is_none() {
             bar = bar.child(
                 div()
                     .flex()
@@ -702,7 +713,11 @@ impl Workbench {
                         .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)))
                         .child(
                             div()
-                                .flex_none()
+                                .id("divider-label")
+                                .min_w(px(0.))
+                                .max_w(px(620.))
+                                .truncate()
+                                .tooltip(tip(label.clone()))
                                 .text_size(px(theme::p().TEXT_XS))
                                 .text_color(c(theme::p().FAINT))
                                 .child(label),
@@ -1150,8 +1165,12 @@ impl Workbench {
                 }))
                 .tooltip(tip(write_tip))
                 .when(can_write, |d| {
-                    d.cursor_pointer().on_click(cx.listener(|wb, _, _, cx| {
-                        wb.allow_write = !wb.allow_write;
+                    d.cursor_pointer().on_click(cx.listener(move |wb, _, _, cx| {
+                        let next = !wb.allow_write;
+                        wb.allow_write = next;
+                        if !next && sticky {
+                            wb.patch_room(UpdateRoomRequest { write_lock_sticky: Some(false), ..Default::default() }, cx);
+                        }
                         wb.refresh_repo_dirty(cx);
                         cx.notify();
                     }))
@@ -1187,43 +1206,27 @@ impl Workbench {
                     .child(icon(if sticky { "lock" } else { "unlock" }, 13., if sticky { theme::p().AMBER_INK } else { theme::p().ICON })),
             );
         }
-        // Isolated write turns branch off committed history: say so when the user has
-        // uncommitted work the agent will not see.
+        // Dedicated slim status strip above the toolbar so warnings never get crushed by
+        // target/file chips or the English "Allow code edits · this message" label.
+        let trimmed = text.trim();
+        let is_clear_cmd = trimmed.eq_ignore_ascii_case("/clear") || trimmed.to_ascii_lowercase().starts_with("/clear ");
         let dirty = self.repo_dirty.get(&rv.room.repo_path).copied().unwrap_or(0);
-        if on && !direct && dirty > 0 {
-            toolbar = toolbar.child(
-                div()
-                    .id("dirty-hint")
-                    .flex()
-                    .flex_shrink(1.)
-                    .min_w(px(0.))
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(theme::p().TEXT_SM))
-                    .text_color(c(theme::p().AMBER_INK))
-                    .tooltip(tip(l.t(
-                        "改代码的这一轮在独立分支上进行，分支是从已提交的代码切出来的，看不到你还没提交的改动。需要的话先提交，或者换成「直接改」。",
-                        "Edits run on a separate branch cut from committed code, so they cannot see your uncommitted changes. Commit first if they matter, or switch the room to direct edit.",
-                    )))
-                    .child(icon("alert", 12., theme::p().AMBER_INK))
-                    .child(div().truncate().child(match l {
-                        super::i18n::Lang::Zh => format!("有 {dirty} 个未提交改动，这一轮看不到"),
-                        super::i18n::Lang::En => format!("{dirty} uncommitted changes won't be visible"),
-                    })),
-            );
-        }
-
-        // Direct edit shares one working tree: one member edits per message.
-        let direct_multi = on && direct && targets.len() > 1;
-        if direct_multi {
-            toolbar = toolbar.child(
+        let direct_multi = on && direct && targets.len() > 1 && !is_clear_cmd;
+        let status_strip = if direct_multi {
+            Some(
                 div()
                     .id("direct-one-hint")
+                    .mx(px(10.))
+                    .mb(px(6.))
+                    .px(px(9.))
+                    .py(px(5.))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(theme::p().RED_TINT))
+                    .border_1()
+                    .border_color(c(theme::p().RED_LINE))
                     .flex()
-                    .flex_shrink(1.)
-                    .min_w(px(0.))
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .text_size(px(theme::p().TEXT_SM))
                     .text_color(c(theme::p().RED_INK))
                     .tooltip(tip(l.t(
@@ -1231,10 +1234,40 @@ impl Workbench {
                         "Direct edit shares one working tree; several members would re-implement on top of each other. Switch the room to isolated branches to let several try.",
                     )))
                     .child(icon("alert", 12., theme::p().RED_INK))
-                    .child(div().truncate().child(l.t("直接改时只能 @ 一位成员", "Direct edit: @ one member"))),
-            );
-        }
-        let can_send = !empty && !archived && !targets.is_empty() && !direct_multi;
+                    .child(div().flex_1().min_w(px(0.)).child(l.t("直接改时只能 @ 一位成员", "Direct edit: @ one member"))),
+            )
+        } else if on && !direct && dirty > 0 {
+            Some(
+                div()
+                    .id("dirty-hint")
+                    .mx(px(10.))
+                    .mb(px(6.))
+                    .px(px(9.))
+                    .py(px(5.))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(theme::p().AMBER_TINT))
+                    .border_1()
+                    .border_color(c(theme::p().AMBER_LINE))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().AMBER_INK))
+                    .tooltip(tip(l.t(
+                        "改代码的这一轮在独立分支上进行，分支是从已提交的代码切出来的，看不到你还没提交的改动。需要的话先提交，或者换成「直接改」。",
+                        "Edits run on a separate branch cut from committed code, so they cannot see your uncommitted changes. Commit first if they matter, or switch the room to direct edit.",
+                    )))
+                    .child(icon("alert", 12., theme::p().AMBER_INK))
+                    .child(div().flex_1().min_w(px(0.)).child(match l {
+                        super::i18n::Lang::Zh => format!("有 {dirty} 个未提交改动，这一轮看不到"),
+                        super::i18n::Lang::En if dirty == 1 => "1 uncommitted change won't be visible".to_string(),
+                        super::i18n::Lang::En => format!("{dirty} uncommitted changes won't be visible"),
+                    })),
+            )
+        } else {
+            None
+        };
+        let can_send = !empty && !archived && (is_clear_cmd || (!targets.is_empty() && !direct_multi));
         toolbar = toolbar
             .child(div().flex_1())
             .child(div().flex().flex_none().items_center().gap(px(4.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(kbd("Ctrl")).child(kbd("Enter")).child(l.t("发送", "send")))
@@ -1289,6 +1322,7 @@ impl Workbench {
                     )
                     .child(self.composer.clone()),
             )
+            .when_some(status_strip, |d, strip| d.child(strip))
             .child(toolbar)
             .when_some(self.render_mention_popover(cx), |d, p| d.child(p));
 
@@ -1444,6 +1478,7 @@ impl Workbench {
             head = head
                 .child(div().flex_none().text_color(c(theme::p().MUTED)).text_size(px(theme::p().TEXT_SM)).child(match l {
                     super::i18n::Lang::Zh => format!("{} 个文件", diff.total_files),
+                    super::i18n::Lang::En if diff.total_files == 1 => "1 file".to_string(),
                     super::i18n::Lang::En => format!("{} files", diff.total_files),
                 }))
                 .child(div().flex_none().text_color(c(theme::p().DIFF_ADD_FG)).child(format!("+{}", diff.total_additions)))

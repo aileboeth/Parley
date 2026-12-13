@@ -102,11 +102,15 @@ impl SettingsState {
             t.set_text(current, cx);
             t
         });
-        let sub = cx.subscribe(&hotkey, |wb, input, ev: &InputEvent, cx| {
-            if *ev == InputEvent::Submit {
+        let sub = cx.subscribe(&hotkey, |wb, input, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit => {
                 let spec = input.read(cx).text().trim().to_string();
                 wb.apply_hotkey(spec, cx);
             }
+            InputEvent::Cancel => {
+                wb.try_close_modal(cx);
+            }
+            _ => {}
         });
         Self {
             hotkey,
@@ -652,7 +656,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().w(px(280.)).child(self.settings.hotkey.clone()))
+                    .child(div().w(px(330.)).child(self.settings.hotkey.clone()))
                     .child(button("hotkey-apply", l.t("应用", "Apply"), BtnKind::Primary).on_click(cx.listener(|wb, _, _, cx| {
                         let spec = wb.settings.hotkey.read(cx).text().trim().to_string();
                         wb.apply_hotkey(spec, cx);
@@ -936,12 +940,14 @@ impl Workbench {
             UpdatePhase::Failed(err) => Some(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(6.))
+                    .w_full()
+                    .min_w(px(0.))
                     .text_size(px(theme::p().TEXT_SM))
                     .text_color(c(theme::p().RED_INK))
-                    .child(glyph("failed", 13.))
-                    .child(format!("{} {err}", l.t("更新检查/下载失败：", "Update failed:"))),
+                    .child(div().pt(px(2.)).child(glyph("failed", 13.)))
+                    .child(div().flex_1().min_w(px(0.)).child(format!("{} {err}", l.t("更新检查/下载失败：", "Update failed:")))),
             ),
             _ => None,
         };

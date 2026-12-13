@@ -124,6 +124,7 @@ impl Workbench {
                     .hover(|s| s.text_color(c(theme::p().TEXT_2)))
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.show_archived = !wb.show_archived;
+                        wb.refresh_search_hits(cx);
                         cx.notify();
                     }))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., theme::p().FAINT))
@@ -226,10 +227,8 @@ impl Workbench {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c(theme::p().BLUE_INK))
                         .hover(|s| s.bg(c(theme::p().HOVER)))
-                        .on_click(cx.listener(|wb, _, _, cx| {
-                            wb.modal = Some(Modal::Settings);
-                            wb.load_doctor(cx);
-                            cx.notify();
+                        .on_click(cx.listener(|wb, _, window, cx| {
+                            wb.open_settings(window, cx);
                         }))
                         .child(icon("package", 13., theme::p().BLUE_INK))
                         .child(div().flex_1().min_w(px(0.)).truncate().child(label)),
@@ -249,10 +248,8 @@ impl Workbench {
                             .when(self.settings.update.has_attention(), |d| {
                                 d.child(div().size(px(6.)).flex_none().rounded_full().bg(c(theme::p().BLUE)))
                             })
-                            .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.modal = Some(Modal::Settings);
-                                wb.load_doctor(cx);
-                                cx.notify();
+                            .on_click(cx.listener(|wb, _, window, cx| {
+                                wb.open_settings(window, cx);
                             })),
                     )
                     .child(div().flex_1())
@@ -270,10 +267,8 @@ impl Workbench {
                             .text_color(c(theme::p().FAINT))
                             .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT_2)))
                             .tooltip(tip(format!("Parley v{ENGINE_VERSION} · {}", l.t("检查更新与关于", "Updates & About"))))
-                            .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.modal = Some(Modal::Settings);
-                                wb.load_doctor(cx);
-                                cx.notify();
+                            .on_click(cx.listener(|wb, _, window, cx| {
+                                wb.open_settings(window, cx);
                             }))
                             .child(format!("v{ENGINE_VERSION}")),
                     ),
@@ -430,8 +425,7 @@ impl Workbench {
                         if claude_login {
                             wb.open_claude_login(window, cx);
                         } else if missing {
-                            wb.modal = Some(Modal::Settings);
-                            cx.notify();
+                            wb.open_settings(window, cx);
                         }
                     }))
                     .child(brand(v, 16.))
