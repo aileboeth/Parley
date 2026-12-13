@@ -99,10 +99,39 @@ impl Workbench {
         }
     }
 
+    /// (Re)load whether `repo`'s `.parley.toml` commands are trusted.
+    pub(crate) fn load_repo_trust(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
+        let Some(repo) = repo else { return };
+        self.repo_trust.insert(repo.clone(), Load::Loading);
+        let path = repo.clone();
+        self.run_blocking(cx, move |eng| eng.repo_config_trust(&path), move |wb, res, _| {
+            wb.repo_trust.insert(repo, match res {
+                Ok(t) => Load::Ready(t),
+                Err(e) => Load::Failed(e),
+            });
+        });
+    }
+
+    fn trust_repo_commands(&mut self, repo: String, fingerprint: String, cx: &mut Context<Self>) {
+        let path = repo.clone();
+        self.run_blocking(cx, move |eng| eng.trust_repo_config(&path, Some(&fingerprint)), move |wb, res, _| match res {
+            Ok(t) => {
+                wb.repo_trust.insert(repo, Load::Ready(t));
+            }
+            Err(e) => {
+                if let Some(f) = wb.form_mut() {
+                    f.error = Some(e.into());
+                }
+                wb.repo_trust.remove(&repo);
+            }
+        });
+    }
+
     pub(crate) fn open_new_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut form = self.new_form(None, String::new(), window, cx);
         // Start from the repository of the room in view, if it has one.
         form.repo = self.room.as_ref().filter(|r| r.is_bound()).map(|r| r.room.repo_path.clone());
+        self.load_repo_trust(form.repo.clone(), cx);
         self.modal = Some(Modal::NewRoom(form));
         self.load_repos(cx);
         cx.notify();
@@ -133,6 +162,7 @@ impl Workbench {
         form.auto_chat = room.auto_chat_enabled;
         form.max_rounds = room.auto_chat_max_rounds.clamp(1, 6);
         form.archived = room.archived;
+        self.load_repo_trust(form.repo.clone(), cx);
         self.modal = Some(Modal::EditRoom(form));
         self.load_repos(cx);
         cx.notify();
@@ -314,6 +344,7 @@ impl Workbench {
                         if let Some(f) = wb.form_mut() {
                             f.repo = Some(detail.path.clone());
                         }
+                        wb.load_repo_trust(Some(detail.path.clone()), cx);
                         wb.load_repos(cx);
                     }
                     Err(e) => {
@@ -606,6 +637,7 @@ impl Workbench {
                         if let Some(f) = wb.form_mut() {
                             f.repo = Some(pick.clone());
                         }
+                        wb.load_repo_trust(Some(pick.clone()), cx);
                         cx.notify();
                     }))
                     .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(name))))
@@ -816,6 +848,74 @@ impl Workbench {
                 .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t("轮", "rounds")))
             });
 
+        // Commands the repository's .parley.toml asks Parley to run (tests, installs) run
+        // outside the agents' sandboxes, so they run only once the user trusted that content.
+        let trust_block = chosen
+            .as_ref()
+            .and_then(|repo| self.repo_trust.get(repo).and_then(|t| t.ready()).map(|t| (repo.clone(), t.clone())))
+            .filter(|(_, t)| t.has_commands)
+            .map(|(repo, t)| {
+                let mut lines = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .p(px(10.))
+                    .rounded(px(theme::p().R_CARD))
+                    .border_1()
+                    .border_color(c(if t.trusted { theme::p().BORDER } else { theme::p().AMBER_LINE }))
+                    .font_family(theme::p().FONT_MONO)
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2));
+                if !t.test_cmd.is_empty() {
+                    lines = lines.child(format!("test_cmd = {}", t.test_cmd));
+                }
+                for (lock, cmd) in &t.install_cmds {
+                    lines = lines.child(format!("install [{lock}] = {cmd}"));
+                }
+                if !t.review_extra_allowed_cmds.is_empty() {
+                    lines = lines.child(format!("review_extra_allowed_cmds = {}", t.review_extra_allowed_cmds.join(", ")));
+                }
+                let fingerprint = t.fingerprint.clone();
+                let status = if t.trusted {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().GREEN_INK))
+                        .child(icon("check", 12., theme::p().GREEN_INK))
+                        .child(l.t("已信任这份内容。文件一改就要重新信任。", "Trusted as it is now. Any change to the file needs trusting again."))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(theme::p().TEXT_SM))
+                                .text_color(c(theme::p().AMBER_INK))
+                                .child(l.t(
+                                    "还没信任：Parley 不会运行这些命令（它们在 AI 沙箱之外执行）。确认内容没问题再信任。",
+                                    "Not trusted: Parley will not run these (they run outside the agents' sandboxes). Trust them once you have checked them.",
+                                )),
+                        )
+                        .child(
+                            button_icon("trust-repo-cmds", "shield", l.t("信任这些命令", "Trust these commands"), BtnKind::Secondary)
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.trust_repo_commands(repo.clone(), fingerprint.clone(), cx))),
+                        )
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(field_label(l.t("仓库里的命令（.parley.toml）", "Repository commands (.parley.toml)")))
+                    .child(lines)
+                    .child(status)
+            });
+
         let mut col = div()
             .flex()
             .flex_col()
@@ -825,6 +925,7 @@ impl Workbench {
             .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("群名", "Name"))).child(form.title.clone()))
             .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("仓库", "Repository"))).child(repo_list))
             .when(chosen.is_some(), |d| d.child(mode_block))
+            .when_some(trust_block, |d, b| d.child(b))
             .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("成员、模型与会话", "Members, models & sessions"))).child(members))
             .child(prompt_block)
             .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("自动互聊", "Auto-chat"))).child(auto_block));

@@ -329,6 +329,10 @@ async fn delegate_review_diff_merge_and_cleanup_e2e() {
 
     let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
     let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+    // .parley.toml commands run only once the user trusted them.
+    engine
+        .trust_repo_config(&repo.to_string_lossy(), None)
+        .unwrap();
 
     // 1. Delegate coding task to codex
     let job = engine
@@ -847,6 +851,10 @@ async fn cancel_skips_tests_and_cancels_queued_job_before_start() {
 
     let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
     let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+    // Trusted, so only the cancellation can be what keeps test_cmd from running.
+    engine
+        .trust_repo_config(&repo.to_string_lossy(), None)
+        .unwrap();
 
     // Job 1 occupies codex slot
     let j1 = engine

@@ -2486,10 +2486,10 @@ impl ParleyEngine {
         let cfg = self.config_snapshot();
         let is_pure_chat = room.repo_path.is_empty();
         let repo_path = PathBuf::from(&room.repo_path);
-        let repo_cfg = if is_pure_chat {
-            RepoConfig::default()
+        let (repo_cfg, untrusted_cfg_warning) = if is_pure_chat {
+            (RepoConfig::default(), None)
         } else {
-            RepoConfig::load(&repo_path)
+            RepoConfig::load_for_run(&cfg, &repo_path)
         };
         let (model, effort) = self.room_model_and_effort(&member, &repo_cfg);
         let branch_name = if member.branch_name.is_empty() && !is_pure_chat {
@@ -2712,6 +2712,11 @@ impl ParleyEngine {
         // --- Native session lifecycle: cold reset, Agy auto-rollover, pending compaction handoffs ---
         let spill_dir = cfg.spills_dir().join(room_id);
         let step_counter = Arc::new(AtomicU64::new(0));
+        // Write turns are when .parley.toml commands (tests, installs) would have run.
+        if let (RoomTurnMode::Write, Some(w)) = (mode, untrusted_cfg_warning.as_ref()) {
+            pre_warnings.push(w.clone());
+            self.push_info_step(room_id, msg_id, vendor, &step_counter, "Repo commands not trusted", w);
+        }
         let mut member = member;
         let mut handoff_reason: Option<HandoffReason> = None;
         let mut rollover_info: Option<(String, u64, &'static str)> = None;

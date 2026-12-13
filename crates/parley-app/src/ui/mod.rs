@@ -258,6 +258,8 @@ pub struct Workbench {
     /// Uncommitted entries in a bound repository's working tree (repo path → count), checked
     /// when code edits are switched on: isolated write turns cannot see them.
     pub(crate) repo_dirty: HashMap<String, usize>,
+    /// Whether a repository's `.parley.toml` commands may run (repo path → trust state).
+    pub(crate) repo_trust: HashMap<String, Load<parley_core::config::RepoConfigTrust>>,
 
     // message & card state
     pub(crate) expanded_steps: HashSet<i64>,
@@ -352,6 +354,7 @@ impl Workbench {
             drafts: HashMap::new(),
             repo_files: HashMap::new(),
             repo_dirty: HashMap::new(),
+            repo_trust: HashMap::new(),
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),

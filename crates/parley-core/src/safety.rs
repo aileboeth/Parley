@@ -24,6 +24,8 @@ fn sensitive_filename_patterns() -> &'static [Regex] {
             Regex::new(r"(?i)(^|/)\.env(\..+)?$").unwrap(),
             Regex::new(r"(?i)(^|/)(id_rsa|id_ed25519|id_ecdsa)(\.pub)?$").unwrap(),
             Regex::new(r"(?i)\.(pem|key|p12|pfx|jks)$").unwrap(),
+            // Parley runs its commands outside the agents' sandboxes: agents never edit it.
+            Regex::new(r"(?i)(^|/)\.parley\.toml$").unwrap(),
         ]
     })
 }

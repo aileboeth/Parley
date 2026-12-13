@@ -1044,6 +1044,83 @@ async fn direct_room_write_needs_exactly_one_member() {
     h.engine.shutdown().await;
 }
 
+/// Regression (review 2026-12-13): `.parley.toml` commands (`test_cmd`, installs) run outside
+/// every agent sandbox, yet any cloned repository could ship them and an agent could edit the
+/// file in a write turn to get its own commands run on the next one.
+#[tokio::test]
+async fn repo_commands_need_trust_and_agents_cannot_edit_parley_toml() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let marker = tmp.path().join("test_cmd_ran.txt");
+    std::fs::write(
+        repo_dir.join(".parley.toml"),
+        format!("[parley]\ntest_cmd = 'echo ran> \"{}\"'\n", marker.display()),
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "-A"], true).unwrap();
+    run_git(&repo_dir, &["commit", "-m", "parley config"], true).unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        if idx == 2 {
+            // An agent trying to change what Parley runs next time.
+            let p = req.cwd.join(".parley.toml");
+            let s = std::fs::read_to_string(&p)?;
+            std::fs::write(&p, s.replace("echo ran", "echo pwned"))?;
+        } else {
+            std::fs::write(req.cwd.join(format!("step{idx}.txt")), "x\n")?;
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_trust", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let repo = repo_dir.to_string_lossy().to_string();
+
+    // 1. Untrusted: the change lands, the test command does not run, the card says why.
+    let status = h.engine.repo_config_trust(&repo).unwrap();
+    assert!(status.has_commands && !status.trusted);
+    let (rid, cards) = isolated_write_turns(&h.engine, &repo_dir, 1).await;
+    let att = card_of(&h.engine, &rid, cards[0]);
+    assert_eq!(att.test_exit_code, None);
+    assert!(!marker.exists(), "an untrusted test_cmd must not run");
+    assert!(att.warnings.iter().any(|w| w.contains(".parley.toml")), "{:?}", att.warnings);
+
+    // 2. Trusted (exact content the user saw): it runs.
+    let trusted = h.engine.trust_repo_config(&repo, Some(&status.fingerprint)).unwrap();
+    assert!(trusted.trusted);
+    let (rid, cards) = isolated_write_turns(&h.engine, &repo_dir, 1).await;
+    assert_eq!(card_of(&h.engine, &rid, cards[0]).test_exit_code, Some(0));
+    assert!(marker.exists());
+
+    // 3. An agent editing .parley.toml is held by the safety scan.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude tweak the config".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    let held = h.engine.get_room_detail(&rid, 50, None).unwrap().messages.last().unwrap().attachment.clone().unwrap();
+    assert_eq!(held.kind, "safety_blocked");
+    assert!(held.hard_blocks.iter().any(|b| b.contains(".parley.toml")));
+
+    // 4. Any change to the file needs trusting again; a stale fingerprint is refused.
+    std::fs::write(
+        repo_dir.join(".parley.toml"),
+        format!("[parley]\ntest_cmd = 'echo changed> \"{}\"'\n", marker.display()),
+    )
+    .unwrap();
+    assert!(!h.engine.repo_config_trust(&repo).unwrap().trusted);
+    assert!(h.engine.trust_repo_config(&repo, Some(&status.fingerprint)).is_err());
+    h.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_room_safety_block_and_manual_unblock_apply_patch() {
     let tmp = TempDir::new().unwrap();

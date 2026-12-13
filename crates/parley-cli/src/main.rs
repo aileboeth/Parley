@@ -67,6 +67,12 @@ enum Commands {
         add: Option<PathBuf>,
         #[arg(long, default_value = "")]
         name: String,
+        /// Show whether this repository's .parley.toml commands may run
+        #[arg(long)]
+        trust_status: Option<PathBuf>,
+        /// Trust the commands in this repository's .parley.toml as they are now
+        #[arg(long)]
+        trust: Option<PathBuf>,
     },
 
     /// Delegate a coding task (or follow up in the same native session with --job)
@@ -601,6 +607,23 @@ fn dispatch_standalone<'a>(
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let res = engine
                 .register_repo(path, name)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "repos.trust_status" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+            let res = engine
+                .repo_config_trust(path)
+                .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "repos.trust" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+            let fingerprint = params.get("fingerprint").and_then(Value::as_str);
+            let res = engine
+                .trust_repo_config(path, fingerprint)
                 .map_err(map_err)
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
@@ -1307,8 +1330,16 @@ fn run<'a>(
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
-        Commands::Repos { add, name } => {
-            if let Some(path) = add {
+        Commands::Repos { add, name, trust_status, trust } => {
+            if let Some(path) = trust_status {
+                let abs = normalize_path(&path).to_string_lossy().to_string();
+                let res = backend.call("repos.trust_status", json!({ "path": abs })).await?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else if let Some(path) = trust {
+                let abs = normalize_path(&path).to_string_lossy().to_string();
+                let res = backend.call("repos.trust", json!({ "path": abs })).await?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else if let Some(path) = add {
                 let abs = normalize_path(&path).to_string_lossy().to_string();
                 let res = backend
                     .call("repos.register", json!({ "path": abs, "name": name }))

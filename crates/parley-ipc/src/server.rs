@@ -346,6 +346,15 @@ async fn dispatch_request(
                 "config": saved
             }))
         }
+        "repos.trust_status" => {
+            let path = require_str(&params, "path")?;
+            Ok(serde_json::to_value(engine.repo_config_trust(path)?)?)
+        }
+        "repos.trust" => {
+            let path = require_str(&params, "path")?;
+            let fingerprint = params.get("fingerprint").and_then(Value::as_str);
+            Ok(serde_json::to_value(engine.trust_repo_config(path, fingerprint)?)?)
+        }
         "repos.files" => {
             let repo_id = require_str(&params, "repo_id")?;
             let q = params.get("q").and_then(Value::as_str).unwrap_or("");

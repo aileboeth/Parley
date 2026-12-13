@@ -331,6 +331,135 @@ impl RepoConfig {
         std::fs::write(&cfg_file, self.to_toml_string())?;
         Ok(cfg_file)
     }
+
+    /// The file asks Parley to run commands outside any agent sandbox (`test_cmd`,
+    /// `install_cmds`) or to allow extra commands in read-only turns.
+    pub fn has_commands(&self) -> bool {
+        !self.test_cmd.trim().is_empty()
+            || !self.install_cmds.is_empty()
+            || !self.review_extra_allowed_cmds.is_empty()
+    }
+
+    fn without_commands(mut self) -> Self {
+        self.test_cmd = String::new();
+        self.install_cmds = BTreeMap::new();
+        self.review_extra_allowed_cmds = Vec::new();
+        self
+    }
+
+    /// The repository's config for running turns and jobs. Commands from `.parley.toml` are
+    /// kept only when the user trusted that exact file content (a cloned repository, or an agent
+    /// that edited the file, must not get commands run outside the sandbox); otherwise they are
+    /// dropped and a warning says so.
+    pub fn load_for_run(parley: &ParleyConfig, repo_path: &Path) -> (Self, Option<String>) {
+        let cfg = Self::load(repo_path);
+        if !cfg.has_commands() {
+            return (cfg, None);
+        }
+        let trust = repo_config_trust(parley, repo_path);
+        if trust.trusted {
+            return (cfg, None);
+        }
+        (
+            cfg.without_commands(),
+            Some(
+                "仓库的 .parley.toml 要求 Parley 运行命令（test_cmd / install_cmds / 额外放行的命令），这份配置你还没信任过（或信任后被改过），所以这次没有用它们。到群设置里看过内容再点「信任」。"
+                    .to_string(),
+            ),
+        )
+    }
+}
+
+/// Trust state of a repository's `.parley.toml` commands.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RepoConfigTrust {
+    pub repo_path: String,
+    /// `.parley.toml` exists.
+    pub exists: bool,
+    /// SHA-256 of the file's bytes (empty when it does not exist).
+    pub fingerprint: String,
+    /// The file asks for commands (see [`RepoConfig::has_commands`]).
+    pub has_commands: bool,
+    /// The user trusted this exact content.
+    pub trusted: bool,
+    pub test_cmd: String,
+    pub install_cmds: BTreeMap<String, String>,
+    pub review_extra_allowed_cmds: Vec<String>,
+}
+
+fn trust_store_path(parley: &ParleyConfig) -> PathBuf {
+    parley.data_dir().join("trusted-repo-configs.json")
+}
+
+fn trust_key(repo_path: &Path) -> String {
+    let p = normalize_path(repo_path).to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        p.to_lowercase()
+    } else {
+        p
+    }
+}
+
+fn load_trust_store(parley: &ParleyConfig) -> BTreeMap<String, String> {
+    std::fs::read_to_string(trust_store_path(parley))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn repo_config_fingerprint(repo_path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(repo_path.join(".parley.toml")).ok()?;
+    Some(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+/// Whether the commands in `<repo>/.parley.toml` may run, and what they are.
+pub fn repo_config_trust(parley: &ParleyConfig, repo_path: &Path) -> RepoConfigTrust {
+    let cfg = RepoConfig::load(repo_path);
+    let fingerprint = repo_config_fingerprint(repo_path).unwrap_or_default();
+    let trusted = !fingerprint.is_empty()
+        && load_trust_store(parley).get(&trust_key(repo_path)) == Some(&fingerprint);
+    RepoConfigTrust {
+        repo_path: repo_path.to_string_lossy().to_string(),
+        exists: !fingerprint.is_empty(),
+        has_commands: cfg.has_commands(),
+        trusted,
+        fingerprint,
+        test_cmd: cfg.test_cmd,
+        install_cmds: cfg.install_cmds,
+        review_extra_allowed_cmds: cfg.review_extra_allowed_cmds,
+    }
+}
+
+/// Trust the current content of `<repo>/.parley.toml`. With `expected_fingerprint`, refuse
+/// when the file changed after the user looked at it.
+pub fn trust_repo_config(
+    parley: &ParleyConfig,
+    repo_path: &Path,
+    expected_fingerprint: Option<&str>,
+) -> Result<RepoConfigTrust> {
+    let Some(current) = repo_config_fingerprint(repo_path) else {
+        return Err(ParleyError::NotFound(format!(
+            "{} has no .parley.toml",
+            repo_path.display()
+        )));
+    };
+    if let Some(expected) = expected_fingerprint.filter(|s| !s.is_empty()) {
+        if expected != current {
+            return Err(ParleyError::Conflict(
+                ".parley.toml changed after you reviewed it; look at it again before trusting"
+                    .to_string(),
+            ));
+        }
+    }
+    let mut store = load_trust_store(parley);
+    store.insert(trust_key(repo_path), current);
+    let path = trust_store_path(parley);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
+    Ok(repo_config_trust(parley, repo_path))
 }
 
 pub fn default_isolate_codex_home() -> bool {

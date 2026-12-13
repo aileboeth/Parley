@@ -813,12 +813,37 @@ impl ParleyEngine {
         let p = validate_git_repo(Path::new(&row.path))?;
         let clean = cfg.sanitized();
         let saved = clean.save(&p)?;
+        // The user wrote this content through Parley: its commands are trusted as written.
+        crate::config::trust_repo_config(&self.config_snapshot(), &p, None)?;
         self.inner.events.emit(
             "repo.updated",
             json!({"action": "config_updated", "repo_id": repo_id, "path": p.to_string_lossy()}),
             "",
         );
         Ok((saved, clean))
+    }
+
+    /// Whether the commands in `<repo>/.parley.toml` may run (and what they are).
+    pub fn repo_config_trust(&self, repo_path: &str) -> Result<crate::config::RepoConfigTrust> {
+        let p = validate_git_repo(Path::new(repo_path))?;
+        Ok(crate::config::repo_config_trust(&self.config_snapshot(), &p))
+    }
+
+    /// Trust the commands in `<repo>/.parley.toml` as they are now; with `fingerprint`, only if
+    /// the file still has the content the user reviewed.
+    pub fn trust_repo_config(
+        &self,
+        repo_path: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<crate::config::RepoConfigTrust> {
+        let p = validate_git_repo(Path::new(repo_path))?;
+        let trust = crate::config::trust_repo_config(&self.config_snapshot(), &p, fingerprint)?;
+        self.inner.events.emit(
+            "repo.updated",
+            json!({"action": "config_trusted", "path": p.to_string_lossy()}),
+            "",
+        );
+        Ok(trust)
     }
 
     pub fn list_repo_files(
@@ -1092,7 +1117,8 @@ impl ParleyEngine {
         }
         let repo_path = validate_git_repo(Path::new(&req.repo_path))?;
         self.auto_register_repo(&repo_path)?;
-        let repo_cfg = RepoConfig::load(&repo_path);
+        // Commands from an untrusted .parley.toml are dropped (see RepoConfig::load_for_run).
+        let (repo_cfg, _untrusted) = RepoConfig::load_for_run(&self.config_snapshot(), &repo_path);
 
         let is_resume = req.job_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
         let job = if is_resume {
@@ -1236,7 +1262,8 @@ impl ParleyEngine {
 
         let repo_path = validate_git_repo(Path::new(&req.repo_path))?;
         self.auto_register_repo(&repo_path)?;
-        let repo_cfg = RepoConfig::load(&repo_path);
+        // Commands from an untrusted .parley.toml are dropped (see RepoConfig::load_for_run).
+        let (repo_cfg, _untrusted) = RepoConfig::load_for_run(&self.config_snapshot(), &repo_path);
         let group_id = short_id("c");
         let base_branch = get_current_branch(&repo_path)?;
 
@@ -1350,7 +1377,8 @@ impl ParleyEngine {
         }
 
         let repo_path = validate_git_repo(Path::new(&target.repo_path))?;
-        let repo_cfg = RepoConfig::load(&repo_path);
+        // Commands from an untrusted .parley.toml are dropped (see RepoConfig::load_for_run).
+        let (repo_cfg, _untrusted) = RepoConfig::load_for_run(&self.config_snapshot(), &repo_path);
         let job_id = short_id("r");
         let prompt = if req.instructions.trim().is_empty() {
             format!("Review job {} ({})", target.job_id, target.branch_name)
