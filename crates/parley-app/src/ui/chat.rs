@@ -1491,7 +1491,7 @@ impl Workbench {
             })),
         );
 
-        let foot = m.map(|m| self.card_actions(m, rv, true, cx));
+        let foot = m.and_then(|m| self.card_actions(m, rv, true, cx));
 
         div()
             .id("diff-drawer")

@@ -20,6 +20,7 @@ impl Workbench {
         let Some(att) = m.rec.attachment.as_ref() else { return div().into_any_element() };
         let id = m.rec.msg_id;
 
+        let direct_branch_only = direct_branch_only_card(att);
         let (head_bg, head_ink, head_icon, head_text): (Option<u32>, u32, AnyElement, SharedString) = match att.kind.as_str() {
             "safety_blocked" => (
                 Some(theme::p().RED_TINT),
@@ -36,6 +37,12 @@ impl Workbench {
                 } else {
                     l.t("只读讨论里有文件被改动", "Files changed during a read-only turn").into()
                 },
+            ),
+            _ if direct_branch_only => (
+                Some(theme::p().AMBER_TINT),
+                theme::p().AMBER_INK,
+                icon("git-branch", 14., theme::p().AMBER_INK).into_any_element(),
+                l.t("仓库分支有变化", "Branch or history changed").into(),
             ),
             _ if att.edit_mode == RoomEditMode::Direct => (
                 None,
@@ -106,6 +113,7 @@ impl Workbench {
             .border_color(c(match att.kind.as_str() {
                 "safety_blocked" => theme::p().RED_LINE,
                 "readonly_violation" => theme::p().AMBER_LINE,
+                _ if direct_branch_only => theme::p().AMBER_LINE,
                 _ => theme::p().BORDER_CONTROL,
             }))
             .bg(c(theme::p().CARD_BG))
@@ -138,7 +146,14 @@ impl Workbench {
 
         // Safety findings and warnings, verbatim.
         if !att.hard_blocks.is_empty() || !att.warnings.is_empty() {
-            let mut notes = div().flex().flex_col().gap(px(3.)).px(px(12.)).py(px(8.)).border_t_1().border_color(c(theme::p().BORDER_SOFT)).text_size(px(theme::p().TEXT_SM));
+            let mut notes = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .px(px(12.))
+                .py(px(8.))
+                .when(!att.changed_files.is_empty(), |d| d.border_t_1().border_color(c(theme::p().BORDER_SOFT)))
+                .text_size(px(theme::p().TEXT_SM));
             for b in &att.hard_blocks {
                 notes = notes.child(div().flex().items_start().gap(px(6.)).text_color(c(theme::p().RED_INK)).child(div().pt(px(2.)).child(icon("shield", 12., theme::p().RED_INK))).child(div().flex_1().min_w(px(0.)).child(b.clone())));
             }
@@ -204,30 +219,33 @@ impl Workbench {
             );
         }
 
-        card.child(
-            div()
-                .border_t_1()
-                .border_color(c(theme::p().BORDER))
-                .bg(c(theme::p().SUBTLE))
-                .rounded_b(px(theme::p().R_CARD))
-                .px(px(10.))
-                .py(px(8.))
-                .child(self.card_actions(m, rv, false, cx)),
-        )
+        card.when_some(self.card_actions(m, rv, false, cx), |card, actions| {
+            card.child(
+                div()
+                    .border_t_1()
+                    .border_color(c(theme::p().BORDER))
+                    .bg(c(theme::p().SUBTLE))
+                    .rounded_b(px(theme::p().R_CARD))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(actions),
+            )
+        })
         .into_any_element()
     }
 
     /// Actions and state line for a message's card; shared by the card and the diff drawer.
-    pub(crate) fn card_actions(&self, m: &ChatMsg, rv: &RoomView, in_drawer: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn card_actions(&self, m: &ChatMsg, rv: &RoomView, in_drawer: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.lang;
-        let Some(att) = m.rec.attachment.as_ref() else { return div().into_any_element() };
+        let att = m.rec.attachment.as_ref()?;
         let id = m.rec.msg_id;
         let author = m.vendor();
         let archived = rv.room.archived;
         let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).w_full().min_w(px(0.)).text_size(px(theme::p().TEXT_SM));
         let mut confirm_bar: Option<(u32, String)> = None;
+        let mut has_content = false;
 
-        if !in_drawer {
+        if !in_drawer && card_has_diff(att) {
             let label = if att.kind == "safety_blocked" { l.t("查看补丁", "View patch") } else { l.t("查看 Diff", "View diff") };
             row = row.child(
                 small_btn("view-diff", false)
@@ -235,6 +253,7 @@ impl Workbench {
                     .child(icon("eye", 12., theme::p().ICON))
                     .child(label),
             );
+            has_content = true;
         }
 
         let state = card_state(att, l);
@@ -269,12 +288,14 @@ impl Workbench {
                                     Lang::En => format!("Ask {}", format::member_name(other)),
                                 }),
                         );
+                        has_content = true;
                     }
                 }
                 row = row.child(div().flex_1().min_w(px(6.)));
                 // A held patch you applied ("apply_patch") is still waiting to be merged.
                 if let (true, Some(s)) = (settled, state) {
                     row = row.child(s);
+                    has_content = true;
                 } else if !archived && !settled {
                     let discarding = busy("discard");
                     if confirming {
@@ -313,54 +334,27 @@ impl Workbench {
                                 }),
                         )
                         .when(!confirming, |d| d.child(self.merge_controls(id, att, cx)));
+                    has_content = true;
                 }
             }
             // Direct-edit turns, and direct read-only turns that left changes behind (never
-            // reverted automatically: they may be the user's own edits), revert on demand.
-            "code_change" | "readonly_violation"
-                if att.kind == "code_change" || (att.edit_mode == RoomEditMode::Direct && !att.direct_snapshot_path.is_empty()) =>
-            {
+            // reverted automatically: they may be the user's own edits), revert on demand
+            // only when a revert snapshot exists and there is something to revert.
+            "code_change" | "readonly_violation" if direct_revertable(att) => {
                 let violation = att.kind == "readonly_violation";
                 row = row.child(div().flex_1().min_w(px(6.)));
                 if let Some(s) = state {
                     row = row.child(s);
+                    has_content = true;
                 } else if !archived {
                     let reverting = busy("revert");
                     let confirming = self.confirm == Some((id, "revert"));
                     let forcing = self.confirm == Some((id, "force_revert"));
                     if confirming {
-                        let confirm_text = if violation {
-                            l.t(
-                                "把这些文件恢复到本轮开始前的样子？本轮期间你自己在编辑器里的改动也会一起撤掉。",
-                                "Restore these files to how they were before the turn? Edits you made yourself during the turn are undone too.",
-                            )
-                            .to_string()
-                        } else if !att.direct_commit_range.is_empty() {
-                            match l {
-                                Lang::Zh => format!(
-                                    "把这一轮改过的文件恢复到本轮开始前的样子，并撤销这一轮期间多出来的提交（{}）？本轮开始前你没提交的改动会保留。",
-                                    att.direct_commit_range
-                                ),
-                                Lang::En => format!(
-                                    "Restore the files this turn touched to how they were before it, and undo the commits made during it ({})? Uncommitted edits you had before the turn stay.",
-                                    att.direct_commit_range
-                                ),
-                            }
-                        } else {
-                            l.t(
-                                "把这一轮改过的文件恢复到本轮开始前的样子？本轮开始前你没提交的改动会保留。",
-                                "Restore the files this turn touched to how they were before it? Uncommitted edits you had before the turn stay.",
-                            )
-                            .to_string()
-                        };
-                        confirm_bar = Some((theme::p().MUTED, confirm_text));
+                        confirm_bar = Some((theme::p().MUTED, revert_confirm_text(att, violation, l)));
                     } else if forcing {
                         let conflicts = self.conflict_revert_files.get(&id).cloned().unwrap_or_default();
-                        let force_hint = match l {
-                            Lang::Zh => format!("{} 在本轮后又有新改动；确认强制覆盖撤回？", conflicts.join("、")),
-                            Lang::En => format!("{} changed after this turn; force overwrite revert?", conflicts.join(", ")),
-                        };
-                        confirm_bar = Some((theme::p().AMBER_INK, force_hint));
+                        confirm_bar = Some((theme::p().AMBER_INK, force_revert_confirm_text(att, &conflicts, l)));
                     }
                     row = row
                         .when((confirming || forcing) && !reverting, |d| d.child(cancel_confirm_btn(cx)))
@@ -395,17 +389,20 @@ impl Workbench {
                                     l.t("撤回本轮", "Revert this turn")
                                 }),
                         );
+                    has_content = true;
                 }
             }
             "safety_blocked" => {
                 row = row.child(div().flex_1().min_w(px(6.)));
                 if let Some(s) = state {
                     row = row.child(s);
+                    has_content = true;
                 } else if !archived {
                     let discarding = busy("unblock_discard");
                     let applying = busy("unblock_apply");
                     let any_unblock = discarding || applying;
-                    let confirming = self.confirm == Some((id, "apply"));
+                    let can_apply = !att.blocked_patch_path.is_empty();
+                    let confirming = can_apply && self.confirm == Some((id, "apply"));
                     if confirming {
                         confirm_bar = Some((
                             theme::p().RED_INK,
@@ -425,58 +422,69 @@ impl Workbench {
                             )
                         })
                         .when(confirming && !any_unblock, |d| d.child(cancel_confirm_btn(cx)))
-                        .child(
-                            (if confirming { small_solid("apply", true) } else { small_btn("apply", false) })
-                                .tooltip(tip(l.t("人工放行：把被拦下的补丁照原样应用", "Apply the held patch as it is")))
-                                .on_click(cx.listener(move |wb, _, _, cx| {
-                                    if wb.busy.contains(&(id, "unblock_discard")) || wb.busy.contains(&(id, "unblock_apply")) {
-                                        return;
-                                    }
-                                    if wb.confirm == Some((id, "apply")) {
-                                        wb.set_confirm(None);
-                                        wb.unblock(id, UnblockAction::ApplyPatch, cx);
+                        .when(can_apply, |d| {
+                            d.child(
+                                (if confirming { small_solid("apply", true) } else { small_btn("apply", false) })
+                                    .tooltip(tip(l.t("人工放行：把被拦下的补丁照原样应用", "Apply the held patch as it is")))
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        if wb.busy.contains(&(id, "unblock_discard")) || wb.busy.contains(&(id, "unblock_apply")) {
+                                            return;
+                                        }
+                                        if wb.confirm == Some((id, "apply")) {
+                                            wb.set_confirm(None);
+                                            wb.unblock(id, UnblockAction::ApplyPatch, cx);
+                                        } else {
+                                            wb.set_confirm(Some((id, "apply")));
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if applying {
+                                        l.t("放行中…", "Applying…")
+                                    } else if confirming {
+                                        l.t("确认放行", "Confirm apply")
                                     } else {
-                                        wb.set_confirm(Some((id, "apply")));
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(if applying {
-                                    l.t("放行中…", "Applying…")
-                                } else if confirming {
-                                    l.t("确认放行", "Confirm apply")
-                                } else {
-                                    l.t("人工放行", "Apply anyway")
-                                }),
-                        );
+                                        l.t("人工放行", "Apply anyway")
+                                    }),
+                            )
+                        });
+                    has_content = true;
                 }
             }
             _ => {
-                row = row.child(div().flex_1().min_w(px(6.))).when_some(state, |d, s| d.child(s));
+                if let Some(s) = state {
+                    row = row.child(div().flex_1().min_w(px(6.))).child(s);
+                    has_content = true;
+                }
             }
         }
+        if !has_content && confirm_bar.is_none() {
+            return None;
+        }
         if let Some((ink, msg)) = confirm_bar {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .w_full()
-                .min_w(px(0.))
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(6.))
-                        .w_full()
-                        .min_w(px(0.))
-                        .text_size(px(theme::p().TEXT_SM))
-                        .text_color(c(ink))
-                        .child(div().pt(px(2.)).child(icon("alert", 12., ink)))
-                        .child(div().flex_1().min_w(px(0.)).child(msg)),
-                )
-                .child(row)
-                .into_any_element()
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .w_full()
+                            .min_w(px(0.))
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(ink))
+                            .child(div().pt(px(2.)).child(icon("alert", 12., ink)))
+                            .child(div().flex_1().min_w(px(0.)).child(msg)),
+                    )
+                    .child(row)
+                    .into_any_element(),
+            )
         } else {
-            row.into_any_element()
+            Some(row.into_any_element())
         }
     }
 
@@ -756,6 +764,77 @@ impl Workbench {
     }
 }
 
+fn direct_branch_only_card(att: &RoomAttachment) -> bool {
+    att.kind == "code_change"
+        && att.edit_mode == RoomEditMode::Direct
+        && att.total_files == 0
+        && att.changed_files.is_empty()
+        && !att.warnings.is_empty()
+}
+
+fn card_has_diff(att: &RoomAttachment) -> bool {
+    if att.kind == "safety_blocked" {
+        !att.blocked_patch_path.is_empty()
+    } else {
+        att.total_files > 0 || !att.changed_files.is_empty() || !att.diff_path.is_empty()
+    }
+}
+
+fn direct_revertable(att: &RoomAttachment) -> bool {
+    att.edit_mode == RoomEditMode::Direct
+        && !att.direct_snapshot_path.is_empty()
+        && (att.total_files > 0 || !att.changed_files.is_empty() || !att.direct_commit_range.is_empty())
+}
+
+fn revert_confirm_text(att: &RoomAttachment, violation: bool, l: Lang) -> String {
+    if violation {
+        l.t(
+            "把这些文件恢复到本轮开始前的样子？本轮期间你自己在编辑器里的改动也会一起撤掉。",
+            "Restore these files to how they were before the turn? Edits you made yourself during the turn are undone too.",
+        )
+        .to_string()
+    } else if !att.direct_commit_range.is_empty() {
+        match l {
+            Lang::Zh => format!(
+                "把这一轮改过的文件恢复到本轮开始前的样子，并撤销这一轮期间多出来的提交（{}）？本轮开始前你没提交的改动会保留。",
+                att.direct_commit_range
+            ),
+            Lang::En => format!(
+                "Restore the files this turn touched to how they were before it, and undo the commit(s) made during it ({})? Uncommitted edits you had before the turn stay.",
+                att.direct_commit_range
+            ),
+        }
+    } else {
+        l.t(
+            "把这一轮改过的文件恢复到本轮开始前的样子？本轮开始前你没提交的改动会保留。",
+            "Restore the files this turn touched to how they were before it? Uncommitted edits you had before the turn stay.",
+        )
+        .to_string()
+    }
+}
+
+fn force_revert_confirm_text(att: &RoomAttachment, conflicts: &[String], l: Lang) -> String {
+    if !att.direct_commit_range.is_empty() {
+        match l {
+            Lang::Zh => format!(
+                "{} 在本轮后又有新改动；确认强制覆盖撤回，并撤销这一轮期间多出来的提交（{}）？",
+                conflicts.join("、"),
+                att.direct_commit_range
+            ),
+            Lang::En => format!(
+                "{} changed after this turn; force overwrite revert and undo the commit(s) made during it ({})?",
+                conflicts.join(", "),
+                att.direct_commit_range
+            ),
+        }
+    } else {
+        match l {
+            Lang::Zh => format!("{} 在本轮后又有新改动；确认强制覆盖撤回？", conflicts.join("、")),
+            Lang::En => format!("{} changed after this turn; force overwrite revert?", conflicts.join(", ")),
+        }
+    }
+}
+
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
 }
@@ -786,5 +865,80 @@ fn card_state(att: &RoomAttachment, l: Lang) -> Option<AnyElement> {
         "apply_patch" => Some(line("ok", l.t("已人工放行", "Applied by you").to_string(), theme::p().GREEN_INK)),
         "" => None,
         other => Some(line("ok", other.to_string(), theme::p().MUTED)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_branch_switch_card_hides_diff_and_revert_and_uses_branch_header() {
+        let bare = RoomAttachment {
+            kind: "code_change".into(),
+            edit_mode: RoomEditMode::Direct,
+            warnings: vec!["这一轮期间仓库换了分支。".into()],
+            ..Default::default()
+        };
+        assert!(direct_branch_only_card(&bare));
+        assert!(!card_has_diff(&bare));
+        assert!(!direct_revertable(&bare));
+
+        // Legacy bare branch-switch card with empty manifest path set still hides Revert.
+        let legacy_bare = RoomAttachment {
+            direct_snapshot_path: "/tmp/msg_3_revert.json".into(),
+            ..bare.clone()
+        };
+        assert!(!direct_revertable(&legacy_bare));
+    }
+
+    #[test]
+    fn direct_commit_card_is_revertable_only_with_snapshot_and_includes_range_in_both_confirms() {
+        let att = RoomAttachment {
+            kind: "code_change".into(),
+            edit_mode: RoomEditMode::Direct,
+            diff_path: "/tmp/msg_2.diff".into(),
+            direct_snapshot_path: "/tmp/msg_2_revert.json".into(),
+            direct_commit_range: "a1b2c3d4e5..f6a7b8c9d0".into(),
+            total_files: 2,
+            changed_files: vec!["hello.txt".into(), "notes.txt".into()],
+            ..Default::default()
+        };
+        assert!(!direct_branch_only_card(&att));
+        assert!(card_has_diff(&att));
+        assert!(direct_revertable(&att));
+
+        let no_snap = RoomAttachment { direct_snapshot_path: String::new(), ..att.clone() };
+        assert!(!direct_revertable(&no_snap));
+
+        let zh = revert_confirm_text(&att, false, Lang::Zh);
+        let en = revert_confirm_text(&att, false, Lang::En);
+        assert!(zh.contains("a1b2c3d4e5..f6a7b8c9d0"));
+        assert!(en.contains("commit(s) made during it (a1b2c3d4e5..f6a7b8c9d0)"));
+
+        let f_zh = force_revert_confirm_text(&att, &["hello.txt".into()], Lang::Zh);
+        let f_en = force_revert_confirm_text(&att, &["hello.txt".into()], Lang::En);
+        assert!(f_zh.contains("hello.txt") && f_zh.contains("a1b2c3d4e5..f6a7b8c9d0"));
+        assert!(f_en.contains("hello.txt") && f_en.contains("commit(s) made during it (a1b2c3d4e5..f6a7b8c9d0)"));
+    }
+
+    #[test]
+    fn commit_only_safety_blocked_card_hides_patch_button() {
+        let commit_only_blocked = RoomAttachment {
+            kind: "safety_blocked".into(),
+            edit_mode: RoomEditMode::Direct,
+            changed_files: vec![".env".into()],
+            hard_blocks: vec!["Sensitive file".into()],
+            blocked_patch_path: String::new(),
+            ..Default::default()
+        };
+        assert!(!card_has_diff(&commit_only_blocked));
+        assert!(!direct_branch_only_card(&commit_only_blocked));
+
+        let with_patch = RoomAttachment {
+            blocked_patch_path: "/tmp/msg_4_blocked.patch".into(),
+            ..commit_only_blocked
+        };
+        assert!(card_has_diff(&with_patch));
     }
 }

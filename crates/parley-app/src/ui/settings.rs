@@ -743,7 +743,7 @@ impl Workbench {
             } else {
                 l.t(
                     "这一轮里多出来的提交和分支变化都不动，只在卡片上提醒；点「撤回本轮」会连提交一起撤销。你会一边看 AI 干活一边自己提交或切分支，选这个。",
-                    "Commits and branch changes made during the turn are left alone and flagged on the card; \"Revert turn\" undoes the commits too. Pick this if you commit or switch branches yourself while the AI works.",
+                    "Commits and branch changes made during the turn are left alone and flagged on the card; \"Revert this turn\" undoes the commits too. Pick this if you commit or switch branches yourself while the AI works.",
                 )
             }));
 
@@ -1079,9 +1079,9 @@ impl Workbench {
             ))
             .child(section(l.t("关闭窗口与提醒", "Window & alerts"), None, tray_row))
             .child(section(
-                l.t("直改模式：改代码期间出现的提交", "Direct edit: commits made during a turn"),
+                l.t("直接改模式：改代码期间出现的提交", "Direct edit: commits made during a turn"),
                 Some(l.t(
-                    "直改模式下，AI 改代码的这一轮里仓库要是多了新提交，Parley 分不出是 AI 做的还是你做的。",
+                    "直接改模式下，AI 改代码的这一轮里仓库要是多了新提交，Parley 分不出是 AI 做的还是你做的。",
                     "In a direct-edit room Parley cannot tell whether a commit made during a write turn came from the AI or from you.",
                 )),
                 direct_row,
