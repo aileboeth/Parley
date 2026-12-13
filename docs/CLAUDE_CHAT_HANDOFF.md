@@ -304,3 +304,20 @@ Phase B core capabilities are now implemented across `parley-core`, `parley-ipc`
 - Clickable Markdown `[file.rs:42]` links opening a read-only file-preview drawer backed by `engine.read_room_file`;
 - Selectable message text, composer `ArrowUp` recall & >32 KiB paste-to-attachment, and `.parley.toml` editor tab in Settings;
 - Spring motion polish and live 3-vendor streaming verification.
+
+---
+
+## 10. Review Fixes (Claude Code, 2026-12-13)
+
+Full write-up (Chinese): `docs/REVIEW_2026-12-13.md` — the review against t3code / Orca / agent-frontdesk, the six P0 fixes, behaviour changes, residual risks, a re-check list, and the unfixed backlog.
+
+| Commit | Change | New API / fields |
+| :--- | :--- | :--- |
+| `6cfc443` | Direct-mode read-only turns no longer auto-revert; they leave a `readonly_violation` card (`reverted: false`) with diff + revert manifest, revertable on demand; parallel siblings report a change once | — |
+| `66c0262` | Isolated cards diff and merge their own turn only; merging covers earlier unmerged cards, keeps the branch while later turns remain | `RoomAttachment.turn_base_sha`; `git_ops::{resolve_commit, is_ancestor}`, `WorktreeManager::{preview_merge_ref_into, merge_ref_into_main}`; `Storage::list_room_attachment_messages` (rooms/storage.rs) |
+| `f7c4f33` | Discard an isolated change card (branch moved back / deleted, later stacked turns discarded, `change_discarded` system note) | `discard_room_message` → `RoomDiscardResult`; IPC `rooms.discard`; CLI `room discard` |
+| `1374d29` | Isolated write turns flag the user's uncommitted work they cannot see (prompt note, card warning, composer hint) | — |
+| `8334314` | A direct-edit write must target exactly one member (engine rejects, composer blocks) | — |
+| `b43ecf3` | `.parley.toml` is hard-blocked for agents; its commands run only after the user trusts that exact content | `RepoConfig::{load_for_run, has_commands}`, `config::{RepoConfigTrust, repo_config_trust, trust_repo_config}`; engine `repo_config_trust` / `trust_repo_config`; IPC `repos.trust_status` / `repos.trust`; CLI `repos --trust-status/--trust`; store `<PARLEY_HOME>/data/trusted-repo-configs.json` |
+
+Behaviour change for existing users: commands in an existing `.parley.toml` stop running until trusted once (room dialog → 仓库里的命令 → 信任这些命令, or `parley-cli repos --trust <path>`).
