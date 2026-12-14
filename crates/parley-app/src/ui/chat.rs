@@ -1894,7 +1894,7 @@ impl Workbench {
                             small_btn("edit-resend", true)
                                 .h(px(22.))
                                 .px(px(6.))
-                                .tooltip(tip(l.t("编辑并重发：填回输入框并删掉本轮", "Edit & resend: populate composer and remove this turn")))
+                                .tooltip(tip(l.t("编辑并重发：先在输入框修改，发送时才替换本轮并重置受影响会话", "Edit & resend: edit in composer; replaces this turn and resets affected sessions on send")))
                                 .on_click(cx.listener(move |wb, _, window, cx| wb.edit_and_resend(id, window, cx)))
                                 .child(icon("pencil", 12., theme::p().ICON))
                                 .child(l.t("编辑重发", "Edit")),
@@ -2435,6 +2435,48 @@ impl Workbench {
                 inset: false,
             }]
         };
+        let pending_edit_banner = self
+            .pending_edit
+            .as_ref()
+            .filter(|pe| pe.room_id == rv.room.room_id)
+            .map(|_| {
+                div()
+                    .id("pending-edit-banner")
+                    .px(px(14.))
+                    .py(px(7.))
+                    .border_b_1()
+                    .border_color(c(theme::p().BORDER))
+                    .bg(c(theme::p().BLUE_TINT))
+                    .rounded_t(px(theme::p().R_COMPOSER - 1.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().BLUE_INK))
+                    .child(icon("pencil", 12., theme::p().BLUE_INK))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(l.t(
+                                "正在编辑重发消息 · 发送后替换原轮次并重置受影响会话",
+                                "Editing message · replaces original turn and resets affected sessions on send",
+                            )),
+                    )
+                    .child(
+                        small_btn("pending-edit-cancel", false)
+                            .h(px(22.))
+                            .px(px(8.))
+                            .on_click(cx.listener(|wb, _, window, cx| {
+                                wb.cancel_pending_edit(cx);
+                                let fh = wb.composer.focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }))
+                            .child(l.t("取消", "Cancel")),
+                    )
+            });
+
         let input_box = div()
             .relative()
             .w_full()
@@ -2444,6 +2486,7 @@ impl Workbench {
             .border_color(c(if focused { theme::p().FOCUS_BORDER } else { theme::p().BORDER_CONTROL }))
             .bg(c(theme::p().CARD_BG))
             .shadow(shadow)
+            .when_some(pending_edit_banner, |d, b| d.child(b))
             .child(
                 div()
                     .id("composer-text")

@@ -1211,16 +1211,16 @@ impl Workbench {
                     .child(
                         segmented()
                             .child(
-                                segment("idle-120", l.t("120 秒", "120s"), idle_sec == 120)
-                                    .on_click(cx.listener(set_idle_timeout(120))),
-                            )
-                            .child(
                                 segment("idle-180", l.t("180 秒", "180s"), idle_sec == 180)
                                     .on_click(cx.listener(set_idle_timeout(180))),
                             )
                             .child(
                                 segment("idle-300", l.t("300 秒", "300s"), idle_sec == 300)
                                     .on_click(cx.listener(set_idle_timeout(300))),
+                            )
+                            .child(
+                                segment("idle-600", l.t("600 秒", "600s"), idle_sec == 600)
+                                    .on_click(cx.listener(set_idle_timeout(600))),
                             )
                             .child(
                                 segment("idle-0", l.t("不限", "Off"), idle_sec == 0)
@@ -1283,8 +1283,8 @@ impl Workbench {
                     .text_size(px(theme::p().TEXT_SM))
                     .text_color(c(theme::p().TEXT_2))
                     .child(l.t(
-                        "连续无输出达到空闲超时才中断，正在思考/流式输出时不会误杀。",
-                        "Cancels only after silence exceeds the idle timeout; active streaming keeps running.",
+                        "连续无输出且无进程 CPU/磁盘活动达到空闲超时才中断，正在流式输出或执行构建/测试时不会误杀。",
+                        "Cancels only after silence with no CPU/disk activity exceeds the idle timeout; active streaming, builds, and tests keep running.",
                     )),
             );
 
@@ -1606,14 +1606,14 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
         .child(grow().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(value.into()))
 }
 
-const IDLE_TIMEOUT_PRESETS: [u64; 4] = [120, 180, 300, 0];
+const IDLE_TIMEOUT_PRESETS: [u64; 4] = [180, 300, 600, 0];
 const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
 
 fn claude_write_permission_desc(perm: ClaudeWritePermission, l: Lang) -> &'static str {
     match perm {
         ClaudeWritePermission::SafeWrite => l.t(
-            "可编辑文件并运行只读查询、测试、构建等安全命令；破坏性或外网命令仍会被安全钩子拦下。",
-            "Edits files and runs safe read-only, test, and build commands; destructive or network commands stay blocked.",
+            "可编辑文件并自动放行常见只读查询与构建/测试命令，拦截直接执行的破坏性或外网 shell 命令（防误操作护栏，非沙箱隔离；构建/测试脚本仍会执行仓库代码）。",
+            "Edits files and auto-allows common read-only, build, and test commands while blocking direct destructive or network shell commands (footgun guard, not a sandbox — build/test scripts still run repository code).",
         ),
         ClaudeWritePermission::EditsOnly => l.t(
             "仅允许读写项目文件，禁用写轮次里的终端命令执行；需要最严格本地约束时选这个。",
@@ -1710,5 +1710,8 @@ mod tests {
             assert!(!claude_write_permission_desc(perm, Lang::Zh).is_empty());
             assert!(!claude_write_permission_desc(perm, Lang::En).is_empty());
         }
+        assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::Zh).contains("非沙箱"));
+        assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::En).contains("not a sandbox"));
+        assert!(IDLE_TIMEOUT_PRESETS.contains(&600));
     }
 }
