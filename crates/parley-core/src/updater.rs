@@ -986,6 +986,14 @@ fn path_is_strictly_under(child: &Path, root: &Path) -> bool {
     }
 }
 
+/// Win32 creation flags for the hidden PowerShell self-update helper.
+///
+/// CRITICAL: NEVER combine `DETACHED_PROCESS` (`0x0000_0008`) with `CREATE_NO_WINDOW`
+/// (`0x0800_0000`) when spawning Windows PowerShell 5.1 — that Win32 flag conflict causes
+/// `powershell.exe` to exit immediately with code 0 without executing `-File`.
+#[cfg(windows)]
+const UPDATER_HELPER_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0000_0200;
+
 /// Re-verify the staged binary's SHA-256 and spawn a detached updater helper that waits for
 /// `parent_pid` to exit cleanly before applying the update and relaunching Parley.
 pub fn apply_staged_update(
@@ -1029,13 +1037,11 @@ pub fn apply_staged_update(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        use std::process::Stdio;
 
         let current_exe = crate::config::strip_verbatim_prefix(std::env::current_exe()?);
         std::fs::create_dir_all(updates_root)?;
+        let helper_log = updates_root.join("update-helper.log");
 
         let powershell = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -1055,17 +1061,33 @@ $pidTarget = 0
 $installer = $env:PARLEY_UPD_INSTALLER
 $fallbackExe = $env:PARLEY_UPD_LAUNCH_EXE
 $selfScript = $env:PARLEY_UPD_SCRIPT
+$logPath = $env:PARLEY_UPD_LOG
+
+function Write-UpdLog([string]$msg) {
+    if ($logPath) {
+        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -ErrorAction SilentlyContinue
+    }
+}
+
+if ($logPath) { Set-Content -LiteralPath $logPath -Value "" -ErrorAction SilentlyContinue }
+Write-UpdLog "installed helper started (target_pid=$pidTarget)"
 
 if ($pidTarget -gt 0) {
-    for ($i = 0; $i -lt 50; $i++) {
+    for ($i = 0; $i -lt 60; $i++) {
         if (-not (Get-Process -Id $pidTarget -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 500
     }
+    $stillRunning = [bool](Get-Process -Id $pidTarget -ErrorAction SilentlyContinue)
+    Write-UpdLog "parent wait finished (still_running=$stillRunning)"
 }
-Start-Sleep -Milliseconds 500
+Start-Sleep -Milliseconds 400
 
 if ($installer -and (Test-Path -LiteralPath $installer)) {
+    Write-UpdLog "running silent installer"
     $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+    $exitCode = if ($proc) { $proc.ExitCode } else { -1 }
+    Write-UpdLog "silent installer exited (code=$exitCode)"
     if ($proc -and $proc.ExitCode -eq 0) {
         $launchExe = $fallbackExe
         try {
@@ -1076,12 +1098,18 @@ if ($installer -and (Test-Path -LiteralPath $installer)) {
             }
         } catch {}
         if ($launchExe -and (Test-Path -LiteralPath $launchExe)) {
+            Write-UpdLog "relaunching Parley"
             Start-Process -FilePath $launchExe
+        } else {
+            Write-UpdLog "relaunch target not found"
         }
     } else {
         # Fallback to interactive setup so the user can see and resolve any blocker.
+        Write-UpdLog "silent installer failed; launching interactive installer"
         Start-Process -FilePath $installer
     }
+} else {
+    Write-UpdLog "installer missing"
 }
 
 if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {
@@ -1093,6 +1121,7 @@ if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {
                         ("PARLEY_UPD_INSTALLER", file_path.to_string_lossy().to_string()),
                         ("PARLEY_UPD_LAUNCH_EXE", current_exe.to_string_lossy().to_string()),
                         ("PARLEY_UPD_SCRIPT", sp.to_string_lossy().to_string()),
+                        ("PARLEY_UPD_LOG", helper_log.to_string_lossy().to_string()),
                     ];
                     (sp, body, envs)
                 }
@@ -1105,14 +1134,25 @@ $pidTarget = 0
 $src = $env:PARLEY_UPD_SRC
 $dst = $env:PARLEY_UPD_DST
 $selfScript = $env:PARLEY_UPD_SCRIPT
+$logPath = $env:PARLEY_UPD_LOG
+
+function Write-UpdLog([string]$msg) {
+    if ($logPath) {
+        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -ErrorAction SilentlyContinue
+    }
+}
+
+if ($logPath) { Set-Content -LiteralPath $logPath -Value "" -ErrorAction SilentlyContinue }
+Write-UpdLog "portable helper started (target_pid=$pidTarget)"
 
 if ($pidTarget -gt 0) {
-    for ($i = 0; $i -lt 50; $i++) {
+    for ($i = 0; $i -lt 60; $i++) {
         if (-not (Get-Process -Id $pidTarget -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 500
     }
 }
-Start-Sleep -Milliseconds 500
+Start-Sleep -Milliseconds 400
 
 if ($src -and $dst -and (Test-Path -LiteralPath $src)) {
     $bak = "$dst.old"
@@ -1134,13 +1174,17 @@ if ($src -and $dst -and (Test-Path -LiteralPath $src)) {
     if ($moved) {
         try {
             Copy-Item -LiteralPath $src -Destination $dst -Force
+            Write-UpdLog "replaced portable binary; relaunching"
             Start-Process -FilePath $dst
             Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
         } catch {
+            Write-UpdLog "copy failed; restoring backup"
             if (Test-Path -LiteralPath $bak) {
                 Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue
             }
         }
+    } else {
+        Write-UpdLog "could not move target binary (locked)"
     }
 }
 
@@ -1153,6 +1197,7 @@ if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {
                         ("PARLEY_UPD_SRC", file_path.to_string_lossy().to_string()),
                         ("PARLEY_UPD_DST", current_exe.to_string_lossy().to_string()),
                         ("PARLEY_UPD_SCRIPT", sp.to_string_lossy().to_string()),
+                        ("PARLEY_UPD_LOG", helper_log.to_string_lossy().to_string()),
                     ];
                     (sp, body, envs)
                 }
@@ -1170,7 +1215,10 @@ if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {
             .arg("Bypass")
             .arg("-File")
             .arg(&script_path)
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(UPDATER_HELPER_CREATION_FLAGS);
         for (k, v) in env_pairs {
             cmd.env(k, v);
         }
@@ -2465,5 +2513,58 @@ mod tests {
             err.to_string().contains("outside the Parley updates directory"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn updater_helper_creation_flags_actually_execute_powershell_file() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        // Regression test: combining DETACHED_PROCESS with CREATE_NO_WINDOW causes Windows
+        // PowerShell 5.1 to exit 0 immediately without executing `-File`.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_eq!(
+            UPDATER_HELPER_CREATION_FLAGS & DETACHED_PROCESS,
+            0,
+            "DETACHED_PROCESS must never be combined with CREATE_NO_WINDOW for PowerShell"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("probe.ps1");
+        let marker = tmp.path().join("ran.txt");
+        std::fs::write(
+            &script,
+            "Set-Content -LiteralPath $env:PARLEY_UPD_PROBE_OUT -Value 'executed'\n",
+        )
+        .unwrap();
+
+        let powershell = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+
+        let mut child = std::process::Command::new(&powershell)
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-WindowStyle")
+            .arg("Hidden")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(&script)
+            .env("PARLEY_UPD_PROBE_OUT", &marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(UPDATER_HELPER_CREATION_FLAGS)
+            .spawn()
+            .expect("spawn powershell helper");
+
+        let status = child.wait().expect("wait powershell helper");
+        assert!(status.success(), "powershell exited with {status}");
+        let body = std::fs::read_to_string(&marker)
+            .expect("PowerShell helper script MUST actually execute and create marker file");
+        assert_eq!(body.trim(), "executed");
     }
 }

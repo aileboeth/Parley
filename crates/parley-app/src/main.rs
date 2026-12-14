@@ -210,6 +210,7 @@ fn main() {
     }
 
     let ipc_online = ipc_handle.is_some();
+    let shutdown_runtime = runtime.clone();
     let host = ParleyHost::new(
         runtime.clone(),
         engine.clone(),
@@ -223,6 +224,10 @@ fn main() {
         ui::init(cx);
 
         cx.on_app_quit(|cx| {
+            // Remove the Win32 tray icon immediately so no ghost icon lingers during exit.
+            if cx.has_global::<DesktopIntegration>() {
+                let _ = cx.remove_global::<DesktopIntegration>();
+            }
             if let Some(h) = cx.try_global::<ParleyHost>() {
                 h.shutdown_blocking();
             }
@@ -270,6 +275,14 @@ fn main() {
                     }
                     Ok(DesktopCommand::Quit) => {
                         let _ = cx.update(|cx| {
+                            // Close all visible windows BEFORE `cx.quit()` stops the Win32
+                            // message loop, so Windows never marks a still-visible window as
+                            // "Not Responding" while shutdown drains active jobs.
+                            for handle in cx.windows() {
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.remove_window();
+                                });
+                            }
                             cx.quit();
                         });
                         break;
@@ -281,4 +294,14 @@ fn main() {
         })
         .detach();
     });
+
+    // Clean shutdown (`on_app_quit` -> tray removal, IPC stop, active turn cancellation,
+    // ConPTY cleanup) has already completed. Do not let `tokio::runtime::Runtime::drop` block
+    // indefinitely on detached read-only CLI probes (`agy usage` / `agy models` / `doctor`),
+    // which would leave `Parley.exe` alive and locked during self-update.
+    drop(runtime);
+    if let Ok(rt) = Arc::try_unwrap(shutdown_runtime) {
+        rt.shutdown_timeout(std::time::Duration::from_millis(300));
+    }
+    std::process::exit(0);
 }
