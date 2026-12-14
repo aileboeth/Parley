@@ -530,6 +530,7 @@ pub enum HandoffReason {
     AgyAutoRollover,
     ManualCompact,
     RoomFork,
+    HistoryEdited,
 }
 
 impl HandoffReason {
@@ -540,6 +541,7 @@ impl HandoffReason {
             HandoffReason::AgyAutoRollover => "agy_auto_rollover",
             HandoffReason::ManualCompact => "manual_compact",
             HandoffReason::RoomFork => "room_fork",
+            HandoffReason::HistoryEdited => "history_edited",
         }
     }
 
@@ -556,6 +558,9 @@ impl HandoffReason {
             }
             HandoffReason::ManualCompact => "fresh native session after manual room compaction",
             HandoffReason::RoomFork => "new topic room forked with a budgeted summary of prior context",
+            HandoffReason::HistoryEdited => {
+                "fresh native session rebuilt from current room history after message deletion or edit"
+            }
         }
     }
 }

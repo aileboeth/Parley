@@ -812,7 +812,7 @@ pub fn default_claude_load_project_instructions() -> bool {
 }
 
 pub fn default_idle_timeout_sec() -> u64 {
-    180
+    600
 }
 
 pub fn default_max_turn_timeout_sec() -> u64 {

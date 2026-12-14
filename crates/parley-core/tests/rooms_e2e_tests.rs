@@ -7062,6 +7062,7 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
                 scope: DeleteMessageScope::Single,
                 allow_unsettled: false,
             })
+            .await
             .is_err(),
         "must reject deleting an actively streaming message"
     );
@@ -7073,8 +7074,21 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
                 scope: DeleteMessageScope::Turn,
                 allow_unsettled: false,
             })
+            .await
             .is_err(),
         "must reject deleting a user turn while its reply is still streaming"
+    );
+    assert!(
+        h.engine
+            .delete_room_message(DeleteRoomMessageRequest {
+                room_id: rid.clone(),
+                msg_id: turn2_user_id,
+                scope: DeleteMessageScope::Turn,
+                allow_unsettled: false,
+            })
+            .await
+            .is_err(),
+        "must reject deleting an earlier turn while a member is actively streaming in the room"
     );
     h.engine.stop_room(&rid).await.unwrap();
     h.engine
@@ -7094,6 +7108,7 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
             scope: DeleteMessageScope::Turn,
             allow_unsettled: false,
         })
+        .await
         .unwrap();
     assert_eq!(del3.deleted_msg_ids.len(), 2);
 
@@ -7107,6 +7122,7 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
             scope: DeleteMessageScope::Single,
             allow_unsettled: false,
         })
+        .await
         .unwrap();
     assert_eq!(del_single.deleted_msg_ids, vec![turn2_claude_id]);
     assert!(
@@ -7137,6 +7153,7 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
             scope: DeleteMessageScope::Turn,
             allow_unsettled: false,
         })
+        .await
         .unwrap();
     assert_eq!(del_turn.deleted_msg_ids, vec![turn2_user_id, turn2_codex_id]);
     assert!(
@@ -7162,6 +7179,7 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
                 scope: DeleteMessageScope::Single,
                 allow_unsettled: false,
             })
+            .await
             .is_err(),
         "unsettled code card must block delete unless allow_unsettled=true"
     );
@@ -7173,6 +7191,7 @@ async fn delete_room_message_single_turn_guards_fts5_cursor_and_disk_cleanup() {
             scope: DeleteMessageScope::Turn,
             allow_unsettled: true,
         })
+        .await
         .unwrap();
     assert_eq!(del_card.deleted_msg_ids.len(), 2);
     assert_eq!(del_card.room.message_count, 0);
@@ -7751,6 +7770,315 @@ async fn read_room_file_supports_file_urls_abs_paths_line_anchors_and_blocks_esc
             "expected adversarial spec `{bad}` to be rejected"
         );
     }
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_room_message_resets_stale_sessions_and_rebuilds_clean_history() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            &format!("cl-sess-{idx}"),
+            &format!("claude_reply_{idx}_marker"),
+        ))
+    });
+    let codex_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(
+            Vendor::Codex,
+            &format!("cx-sess-{idx}"),
+            &format!("codex_reply_{idx}_marker"),
+        ))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Session Reset On Delete".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1: establish warm native sessions for both Claude and Codex.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "keep_turn1_fact_alpha".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    // Turn 2: both resume their warm sessions (`cl-sess-0` / `cx-sess-0`).
+    let send2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "deleted_turn2_poison_beta".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    {
+        let recs = h.recorded.lock().unwrap();
+        let cl: Vec<_> = recs.iter().filter(|r| r.vendor == Vendor::Claude).collect();
+        let cx: Vec<_> = recs.iter().filter(|r| r.vendor == Vendor::Codex).collect();
+        assert_eq!(cl.len(), 2);
+        assert_eq!(cl[1].session_id, "cl-sess-0");
+        assert_eq!(cx.len(), 2);
+        assert_eq!(cx[1].session_id, "cx-sess-0");
+    }
+
+    // 1. Delete ONLY Claude's latest reply (Single): Claude authored it so Claude MUST be reset,
+    //    while Codex never saw Claude's parallel reply so Codex keeps its warm session!
+    let turn2_claude_id = send2
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap()
+        .msg_id;
+    let del_claude_only = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: turn2_claude_id,
+            scope: DeleteMessageScope::Single,
+            allow_unsettled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_claude_only.stale_session_vendors, vec![Vendor::Claude]);
+    assert!(
+        h.engine
+            .storage()
+            .get_room_member(&rid, Vendor::Claude)
+            .unwrap()
+            .unwrap()
+            .native_session_id
+            .is_empty(),
+        "deleting Claude's own reply must clear Claude's native_session_id"
+    );
+    assert_eq!(
+        h.engine
+            .storage()
+            .get_room_member(&rid, Vendor::Codex)
+            .unwrap()
+            .unwrap()
+            .native_session_id,
+        "cx-sess-1",
+        "Codex had not seen Claude's parallel reply and must keep its warm session"
+    );
+
+    // 2. Delete Turn 2 user prompt + surviving Codex reply: resets Codex too.
+    let before_seq = h.engine.events().head_seq();
+    let del_turn2 = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: send2.user_message.msg_id,
+            scope: DeleteMessageScope::Turn,
+            allow_unsettled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_turn2.stale_session_vendors, vec![Vendor::Codex]);
+    assert!(
+        h.engine
+            .storage()
+            .get_room_member(&rid, Vendor::Codex)
+            .unwrap()
+            .unwrap()
+            .native_session_id
+            .is_empty(),
+        "deleting Turn 2 must clear Codex's native_session_id"
+    );
+    let evs = h
+        .engine
+        .events()
+        .replay_since(before_seq, Some(&rid))
+        .unwrap();
+    assert!(evs.iter().any(|e| e.event_type == "room.member.updated"
+        && e.payload.get("session_reset").and_then(|v| v.as_str()) == Some("history_edited")));
+
+    // 3. Resend a replacement Turn 3: BOTH Claude and Codex MUST start fresh sessions
+    //    (empty `session_id`, NO `-r`/`resume`), receive surviving Turn 1 via handoff, and
+    //    NEVER see the deleted Turn 2 prompt or deleted replies.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "replacement_turn2_gamma".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: rid.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+
+    let recs = h.recorded.lock().unwrap();
+    let cl_turns: Vec<_> = recs.iter().filter(|r| r.vendor == Vendor::Claude).collect();
+    let cx_turns: Vec<_> = recs.iter().filter(|r| r.vendor == Vendor::Codex).collect();
+    let cl3 = cl_turns[2];
+    let cx3 = cx_turns[2];
+    assert!(
+        cl3.session_id.is_empty(),
+        "Claude must start a fresh session after deletion, got {:?}",
+        cl3.session_id
+    );
+    assert!(
+        cx3.session_id.is_empty(),
+        "Codex must start a fresh session after deletion, got {:?}",
+        cx3.session_id
+    );
+    for (name, prompt) in [("Claude", &cl3.prompt), ("Codex", &cx3.prompt)] {
+        assert!(
+            prompt.contains("keep_turn1_fact_alpha"),
+            "{name} rebuilt history must preserve surviving Turn 1"
+        );
+        assert!(
+            prompt.contains("replacement_turn2_gamma"),
+            "{name} prompt must contain the new replacement turn"
+        );
+        assert!(
+            !prompt.contains("deleted_turn2_poison_beta"),
+            "{name} prompt must NEVER contain deleted Turn 2 user prompt"
+        );
+        assert!(
+            !prompt.contains("claude_reply_1_marker") && !prompt.contains("codex_reply_1_marker"),
+            "{name} prompt must NEVER contain deleted Turn 2 AI replies"
+        );
+    }
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn recover_room_slot_refuses_main_repo_or_out_of_jail_worktree_path() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("main-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+
+    // Create an uncommitted file in the user's main repo that MUST NEVER be wiped.
+    let precious = repo_dir.join("uncommitted_user_work.txt");
+    std::fs::write(&precious, "do not delete me\n").unwrap();
+
+    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Slot Jail Guard".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let norm_repo = parley_core::config::normalize_path(&repo_dir);
+    let repo_key = norm_repo.to_string_lossy().to_string();
+
+    // Case 1: tampered slot points directly to the user's main repository.
+    h.engine
+        .storage()
+        .upsert_slot(
+            &repo_key,
+            "claude",
+            &repo_key,
+            0,
+            None,
+            Some(true),
+            Some("tampered-job"),
+            Some("corrupted path pointing at main repo"),
+        )
+        .unwrap();
+    let err1 = h
+        .engine
+        .recover_room_slot(&rid, Vendor::Claude, false)
+        .await
+        .expect_err("recover_room_slot must refuse main repository path");
+    assert!(
+        err1.to_string().contains("outside Parley's managed worktrees directory")
+            || err1.to_string().contains("overlaps the main repository"),
+        "unexpected error: {err1}"
+    );
+    assert!(
+        precious.is_file(),
+        "main repository uncommitted file MUST remain untouched"
+    );
+
+    // Case 2: tampered slot uses `..` traversal under worktrees_dir.
+    let cfg = h.engine.config_snapshot();
+    let traversal = cfg.worktrees_dir().join("..").join("data");
+    h.engine
+        .storage()
+        .upsert_slot(
+            &repo_key,
+            "claude",
+            &traversal.to_string_lossy(),
+            0,
+            None,
+            Some(true),
+            Some("tampered-job-2"),
+            Some("traversal"),
+        )
+        .unwrap();
+    assert!(
+        h.engine
+            .recover_room_slot(&rid, Vendor::Claude, false)
+            .await
+            .is_err(),
+        "recover_room_slot must refuse `..` traversal path"
+    );
+
+    // Case 3: path inside worktrees_dir but `.git` is a directory (standalone repo, not a linked worktree).
+    let fake_wt = cfg.worktrees_dir().join("fake-standalone").join("claude");
+    std::fs::create_dir_all(fake_wt.join(".git")).unwrap();
+    h.engine
+        .storage()
+        .upsert_slot(
+            &repo_key,
+            "claude",
+            &fake_wt.to_string_lossy(),
+            0,
+            None,
+            Some(true),
+            Some("tampered-job-3"),
+            Some("not a linked worktree"),
+        )
+        .unwrap();
+    assert!(
+        h.engine
+            .recover_room_slot(&rid, Vendor::Claude, false)
+            .await
+            .is_err(),
+        "recover_room_slot must refuse a directory whose `.git` is not a linked worktree file"
+    );
 
     h.engine.shutdown().await;
 }

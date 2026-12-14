@@ -1039,13 +1039,11 @@ fn dispatch_standalone<'a>(
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             serde_json::to_value(engine.delete_room(rid).await.map_err(map_err)?).map_err(json_err)
         }),
-        "rooms.message.delete" => {
-            let res = serde_json::from_value::<DeleteRoomMessageRequest>(params)
+        "rooms.message.delete" => Box::pin(async move {
+            let req = serde_json::from_value::<DeleteRoomMessageRequest>(params).map_err(json_err)?;
+            serde_json::to_value(engine.delete_room_message(req).await.map_err(map_err)?)
                 .map_err(json_err)
-                .and_then(|req| engine.delete_room_message(req).map_err(map_err))
-                .and_then(|v| serde_json::to_value(v).map_err(json_err));
-            Box::pin(std::future::ready(res))
-        }
+        }),
         "rooms.diff" => {
             let rid = params.get("room_id").and_then(Value::as_str).unwrap_or("");
             let msg_id = params.get("msg_id").and_then(Value::as_i64).unwrap_or(0);

@@ -316,7 +316,7 @@ fn default_spill_days() -> u64 {
 }
 
 fn default_idle_timeout_sec() -> u64 {
-    180
+    600
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

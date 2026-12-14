@@ -654,7 +654,8 @@ pub struct DeleteRoomMessageRequest {
 pub struct DeleteRoomMessageResult {
     pub room_id: String,
     pub deleted_msg_ids: Vec<i64>,
-    /// Members with warm native sessions whose `last_seen_msg_id` already covered a deleted message.
+    /// Members whose warm native sessions covered a deleted message and were reset so their
+    /// next turn starts fresh from the surviving room transcript.
     #[serde(default)]
     pub stale_session_vendors: Vec<Vendor>,
     pub room: RoomRecord,

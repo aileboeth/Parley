@@ -66,9 +66,10 @@ mod win_impl {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAndIoAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     pub struct WinJobHandle {
@@ -131,6 +132,36 @@ mod win_impl {
             self.assigned
         }
 
+        /// Returns cumulative `(total_cpu_100ns, total_rw_io_bytes)` across all processes
+        /// in the Job Object (including grandchildren like `cargo`, `rustc`, `pytest`, `node`).
+        pub fn accounting(&self) -> Option<(u64, u64)> {
+            if !self.assigned {
+                return None;
+            }
+            let h = self.handle?;
+            let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    Some(h),
+                    JobObjectBasicAndIoAccountingInformation,
+                    &mut info as *mut _ as *mut std::ffi::c_void,
+                    size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    None,
+                )
+            };
+            if ok.is_err() {
+                return None;
+            }
+            let user_100ns = info.BasicInfo.TotalUserTime.max(0) as u64;
+            let kernel_100ns = info.BasicInfo.TotalKernelTime.max(0) as u64;
+            let total_cpu_100ns = user_100ns.saturating_add(kernel_100ns);
+            let total_rw_io = info
+                .IoInfo
+                .ReadTransferCount
+                .saturating_add(info.IoInfo.WriteTransferCount);
+            Some((total_cpu_100ns, total_rw_io))
+        }
+
         pub fn terminate(&self, exit_code: u32) -> bool {
             if !self.assigned {
                 return false;
@@ -168,6 +199,9 @@ mod win_impl {
         #[cfg(test)]
         pub fn is_assigned(&self) -> bool {
             false
+        }
+        pub fn accounting(&self) -> Option<(u64, u64)> {
+            None
         }
         pub fn terminate(&self, _exit_code: u32) -> bool {
             false
@@ -326,11 +360,19 @@ impl<R: Read> Read for ActivityTrackingReader<R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             let elapsed = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+            self.last_activity_ms.fetch_max(elapsed, Ordering::Relaxed);
         }
         Ok(n)
     }
 }
+
+/// Minimum Job Object CPU time delta (100ms in 100ns units = 5% of one core over a 2s window)
+/// required to count as active silent work (e.g. `cargo build` / `pytest` running silently).
+/// Filters out tiny ~1ms Node/Bun idle event-loop ticks so genuinely wedged CLIs still time out.
+const JOB_ACTIVE_CPU_THRESHOLD_100NS: u64 = 1_000_000;
+/// Minimum Job Object file/pipe Read+Write transfer delta (64 KiB) per sampling window
+/// required to count as active silent work.
+const JOB_ACTIVE_IO_THRESHOLD_BYTES: u64 = 64 * 1024;
 
 /// Spawn a subprocess inside a Win32 Job Object and stream stdout line-by-line.
 pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> {
@@ -503,6 +545,11 @@ pub fn run_process_in_job_with_idle(
     let idle_timeout_ms = idle_timeout_sec
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|v| (v * 1000.0).round().max(1.0) as u64);
+    let accounting_sample_ms = idle_timeout_ms
+        .map(|ms| (ms / 3).clamp(250, 2_000))
+        .unwrap_or(2_000);
+    let mut last_accounting_sample_ms: u64 = 0;
+    let mut prev_accounting: Option<(u64, u64)> = job.accounting();
     let mut timed_out = false;
     let mut timed_out_idle = false;
     let mut cancelled = false;
@@ -529,6 +576,24 @@ pub fn run_process_in_job_with_idle(
         }
         if let Some(idle_ms) = idle_timeout_ms {
             let now_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+            // Sample Win32 Job Object CPU & disk/pipe I/O over a sliding window so long silent
+            // tool commands (`cargo build`, `pytest`, `npm test`) keep the turn alive without
+            // letting tiny background event-loop ticks mask a genuinely hung CLI.
+            if now_ms.saturating_sub(last_accounting_sample_ms) >= accounting_sample_ms {
+                last_accounting_sample_ms = now_ms;
+                if let Some((cur_cpu, cur_io)) = job.accounting() {
+                    if let Some((prev_cpu, prev_io)) = prev_accounting {
+                        let d_cpu = cur_cpu.saturating_sub(prev_cpu);
+                        let d_io = cur_io.saturating_sub(prev_io);
+                        if d_cpu >= JOB_ACTIVE_CPU_THRESHOLD_100NS
+                            || d_io >= JOB_ACTIVE_IO_THRESHOLD_BYTES
+                        {
+                            last_activity_ms.fetch_max(now_ms, Ordering::Relaxed);
+                        }
+                    }
+                    prev_accounting = Some((cur_cpu, cur_io));
+                }
+            }
             let last_ms = last_activity_ms.load(Ordering::Relaxed);
             if now_ms.saturating_sub(last_ms) >= idle_ms {
                 timed_out = true;
@@ -758,6 +823,42 @@ mod tests {
         assert!(
             !res.timed_out_idle,
             "hard timeout must report timed_out_idle == false"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_cpu_active_child_survives_past_idle_timeout() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let cwd = std::env::temp_dir();
+        // Zero stdout/stderr, sustained CPU burn for ~2.2s inside a Job Object with 1.1s idle timeout.
+        let script = "powershell -NoProfile -Command \"$end=(Get-Date).AddSeconds(2.2); $x=0; while((Get-Date) -lt $end){ $x++ }\"".to_string();
+
+        let res = run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Shell(script),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 0.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            },
+            Some(1.1),
+        )
+        .unwrap();
+
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+        assert!(
+            !res.timed_out && !res.timed_out_idle,
+            "silent CPU-active child (like cargo build) must not be killed by idle timeout (duration={}s)",
+            res.duration_sec
+        );
+        assert!(
+            res.duration_sec >= 1.5,
+            "expected run past 1.1s idle window, got {}s",
+            res.duration_sec
         );
     }
 }

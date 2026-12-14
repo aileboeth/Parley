@@ -827,11 +827,9 @@ async fn dispatch_request(
         }
         "rooms.message.delete" => {
             let req: DeleteRoomMessageRequest = serde_json::from_value(params)?;
-            let eng = engine.clone();
-            let res = tokio::task::spawn_blocking(move || eng.delete_room_message(req))
-                .await
-                .map_err(|e| ParleyError::Runner(e.to_string()))??;
-            Ok(serde_json::to_value(res)?)
+            Ok(serde_json::to_value(
+                engine.delete_room_message(req).await?,
+            )?)
         }
         "rooms.diff" => {
             let room_id = require_str(&params, "room_id")?.to_string();

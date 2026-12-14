@@ -1787,7 +1787,7 @@ fn timeout_config_persistence_agy_ceiling_runner_messages_and_p04_models() {
     let mut cfg = ParleyConfig::new(home.clone());
     assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::SafeWrite);
     assert!(cfg.claude_load_project_instructions);
-    assert_eq!(cfg.idle_timeout_sec, 180);
+    assert_eq!(cfg.idle_timeout_sec, 600);
     assert_eq!(cfg.max_turn_timeout_sec, 0);
 
     cfg.claude_write_permission = ClaudeWritePermission::FullAccess;

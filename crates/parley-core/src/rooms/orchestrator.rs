@@ -3077,15 +3077,50 @@ impl ParleyEngine {
     }
 
     /// Delete a single message (or a user message + its descendant turn replies) safely:
-    /// refuses active/streaming messages and unsettled code cards unless `allow_unsettled == true`,
-    /// cleans FTS5/steps/cursors atomically, removes per-message disk artifacts, and emits
-    /// `room.messages.deleted`.
-    pub fn delete_room_message(
+    /// refuses while any member in the room is actively running (so no in-flight turn can retain
+    /// deleted messages in a newly persisted native session) and refuses unsettled code cards
+    /// unless `allow_unsettled == true`, cleans FTS5/steps/cursors atomically, resets affected
+    /// members' native sessions so their next turn rebuilds strictly from surviving history,
+    /// removes per-message disk artifacts, and emits `room.messages.deleted`.
+    pub async fn delete_room_message(
         &self,
         req: DeleteRoomMessageRequest,
     ) -> Result<DeleteRoomMessageResult> {
         let room_id = req.room_id.trim().to_string();
         let ctrl = self.room_control(&room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
+        if self.inner.storage.get_room(&room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+
+        // Fast fail if any member in this room is actively running, then acquire per-member locks
+        // in canonical `Vendor::ALL` order via `try_lock_owned` so no concurrent turn can start or
+        // overwrite a reset native session while we delete messages and clear stale sessions.
+        let mut member_guards = Vec::new();
+        for v in Vendor::ALL {
+            if ctrl.has_active_vendor_run(v) {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Cannot delete messages while {} is currently replying in this room; stop it first.",
+                    v.display_name()
+                )));
+            }
+            let lock = self.resource_lock(&format!("room:{room_id}:{}", v.as_str()));
+            match lock.try_lock_owned() {
+                Ok(g) => member_guards.push(g),
+                Err(_) => {
+                    return Err(ParleyError::InvalidInput(format!(
+                        "Cannot delete messages while {} is currently busy in this room; stop it first.",
+                        v.display_name()
+                    )));
+                }
+            }
+        }
+        let _member_guards = member_guards;
+
         if ctrl.is_deleting() {
             return Err(ParleyError::Conflict(format!(
                 "Room `{room_id}` is currently being deleted"
@@ -3140,20 +3175,54 @@ impl ParleyEngine {
         }
 
         let min_deleted_id = targets.iter().map(|m| m.msg_id).min().unwrap_or(req.msg_id);
-        let stale_session_vendors: Vec<Vendor> = self
+        let stale_members: Vec<(Vendor, String, String)> = self
             .inner
             .storage
             .list_room_members(&room_id)?
             .into_iter()
-            .filter(|m| !m.native_session_id.is_empty() && m.last_seen_msg_id >= min_deleted_id)
-            .map(|m| m.vendor)
+            .filter(|m| {
+                !m.native_session_id.is_empty()
+                    && (m.last_seen_msg_id >= min_deleted_id
+                        || targets
+                            .iter()
+                            .any(|t| t.sender == RoomSender::Vendor(m.vendor)))
+            })
+            .map(|m| (m.vendor, m.native_session_id, m.session_cwd))
             .collect();
+        let stale_session_vendors: Vec<Vendor> =
+            stale_members.iter().map(|(v, _, _)| *v).collect();
 
         let target_ids: Vec<i64> = targets.iter().map(|m| m.msg_id).collect();
         let (deleted_msg_ids, updated_room) = self
             .inner
             .storage
             .delete_room_messages(&room_id, &target_ids)?;
+
+        // Reset every member whose warm native session had seen (or authored) any deleted message
+        // so the next turn never resumes stale context via `-r` / `resume` and instead rebuilds
+        // cleanly from the surviving SQLite transcript.
+        for (vendor, old_sid, old_cwd) in stale_members {
+            self.inner
+                .storage
+                .clear_room_member_session(&room_id, vendor)?;
+            ctrl.set_pending_handoff(vendor, HandoffReason::HistoryEdited);
+            if let Some(updated_member) = self.inner.storage.get_room_member(&room_id, vendor)? {
+                self.inner.events.emit(
+                    "room.member.updated",
+                    json!({
+                        "room_id": room_id,
+                        "member": updated_member,
+                        "session_reset": "history_edited",
+                    }),
+                    &room_id,
+                );
+            }
+            let runner_cleanup = self.inner.runners[&vendor].clone();
+            let old_cwd_opt = (!old_cwd.is_empty()).then(|| PathBuf::from(&old_cwd));
+            tokio::task::spawn_blocking(move || {
+                let _ = runner_cleanup.cleanup_session(&old_sid, old_cwd_opt.as_deref());
+            });
+        }
 
         // Clean up per-message disk artifacts strictly inside `room_data_dir`.
         let cfg = self.config_snapshot();
@@ -3195,6 +3264,7 @@ impl ParleyEngine {
             json!({
                 "room_id": room_id,
                 "deleted_msg_ids": deleted_msg_ids,
+                "stale_session_vendors": stale_session_vendors,
                 "room": decorated,
             }),
             &room_id,
@@ -7970,19 +8040,30 @@ impl ParleyEngine {
                     continue;
                 };
                 let slot = self.inner.storage.get_slot(&repo_key, vendor.as_str())?;
-                let wt_path = slot
+                let candidate_wt = slot
                     .as_ref()
                     .filter(|s| !s.worktree_path.trim().is_empty())
                     .map(|s| PathBuf::from(&s.worktree_path))
                     .unwrap_or_else(|| {
                         WorktreeManager::worktree_path_for(&cfg, &norm_repo, vendor.as_str())
                     });
+                let validated_wt = validate_managed_worktree_path(&cfg, &norm_repo, &candidate_wt);
+                let wt_path = validated_wt
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|_| candidate_wt.clone());
                 let quarantined = slot.as_ref().map(|s| s.quarantined).unwrap_or(false);
                 let quarantine_reason = slot
                     .as_ref()
                     .map(|s| s.quarantine_reason.clone())
                     .unwrap_or_default();
-                let (dirty_files, paused_op) = if wt_path.join(".git").exists() {
+                let (dirty_files, paused_op) = if validated_wt.is_ok()
+                    && wt_path
+                        .join(".git")
+                        .symlink_metadata()
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                {
                     (
                         list_dirty_worktree_files(&wt_path).unwrap_or_default(),
                         detect_paused_git_op(&wt_path),
@@ -8078,13 +8159,16 @@ impl ParleyEngine {
 
         let cfg = self.config_snapshot();
         let slot = self.inner.storage.get_slot(&repo_key, vendor.as_str())?;
-        let wt_path = slot
+        let candidate_wt = slot
             .as_ref()
             .filter(|s| !s.worktree_path.trim().is_empty())
             .map(|s| PathBuf::from(&s.worktree_path))
             .unwrap_or_else(|| {
                 WorktreeManager::worktree_path_for(&cfg, &norm_repo, vendor.as_str())
             });
+        // Hard safety jail: NEVER run `git reset --hard` / `git clean -fd` on any path outside
+        // `<PARLEY_HOME>/worktrees/` or on the user's main repository, even if SQLite was corrupted.
+        let wt_path = validate_managed_worktree_path(&cfg, &norm_repo, &candidate_wt)?;
 
         let wt_for_task = wt_path.clone();
         let recovery_dir = cfg.data_dir().join("recovery");
@@ -8092,7 +8176,18 @@ impl ParleyEngine {
         let vendor_str = vendor.as_str().to_string();
         let (saved_patch_path, aborted_op, did_reset) =
             tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>, bool)> {
-                if !wt_for_task.join(".git").exists() {
+                let dot_git = wt_for_task.join(".git");
+                let is_linked_wt = dot_git
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false);
+                if !is_linked_wt {
+                    if dot_git.exists() {
+                        return Err(ParleyError::InvalidInput(format!(
+                            "Refused to reset `{}`: `.git` is not a linked worktree file.",
+                            wt_for_task.display()
+                        )));
+                    }
                     return Ok((None, None, false));
                 }
                 let saved = if save_patch {
@@ -8230,6 +8325,120 @@ fn describe_paused_git_op(kind: &str) -> String {
         "revert" => "Paused git revert in progress (REVERT_HEAD present)".to_string(),
         other => format!("Paused git operation `{other}` in progress"),
     }
+}
+
+fn component_eq_platform(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_is_strict_descendant(parent: &Path, child: &Path) -> bool {
+    let p_comps: Vec<_> = parent.components().collect();
+    let c_comps: Vec<_> = child.components().collect();
+    if p_comps.is_empty() || c_comps.len() <= p_comps.len() {
+        return false;
+    }
+    p_comps
+        .iter()
+        .zip(c_comps.iter())
+        .all(|(a, b)| component_eq_platform(a, b))
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let a_comps: Vec<_> = a.components().collect();
+    let b_comps: Vec<_> = b.components().collect();
+    a_comps.len() == b_comps.len()
+        && a_comps
+            .iter()
+            .zip(b_comps.iter())
+            .all(|(x, y)| component_eq_platform(x, y))
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that `candidate` is strictly a Parley-managed linked worktree inside
+/// `<PARLEY_HOME>/worktrees/`, never the user's main repository (or an ancestor of it),
+/// and never a symlink/NTFS junction. Guards destructive operations like `git reset --hard`
+/// + `git clean -fd` even if SQLite `worktree_slots.worktree_path` were tampered with.
+fn validate_managed_worktree_path(
+    cfg: &ParleyConfig,
+    norm_repo: &Path,
+    candidate: &Path,
+) -> Result<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return Err(ParleyError::InvalidInput(
+            "Refused worktree operation: empty worktree path.".to_string(),
+        ));
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ParleyError::InvalidInput(format!(
+            "Refused worktree operation: path `{}` contains `..` traversal.",
+            candidate.display()
+        )));
+    }
+    if is_symlink_or_reparse(candidate) {
+        return Err(ParleyError::InvalidInput(format!(
+            "Refused worktree operation: path `{}` is a symlink or reparse point.",
+            candidate.display()
+        )));
+    }
+
+    let wt_root = normalize_path(&cfg.worktrees_dir());
+    let norm_cand = normalize_path(candidate);
+
+    if !path_is_strict_descendant(&wt_root, &norm_cand) {
+        return Err(ParleyError::InvalidInput(format!(
+            "Refused worktree operation: `{}` is outside Parley's managed worktrees directory `{}`.",
+            norm_cand.display(),
+            wt_root.display()
+        )));
+    }
+    if paths_equal_platform(&norm_cand, norm_repo) || path_is_strict_descendant(&norm_cand, norm_repo) {
+        return Err(ParleyError::InvalidInput(format!(
+            "Refused worktree operation: `{}` overlaps the main repository `{}`.",
+            norm_cand.display(),
+            norm_repo.display()
+        )));
+    }
+
+    let dot_git = norm_cand.join(".git");
+    if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+        if !meta.file_type().is_file() || is_symlink_or_reparse(&dot_git) {
+            return Err(ParleyError::InvalidInput(format!(
+                "Refused worktree operation: `{}` does not contain a linked worktree `.git` file.",
+                norm_cand.display()
+            )));
+        }
+    }
+
+    Ok(norm_cand)
 }
 
 #[cfg(test)]
