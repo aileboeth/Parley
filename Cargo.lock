@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "parley-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "parley-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "clap",
  "parley-core",
@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "parley-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "dirs",
@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "parley-ipc"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "parley-core",
  "serde",
