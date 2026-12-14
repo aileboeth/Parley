@@ -6,6 +6,7 @@
 pub mod assets;
 mod cards;
 mod chat;
+mod choices;
 pub mod components;
 mod diff_view;
 pub mod format;
@@ -13,6 +14,7 @@ pub mod i18n;
 pub mod markdown;
 pub mod prefs;
 mod rail;
+mod room_drawer;
 mod room_modal;
 mod settings;
 mod terminal;
@@ -105,7 +107,7 @@ pub struct ChatMsg {
     /// Text streamed so far (`room.message.delta`), replaced by `content_md` when finished.
     pub live: String,
     version: u64,
-    md: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
+    md: RefCell<Option<(u64, Rc<Vec<Block>>, Option<Rc<choices::ChoiceExtract>>)>>,
 }
 
 impl ChatMsg {
@@ -121,16 +123,46 @@ impl ChatMsg {
         }
     }
 
-    /// Parsed Markdown, cached until the text changes.
-    pub fn blocks(&self) -> Rc<Vec<Block>> {
-        if let Some((v, blocks)) = self.md.borrow().as_ref() {
-            if *v == self.version {
-                return blocks.clone();
-            }
+    fn ensure_parsed(&self) {
+        let already_fresh = self
+            .md
+            .borrow()
+            .as_ref()
+            .map(|(v, _, _)| *v == self.version)
+            .unwrap_or(false);
+        if already_fresh {
+            return;
         }
-        let blocks = Rc::new(markdown::parse(self.text()));
-        *self.md.borrow_mut() = Some((self.version, blocks.clone()));
-        blocks
+        let raw = self.text();
+        let (clean_md, ext) = if self.rec.sender.as_vendor().is_some() {
+            choices::extract_choices_from_markdown(raw)
+        } else {
+            (raw.to_string(), None)
+        };
+        let blocks = Rc::new(markdown::parse(&clean_md));
+        *self.md.borrow_mut() = Some((self.version, blocks, ext.map(Rc::new)));
+    }
+
+    /// Parsed Markdown (with any `parley-choices` block stripped cleanly), cached until text changes.
+    pub fn blocks(&self) -> Rc<Vec<Block>> {
+        self.ensure_parsed();
+        self.md
+            .borrow()
+            .as_ref()
+            .expect("parsed cache")
+            .1
+            .clone()
+    }
+
+    /// Extracted interactive choice card (if any) from a vendor message, cached until text changes.
+    pub fn choices(&self) -> Option<Rc<choices::ChoiceExtract>> {
+        self.ensure_parsed();
+        self.md
+            .borrow()
+            .as_ref()
+            .expect("parsed cache")
+            .2
+            .clone()
     }
 
     fn touch(&mut self) {
@@ -303,6 +335,8 @@ pub struct InlineRename {
 
 pub struct MemberPopover {
     pub vendor: Vendor,
+    /// When true, anchored above the composer toolbar instead of below the top room header.
+    pub anchor_bottom: bool,
     pub model_picker_open: bool,
     pub show_overflow: bool,
     pub custom_model_mode: bool,
@@ -353,6 +387,8 @@ pub struct Workbench {
     pub(crate) stopping_rooms: HashSet<String>,
     /// Individual messages currently processing a Stop request.
     pub(crate) stopping_msgs: HashSet<i64>,
+    /// Wall-clock start instant when each message actually began streaming (excludes queue wait).
+    pub(crate) streaming_started_at: HashMap<i64, Instant>,
     /// Legacy CLI jobs running right now (they share the vendors).
     pub(crate) active_jobs: Vec<JobRecord>,
 
@@ -387,6 +423,9 @@ pub struct Workbench {
     pub(crate) expanded_steps: HashSet<i64>,
     pub(crate) expanded_tests: HashSet<i64>,
     pub(crate) expanded_forks: HashSet<i64>,
+    pub(crate) choice_selections: HashMap<(i64, usize), Vec<usize>>,
+    pub(crate) choice_submitted: HashSet<i64>,
+    pub(crate) choice_dismissed: HashSet<i64>,
     pub(crate) previews: HashMap<i64, Load<MergePreview>>,
     pub(crate) busy: HashSet<(i64, &'static str)>,
     pub(crate) confirm: Option<(i64, &'static str)>,
@@ -403,6 +442,9 @@ pub struct Workbench {
     pub(crate) copy_seq: u64,
 
     // overlays & popovers
+    pub(crate) room_drawer_open: bool,
+    pub(crate) room_drawer_confirm_delete: bool,
+    pub(crate) room_drawer_init_git_busy: bool,
     pub(crate) drawer: Option<DiffDrawer>,
     pub(crate) file_drawer: Option<FilePreviewDrawer>,
     pub(crate) file_req_seq: u64,
@@ -411,6 +453,8 @@ pub struct Workbench {
     pub(crate) renaming_room: Option<InlineRename>,
     pub(crate) member_popover: Option<MemberPopover>,
     pub(crate) member_popover_dismissed: Option<(Vendor, Instant)>,
+    pub(crate) collab_popover_open: bool,
+    pub(crate) collab_popover_dismissed: Option<Instant>,
     pub(crate) terminal_open: bool,
     pub(crate) terminals: Entity<TerminalPanel>,
     pub(crate) modal: Option<Modal>,
@@ -507,12 +551,13 @@ impl Workbench {
             delta_flush_scheduled: false,
             stopping_rooms: HashSet::new(),
             stopping_msgs: HashSet::new(),
+            streaming_started_at: HashMap::new(),
             active_jobs: Vec::new(),
             model_catalog,
             model_refresh_in_flight: 0,
             model_refresh_seq: HashMap::new(),
             composer,
-            allow_write: false,
+            allow_write: true,
             mention: None,
             attach_files: Vec::new(),
             drafts: HashMap::new(),
@@ -532,6 +577,9 @@ impl Workbench {
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),
+            choice_selections: HashMap::new(),
+            choice_submitted: HashSet::new(),
+            choice_dismissed: HashSet::new(),
             previews: HashMap::new(),
             busy: HashSet::new(),
             confirm: None,
@@ -544,6 +592,9 @@ impl Workbench {
             highlight_seq: 0,
             copied_key: None,
             copy_seq: 0,
+            room_drawer_open: false,
+            room_drawer_confirm_delete: false,
+            room_drawer_init_git_busy: false,
             drawer: None,
             file_drawer: None,
             file_req_seq: 0,
@@ -552,6 +603,8 @@ impl Workbench {
             renaming_room: None,
             member_popover: None,
             member_popover_dismissed: None,
+            collab_popover_open: false,
+            collab_popover_dismissed: None,
             terminal_open: false,
             terminals,
             modal: None,
@@ -923,9 +976,36 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn toggle_collab_popover(&mut self, cx: &mut Context<Self>) {
+        if let Some(at) = self.collab_popover_dismissed.take() {
+            if at.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        if self.collab_popover_open {
+            self.collab_popover_open = false;
+            cx.notify();
+            return;
+        }
+        self.room_menu = None;
+        self.member_popover = None;
+        self.collab_popover_open = true;
+        cx.notify();
+    }
+
     pub(crate) fn toggle_member_popover(
         &mut self,
         vendor: Vendor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_member_popover_at(vendor, false, window, cx);
+    }
+
+    pub(crate) fn toggle_member_popover_at(
+        &mut self,
+        vendor: Vendor,
+        anchor_bottom: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -934,12 +1014,15 @@ impl Workbench {
                 return;
             }
         }
-        if self.member_popover.as_ref().map(|p| p.vendor) == Some(vendor) {
+        if self.member_popover.as_ref().map(|p| (p.vendor, p.anchor_bottom))
+            == Some((vendor, anchor_bottom))
+        {
             self.member_popover = None;
             cx.notify();
             return;
         }
         self.room_menu = None;
+        self.collab_popover_open = false;
         let l = self.lang;
         let saved = self
             .room
@@ -980,6 +1063,7 @@ impl Workbench {
         });
         self.member_popover = Some(MemberPopover {
             vendor,
+            anchor_bottom,
             model_picker_open: false,
             show_overflow: false,
             custom_model_mode: is_custom,
@@ -1384,7 +1468,7 @@ impl Workbench {
             .collect()
     }
 
-    fn finish_room_load(&mut self, id: String, fresh: bool, sticky: bool, cx: &mut Context<Self>) {
+    fn finish_room_load(&mut self, id: String, fresh: bool, _sticky: bool, cx: &mut Context<Self>) {
         if fresh {
             self.notice = None;
             self.pending_edit = None;
@@ -1396,9 +1480,10 @@ impl Workbench {
             });
             self.applying_history = false;
             self.history_idx = None;
-            self.allow_write = sticky;
+            self.allow_write = true;
             self.close_mention(cx);
             self.attach_files.clear();
+            self.room_drawer_confirm_delete = false;
             self.drawer = None;
             self.file_drawer = None;
             self.member_popover = None;
@@ -1408,6 +1493,9 @@ impl Workbench {
             self.expanded_steps.clear();
             self.expanded_tests.clear();
             self.expanded_forks.clear();
+            self.choice_selections.clear();
+            self.choice_submitted.clear();
+            self.choice_dismissed.clear();
             self.workspace_health = None;
             self.health_busy.clear();
             self.abort_op_confirm = false;
@@ -1728,6 +1816,7 @@ impl Workbench {
                     return;
                 }
                 if !room_id.is_empty() {
+                    self.streaming_started_at.entry(id).or_insert_with(Instant::now);
                     let entry = self
                         .live_buffers
                         .entry(id)
@@ -1764,6 +1853,7 @@ impl Workbench {
                         }
                         if m.rec.status == RoomMessageStatus::Queued {
                             m.rec.status = RoomMessageStatus::Streaming;
+                            self.streaming_started_at.entry(id).or_insert_with(Instant::now);
                         }
                         rv.remeasure(ix);
                     }
@@ -1775,12 +1865,16 @@ impl Workbench {
                 match (rec.status.is_active(), rec.sender.as_vendor()) {
                     (true, Some(v)) => {
                         self.active.insert(id, (room_id.clone(), v));
+                        if rec.status == RoomMessageStatus::Streaming {
+                            self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                        }
                     }
                     _ => {
                         self.active.remove(&id);
                         self.live_buffers.remove(&id);
                         self.pending_deltas.remove(&id);
                         self.stopping_msgs.remove(&id);
+                        self.streaming_started_at.remove(&id);
                     }
                 }
                 if kind != "room.message.created" {
@@ -1856,10 +1950,14 @@ impl Workbench {
                     self.live_buffers.remove(id);
                     self.pending_deltas.remove(id);
                     self.stopping_msgs.remove(id);
+                    self.streaming_started_at.remove(id);
                     self.previews.remove(id);
                     self.expanded_steps.remove(id);
                     self.expanded_tests.remove(id);
                     self.expanded_forks.remove(id);
+                    self.choice_selections.retain(|(m, _), _| m != id);
+                    self.choice_submitted.remove(id);
+                    self.choice_dismissed.remove(id);
                     self.conflict_revert_files.remove(id);
                     self.busy.retain(|(m, _)| m != id);
                     if self.confirm.map(|(m, _)| m) == Some(*id) {
@@ -1975,7 +2073,7 @@ impl Workbench {
                             rv.room = room;
                         }
                         if mode_changed {
-                            self.allow_write = false;
+                            self.allow_write = true;
                             self.abort_op_confirm = false;
                             self.workspace_health = None;
                             self.health_busy.clear();
@@ -2162,6 +2260,10 @@ impl Workbench {
             let l = self.lang;
             let mut items: Vec<Completion> = Vec::new();
             let candidates = [
+                ("/compact", l.t("压缩全部成员上下文，保留摘要交接（省缓存费）", "Compact context for all members with handoff summary")),
+                ("/compact @Claude", l.t("仅压缩 Claude 上下文并保留摘要", "Compact only Claude's context")),
+                ("/compact @Codex", l.t("仅压缩 Codex 上下文并保留摘要", "Compact only Codex's context")),
+                ("/compact @Antigravity", l.t("仅压缩 Antigravity 上下文并保留摘要", "Compact only Antigravity's context")),
                 ("/clear", l.t("清空全部成员上下文，开启全新会话", "Clear context for all members")),
                 ("/clear @Claude", l.t("仅清空 Claude 上下文", "Clear only Claude's context")),
                 ("/clear @Codex", l.t("仅清空 Codex 上下文", "Clear only Codex's context")),
@@ -2338,7 +2440,9 @@ impl Workbench {
 
     pub(crate) fn refresh_repo_dirty(&mut self, cx: &mut Context<Self>) {
         let Some(rv) = self.room.as_ref() else { return };
-        if !self.allow_write || !rv.is_bound() || rv.room.edit_mode != parley_core::RoomEditMode::Isolated {
+        if !rv.room.supports_isolated_git()
+            || rv.room.edit_mode != parley_core::RoomEditMode::Isolated
+        {
             return;
         }
         let repo = rv.room.repo_path.clone();
@@ -2435,6 +2539,32 @@ impl Workbench {
         self.history_idx = None;
         self.composer.update(cx, |t, _| t.set_history_active(false));
         let Some(rv) = self.room.as_ref() else { return };
+        if text.eq_ignore_ascii_case("/compact") || text.to_ascii_lowercase().starts_with("/compact ") {
+            let arg = text[8..].trim().trim_start_matches('@');
+            let vendor = if arg.is_empty() {
+                None
+            } else {
+                match arg.to_ascii_lowercase().as_str() {
+                    "claude" => Some(Vendor::Claude),
+                    "codex" => Some(Vendor::Codex),
+                    "agy" | "antigravity" => Some(Vendor::Agy),
+                    _ => {
+                        self.notify_user(
+                            Tone::Warn,
+                            l.t("用法：/compact 或 /compact @Claude / @Codex / @Antigravity", "Usage: /compact or /compact @Claude / @Codex / @Antigravity"),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                }
+            };
+            let room_id = rv.room.room_id.clone();
+            self.pending_edit = None;
+            self.composer.update(cx, |t, cx| t.set_text("", cx));
+            self.attach_files.clear();
+            self.compact_context_for_room(room_id, vendor, cx);
+            return;
+        }
         if text.eq_ignore_ascii_case("/clear") || text.to_ascii_lowercase().starts_with("/clear ") {
             let arg = text[6..].trim().trim_start_matches('@');
             let vendor = if arg.is_empty() {
@@ -2473,30 +2603,22 @@ impl Workbench {
             cx.notify();
             return;
         }
-        if self.allow_write && rv.is_bound() && rv.room.edit_mode == parley_core::RoomEditMode::Direct && targets.len() > 1 {
-            self.notify_user(
-                Tone::Warn,
-                l.t(
-                    "直接改模式下，一条消息只能让一位成员改代码：用 @ 指定一位（比如 @Claude）。",
-                    "In a direct-edit room one member edits per message: @mention exactly one (e.g. @Claude).",
-                ),
-            );
-            cx.notify();
-            return;
-        }
         let files: Vec<String> = self.attach_files.iter().filter(|f| text.contains(f.as_str())).cloned().collect();
-        let restore_allow_write = self.allow_write;
+        self.member_popover = None;
+        self.collab_popover_open = false;
+        let collab_mode = rv.room.collab_mode;
+        let restore_allow_write = collab_mode.allows_write();
         let restore_files = self.attach_files.clone();
         let req = SendRoomMessageRequest {
             room_id: rv.room.room_id.clone(),
             text: text.clone(),
             targets: Vec::new(),
-            allow_write: self.allow_write && rv.is_bound(),
+            allow_write: collab_mode.allows_write(),
             reply_to_msg_id: None,
             files,
             timeout_sec: None,
+            collab_mode: Some(collab_mode),
         };
-        let sticky = rv.room.write_lock_sticky;
         let jumped_old = rv.has_newer;
         let rid = rv.room.room_id.clone();
         let pending_edit = self
@@ -2508,9 +2630,6 @@ impl Workbench {
         }
         self.composer.update(cx, |t, cx| t.set_text("", cx));
         self.attach_files.clear();
-        if !sticky {
-            self.allow_write = false;
-        }
         if let Some(edit) = pending_edit {
             self.dispatch_edit_resend(
                 edit,
@@ -2675,10 +2794,11 @@ impl Workbench {
             room_id: rv.room.room_id.clone(),
             text,
             targets: vec![target],
-            allow_write: implement && rv.is_bound(),
+            allow_write: implement,
             reply_to_msg_id: Some(msg_id),
             files: Vec::new(),
             timeout_sec: None,
+            collab_mode: None,
         };
         if !rv.has_newer {
             rv.list.set_follow_mode(FollowMode::Tail);
@@ -2713,6 +2833,71 @@ impl Workbench {
                 wb.stopping_msgs.remove(&msg_id);
                 if let Err(e) = res {
                     wb.notify_user(Tone::Danger, e);
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn rewind_message(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        if self.busy.contains(&(msg_id, "rewind")) || self.busy.contains(&(msg_id, "delete")) {
+            return;
+        }
+        let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
+        let l = self.lang;
+        if self.active.values().any(|(r, _)| r == &room_id) {
+            self.notify_user(
+                Tone::Warn,
+                l.t(
+                    "还有成员正在回复，请先停止后再撤回。",
+                    "A member is still replying; stop first before rewinding.",
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        self.busy.insert((msg_id, "rewind"));
+        let engine = Self::engine(cx);
+        let rid_check = room_id.clone();
+        self.run_async(
+            cx,
+            async move { engine.rewind_room_message(&room_id, msg_id).await },
+            move |wb, res, cx| {
+                wb.busy.remove(&(msg_id, "rewind"));
+                match res {
+                    Ok(r) => {
+                        let n = r.deleted_msg_ids.len().max(1);
+                        let rev = r.reverted_msg_ids.len();
+                        if wb.current_room_id() == Some(rid_check.as_str())
+                            && !r.restored_text.trim().is_empty()
+                        {
+                            wb.applying_history = true;
+                            wb.composer.update(cx, |t, cx| {
+                                t.set_text(r.restored_text.clone(), cx);
+                                t.set_history_active(false);
+                            });
+                            wb.applying_history = false;
+                            wb.pending_focus = true;
+                        }
+                        wb.refresh_repo_dirty(cx);
+                        wb.refresh_workspace_health(cx);
+                        let msg = match (l, rev > 0) {
+                            (Lang::Zh, true) => format!(
+                                "已撤回 {n} 条消息、还原 {rev} 处代码改动并清理底层会话，原话已放回输入框。"
+                            ),
+                            (Lang::Zh, false) => format!(
+                                "已撤回 {n} 条消息并同步清理底层会话，原话已放回输入框。"
+                            ),
+                            (Lang::En, true) => format!(
+                                "Rewound {n} messages, reverted {rev} code change(s), cleaned vendor sessions, and restored your prompt."
+                            ),
+                            (Lang::En, false) => format!(
+                                "Rewound {n} messages, cleaned vendor sessions, and restored your prompt."
+                            ),
+                        };
+                        wb.notify_user_auto(Tone::Success, msg, cx);
+                    }
+                    Err(e) => wb.notify_user(Tone::Danger, e),
                 }
             },
         );
@@ -2870,6 +3055,14 @@ impl Workbench {
     }
 
     pub(crate) fn retry_message(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        self.retry_message_with_options(msg_id, false, cx);
+    }
+
+    pub(crate) fn retry_message_with_compact(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        self.retry_message_with_options(msg_id, true, cx);
+    }
+
+    fn retry_message_with_options(&mut self, msg_id: i64, compact_first: bool, cx: &mut Context<Self>) {
         if self.busy.contains(&(msg_id, "retry")) {
             return;
         }
@@ -2877,26 +3070,37 @@ impl Workbench {
         let room_check = room_id.clone();
         let engine = Self::engine(cx);
         self.busy.insert((msg_id, "retry"));
-        self.run_async(cx, async move { engine.retry_room_message(&room_id, msg_id).await }, move |wb, res, _| {
-            wb.busy.remove(&(msg_id, "retry"));
-            match res {
-                Ok(result) => {
-                    if wb.current_room_id() == Some(room_check.as_str()) {
-                        if let Some(rv) = wb.room.as_mut() {
-                            if !rv.has_newer {
-                                for m in result.triggered_messages {
-                                    if rv.index_of(m.msg_id).is_none() {
-                                        rv.upsert(m);
+        self.run_async(
+            cx,
+            async move {
+                engine
+                    .retry_room_message_with_options(&room_id, msg_id, compact_first)
+                    .await
+            },
+            move |wb, res, cx| {
+                wb.busy.remove(&(msg_id, "retry"));
+                match res {
+                    Ok(result) => {
+                        if wb.current_room_id() == Some(room_check.as_str()) {
+                            if compact_first {
+                                wb.refresh_room_members(&room_check, cx);
+                            }
+                            if let Some(rv) = wb.room.as_mut() {
+                                if !rv.has_newer {
+                                    for m in result.triggered_messages {
+                                        if rv.index_of(m.msg_id).is_none() {
+                                            rv.upsert(m);
+                                        }
                                     }
+                                    rv.list.scroll_to_end();
                                 }
-                                rv.list.scroll_to_end();
                             }
                         }
                     }
+                    Err(e) => wb.notify_user(Tone::Danger, e),
                 }
-                Err(e) => wb.notify_user(Tone::Danger, e),
-            }
-        });
+            },
+        );
         cx.notify();
     }
 
@@ -2916,6 +3120,27 @@ impl Workbench {
                     }
                 }
                 wb.notify_user_auto(Tone::Neutral, l.t("上下文已清空，新会话已就绪。", "Context cleared; ready for a fresh session."), cx);
+            }
+            Err(e) => wb.notify_user(Tone::Danger, e),
+        });
+    }
+
+    pub(crate) fn compact_context_for_room(&mut self, room_id: String, vendor: Option<Vendor>, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let room_check = room_id.clone();
+        let engine = Self::engine(cx);
+        self.run_async(cx, async move { engine.compact_room_context(&room_id, vendor).await }, move |wb, res, cx| match res {
+            Ok(compacted) => {
+                if wb.current_room_id() == Some(room_check.as_str()) {
+                    wb.refresh_room_members(&room_check, cx);
+                    if let Some(rv) = wb.room.as_mut() {
+                        if !rv.has_newer && rv.index_of(compacted.divider_message.msg_id).is_none() {
+                            rv.upsert(compacted.divider_message);
+                            rv.list.scroll_to_end();
+                        }
+                    }
+                }
+                wb.notify_user_auto(Tone::Neutral, l.t("上下文已压缩，下轮将带摘要交接继续。", "Context compacted; next turn continues with a budgeted handoff."), cx);
             }
             Err(e) => wb.notify_user(Tone::Danger, e),
         });
@@ -3084,6 +3309,10 @@ impl Workbench {
             }
             return true;
         }
+        if self.collab_popover_open {
+            self.collab_popover_open = false;
+            return true;
+        }
         if self.member_popover.take().is_some() {
             return true;
         }
@@ -3091,6 +3320,11 @@ impl Workbench {
             return true;
         }
         if self.drawer.take().is_some() {
+            return true;
+        }
+        if self.room_drawer_open {
+            self.room_drawer_open = false;
+            self.room_drawer_confirm_delete = false;
             return true;
         }
         if self.mention.is_some() {

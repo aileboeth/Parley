@@ -98,6 +98,7 @@ pub struct SettingsState {
     pub gc_report: Option<RoomGcReport>,
     pub install_kind: InstallKind,
     pub update: UpdatePhase,
+    pub pending_data_home: Option<String>,
     _sub: Subscription,
 }
 
@@ -131,12 +132,74 @@ impl SettingsState {
             gc_report: None,
             install_kind: detect_install_kind(),
             update: UpdatePhase::Idle,
+            pending_data_home: parley_core::config::read_parley_home_marker()
+                .map(|p| p.to_string_lossy().to_string()),
             _sub: sub,
         }
     }
 }
 
 impl Workbench {
+    fn pick_custom_data_home(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let pick = cx
+            .global::<ParleyHost>()
+            .pick_repo_folder(l.t("选择 Parley 数据目录", "Choose Parley data folder"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(path)) = pick.await else { return };
+            let path_for_write = path.clone();
+            let _ = this.update(cx, |wb, cx| {
+                wb.run_blocking(
+                    cx,
+                    move |_| parley_core::config::write_parley_home_marker(Some(&path_for_write)),
+                    move |wb, res, cx| match res {
+                        Ok(saved) => {
+                            let saved_s = saved.to_string_lossy().to_string();
+                            wb.settings.pending_data_home = Some(saved_s.clone());
+                            let msg = match l {
+                                Lang::Zh => format!("已将数据目录设为 {saved_s}，重启 Parley 后生效（如需保留旧记录，退出后可将原数据目录内容复制过去）。"),
+                                Lang::En => format!("Data folder set to {saved_s}. Restart Parley to apply (copy existing files after quitting if you want to keep old history)."),
+                            };
+                            wb.notify_user(Tone::Success, msg);
+                            cx.notify();
+                        }
+                        Err(e) => wb.notify_user(Tone::Danger, e),
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn reset_custom_data_home(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        self.run_blocking(
+            cx,
+            move |_| parley_core::config::write_parley_home_marker(None),
+            move |wb, res, cx| match res {
+                Ok(default_path) => {
+                    wb.settings.pending_data_home = None;
+                    let def_s = default_path.to_string_lossy().to_string();
+                    let msg = match l {
+                        Lang::Zh => format!("已恢复默认数据目录（{def_s}），重启 Parley 后生效。"),
+                        Lang::En => format!("Restored default data folder ({def_s}). Restart Parley to apply."),
+                    };
+                    wb.notify_user(Tone::Success, msg);
+                    cx.notify();
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            },
+        );
+    }
+
+    fn open_local_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let p = std::path::PathBuf::from(path);
+        if let Err(e) = crate::desktop::open_folder_in_explorer(&p) {
+            self.notify_user(Tone::Danger, e);
+            cx.notify();
+        }
+    }
+
     /// Persist a `GlobalSettingsUpdate` off the UI thread so `config.toml` disk writes never stall GPUI.
     fn update_global_settings(
         &mut self,
@@ -920,6 +983,84 @@ impl Workbench {
                     } else if v == Vendor::Claude && d.available {
                         facts.push(l.t("复用本机 Claude 登录", "system default login").into());
                     }
+                    let quota_line: Option<String> = self.usage.ready().and_then(|u| match v {
+                        Vendor::Agy if u.agy.available => {
+                            let fmt_pool = |pool: parley_core::usage::AgyQuotaPool, title: &str| -> Option<String> {
+                                let rows = parley_core::usage::agy_pool_rows(&u.agy.quotas, pool);
+                                let parts: Vec<String> = rows
+                                    .iter()
+                                    .filter_map(|r| {
+                                        let pct = r.remaining_pct?;
+                                        let m = r.metric.to_ascii_lowercase();
+                                        let lbl = if m.contains("five") || m.contains("5") {
+                                            l.t("5小时", "5h")
+                                        } else if m.contains("week") || m.contains("7") {
+                                            l.t("每周", "weekly")
+                                        } else {
+                                            r.metric.as_str()
+                                        };
+                                        Some(format!("{lbl} {pct:.0}%"))
+                                    })
+                                    .collect();
+                                (!parts.is_empty()).then(|| format!("{title}：{}", parts.join(" · ")))
+                            };
+                            let mut segs = Vec::new();
+                            if let Some(g) = fmt_pool(parley_core::usage::AgyQuotaPool::Gemini, "Gemini") {
+                                segs.push(g);
+                            }
+                            if let Some(c) = fmt_pool(parley_core::usage::AgyQuotaPool::ClaudeAndGpt, "Claude/GPT") {
+                                segs.push(c);
+                            }
+                            (!segs.is_empty()).then(|| segs.join("  |  "))
+                        }
+                        Vendor::Claude => {
+                            let q = &u.claude;
+                            if q.available && !q.windows.is_empty() {
+                                let parts: Vec<String> = q
+                                    .windows
+                                    .iter()
+                                    .map(|w| {
+                                        let lbl = match w.label.as_str() {
+                                            "5h" => l.t("5小时", "5h"),
+                                            "weekly" => l.t("每周", "weekly"),
+                                            other => other,
+                                        };
+                                        format!("{lbl} {:.0}%", w.remaining_pct)
+                                    })
+                                    .collect();
+                                Some(format!("{}：{}", l.t("剩余额度", "Quota"), parts.join(" · ")))
+                            } else if q.status == "no_proxy" {
+                                Some(l.t("额度：未检测到本地代理端口（不直连查询）", "Quota: no local proxy detected").to_string())
+                            } else if q.status == "rate_limited" {
+                                Some(l.t("额度：查询限频退避中", "Quota: backing off after 429").to_string())
+                            } else {
+                                None
+                            }
+                        }
+                        Vendor::Codex => {
+                            let q = &u.codex;
+                            if q.available && !q.windows.is_empty() {
+                                let parts: Vec<String> = q
+                                    .windows
+                                    .iter()
+                                    .map(|w| {
+                                        let lbl = match w.label.as_str() {
+                                            "5h" => l.t("5小时", "5h"),
+                                            "weekly" => l.t("每周", "weekly"),
+                                            other => other,
+                                        };
+                                        format!("{lbl} {:.0}%", w.remaining_pct)
+                                    })
+                                    .collect();
+                                Some(format!("{}：{}", l.t("剩余额度", "Quota"), parts.join(" · ")))
+                            } else if q.status == "custom_provider" {
+                                Some(l.t("额度：自定义 API 服务商（无订阅额度）", "Quota: custom API provider (no subscription quota)").to_string())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    });
                     let (glyph_name, state) = if !d.available {
                         ("failed", l.t("没找到", "Not found"))
                     } else if d.auth_initialized == Some(false) {
@@ -967,6 +1108,7 @@ impl Workbench {
                                     )
                                     .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).truncate().child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
                                     .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
+                                    .when_some(quota_line, |el, ql| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().GREEN_INK)).child(ql)))
                                     .when(needs_login, |el| {
                                         el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(login_hint))
                                     })
@@ -1022,7 +1164,7 @@ impl Workbench {
             .gap(px(20.))
             .child(section(
                 l.t("三家代理与模型检测", "Vendors & model discovery"),
-                Some(l.t("每家都在自己的官方客户端里运行，Parley 不代理请求、不读取登录凭据。", "Each runs in its own official client; Parley never proxies requests or reads credentials.")),
+                Some(l.t("对话始终在各家官方客户端内运行；额度查询严格仅经本地代理端口并带限频保护，绝不直连或刷新凭据。", "Chats run in each official CLI; quota checks strictly use the local proxy with rate-limit backoff and never refresh tokens.")),
                 div().flex().flex_col().gap(px(12.)).child(vendors).child(actions),
             ))
     }
@@ -1103,8 +1245,16 @@ impl Workbench {
                         segmented()
                             .child(
                                 segment(
+                                    "claude-perm-full",
+                                    l.t("全权限（推荐）", "Full access (recommended)"),
+                                    claude_perm == ClaudeWritePermission::FullAccess,
+                                )
+                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
+                            )
+                            .child(
+                                segment(
                                     "claude-perm-safe",
-                                    l.t("安全写入（推荐）", "Safe write (recommended)"),
+                                    l.t("安全写入", "Safe write"),
                                     claude_perm == ClaudeWritePermission::SafeWrite,
                                 )
                                 .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::SafeWrite))),
@@ -1116,14 +1266,6 @@ impl Workbench {
                                     claude_perm == ClaudeWritePermission::EditsOnly,
                                 )
                                 .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::EditsOnly))),
-                            )
-                            .child(
-                                segment(
-                                    "claude-perm-full",
-                                    l.t("全权限", "Full access"),
-                                    claude_perm == ClaudeWritePermission::FullAccess,
-                                )
-                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
                             ),
                     ),
             )
@@ -1139,8 +1281,8 @@ impl Workbench {
                     "claude-load-instructions",
                     claude_instructions,
                     l.t(
-                        "加载 CLAUDE.md 与 .claude/rules（阻断第三方 Hook）",
-                        "Load CLAUDE.md & .claude/rules (hooks stay blocked)",
+                        "加载 CLAUDE.md 与 .claude/rules（阻断仓库 Hook）",
+                        "Load CLAUDE.md & .claude/rules (repo hooks stay blocked)",
                     ),
                 )
                 .min_w(px(0.))
@@ -1154,7 +1296,85 @@ impl Workbench {
                         cx,
                     );
                 })),
-            );
+            )
+            .child({
+                let inherit_mcp = settings.claude_inherit_user_mcp_and_skills;
+                check_box(
+                    "claude-inherit-mcp-skills",
+                    inherit_mcp,
+                    l.t(
+                        "继承本机 MCP、Skills 与插件（推荐，与原生 Claude Code 一致）",
+                        "Inherit user MCP servers, skills & plugins (recommended, native parity)",
+                    ),
+                )
+                .min_w(px(0.))
+                .on_click(cx.listener(move |wb, _, _, cx| {
+                    wb.update_global_settings(
+                        GlobalSettingsUpdate {
+                            claude_inherit_user_mcp_and_skills: Some(!inherit_mcp),
+                            ..Default::default()
+                        },
+                        false,
+                        cx,
+                    );
+                }))
+            })
+            .child({
+                let cur_compact = settings.claude_autocompact_tokens;
+                let set_compact = |toks: u64| {
+                    move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                        if toks == cur_compact {
+                            return;
+                        }
+                        wb.update_global_settings(
+                            GlobalSettingsUpdate {
+                                claude_autocompact_tokens: Some(toks),
+                                ..Default::default()
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                };
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(140.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(l.t("Claude 自动压缩阈值", "Claude auto-compact window")),
+                            )
+                            .child(
+                                segmented()
+                                    .child(segment("claude-ac-auto", l.t("原生（推荐）", "Native (rec)"), cur_compact == 0).on_click(cx.listener(set_compact(0))))
+                                    .child(segment("claude-ac-200k", "200k", cur_compact == 200_000).on_click(cx.listener(set_compact(200_000))))
+                                    .child(segment("claude-ac-300k", "300k", cur_compact == 300_000).on_click(cx.listener(set_compact(300_000))))
+                                    .child(segment("claude-ac-500k", "500k", cur_compact == 500_000).on_click(cx.listener(set_compact(500_000)))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t(
+                                "默认沿用 Claude 原生满血窗口（1M / auto）并支持在输入框随时 /compact 手动压缩；如需省流量也可选择固定阈值自动换挡。",
+                                "Uses Claude's full native window (1M / auto) by default, with on-demand /compact in chat; pick a lower cap only if you prefer aggressive auto-compaction.",
+                            )),
+                    )
+            });
 
         let idle_sec = settings.idle_timeout_sec;
         let max_turn_sec = settings.max_turn_timeout_sec;
@@ -1526,13 +1746,98 @@ impl Workbench {
                     .when_some(update_status_el, |d, el| d.child(grow().child(el))),
             );
 
+        let install_dir_str = parley_core::config::parley_install_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let data_home_str = settings.parley_home.clone();
+        let has_env_override = std::env::var("PARLEY_HOME")
+            .ok()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let custom_marker = self.settings.pending_data_home.clone();
+        let restart_needed = custom_marker
+            .as_deref()
+            .map(|m| !m.eq_ignore_ascii_case(&data_home_str))
+            .unwrap_or(false);
+        let open_data_path = data_home_str.clone();
+        let open_inst_path = install_dir_str.clone();
+
+        let storage_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(theme::p().R_CARD))
+            .border_1()
+            .border_color(c(theme::p().BORDER))
+            .bg(c(theme::p().CARD_BG))
+            .child(kv(
+                l.t("程序安装目录", "Program folder"),
+                if install_dir_str.is_empty() {
+                    "—".to_string()
+                } else {
+                    install_dir_str.clone()
+                },
+            ))
+            .child(kv(l.t("当前数据目录", "Data folder"), data_home_str.clone()))
+            .when(restart_needed, |d| {
+                let target = custom_marker.clone().unwrap_or_default();
+                d.child(callout(
+                    Tone::Warn,
+                    div().text_size(px(theme::p().TEXT_SM)).child(match l {
+                        Lang::Zh => format!("下次重启将使用新数据目录：{target}"),
+                        Lang::En => format!("Next restart will use data folder: {target}"),
+                    }),
+                ))
+            })
+            .when(has_env_override, |d| {
+                d.child(div().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().MUTED)).child(
+                    l.t(
+                        "当前检测到环境变量 PARLEY_HOME，其优先级高于此处设置。",
+                        "Environment variable PARLEY_HOME is set and takes precedence over this setting.",
+                    ),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        button_icon("open-data-dir", "folder-plus", l.t("打开数据目录", "Open data folder"), BtnKind::Secondary)
+                            .on_click(cx.listener(move |wb, _, _, cx| wb.open_local_folder(open_data_path.clone(), cx))),
+                    )
+                    .when(!install_dir_str.is_empty(), |d| {
+                        d.child(
+                            button("open-inst-dir", l.t("打开程序目录", "Open install folder"), BtnKind::Secondary)
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.open_local_folder(open_inst_path.clone(), cx))),
+                        )
+                    })
+                    .child(
+                        button("change-data-dir", l.t("更改数据目录…", "Change data folder…"), BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.pick_custom_data_home(cx))),
+                    )
+                    .when(custom_marker.is_some(), |d| {
+                        d.child(
+                            button("reset-data-dir", l.t("恢复默认", "Reset default"), BtnKind::Secondary)
+                                .on_click(cx.listener(|wb, _, _, cx| wb.reset_custom_data_home(cx))),
+                        )
+                    }),
+            )
+            .child(div().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().MUTED)).child(
+                l.t(
+                    "程序本体与数据目录分开存放；每个群聊还可以单独绑定任意本地文件夹（或不绑定文件夹，直接使用群默认工作区）。",
+                    "Executables and user data are separate; each room can also bind any local folder or work in its default room workspace.",
+                ),
+            ));
+
         let env = div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .child(kv(l.t("当前版本", "Version"), format!("v{ENGINE_VERSION} ({})", self.settings.install_kind.as_str())))
             .child(kv(l.t("项目仓库", "Repository"), REPO_URL))
-            .child(kv(l.t("数据目录", "Data folder"), settings.parley_home.clone()))
             .child(kv(l.t("命名管道", "Named pipe"), format!("{pipe} · {}", if self.ipc_online { l.t("在线", "online") } else { l.t("离线", "offline") })))
             .when_some(self.doctor.ready().map(|d| d.proxy_env.https_proxy.clone()).filter(|p| !p.is_empty()), |d, p| d.child(kv("HTTPS_PROXY", p)));
 
@@ -1547,6 +1852,11 @@ impl Workbench {
                 l.t("关于与更新", "About & updates"),
                 Some(l.t("从官方 GitHub Releases 检测更新，自动匹配当前安装版或便携版资产并强制校验 SHA-256。", "Checks official GitHub Releases, matches your installed or portable build, and enforces SHA-256 verification.")),
                 about_row,
+            ))
+            .child(section(
+                l.t("程序与数据目录", "Install & data folders"),
+                Some(l.t("安装目录只放程序本体；聊天记录、缓存与默认工作区存放在数据目录中，可独立移到其他磁盘。", "Install folder holds executables only; transcripts, caches, and default workspaces live in the data folder and can move to another drive.")),
+                storage_box,
             ))
             .child(section(
                 l.t("会话隔离与存储清理", "Session hygiene & GC"),

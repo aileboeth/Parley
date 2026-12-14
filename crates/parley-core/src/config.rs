@@ -11,26 +11,7 @@ use crate::claude_sync::atomic_write_file;
 use crate::error::{ParleyError, Result};
 use crate::models::{ClaudeWritePermission, RoutingRule, SettingsSnapshot};
 
-pub fn default_parley_home() -> PathBuf {
-    if let Ok(val) = std::env::var("PARLEY_HOME") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    // Optional custom/portable data-dir pointer placed next to the executable (`parley-home.txt`).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let marker = dir.join("parley-home.txt");
-            if let Ok(raw) = std::fs::read_to_string(&marker) {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let p = PathBuf::from(trimmed);
-                    return if p.is_absolute() { p } else { dir.join(p) };
-                }
-            }
-        }
-    }
+pub fn system_default_parley_home() -> PathBuf {
     #[cfg(windows)]
     {
         dirs::data_local_dir()
@@ -44,6 +25,73 @@ pub fn default_parley_home() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".parley")
     }
+}
+
+/// Directory containing the currently running Parley executable.
+pub fn parley_install_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Path to the optional `parley-home.txt` marker sitting next to the executable.
+pub fn parley_home_marker_path() -> Option<PathBuf> {
+    parley_install_dir().map(|dir| dir.join("parley-home.txt"))
+}
+
+/// Read the custom data-folder path configured in `<exe_dir>/parley-home.txt`, if any.
+pub fn read_parley_home_marker() -> Option<PathBuf> {
+    let dir = parley_install_dir()?;
+    let marker = dir.join("parley-home.txt");
+    let raw = std::fs::read_to_string(&marker).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    Some(if p.is_absolute() { p } else { dir.join(p) })
+}
+
+/// Persist (or clear when `None`) the `<exe_dir>/parley-home.txt` data-folder override.
+/// Takes effect on the next Parley restart (unless `PARLEY_HOME` env var overrides it).
+pub fn write_parley_home_marker(custom_home: Option<&Path>) -> Result<PathBuf> {
+    let marker = parley_home_marker_path().ok_or_else(|| {
+        ParleyError::InvalidInput("Cannot locate executable directory for parley-home.txt".into())
+    })?;
+    match custom_home {
+        Some(dir) => {
+            let trimmed = dir.to_string_lossy().trim().to_string();
+            if trimmed.is_empty() {
+                let _ = std::fs::remove_file(&marker);
+                return Ok(system_default_parley_home());
+            }
+            let target = PathBuf::from(&trimmed);
+            std::fs::create_dir_all(&target)?;
+            let norm = normalize_path(&target);
+            atomic_write_file(&marker, format!("{}\n", norm.display()).as_bytes())?;
+            Ok(norm)
+        }
+        None => {
+            if marker.exists() {
+                std::fs::remove_file(&marker)?;
+            }
+            Ok(system_default_parley_home())
+        }
+    }
+}
+
+pub fn default_parley_home() -> PathBuf {
+    if let Ok(val) = std::env::var("PARLEY_HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    // Optional custom/portable data-dir pointer placed next to the executable (`parley-home.txt`).
+    if let Some(custom) = read_parley_home_marker() {
+        return custom;
+    }
+    system_default_parley_home()
 }
 
 /// Normalize a path without Windows `\\?\` verbatim prefixes so git, CLI runners,
@@ -731,11 +779,21 @@ pub fn default_isolate_claude_home() -> bool {
 }
 
 pub fn default_agy_context_window_tokens() -> u64 {
-    128_000
+    512_000
 }
 
 pub fn default_agy_auto_rollover_ratio() -> f32 {
-    0.70
+    0.85
+}
+
+/// Default Claude Code auto-compact window in tokens (`0` = native `auto` full window;
+/// optional power-saver presets `150k..=500k` can be chosen in Settings).
+pub fn default_claude_autocompact_tokens() -> u64 {
+    0
+}
+
+pub fn default_claude_inherit_user_mcp_and_skills() -> bool {
+    true
 }
 
 pub fn default_events_max_rows() -> usize {
@@ -797,6 +855,14 @@ pub struct ParleyConfig {
     /// Optional total wall-clock cap per turn in seconds (`0` = unlimited while outputting, clamped `0..=14400`).
     #[serde(default = "default_max_turn_timeout_sec")]
     pub max_turn_timeout_sec: u64,
+    /// Claude Code `--autocompact` window and between-turn rollover threshold (`0` = native auto,
+    /// otherwise clamped `100_000..=1_000_000`; default `0`).
+    #[serde(default = "default_claude_autocompact_tokens")]
+    pub claude_autocompact_tokens: u64,
+    /// Whether System Default Claude turns inherit user MCP servers, skills, and plugins
+    /// (while keeping repository-level `.claude/settings.json` hooks blocked; default `true`).
+    #[serde(default = "default_claude_inherit_user_mcp_and_skills")]
+    pub claude_inherit_user_mcp_and_skills: bool,
 }
 
 pub fn default_direct_auto_undo_commits() -> bool {
@@ -804,7 +870,7 @@ pub fn default_direct_auto_undo_commits() -> bool {
 }
 
 pub fn default_claude_write_permission() -> ClaudeWritePermission {
-    ClaudeWritePermission::SafeWrite
+    ClaudeWritePermission::FullAccess
 }
 
 pub fn default_claude_load_project_instructions() -> bool {
@@ -841,6 +907,8 @@ impl Default for ParleyConfig {
             claude_load_project_instructions: default_claude_load_project_instructions(),
             idle_timeout_sec: default_idle_timeout_sec(),
             max_turn_timeout_sec: default_max_turn_timeout_sec(),
+            claude_autocompact_tokens: default_claude_autocompact_tokens(),
+            claude_inherit_user_mcp_and_skills: default_claude_inherit_user_mcp_and_skills(),
         }
     }
 }
@@ -868,6 +936,8 @@ struct RoomsConfigSection {
     claude_load_project_instructions: Option<bool>,
     idle_timeout_sec: Option<u64>,
     max_turn_timeout_sec: Option<u64>,
+    claude_autocompact_tokens: Option<u64>,
+    claude_inherit_user_mcp_and_skills: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1107,6 +1177,12 @@ impl ParleyConfig {
             if let Some(v) = rooms.max_turn_timeout_sec {
                 self.max_turn_timeout_sec = v.min(14_400);
             }
+            if let Some(v) = rooms.claude_autocompact_tokens {
+                self.claude_autocompact_tokens = if v == 0 { 0 } else { v.clamp(100_000, 1_000_000) };
+            }
+            if let Some(v) = rooms.claude_inherit_user_mcp_and_skills {
+                self.claude_inherit_user_mcp_and_skills = v;
+            }
         }
     }
 
@@ -1156,6 +1232,18 @@ impl ParleyConfig {
         lines.push(format!(
             "max_turn_timeout_sec = {}",
             self.max_turn_timeout_sec.min(14_400)
+        ));
+        lines.push(format!(
+            "claude_autocompact_tokens = {}",
+            if self.claude_autocompact_tokens == 0 {
+                0
+            } else {
+                self.claude_autocompact_tokens.clamp(100_000, 1_000_000)
+            }
+        ));
+        lines.push(format!(
+            "claude_inherit_user_mcp_and_skills = {}",
+            self.claude_inherit_user_mcp_and_skills
         ));
         lines.push(String::new());
 
@@ -1211,6 +1299,8 @@ impl ParleyConfig {
             claude_load_project_instructions: self.claude_load_project_instructions,
             idle_timeout_sec: self.idle_timeout_sec,
             max_turn_timeout_sec: self.max_turn_timeout_sec,
+            claude_autocompact_tokens: self.claude_autocompact_tokens,
+            claude_inherit_user_mcp_and_skills: self.claude_inherit_user_mcp_and_skills,
         }
     }
 

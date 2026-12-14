@@ -25,13 +25,14 @@ use crate::engine::{
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_room_stream_line, RoomStreamChunk};
 use crate::git_ops::{
-    abort_paused_git_op, branch_ahead_count_checked, branch_exists, build_seat_env,
+    abort_paused_git_op, branch_ahead_count_checked, branch_exists, build_seat_env_with_options,
     delete_branch_if_exists, detach_worktree_from_branch, detect_paused_git_op,
-    export_dirty_worktree_patch, get_current_branch, get_dirty_files, get_symbolic_branch,
-    is_ancestor, list_dirty_worktree_files, list_parley_branches, reset_and_clean_worktree,
-    resolve_commit, run_git, run_git_bytes, run_git_bytes_with_stdin,
-    run_git_with_fallback_identity, run_git_with_stdin, validate_git_repo, worktree_fingerprint,
-    WorktreeManager,
+    export_dirty_worktree_patch, fast_git_workspace_status, get_branch_or_symbolic,
+    get_current_branch, get_dirty_files, get_symbolic_branch, init_git_repo_with_initial_commit,
+    is_ancestor, is_git_repo, list_dirty_worktree_files, list_parley_branches,
+    reset_and_clean_worktree, resolve_commit, run_git, run_git_bytes, run_git_bytes_with_stdin,
+    run_git_with_fallback_identity, run_git_with_stdin, validate_workspace_dir,
+    worktree_fingerprint, WorktreeManager,
 };
 use crate::models::{
     BrokenSlotInfo, CleanupResult, JobKind, MergePreview, MergeResult, PausedGitOp,
@@ -41,15 +42,16 @@ use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason}
 use crate::rooms::models::{
     CompactMemberResult, CreateRoomRequest, DeleteMessageScope, DeleteRoomMessageRequest,
     DeleteRoomMessageResult, ForkRoomRequest, ForkRoomResult, ReadRoomFileRequest, RoomAttachment,
-    RoomClearResult, RoomDeleteResult, RoomDetail, RoomDiscardResult, RoomEditMode,
+    RoomClearResult, RoomCollabMode, RoomCompactResult, RoomDeleteResult, RoomDetail,
+    RoomDiscardResult, RoomEditMode,
     RoomFilePreview, RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus,
     RoomMessageWindow, RoomRecord, RoomResetResult, RoomRevertResult, RoomSearchRequest,
     RoomSearchResult, RoomSender, RoomTurnMode, RoomWaitRequest, RoomWaitResult,
     SendRoomMessageRequest, SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
-    build_room_turn_prompt_v2, resolve_auto_chat_targets, resolve_user_targets,
-    RoomStateFingerprint, RoomTurnPromptV2Input,
+    build_room_turn_prompt_v2, contains_choice_block, resolve_auto_chat_targets,
+    resolve_user_targets, RoomStateFingerprint, RoomTurnPromptV2Input,
 };
 use crate::rooms::storage::{
     NewRoomMessage, NewRoomRecord, RoomMemberUpdateFields, RoomMessageFinish, RoomUpdateFields,
@@ -308,10 +310,20 @@ fn slice_after_context_clear(
         })
         .map(|m| m.msg_id);
 
-    match last_clear_id {
+    let sliced = match last_clear_id {
         Some(clear_id) => msgs.into_iter().filter(|m| m.msg_id > clear_id).collect(),
         None => msgs,
-    }
+    };
+    // Omit visual `/compact` divider cards from LLM prompts while preserving all history before them.
+    sliced
+        .into_iter()
+        .filter(|m| {
+            !(m.sender == RoomSender::System
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.kind == "context_compact"))
+        })
+        .collect()
 }
 
 fn is_sensitive_preview_path(rel_posix: &str) -> bool {
@@ -508,6 +520,43 @@ fn truncate_title_weighted(s: &str, max_units: usize) -> String {
     }
 }
 
+fn shorten_inline_paths_for_title(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for token in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        // Replace long local paths like `D:\agent\antigravity\modao-qianren-ref` with just their
+        // final folder/file segment so auto-derived room titles stay readable.
+        let bytes = token.as_bytes();
+        let has_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if has_drive {
+            let trimmed = token.trim_end_matches(['\\', '/']);
+            let leaf = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+            out.push_str(leaf);
+        } else if let Some(idx) = token.find(":\\").or_else(|| token.find(":/")) {
+            if idx >= 1 && token.as_bytes()[idx - 1].is_ascii_alphabetic() {
+                let prefix = &token[..idx - 1];
+                let path_part = token[idx - 1..].trim_end_matches(['\\', '/']);
+                let leaf = path_part.rsplit(['\\', '/']).next().unwrap_or(path_part);
+                out.push_str(prefix);
+                if !prefix.is_empty() && !prefix.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(leaf);
+            } else {
+                out.push_str(token);
+            }
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
 /// Deterministically derive a concise room title from the first user message
 /// (~24 CJK / ~36 ASCII chars), stripping `@mentions`, code fences, and markdown punctuation.
 pub(crate) fn derive_room_title_from_message(text: &str) -> Option<String> {
@@ -547,7 +596,8 @@ pub(crate) fn derive_room_title_from_message(text: &str) -> Option<String> {
         }
         let cleaned_mentions = strip_leading_vendor_mentions(line);
         let stripped_md = strip_inline_markdown(cleaned_mentions);
-        let collapsed = stripped_md
+        let shortened = shorten_inline_paths_for_title(&stripped_md);
+        let collapsed = shortened
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -1228,6 +1278,130 @@ pub(crate) fn delete_branches_detaching_slots(
         }
     }
     (deleted, warnings)
+}
+
+fn plain_folder_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".turbo"
+            | ".cache"
+    )
+}
+
+/// Content fingerprint of files inside a plain (non-Git) workspace folder, skipping heavy build
+/// artifact directories and symlinks. Capped so gigantic directories never stall turn start/end.
+fn plain_folder_fingerprint(root: &Path) -> BTreeMap<String, String> {
+    const MAX_FILES: usize = 10_000;
+    let mut out = BTreeMap::new();
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        if out.len() >= MAX_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_FILES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if plain_folder_skip_dir(&name.to_string_lossy()) {
+                    continue;
+                }
+                walk(base, &path, out);
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    let key = to_posix_string(rel);
+                    let hash = disk_file_hash_or_missing(&path).unwrap_or_else(|| {
+                        let meta = std::fs::metadata(&path).ok();
+                        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let mtime = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        format!("<large:{len}:{mtime}>")
+                    });
+                    out.insert(key, hash);
+                }
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out
+}
+
+/// Snapshot a plain (non-Git) folder before a turn: returns `(baseline_hashes, pre_backups, warnings)`.
+/// Backs up files <= 10 MiB up to a bounded budget (500 files / 50 MiB total) so diffs and
+/// conflict-guarded one-click revert work without requiring Git.
+fn snapshot_plain_folder_pre(
+    root: &Path,
+    snap_dir: &Path,
+) -> Result<(BTreeMap<String, String>, HashMap<String, String>, Vec<String>)> {
+    const MAX_SINGLE_FILE: u64 = 10 * 1024 * 1024;
+    const MAX_BACKUP_FILES: usize = 500;
+    const MAX_BACKUP_TOTAL: u64 = 50 * 1024 * 1024;
+
+    let fp = plain_folder_fingerprint(root);
+    let mut backups = HashMap::new();
+    let mut warnings = Vec::new();
+    let mut total_backed_bytes = 0u64;
+    let mut skipped_for_budget = 0usize;
+
+    if !fp.is_empty() {
+        let pre_dir = snap_dir.join("pre");
+        std::fs::create_dir_all(&pre_dir)?;
+        for rel in fp.keys() {
+            let src = root.join(rel);
+            let Ok(meta) = std::fs::metadata(&src) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            if len > MAX_SINGLE_FILE {
+                continue;
+            }
+            if backups.len() >= MAX_BACKUP_FILES
+                || total_backed_bytes.saturating_add(len) > MAX_BACKUP_TOTAL
+            {
+                skipped_for_budget += 1;
+                continue;
+            }
+            let dst = pre_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &dst).is_ok() {
+                total_backed_bytes = total_backed_bytes.saturating_add(len);
+                backups.insert(rel.clone(), dst.to_string_lossy().to_string());
+            }
+        }
+    }
+    if skipped_for_budget > 0 {
+        warnings.push(format!(
+            "工作目录文件较多，有 {skipped_for_budget} 个文件跳过改前备份（改动仍会列出，但部分大目录文件可能无法一键撤回）。"
+        ));
+    }
+    Ok((fp, backups, warnings))
 }
 
 fn dir_fingerprint(root: &Path) -> HashMap<String, Vec<u8>> {
@@ -2352,7 +2526,7 @@ fn apply_direct_revert_manifest(manifest: &DirectRevertManifest) -> (Vec<String>
                     Err(e) => warnings.push(format!("Failed to delete {}: {e}", entry.rel)),
                 }
             }
-            if !entry.was_dirty_before {
+            if !entry.was_dirty_before && is_git_repo(repo) {
                 // If the turn staged the new path (e.g. `git mv a b` or `git add b`), also
                 // remove it from the index so revert leaves git status completely clean.
                 let unstage = run_git(repo, &["reset", "-q", "HEAD", "--", &entry.rel], false);
@@ -2502,6 +2676,15 @@ impl ParleyEngine {
             room.active_run_count = ctrl.active_run_count();
             room.auto_chat_round = ctrl.auto_chat_round.load(Ordering::SeqCst);
         }
+        drop(map);
+        if !room.repo_path.trim().is_empty() {
+            let (is_git, has_head) = fast_git_workspace_status(Path::new(&room.repo_path));
+            room.is_git_repo = is_git;
+            room.has_git_head = has_head;
+        } else {
+            room.is_git_repo = false;
+            room.has_git_head = false;
+        }
         room
     }
 
@@ -2572,9 +2755,13 @@ impl ParleyEngine {
         let (repo_path_str, base_branch) = if req.repo_path.trim().is_empty() {
             (String::new(), String::new())
         } else {
-            let resolved = validate_git_repo(Path::new(req.repo_path.trim()))?;
+            let resolved = validate_workspace_dir(Path::new(req.repo_path.trim()))?;
             let base = if req.base_branch.trim().is_empty() {
-                get_current_branch(&resolved)?
+                if is_git_repo(&resolved) {
+                    get_branch_or_symbolic(&resolved)
+                } else {
+                    String::new()
+                }
             } else {
                 req.base_branch.trim().to_string()
             };
@@ -2595,7 +2782,7 @@ impl ParleyEngine {
 
         let title_is_default =
             req.title.trim().is_empty() || is_default_room_title(&title, &repo_path_str);
-        let max_rounds = req.auto_chat_max_rounds.unwrap_or(3).clamp(1, 6);
+        let max_rounds = req.auto_chat_max_rounds.unwrap_or(0);
         let new_rec = NewRoomRecord {
             room_id: room_id.clone(),
             title,
@@ -2612,6 +2799,7 @@ impl ParleyEngine {
                 .unwrap_or_default()
                 .to_string(),
             title_is_default,
+            collab_mode: req.collab_mode.unwrap_or_default(),
         };
         let room = self.inner.storage.create_room(&new_rec, &req.members)?;
 
@@ -2724,11 +2912,12 @@ impl ParleyEngine {
             title: new_title.clone(),
             edit_mode: req.edit_mode,
             auto_chat_enabled: req.auto_chat_enabled,
-            auto_chat_max_rounds: req.auto_chat_max_rounds.map(|n| n.clamp(1, 6)),
+            auto_chat_max_rounds: req.auto_chat_max_rounds,
             write_lock_sticky: req.write_lock_sticky,
             archived: req.archived,
             custom_system_prompt: req.custom_system_prompt.map(|s| s.trim().to_string()),
             title_is_default: new_title.as_ref().map(|_| false),
+            collab_mode: req.collab_mode,
             ..Default::default()
         };
         let archiving = req.archived == Some(true) && !existing.archived;
@@ -2741,11 +2930,12 @@ impl ParleyEngine {
                 patch.base_branch = Some(String::new());
                 repo_changed = !existing.repo_path.is_empty();
             } else {
-                let resolved = validate_git_repo(Path::new(trimmed))?;
+                let resolved = validate_workspace_dir(Path::new(trimmed))?;
                 let resolved_s = resolved.to_string_lossy().to_string();
                 let base = match req.base_branch.as_deref().map(str::trim) {
                     Some(b) if !b.is_empty() => b.to_string(),
-                    _ => get_current_branch(&resolved)?,
+                    _ if is_git_repo(&resolved) => get_branch_or_symbolic(&resolved),
+                    _ => String::new(),
                 };
                 repo_changed = resolved_s != existing.repo_path;
                 patch.repo_path = Some(resolved_s);
@@ -2806,6 +2996,50 @@ impl ParleyEngine {
             json!({ "room": decorated })
         };
         self.inner.events.emit("room.updated", payload, room_id);
+        Ok(decorated)
+    }
+
+    /// Optional helper: initialize the room's bound folder as a Git repository (and create an
+    /// empty initial commit if needed) so isolated worktree branches can be enabled.
+    pub fn init_room_git_repo(&self, room_id: &str) -> Result<RoomRecord> {
+        let ctrl = self.room_control(room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
+        if ctrl.is_busy() {
+            return Err(ParleyError::Conflict(
+                "Cannot initialize Git while replies are running; stop active turns first."
+                    .to_string(),
+            ));
+        }
+        let Some(existing) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
+        if existing.repo_path.trim().is_empty() {
+            return Err(ParleyError::InvalidInput(
+                "Choose a local folder for this room before initializing Git.".to_string(),
+            ));
+        }
+        let repo = PathBuf::from(&existing.repo_path);
+        let branch = init_git_repo_with_initial_commit(&repo)?;
+        let updated = self.inner.storage.update_room(
+            room_id,
+            &RoomUpdateFields {
+                base_branch: Some(branch),
+                ..Default::default()
+            },
+        )?;
+        let decorated = self.decorate_room(updated);
+        self.inner
+            .events
+            .emit("room.updated", json!({ "room": decorated }), room_id);
+        self.inner.events.emit(
+            "repo.updated",
+            json!({ "action": "git_initialized", "path": decorated.repo_path }),
+            "",
+        );
         Ok(decorated)
     }
 
@@ -3015,7 +3249,7 @@ impl ParleyEngine {
         // Remove every `parley/<room_id>-*` branch (merged or not) from the bound repository.
         let cfg = self.config_snapshot();
         let mut deleted_branches = Vec::new();
-        if !room.repo_path.is_empty() && Path::new(&room.repo_path).is_dir() {
+        if !room.repo_path.is_empty() && is_git_repo(Path::new(&room.repo_path)) {
             let repo = PathBuf::from(&room.repo_path);
             let mut guards = Vec::new();
             for v in Vendor::ALL {
@@ -3082,9 +3316,39 @@ impl ParleyEngine {
     /// unless `allow_unsettled == true`, cleans FTS5/steps/cursors atomically, resets affected
     /// members' native sessions so their next turn rebuilds strictly from surviving history,
     /// removes per-message disk artifacts, and emits `room.messages.deleted`.
+    /// Rewind/withdraw a user message and everything after it (`DeleteMessageScope::FromHere`):
+    /// automatically reverts unsettled Direct/folder file edits and discards unmerged Isolated
+    /// branch edits in reverse chronological order, removes all affected messages, synchronously
+    /// cleans up affected Claude/Codex/Antigravity native sessions on disk, and returns the
+    /// withdrawn user message text so the UI can restore it into the composer.
+    pub async fn rewind_room_message(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+    ) -> Result<DeleteRoomMessageResult> {
+        self.delete_room_message_inner(
+            DeleteRoomMessageRequest {
+                room_id: room_id.to_string(),
+                msg_id,
+                scope: DeleteMessageScope::FromHere,
+                allow_unsettled: false,
+            },
+            true,
+        )
+        .await
+    }
+
     pub async fn delete_room_message(
         &self,
         req: DeleteRoomMessageRequest,
+    ) -> Result<DeleteRoomMessageResult> {
+        self.delete_room_message_inner(req, false).await
+    }
+
+    async fn delete_room_message_inner(
+        &self,
+        req: DeleteRoomMessageRequest,
+        auto_revert_changes: bool,
     ) -> Result<DeleteRoomMessageResult> {
         let room_id = req.room_id.trim().to_string();
         let ctrl = self.room_control(&room_id);
@@ -3141,6 +3405,11 @@ impl ParleyEngine {
                 req.msg_id
             )));
         }
+        let restored_text = if target.sender == RoomSender::User {
+            target.content_md.clone()
+        } else {
+            String::new()
+        };
 
         let targets: Vec<RoomMessageRecord> = match req.scope {
             DeleteMessageScope::Single => vec![target],
@@ -3153,6 +3422,10 @@ impl ParleyEngine {
                     vec![target]
                 }
             }
+            DeleteMessageScope::FromHere => self
+                .inner
+                .storage
+                .list_room_messages_from(&room_id, target.msg_id)?,
         };
 
         for m in &targets {
@@ -3163,7 +3436,83 @@ impl ParleyEngine {
                 )));
             }
         }
-        if !req.allow_unsettled {
+
+        let mut reverted_msg_ids: Vec<i64> = Vec::new();
+        if auto_revert_changes {
+            let cfg_rev = self.config_snapshot();
+            // Revert in reverse chronological order so stacked file edits unwind cleanly to the
+            // exact pre-message state on disk (and isolated branches roll back without noise).
+            for m in targets.iter().rev() {
+                let Some(att) = m.attachment.as_ref() else {
+                    continue;
+                };
+                if att.edit_mode == RoomEditMode::Direct
+                    && !att.reverted
+                    && !att.direct_snapshot_path.is_empty()
+                    && Path::new(&att.direct_snapshot_path).is_file()
+                {
+                    let res = self
+                        .revert_room_message_with_options(&room_id, m.msg_id, true)
+                        .await?;
+                    if res.reverted {
+                        reverted_msg_ids.push(m.msg_id);
+                    }
+                } else if att.kind == "code_change"
+                    && att.edit_mode == RoomEditMode::Isolated
+                    && !att.merged
+                    && att.unblocked_action != "discard"
+                    && !att.branch_name.is_empty()
+                {
+                    if let Some(vendor) = m.sender.as_vendor() {
+                        let rp = PathBuf::from(&att.repo_path);
+                        let slot_lock = self.slot_resource_lock(&rp, vendor);
+                        let _slot_guard = slot_lock.lock().await;
+                        let wt = WorktreeManager::worktree_path_for(&cfg_rev, &rp, vendor.as_str());
+                        let att_c = att.clone();
+                        let rp_c = rp.clone();
+                        let moved = tokio::task::spawn_blocking(move || -> Result<bool> {
+                            let br = att_c.branch_name.as_str();
+                            if !branch_exists(&rp_c, br) {
+                                return Ok(false);
+                            }
+                            if !att_c.commit_sha.is_empty()
+                                && !is_ancestor(&rp_c, &att_c.commit_sha, br)
+                            {
+                                return Ok(false);
+                            }
+                            let target_sha = if !att_c.turn_base_sha.is_empty() {
+                                att_c.turn_base_sha.clone()
+                            } else if !att_c.commit_sha.is_empty() {
+                                resolve_commit(&rp_c, &format!("{}^", att_c.commit_sha))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if target_sha.is_empty() {
+                                return Ok(false);
+                            }
+                            detach_worktree_from_branch(&wt, br)?;
+                            let base = if att_c.base_branch.is_empty() {
+                                get_current_branch(&rp_c)?
+                            } else {
+                                att_c.base_branch.clone()
+                            };
+                            if branch_ahead_count_checked(&rp_c, &base, &target_sha)? == 0 {
+                                let _ = run_git(&rp_c, &["branch", "-D", br], false);
+                            } else {
+                                let _ = run_git(&rp_c, &["branch", "-f", br, &target_sha], false);
+                            }
+                            Ok(true)
+                        })
+                        .await
+                        .map_err(|e| ParleyError::Git(format!("rewind discard join error: {e}")))??;
+                        if moved {
+                            reverted_msg_ids.push(m.msg_id);
+                        }
+                    }
+                }
+            }
+        } else if !req.allow_unsettled {
             for m in &targets {
                 if has_unsettled_code_card(m) {
                     return Err(ParleyError::InvalidInput(format!(
@@ -3199,8 +3548,9 @@ impl ParleyEngine {
             .delete_room_messages(&room_id, &target_ids)?;
 
         // Reset every member whose warm native session had seen (or authored) any deleted message
-        // so the next turn never resumes stale context via `-r` / `resume` and instead rebuilds
-        // cleanly from the surviving SQLite transcript.
+        // and AWAIT full native session cleanup on disk (Claude .jsonl + Antigravity .db/brain/lock)
+        // before returning so deleted room transcripts never linger inside vendor CLIs.
+        let mut cleanup_handles = Vec::new();
         for (vendor, old_sid, old_cwd) in stale_members {
             self.inner
                 .storage
@@ -3219,9 +3569,12 @@ impl ParleyEngine {
             }
             let runner_cleanup = self.inner.runners[&vendor].clone();
             let old_cwd_opt = (!old_cwd.is_empty()).then(|| PathBuf::from(&old_cwd));
-            tokio::task::spawn_blocking(move || {
-                let _ = runner_cleanup.cleanup_session(&old_sid, old_cwd_opt.as_deref());
-            });
+            cleanup_handles.push(tokio::task::spawn_blocking(move || {
+                runner_cleanup.cleanup_session(&old_sid, old_cwd_opt.as_deref())
+            }));
+        }
+        for h in cleanup_handles {
+            let _ = h.await;
         }
 
         // Clean up per-message disk artifacts strictly inside `room_data_dir`.
@@ -3238,6 +3591,7 @@ impl ParleyEngine {
                 let id = m.msg_id;
                 remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}.diff")));
                 remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}_blocked.patch")));
+                remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}_revert.json")));
                 for v in Vendor::ALL {
                     remove_file_if_jailed(
                         &room_data_dir.join(format!("msg_{id}_{}.jsonl", v.as_str())),
@@ -3254,6 +3608,9 @@ impl ParleyEngine {
                     if !att.blocked_patch_path.is_empty() {
                         remove_file_if_jailed(Path::new(&att.blocked_patch_path));
                     }
+                    if !att.direct_snapshot_path.is_empty() {
+                        remove_file_if_jailed(Path::new(&att.direct_snapshot_path));
+                    }
                 }
             }
         }
@@ -3264,6 +3621,7 @@ impl ParleyEngine {
             json!({
                 "room_id": room_id,
                 "deleted_msg_ids": deleted_msg_ids,
+                "reverted_msg_ids": reverted_msg_ids,
                 "stale_session_vendors": stale_session_vendors,
                 "room": decorated,
             }),
@@ -3275,6 +3633,8 @@ impl ParleyEngine {
             room_id,
             deleted_msg_ids,
             stale_session_vendors,
+            reverted_msg_ids,
+            restored_text,
             room: decorated,
         })
     }
@@ -3474,10 +3834,9 @@ impl ParleyEngine {
         branch_name: &str,
         msgs: &[RoomMessageRecord],
     ) -> Option<String> {
-        if room.repo_path.is_empty() {
-            return None;
-        }
-        if room.edit_mode == RoomEditMode::Isolated
+        if !room.repo_path.is_empty()
+            && room.edit_mode == RoomEditMode::Isolated
+            && is_git_repo(repo_path)
             && !branch_name.is_empty()
             && branch_exists(repo_path, branch_name)
         {
@@ -3536,12 +3895,6 @@ impl ParleyEngine {
                 "Room is archived; unarchive it before sending messages.".to_string(),
             ));
         }
-        if req.allow_write && room.repo_path.is_empty() {
-            return Err(ParleyError::InvalidInput(
-                "Pure discussion room has no bound repository; bind a repository before allowing code edits."
-                    .to_string(),
-            ));
-        }
 
         let members = self.inner.storage.list_room_members(&room_id)?;
         let enabled_members: Vec<Vendor> = members
@@ -3562,19 +3915,18 @@ impl ParleyEngine {
                 "None of the mentioned or selected AI members are enabled in this room".to_string(),
             ));
         }
-        // Direct mode shares one working tree: several members would implement the same
-        // request one after another on top of each other's edits.
-        if req.allow_write && room.edit_mode == RoomEditMode::Direct && targets.len() > 1 {
-            return Err(ParleyError::InvalidInput(
-                "In a direct-edit room only one member may edit code per message: @mention exactly one (e.g. @Claude), or switch the room to isolated branches to let several try in parallel."
-                    .to_string(),
-            ));
-        }
-
-        let mode = if req.allow_write {
-            RoomTurnMode::Write
-        } else {
-            RoomTurnMode::Readonly
+        let (mode, parallel_shared_write) = match req.collab_mode {
+            Some(RoomCollabMode::Discuss) => (RoomTurnMode::Readonly, false),
+            Some(RoomCollabMode::ParallelDev) => (RoomTurnMode::Write, true),
+            Some(RoomCollabMode::SequentialDev) => (RoomTurnMode::Write, false),
+            None => (
+                if req.allow_write {
+                    RoomTurnMode::Write
+                } else {
+                    RoomTurnMode::Readonly
+                },
+                false,
+            ),
         };
 
         // Interrupt any queued auto-chat rounds from prior turns without killing an in-flight reply
@@ -3677,6 +4029,7 @@ impl ParleyEngine {
                 None,
                 initial_pairs,
                 mode,
+                parallel_shared_write,
                 files_bg,
                 timeout_bg,
             )
@@ -3699,6 +4052,18 @@ impl ParleyEngine {
         &self,
         room_id: &str,
         msg_id: i64,
+    ) -> Result<SendRoomMessageResult> {
+        self.retry_room_message_with_options(room_id, msg_id, false).await
+    }
+
+    /// Like [`Self::retry_room_message`], optionally forcing a fresh-session rollover first
+    /// (`compact_before_retry = true`) so retrying after a rate-limit account switch never pays
+    /// a huge cold cache-creation bill on a stale 400k+ session.
+    pub async fn retry_room_message_with_options(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+        compact_before_retry: bool,
     ) -> Result<SendRoomMessageResult> {
         let room_id = room_id.trim().to_string();
         let Some(room) = self.inner.storage.get_room(&room_id)? else {
@@ -3741,13 +4106,10 @@ impl ParleyEngine {
                 vendor.display_name()
             )));
         }
-        let mode = orig.mode;
-        if mode == RoomTurnMode::Write && room.repo_path.is_empty() {
-            return Err(ParleyError::InvalidInput(
-                "Pure discussion room has no bound repository; cannot retry a write turn."
-                    .to_string(),
-            ));
+        if compact_before_retry {
+            let _ = self.compact_room_member(&room_id, vendor, true).await?;
         }
+        let mode = orig.mode;
 
         // Locate the triggering user message (walk reply chain, else latest user msg before `orig`).
         let mut cursor = orig.reply_to_msg_id;
@@ -3844,6 +4206,7 @@ impl ParleyEngine {
                 retry_since_msg_id,
                 initial_pairs,
                 mode,
+                false,
                 Vec::new(),
                 None,
             )
@@ -3900,6 +4263,83 @@ impl ParleyEngine {
         })
     }
 
+    /// Compact native context (`/compact`) for one vendor or all active room members, keeping
+    /// prior room history eligible for the next turn's budgeted recovery handoff while recording
+    /// a visible timeline divider.
+    pub async fn compact_room_context(
+        &self,
+        room_id: &str,
+        vendor: Option<Vendor>,
+    ) -> Result<RoomCompactResult> {
+        if self.inner.storage.get_room(room_id)?.is_none() {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        let targets: Vec<Vendor> = match vendor {
+            Some(v) => vec![v],
+            None => self
+                .inner
+                .storage
+                .list_room_members(room_id)?
+                .into_iter()
+                .filter(|m| m.enabled || !m.native_session_id.is_empty())
+                .map(|m| m.vendor)
+                .collect(),
+        };
+        let mut results = Vec::with_capacity(targets.len());
+        for v in targets {
+            results.push(self.compact_room_member(room_id, v, false).await?);
+        }
+        let total_cleared: u64 = results.iter().map(|r| r.cleared_context_tokens).sum();
+        let cleared_label = if total_cleared >= 1_000_000 {
+            format!("{:.2}M", total_cleared as f64 / 1_000_000.0)
+        } else if total_cleared >= 1_000 {
+            format!("{:.1}k", total_cleared as f64 / 1_000.0)
+        } else if total_cleared > 0 {
+            format!("{total_cleared}")
+        } else {
+            String::new()
+        };
+        let summary = match (vendor, cleared_label.is_empty()) {
+            (Some(v), false) => format!(
+                "已压缩 {} 上下文（释放 {}）— 下轮带摘要交接继续",
+                v.display_name(),
+                cleared_label
+            ),
+            (Some(v), true) => format!("已压缩 {} 上下文 — 下轮带摘要交接继续", v.display_name()),
+            (None, false) => format!(
+                "已压缩全部成员上下文（共释放 {}）— 下轮带摘要交接继续",
+                cleared_label
+            ),
+            (None, true) => "已压缩全部成员上下文 — 下轮带摘要交接继续".to_string(),
+        };
+        let divider = self.inner.storage.insert_room_message(&NewRoomMessage {
+            room_id: room_id.to_string(),
+            sender: RoomSender::System,
+            status: RoomMessageStatus::Done,
+            mode: RoomTurnMode::Readonly,
+            content_md: summary.clone(),
+            mentions: vendor.into_iter().collect(),
+            reply_to_msg_id: None,
+            auto_round: 0,
+            attachment: Some(RoomAttachment {
+                kind: "context_compact".to_string(),
+                summary,
+                ..Default::default()
+            }),
+        })?;
+        self.inner.events.emit(
+            "room.message.created",
+            json!({ "room_id": room_id, "message": divider }),
+            room_id,
+        );
+        Ok(RoomCompactResult {
+            room_id: room_id.to_string(),
+            vendor,
+            divider_message: divider,
+            results,
+        })
+    }
+
     /// Fork an existing room into a clean new topic room, optionally carrying a deterministic
     /// budgeted `<parley-history>` summary of prior messages as the opening system card.
     pub fn fork_room(&self, req: ForkRoomRequest) -> Result<ForkRoomResult> {
@@ -3945,6 +4385,7 @@ impl ParleyEngine {
             } else {
                 Some(source.custom_system_prompt.clone())
             },
+            collab_mode: Some(source.collab_mode),
         })?;
 
         // Carry per-member model / effort overrides from source room.
@@ -4121,21 +4562,32 @@ impl ParleyEngine {
         retry_since_msg_id: Option<i64>,
         initial_pairs: Vec<(Vendor, i64)>,
         mode: RoomTurnMode,
+        parallel_shared_write: bool,
         focus_files: Vec<String>,
         timeout_sec: Option<u64>,
     ) {
         let mut completed_initial: Vec<RoomMessageRecord> = Vec::new();
+        let concurrent_shared_write = parallel_shared_write && initial_pairs.len() > 1;
         let serial_initial = mode == RoomTurnMode::Write
+            && !parallel_shared_write
             && self
                 .inner
                 .storage
                 .get_room(&room_id)
                 .ok()
                 .flatten()
-                .map(|r| r.edit_mode == RoomEditMode::Direct)
+                .map(|r| {
+                    if r.repo_path.is_empty() || r.edit_mode == RoomEditMode::Direct {
+                        true
+                    } else {
+                        let (is_git, has_head) = fast_git_workspace_status(Path::new(&r.repo_path));
+                        !(is_git && has_head)
+                    }
+                })
                 .unwrap_or(false);
 
         if serial_initial {
+            let mut running_ceiling = trigger_msg_id;
             for (vendor, msg_id) in initial_pairs {
                 if ctrl.generation.load(Ordering::SeqCst) != my_generation {
                     ctrl.unregister_cancel(msg_id);
@@ -4161,15 +4613,19 @@ impl ParleyEngine {
                         &ctrl,
                         vendor,
                         msg_id,
-                        trigger_msg_id,
+                        running_ceiling,
                         retry_since_msg_id,
                         mode,
+                        false,
                         0,
                         &focus_files,
                         timeout_sec,
                     )
                     .await
                 {
+                    if done_msg.status == RoomMessageStatus::Done {
+                        running_ceiling = running_ceiling.max(done_msg.msg_id);
+                    }
                     completed_initial.push(done_msg);
                 }
             }
@@ -4189,6 +4645,7 @@ impl ParleyEngine {
                         trigger_msg_id,
                         retry_since_msg_id,
                         mode,
+                        concurrent_shared_write,
                         0,
                         &files_c,
                         timeout_sec,
@@ -4221,13 +4678,28 @@ impl ParleyEngine {
                 .filter(|m| m.enabled)
                 .map(|m| m.vendor)
                 .collect();
-            for msg in &completed_initial {
-                if msg.status == RoomMessageStatus::Done && msg.msg_id > ctrl.stopped_through() {
-                    if let Some(speaker) = msg.sender.as_vendor() {
-                        for next_v in resolve_auto_chat_targets(&msg.content_md, speaker, &enabled)
-                        {
-                            if !queue.iter().any(|(v, _, _)| *v == next_v) {
-                                queue.push_back((next_v, msg.msg_id, batch_max_msg_id));
+            // Pause auto-chat when ANY reply in this batch presents an interactive choice card
+            // waiting for the user's decision, so peers don't chat past an unanswered prompt.
+            let waiting_for_user_choice = completed_initial.iter().any(|m| {
+                m.status == RoomMessageStatus::Done && contains_choice_block(&m.content_md)
+            });
+            if !waiting_for_user_choice {
+                for msg in &completed_initial {
+                    if msg.status == RoomMessageStatus::Done && msg.msg_id > ctrl.stopped_through() {
+                        if let Some(speaker) = msg.sender.as_vendor() {
+                            for next_v in resolve_auto_chat_targets(&msg.content_md, speaker, &enabled)
+                            {
+                                // In serial shared-folder turns, later members in `completed_initial`
+                                // already saw earlier members' replies; don't wake them twice.
+                                let already_answered = serial_initial
+                                    && completed_initial.iter().any(|later| {
+                                        later.sender.as_vendor() == Some(next_v)
+                                            && later.msg_id > msg.msg_id
+                                            && later.status == RoomMessageStatus::Done
+                                    });
+                                if !already_answered && !queue.iter().any(|(v, _, _)| *v == next_v) {
+                                    queue.push_back((next_v, msg.msg_id, batch_max_msg_id));
+                                }
                             }
                         }
                     }
@@ -4243,7 +4715,9 @@ impl ParleyEngine {
             let Ok(Some(room)) = self.inner.storage.get_room(&room_id) else {
                 break;
             };
-            if !room.auto_chat_enabled || round >= room.auto_chat_max_rounds {
+            if !room.auto_chat_enabled
+                || (room.auto_chat_max_rounds > 0 && round >= room.auto_chat_max_rounds)
+            {
                 break;
             }
             let enabled: Vec<Vendor> = self
@@ -4259,7 +4733,7 @@ impl ParleyEngine {
                 continue;
             }
 
-            round += 1;
+            round = round.saturating_add(1);
             ctrl.auto_chat_round.store(round, Ordering::SeqCst);
             self.inner.events.emit(
                 "room.auto_chat.state",
@@ -4273,12 +4747,12 @@ impl ParleyEngine {
                 &room_id,
             );
 
+            let auto_mode = mode;
             let Ok(placeholder) = self.inner.storage.insert_room_message(&NewRoomMessage {
                 room_id: room_id.clone(),
                 sender: RoomSender::Vendor(next_vendor),
                 status: RoomMessageStatus::Queued,
-                // Auto-chat turns are STRICTLY read-only per user decision.
-                mode: RoomTurnMode::Readonly,
+                mode: auto_mode,
                 content_md: String::new(),
                 mentions: Vec::new(),
                 reply_to_msg_id: Some(reply_to_id),
@@ -4301,7 +4775,8 @@ impl ParleyEngine {
                     placeholder.msg_id,
                     ceiling_id.max(reply_to_id),
                     None,
-                    RoomTurnMode::Readonly,
+                    auto_mode,
+                    false,
                     round,
                     &[],
                     timeout_sec,
@@ -4317,6 +4792,10 @@ impl ParleyEngine {
             if ctrl.generation.load(Ordering::SeqCst) != my_generation
                 || done_msg.msg_id <= ctrl.stopped_through()
             {
+                break;
+            }
+            if contains_choice_block(&done_msg.content_md) {
+                // Stop auto-chat cleanly once a peer asks the user to pick options.
                 break;
             }
             for handoff in resolve_auto_chat_targets(&done_msg.content_md, next_vendor, &enabled) {
@@ -4354,6 +4833,7 @@ impl ParleyEngine {
         ceiling_msg_id: i64,
         retry_since_msg_id: Option<i64>,
         mode: RoomTurnMode,
+        parallel_shared_write: bool,
         auto_round: u8,
         focus_files: &[String],
         timeout_sec: Option<u64>,
@@ -4368,6 +4848,7 @@ impl ParleyEngine {
                 ceiling_msg_id,
                 retry_since_msg_id,
                 mode,
+                parallel_shared_write,
                 auto_round,
                 focus_files,
                 timeout_sec,
@@ -4416,6 +4897,7 @@ impl ParleyEngine {
         ceiling_msg_id: i64,
         retry_since_msg_id: Option<i64>,
         mode: RoomTurnMode,
+        parallel_shared_write: bool,
         auto_round: u8,
         focus_files: &[String],
         timeout_sec: Option<u64>,
@@ -4431,7 +4913,7 @@ impl ParleyEngine {
             return Err(ParleyError::Cancelled("Cancelled".to_string()));
         }
 
-        let Some(room) = self.inner.storage.get_room(room_id)? else {
+        let Some(mut room) = self.inner.storage.get_room(room_id)? else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
         let Some(member) = self.inner.storage.get_room_member(room_id, vendor)? else {
@@ -4447,33 +4929,61 @@ impl ParleyEngine {
             .collect();
 
         let cfg = self.config_snapshot();
-        let is_pure_chat = room.repo_path.is_empty();
+        let is_default_ws = room.repo_path.is_empty();
         let repo_path = PathBuf::from(&room.repo_path);
-        let branch_name = if member.branch_name.is_empty() && !is_pure_chat {
-            format!("parley/{}-{}", room_id, vendor.as_str())
+        let (ws_is_git, ws_has_head) = if is_default_ws {
+            (false, false)
         } else {
+            let is_git = is_git_repo(&repo_path);
+            let has_head = is_git && resolve_commit(&repo_path, "HEAD").is_some();
+            (is_git, has_head)
+        };
+        room.is_git_repo = ws_is_git;
+        room.has_git_head = ws_has_head;
+        let is_plain_folder = is_default_ws || !ws_is_git;
+        let effective_isolated_git =
+            !is_plain_folder && ws_has_head && room.edit_mode == RoomEditMode::Isolated;
+        let effective_folder_path = if is_default_ws {
+            cfg.rooms_dir().join(room_id).join("workspace")
+        } else {
+            repo_path.clone()
+        };
+        let branch_name = if member.branch_name.is_empty() && effective_isolated_git {
+            format!("parley/{}-{}", room_id, vendor.as_str())
+        } else if effective_isolated_git {
             member.branch_name.clone()
+        } else {
+            String::new()
         };
 
         // Acquire the fine-grained workspace/repository lock according to room mode BEFORE
         // loading `.parley.toml` trust state so we never read a partially written or raced config.
-        let _slot_guard = if !is_pure_chat && room.edit_mode == RoomEditMode::Isolated {
+        let _slot_guard = if effective_isolated_git {
             let slot_lock = self.slot_resource_lock(&repo_path, vendor);
             Some(slot_lock.lock_owned().await)
         } else {
             None
         };
-        let direct_rw = if !is_pure_chat && room.edit_mode == RoomEditMode::Direct {
-            Some(self.direct_repo_rwlock(&repo_path))
+        let direct_rw = if !effective_isolated_git {
+            Some(self.direct_repo_rwlock(&effective_folder_path))
         } else {
             None
         };
+        let shared_parallel_edit =
+            parallel_shared_write && !effective_isolated_git && mode == RoomTurnMode::Write;
         let _direct_read_guard = match (&direct_rw, mode) {
             (Some(rw), RoomTurnMode::Readonly) => Some(rw.clone().read_owned().await),
+            (Some(rw), RoomTurnMode::Write) if shared_parallel_edit => {
+                // Parallel development on a shared folder: allow multiple AI writers concurrently
+                // while still blocking exclusive ops (revert / rewind / git abort).
+                Some(rw.clone().read_owned().await)
+            }
             _ => None,
         };
         let _direct_write_guard = match (&direct_rw, mode) {
-            (Some(rw), RoomTurnMode::Write) => Some(rw.clone().write_owned().await),
+            (Some(rw), RoomTurnMode::Write) if !shared_parallel_edit => {
+                Some(rw.clone().write_owned().await)
+            }
             _ => None,
         };
 
@@ -4481,7 +4991,7 @@ impl ParleyEngine {
             return Err(ParleyError::Cancelled("Cancelled".to_string()));
         }
 
-        let (repo_cfg, untrusted_cfg_warning) = if is_pure_chat {
+        let (repo_cfg, untrusted_cfg_warning) = if is_default_ws {
             (RepoConfig::default(), None)
         } else {
             RepoConfig::load_for_run(&cfg, &repo_path)
@@ -4502,6 +5012,7 @@ impl ParleyEngine {
         let mut isolated_readonly_had_overlay = false;
         let mut isolated_ro_pre_head: Option<String> = None;
         let mut pure_chat_baseline: Option<HashMap<String, Vec<u8>>> = None;
+        let mut plain_folder_baseline: Option<std::collections::BTreeMap<String, String>> = None;
         let mut direct_baseline: Option<std::collections::BTreeMap<String, String>> = None;
         let mut direct_pre_tracked: BTreeSet<String> = BTreeSet::new();
         let mut direct_pre_backups: HashMap<String, String> = HashMap::new();
@@ -4517,12 +5028,25 @@ impl ParleyEngine {
         let mut isolated_dirty_note: Option<String> = None;
 
         let turn_started_at = Instant::now();
-        let target_cwd: PathBuf = if is_pure_chat {
-            let ws = cfg.rooms_dir().join(room_id).join("workspace");
-            std::fs::create_dir_all(&ws)?;
-            pure_chat_baseline = Some(dir_fingerprint(&ws));
-            ws
-        } else if room.edit_mode == RoomEditMode::Isolated {
+        let target_cwd: PathBuf = if is_plain_folder {
+            std::fs::create_dir_all(&effective_folder_path)?;
+            if is_default_ws && mode == RoomTurnMode::Readonly {
+                pure_chat_baseline = Some(dir_fingerprint(&effective_folder_path));
+            } else if !shared_parallel_edit {
+                let dir_c = effective_folder_path.clone();
+                let snap_dir = room_data_dir.join("snapshots").join(format!("msg_{msg_id}"));
+                direct_snap_dir = Some(snap_dir.clone());
+                let (fp, backups, warns) = tokio::task::spawn_blocking(move || {
+                    snapshot_plain_folder_pre(&dir_c, &snap_dir)
+                })
+                .await
+                .map_err(|e| ParleyError::Git(format!("folder snapshot join error: {e}")))??;
+                plain_folder_baseline = Some(fp);
+                direct_pre_backups = backups;
+                pre_warnings.extend(warns);
+            }
+            effective_folder_path.clone()
+        } else if effective_isolated_git {
             let eng = self.clone();
             let cfg_c = cfg.clone();
             let rp = repo_path.clone();
@@ -4632,6 +5156,10 @@ impl ParleyEngine {
                 pre_warnings.extend(warns);
                 wt_path
             }
+        } else if shared_parallel_edit {
+            // Direct Git repo under parallel dev: multiple members edit concurrently without
+            // racing single-writer pre-turn snapshots.
+            repo_path.clone()
         } else {
             // Direct mode: cwd is always the bound repository path.
             let rp = repo_path.clone();
@@ -4749,8 +5277,12 @@ impl ParleyEngine {
                 handoff_reason = Some(HandoffReason::ColdResetModeSwitch);
             }
 
-            if vendor == Vendor::Agy && !member.native_session_id.is_empty() {
-                let threshold = agy_rollover_threshold(&cfg);
+            if !member.native_session_id.is_empty() {
+                let threshold = match vendor {
+                    Vendor::Agy => agy_rollover_threshold(&cfg),
+                    Vendor::Claude => cfg.claude_autocompact_tokens,
+                    Vendor::Codex => 0,
+                };
                 if threshold > 0 && member.last_turn_context_tokens >= threshold {
                     let old_sid = member.native_session_id.clone();
                     let old_ctx = member.last_turn_context_tokens;
@@ -4759,7 +5291,11 @@ impl ParleyEngine {
                         .await;
                     self.inner.storage.clear_room_member_session(room_id, vendor)?;
                     clear_member_session_local(&mut member);
-                    handoff_reason = Some(HandoffReason::AgyAutoRollover);
+                    handoff_reason = Some(if vendor == Vendor::Agy {
+                        HandoffReason::AgyAutoRollover
+                    } else {
+                        HandoffReason::ManualCompact
+                    });
                     self.push_info_step(
                         room_id,
                         msg_id,
@@ -4767,7 +5303,8 @@ impl ParleyEngine {
                         &step_counter,
                         "Context rollover",
                         &format!(
-                            "Antigravity context reached {old_ctx} tokens (threshold {threshold}); continued in a fresh session with a budgeted room handoff."
+                            "{} context reached {old_ctx} tokens (threshold {threshold}); continued in a fresh session with a budgeted room handoff.",
+                            vendor.display_name()
                         ),
                     );
                     rollover_info = Some((old_sid, old_ctx, "threshold"));
@@ -4962,7 +5499,7 @@ impl ParleyEngine {
 
             let timeout = resolve_effective_req_timeout_sec(
                 &cfg,
-                if is_pure_chat { None } else { Some(&repo_path) },
+                if is_default_ws { None } else { Some(&repo_path) },
                 &repo_cfg,
                 untrusted_cfg_warning.as_deref(),
                 timeout_sec,
@@ -5060,9 +5597,14 @@ impl ParleyEngine {
                     model: model.clone(),
                     effort: effort.clone(),
                     extra_allowed_cmds: extra_allowed_cmds.clone(),
-                    skip_git_repo_check: is_pure_chat,
+                    skip_git_repo_check: is_plain_folder,
                     stream_partial_text: true,
-                    disable_all_tools: is_pure_chat,
+                    disable_all_tools: is_default_ws
+                        && mode == RoomTurnMode::Readonly
+                        && pure_chat_baseline
+                            .as_ref()
+                            .map(|b| b.is_empty())
+                            .unwrap_or(false),
                     system_prompt: Some(built.system_protocol),
                     ephemeral_session: false,
                     cancel: Some(cancel_flag.clone()),
@@ -5152,7 +5694,7 @@ impl ParleyEngine {
             // Post-turn workspace hygiene, safety scanning, tests, and card attachment building.
             let mut attachment: Option<RoomAttachment> = None;
 
-            if is_pure_chat {
+            if is_default_ws && mode == RoomTurnMode::Readonly {
                 if let Some(before_files) = pure_chat_baseline {
                     // Serialize the short check+revert window per room and only revert files this
                     // turn changed relative to its own snapshot (parallel siblings share the folder).
@@ -5171,7 +5713,7 @@ impl ParleyEngine {
                             changed_files: touched.clone(),
                             reverted: true,
                             warnings: vec![format!(
-                                "纯讨论模式下 {} 尝试写入 {} 个文件，已自动清理。",
+                                "只读讨论模式下 {} 尝试写入 {} 个文件，已自动清理。",
                                 vendor.display_name(),
                                 touched.len()
                             )],
@@ -5179,7 +5721,237 @@ impl ParleyEngine {
                         });
                     }
                 }
-            } else if room.edit_mode == RoomEditMode::Isolated && mode == RoomTurnMode::Readonly {
+            } else if is_plain_folder {
+                if let Some(baseline) = plain_folder_baseline {
+                    let folder_key = repo_slug(&target_cwd);
+                    let _folder_ro_guard = if mode == RoomTurnMode::Readonly {
+                        Some(
+                            self.resource_lock(&format!("directro:{folder_key}"))
+                                .lock_owned()
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    let dir_c = target_cwd.clone();
+                    let after = tokio::task::spawn_blocking(move || plain_folder_fingerprint(&dir_c))
+                        .await
+                        .unwrap_or_default();
+
+                    let mut wt_added_or_modified = Vec::new();
+                    let mut wt_deleted = Vec::new();
+                    for (rel, hash) in &after {
+                        if baseline.get(rel) != Some(hash) {
+                            wt_added_or_modified.push(rel.clone());
+                        }
+                    }
+                    for rel in baseline.keys() {
+                        if !after.contains_key(rel) {
+                            wt_deleted.push(rel.clone());
+                        }
+                    }
+                    wt_added_or_modified.sort();
+                    wt_deleted.sort();
+
+                    let mut wt_touched = wt_added_or_modified.clone();
+                    wt_touched.extend(wt_deleted.iter().cloned());
+                    wt_touched.sort();
+                    wt_touched.dedup();
+
+                    let empty_tracked: BTreeSet<String> = BTreeSet::new();
+                    if mode == RoomTurnMode::Readonly {
+                        let reported = direct_ro_reported_since(&folder_key, turn_started_at);
+                        wt_touched.retain(|rel| match reported.get(rel) {
+                            Some(Some(prev_hash)) => {
+                                disk_file_hash_or_missing(&target_cwd.join(rel)).as_deref()
+                                    != Some(prev_hash.as_str())
+                            }
+                            _ => true,
+                        });
+                        if !wt_touched.is_empty() {
+                            let entries = build_direct_revert_entries(
+                                &target_cwd,
+                                &wt_touched,
+                                &baseline,
+                                &empty_tracked,
+                                &direct_pre_backups,
+                            );
+                            let log_pairs: Vec<(String, ReportedHash)> = entries
+                                .iter()
+                                .map(|e| (e.rel.clone(), e.after_hash.clone()))
+                                .collect();
+                            record_direct_ro_reports(&folder_key, &log_pairs);
+
+                            let scratch = room_data_dir.join(format!("diff_tmp_{msg_id}"));
+                            let dir_diff = target_cwd.clone();
+                            let entries_c = entries.clone();
+                            let raw_diff = tokio::task::spawn_blocking(move || {
+                                let d = build_direct_turn_diff(&dir_diff, &entries_c, &scratch);
+                                let _ = std::fs::remove_dir_all(&scratch);
+                                d
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or_default();
+                            let parsed = parse_unified_diff(&raw_diff, 2000);
+
+                            let diff_path_str = if !raw_diff.trim().is_empty() {
+                                let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
+                                if std::fs::write(&diff_path, raw_diff.as_bytes()).is_ok() {
+                                    diff_path.to_string_lossy().to_string()
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            };
+                            let manifest_path =
+                                room_data_dir.join(format!("msg_{msg_id}_revert.json"));
+                            let has_backup_refs =
+                                entries.iter().any(|e| !e.pre_backup_path.is_empty());
+                            let manifest = DirectRevertManifest {
+                                repo_path: target_cwd_str.clone(),
+                                msg_id,
+                                entries,
+                                ..Default::default()
+                            };
+                            let manifest_saved = serde_json::to_vec_pretty(&manifest)
+                                .ok()
+                                .map(|bytes| std::fs::write(&manifest_path, bytes).is_ok())
+                                .unwrap_or(false);
+                            if manifest_saved && has_backup_refs {
+                                keep_direct_snap = true;
+                            }
+                            let mut warns = pre_warnings.clone();
+                            warns.push(format!(
+                                "只读讨论期间工作目录里有 {} 个文件变了。可能是 {} 越权写入，也可能是你自己在编辑器里改的，Parley 没有自动撤回。确认是 AI 改的，再点「撤回这些改动」。",
+                                wt_touched.len(),
+                                vendor.display_name()
+                            ));
+                            attachment = Some(RoomAttachment {
+                                kind: "readonly_violation".to_string(),
+                                edit_mode: RoomEditMode::Direct,
+                                repo_path: target_cwd_str.clone(),
+                                diff_path: diff_path_str,
+                                direct_snapshot_path: if manifest_saved {
+                                    manifest_path.to_string_lossy().to_string()
+                                } else {
+                                    String::new()
+                                },
+                                total_files: parsed.total_files,
+                                total_additions: parsed.total_additions,
+                                total_deletions: parsed.total_deletions,
+                                changed_files: wt_touched,
+                                reverted: false,
+                                warnings: warns,
+                                ..Default::default()
+                            });
+                        }
+                    } else if !wt_touched.is_empty() {
+                        let (hard_blocks, mut scan_warnings) = scan_direct_paths(
+                            &target_cwd,
+                            &wt_added_or_modified,
+                            &wt_deleted,
+                            &repo_cfg,
+                        );
+                        scan_warnings.extend(pre_warnings);
+
+                        let entries = build_direct_revert_entries(
+                            &target_cwd,
+                            &wt_touched,
+                            &baseline,
+                            &empty_tracked,
+                            &direct_pre_backups,
+                        );
+                        let manifest = DirectRevertManifest {
+                            repo_path: target_cwd_str.clone(),
+                            msg_id,
+                            entries: entries.clone(),
+                            ..Default::default()
+                        };
+                        let scratch = room_data_dir.join(format!("diff_tmp_{msg_id}"));
+                        let dir_diff = target_cwd.clone();
+                        let entries_c = entries.clone();
+                        let raw_diff = tokio::task::spawn_blocking(move || {
+                            let d = build_direct_turn_diff(&dir_diff, &entries_c, &scratch);
+                            let _ = std::fs::remove_dir_all(&scratch);
+                            d
+                        })
+                        .await
+                        .map_err(|e| ParleyError::Git(format!("folder diff join error: {e}")))??;
+
+                        if !hard_blocks.is_empty() {
+                            let blocked_path =
+                                room_data_dir.join(format!("msg_{msg_id}_blocked.patch"));
+                            let saved_blocked = if !raw_diff.is_empty() {
+                                std::fs::write(&blocked_path, raw_diff.as_bytes()).is_ok()
+                            } else {
+                                false
+                            };
+                            if !manifest.entries.is_empty() {
+                                let manifest_c = manifest.clone();
+                                let (_, _, rev_warns) = tokio::task::spawn_blocking(move || {
+                                    apply_direct_revert_manifest(&manifest_c)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                scan_warnings.extend(rev_warns);
+                            }
+                            attachment = Some(RoomAttachment {
+                                kind: "safety_blocked".to_string(),
+                                edit_mode: RoomEditMode::Direct,
+                                repo_path: target_cwd_str.clone(),
+                                changed_files: wt_touched,
+                                hard_blocks,
+                                warnings: scan_warnings,
+                                blocked_patch_path: if saved_blocked {
+                                    blocked_path.to_string_lossy().to_string()
+                                } else {
+                                    String::new()
+                                },
+                                ..Default::default()
+                            });
+                        } else {
+                            let diff_path_str = if !raw_diff.trim().is_empty() {
+                                let diff_path = room_data_dir.join(format!("msg_{msg_id}.diff"));
+                                std::fs::write(&diff_path, raw_diff.as_bytes())?;
+                                diff_path.to_string_lossy().to_string()
+                            } else {
+                                String::new()
+                            };
+                            let manifest_path =
+                                room_data_dir.join(format!("msg_{msg_id}_revert.json"));
+                            std::fs::write(
+                                &manifest_path,
+                                serde_json::to_vec_pretty(&manifest)?,
+                            )?;
+                            if entries.iter().any(|e| !e.pre_backup_path.is_empty()) {
+                                keep_direct_snap = true;
+                            }
+                            let parsed = parse_unified_diff(&raw_diff, 2000);
+                            let total_files = if parsed.total_files > 0 {
+                                parsed.total_files
+                            } else {
+                                wt_touched.len()
+                            };
+                            attachment = Some(RoomAttachment {
+                                kind: "code_change".to_string(),
+                                edit_mode: RoomEditMode::Direct,
+                                repo_path: target_cwd_str.clone(),
+                                diff_path: diff_path_str,
+                                direct_snapshot_path: manifest_path.to_string_lossy().to_string(),
+                                total_files,
+                                total_additions: parsed.total_additions,
+                                total_deletions: parsed.total_deletions,
+                                changed_files: wt_touched,
+                                warnings: scan_warnings,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            } else if effective_isolated_git && mode == RoomTurnMode::Readonly {
                 if let Some(baseline) = isolated_readonly_baseline {
                     let wt_c = target_cwd.clone();
                     let br_c = branch_name.clone();
@@ -5267,7 +6039,7 @@ impl ParleyEngine {
                         });
                     }
                 }
-            } else if room.edit_mode == RoomEditMode::Isolated && mode == RoomTurnMode::Write {
+            } else if effective_isolated_git && mode == RoomTurnMode::Write {
                 let wt_c = target_cwd.clone();
                 let job_tag = format!("{room_id}_m{msg_id}");
                 let rcfg = repo_cfg.clone();
@@ -5404,7 +6176,13 @@ impl ParleyEngine {
                     let mut test_exit_code = None;
                     let mut test_output = String::new();
                     if !repo_cfg.test_cmd.trim().is_empty() && !interrupted {
-                        let env = build_seat_env(&cfg.hooks_dir(), vendor.as_str(), port, None)?;
+                        let env = build_seat_env_with_options(
+                            &cfg.hooks_dir(),
+                            vendor.as_str(),
+                            port,
+                            None,
+                            false,
+                        )?;
                         let cmd_str = repo_cfg.test_cmd.clone();
                         let wt_test = target_cwd.clone();
                         let cancel_c = cancel_flag.clone();
@@ -5483,7 +6261,7 @@ impl ParleyEngine {
                         ..Default::default()
                     });
                 }
-            } else if room.edit_mode == RoomEditMode::Direct {
+            } else {
                 if let Some(baseline) = direct_baseline {
                     // Read-only Direct turns run concurrently under the shared repo read lock:
                     // serialize the post-turn check+revert per repository.
@@ -6778,7 +7556,13 @@ impl ParleyEngine {
                                 && !interrupted
                             {
                                 let env =
-                                    build_seat_env(&cfg.hooks_dir(), vendor.as_str(), port, None)?;
+                                    build_seat_env_with_options(
+                                        &cfg.hooks_dir(),
+                                        vendor.as_str(),
+                                        port,
+                                        None,
+                                        false,
+                                    )?;
                                 let cmd_str = repo_cfg.test_cmd.clone();
                                 let rp_test = repo_path.clone();
                                 let cancel_c = cancel_flag.clone();
@@ -6987,7 +7771,7 @@ impl ParleyEngine {
                 &RoomMemberUpdateFields {
                     native_session_id: new_session_id,
                     session_cwd,
-                    branch_name: if !is_pure_chat {
+                    branch_name: if effective_isolated_git {
                         Some(branch_name)
                     } else {
                         None
@@ -8015,6 +8799,14 @@ impl ParleyEngine {
         }
 
         let norm_repo = normalize_path(Path::new(&room.repo_path));
+        if !is_git_repo(&norm_repo) {
+            return Ok(RoomWorkspaceHealth {
+                room_id: room.room_id,
+                repo_path: norm_repo.to_string_lossy().to_string(),
+                paused_git_op: None,
+                broken_slots: Vec::new(),
+            });
+        }
         let repo_key = norm_repo.to_string_lossy().to_string();
         let paused_git_op = if norm_repo.is_dir() {
             detect_paused_git_op(&norm_repo).map(|kind| PausedGitOp {
@@ -8153,6 +8945,11 @@ impl ParleyEngine {
         }
 
         let norm_repo = normalize_path(Path::new(&room.repo_path));
+        if !is_git_repo(&norm_repo) {
+            return Err(ParleyError::InvalidInput(
+                "Room folder is not a Git repository; no worktree slot to recover".to_string(),
+            ));
+        }
         let repo_key = norm_repo.to_string_lossy().to_string();
         let slot_lock = self.slot_resource_lock(&norm_repo, vendor);
         let _slot_guard = slot_lock.lock().await;

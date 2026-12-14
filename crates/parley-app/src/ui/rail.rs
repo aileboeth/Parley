@@ -383,7 +383,7 @@ impl Workbench {
                             .bg(c(theme::p().TAG_BG))
                             .text_size(px(11.))
                             .text_color(c(theme::p().MUTED))
-                            .child(l.t("纯讨论", "talk")),
+                            .child(l.t("默认工作区", "workspace")),
                     )
                 })
                 .into_any_element()
@@ -481,8 +481,8 @@ impl Workbench {
                                         .hover(|s| s.bg(c(theme::p().SELECTED)))
                                         .when(self.room_menu.is_none(), |d| {
                                             d.tooltip(tip(l.t(
-                                                "重命名、归档或删除",
-                                                "Rename, archive or delete",
+                                                "群设置、重命名、归档或删除",
+                                                "Room settings, rename, archive or delete",
                                             )))
                                         })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -535,7 +535,7 @@ impl Workbench {
         let deleting = menu.deleting;
 
         let vp = window.viewport_size();
-        let menu_h = if confirm_delete { px(214.) } else { px(162.) };
+        let menu_h = if confirm_delete { px(244.) } else { px(194.) };
         let top = menu.anchor.y.clamp(px(48.), (vp.height - menu_h - px(12.)).max(px(48.)));
         let left = menu.anchor.x.clamp(px(16.), px(236.));
 
@@ -560,6 +560,7 @@ impl Workbench {
                 .child(label)
         };
 
+        let rid_settings = rid.clone();
         let rid_rename = rid.clone();
         let rid_archive = rid.clone();
         let rid_fork = rid.clone();
@@ -586,6 +587,14 @@ impl Workbench {
                     }
                 }
             }))
+            .child(
+                menu_item("rmenu-settings", "sliders", l.t("群设置", "Room settings"), false).on_click(
+                    cx.listener(move |wb, _, window, cx| {
+                        wb.room_menu = None;
+                        wb.open_edit_room_by_id(rid_settings.clone(), window, cx);
+                    }),
+                ),
+            )
             .child(
                 menu_item("rmenu-rename", "pencil", l.t("重命名", "Rename"), false).on_click(
                     cx.listener(move |wb, _, window, cx| {
@@ -690,16 +699,139 @@ impl Workbench {
     fn render_vendor_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
         let doctor = self.doctor.ready();
-        let agy_quota = self.usage.ready().and_then(|u| {
+        let usage = self.usage.ready();
+        let active_agy_model = self
+            .room
+            .as_ref()
+            .and_then(|rv| rv.member(Vendor::Agy))
+            .map(|m| m.model.as_str())
+            .unwrap_or("");
+        let agy_pool = parley_core::usage::agy_pool_for_model(active_agy_model);
+        let agy_quota = usage.and_then(|u| {
             if !u.agy.available {
                 return None;
             }
-            u.agy
-                .quotas
-                .iter()
-                .filter_map(|q| q.remaining_pct)
-                .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            parley_core::usage::agy_pool_remaining_pct(&u.agy.quotas, agy_pool)
         });
+        let vendor_quota_summary = |v: Vendor| -> (Option<String>, Option<String>) {
+            let Some(u) = usage else { return (None, None) };
+            match v {
+                Vendor::Agy => {
+                    if !u.agy.available {
+                        return (None, None);
+                    }
+                    let pill = agy_quota.map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
+                    let fmt_pool = |pool: parley_core::usage::AgyQuotaPool, title: &str| -> Option<String> {
+                        let rows = parley_core::usage::agy_pool_rows(&u.agy.quotas, pool);
+                        if rows.is_empty() {
+                            return None;
+                        }
+                        let parts: Vec<String> = rows
+                            .iter()
+                            .filter_map(|r| {
+                                let pct = r.remaining_pct?;
+                                let m = r.metric.to_ascii_lowercase();
+                                let lbl = if m.contains("five") || m.contains("5") {
+                                    l.t("5小时", "5h")
+                                } else if m.contains("week") || m.contains("7") {
+                                    l.t("每周", "weekly")
+                                } else {
+                                    r.metric.as_str()
+                                };
+                                Some(format!("{lbl} {pct:.0}%"))
+                            })
+                            .collect();
+                        (!parts.is_empty()).then(|| format!("{title}：{}", parts.join(" · ")))
+                    };
+                    let mut lines = Vec::new();
+                    if let Some(g) = fmt_pool(parley_core::usage::AgyQuotaPool::Gemini, "Gemini") {
+                        lines.push(g);
+                    }
+                    if let Some(c) = fmt_pool(parley_core::usage::AgyQuotaPool::ClaudeAndGpt, "Claude/GPT") {
+                        lines.push(c);
+                    }
+                    let detail = (!lines.is_empty()).then(|| lines.join("\n"));
+                    (pill, detail)
+                }
+                Vendor::Claude => {
+                    let q = &u.claude;
+                    if q.available && !q.windows.is_empty() {
+                        let min_pct = q
+                            .windows
+                            .iter()
+                            .map(|w| w.remaining_pct)
+                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let pill = min_pct.map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
+                        let parts: Vec<String> = q
+                            .windows
+                            .iter()
+                            .map(|w| {
+                                let lbl = match w.label.as_str() {
+                                    "5h" => l.t("5小时", "5h"),
+                                    "weekly" => l.t("每周", "weekly"),
+                                    other => other,
+                                };
+                                format!("{lbl} {:.0}%", w.remaining_pct)
+                            })
+                            .collect();
+                        let prefix = if q.plan.is_empty() {
+                            l.t("额度", "Quota").to_string()
+                        } else {
+                            format!("{}（{}）", l.t("额度", "Quota"), q.plan)
+                        };
+                        (pill, Some(format!("{prefix}：{}", parts.join(" · "))))
+                    } else if q.status == "no_proxy" {
+                        (None, Some(l.t("未检测到本地代理端口（不直连查询额度）", "No local proxy found (never probes directly)").to_string()))
+                    } else if q.status == "rate_limited" {
+                        (None, Some(l.t("额度查询触发限频，稍后自动重试", "Quota check rate-limited; backing off").to_string()))
+                    } else {
+                        (None, None)
+                    }
+                }
+                Vendor::Codex => {
+                    let q = &u.codex;
+                    if q.available && !q.windows.is_empty() {
+                        let min_pct = q
+                            .windows
+                            .iter()
+                            .map(|w| w.remaining_pct)
+                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let pill = min_pct.map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
+                        let parts: Vec<String> = q
+                            .windows
+                            .iter()
+                            .map(|w| {
+                                let lbl = match w.label.as_str() {
+                                    "5h" => l.t("5小时", "5h"),
+                                    "weekly" => l.t("每周", "weekly"),
+                                    other => other,
+                                };
+                                format!("{lbl} {:.0}%", w.remaining_pct)
+                            })
+                            .collect();
+                        (pill, Some(format!("{}：{}", l.t("额度", "Quota"), parts.join(" · "))))
+                    } else if q.status == "custom_provider" {
+                        (
+                            Some(l.t("自定义 API", "Custom API").to_string()),
+                            Some(match l {
+                                Lang::Zh => format!(
+                                    "使用自定义服务商（{}），按 API 计费，无 ChatGPT 订阅额度",
+                                    if q.plan.is_empty() { "API" } else { q.plan.as_str() }
+                                ),
+                                Lang::En => format!(
+                                    "Using custom provider ({}); no ChatGPT subscription quota",
+                                    if q.plan.is_empty() { "API" } else { q.plan.as_str() }
+                                ),
+                            }),
+                        )
+                    } else if q.status == "no_proxy" {
+                        (None, Some(l.t("未检测到本地代理端口（不直连查询额度）", "No local proxy found (never probes directly)").to_string()))
+                    } else {
+                        (None, None)
+                    }
+                }
+            }
+        };
         let mut list = div().flex().flex_col().pt(px(6.)).pb(px(4.)).border_t_1().border_color(c(theme::p().BORDER));
         for v in Vendor::ALL {
             let busy = self.vendor_busy(v);
@@ -723,13 +855,13 @@ impl Workbench {
             } else {
                 (l.t("空闲", "idle").to_string(), theme::p().FAINT)
             };
-            let quota = (v == Vendor::Agy).then_some(agy_quota).flatten().map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
+            let (quota, quota_tip) = vendor_quota_summary(v);
             let claude_isolated = v == Vendor::Claude && diag.and_then(|d| d.isolated_from_ide).unwrap_or(false);
             let login_cmd = diag
                 .and_then(|d| d.login_command.clone())
                 .unwrap_or_else(|| default_login_cmd(v).to_string());
             let default_m = default_model_hint(self.model_catalog_for(v));
-            let row_tip = if signed_out {
+            let base_tip = if signed_out {
                 if claude_isolated {
                     l.t(
                         "点击在内置终端运行 `claude auth login`（独立账号目录）",
@@ -753,6 +885,10 @@ impl Workbench {
             } else {
                 l.t("点击查看代理诊断与模型检测", "Click for agent diagnostics & models")
                     .to_string()
+            };
+            let row_tip = match quota_tip {
+                Some(qt) if !signed_out && !missing => format!("{qt}\n{base_tip}"),
+                _ => base_tip,
             };
 
             list = list.child(

@@ -407,18 +407,6 @@ async fn pure_discussion_room_incremental_sync_and_streaming() {
         .unwrap();
     let rid = created.room.room_id.clone();
 
-    // Writing in a pure discussion room is rejected cleanly.
-    let err = engine
-        .send_room_message(SendRoomMessageRequest {
-            room_id: rid.clone(),
-            text: "改一下代码".to_string(),
-            allow_write: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("Pure discussion"));
-
     // Turn 1: No @ mentions -> all 3 members respond in parallel.
     let r1 = engine
         .send_room_message(SendRoomMessageRequest {
@@ -563,7 +551,7 @@ async fn pure_discussion_room_incremental_sync_and_streaming() {
 }
 
 #[tokio::test]
-async fn auto_chat_respects_max_rounds_and_forces_readonly() {
+async fn auto_chat_supports_unlimited_rounds_explicit_cap_and_inherits_write_mode() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     std::fs::create_dir_all(&repo_dir).unwrap();
@@ -572,27 +560,37 @@ async fn auto_chat_respects_max_rounds_and_forces_readonly() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let cleanups = Arc::new(AtomicUsize::new(0));
 
-    // Endless ping-pong mentions: Claude -> Codex -> Agy -> Claude -> Codex ...
-    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
-        Ok(ok_turn(
-            Vendor::Claude,
-            "sid_c",
-            &format!("Claude round {idx}，请 @Codex 接着看"),
-        ))
+    // Bounded ping-pong that stops itself after 8 total replies so unlimited mode can be verified.
+    let total_calls = Arc::new(AtomicUsize::new(0));
+    let tc1 = total_calls.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, idx| {
+        let n = tc1.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = if n < 8 {
+            format!("Claude round {idx}，请 @Codex 接着看")
+        } else {
+            format!("Claude round {idx}，收尾完成")
+        };
+        Ok(ok_turn(Vendor::Claude, "sid_c", &text))
     });
-    let codex_fn: ScriptFn = Arc::new(|_req, idx| {
-        Ok(ok_turn(
-            Vendor::Codex,
-            "sid_x",
-            &format!("Codex round {idx}，请 @Antigravity 补充"),
-        ))
+    let tc2 = total_calls.clone();
+    let codex_fn: ScriptFn = Arc::new(move |_req, idx| {
+        let n = tc2.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = if n < 8 {
+            format!("Codex round {idx}，请 @Antigravity 补充")
+        } else {
+            format!("Codex round {idx}，收尾完成")
+        };
+        Ok(ok_turn(Vendor::Codex, "sid_x", &text))
     });
-    let agy_fn: ScriptFn = Arc::new(|_req, idx| {
-        Ok(ok_turn(
-            Vendor::Agy,
-            "sid_a",
-            &format!("Agy round {idx}，回给 @Claude"),
-        ))
+    let tc3 = total_calls.clone();
+    let agy_fn: ScriptFn = Arc::new(move |_req, idx| {
+        let n = tc3.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = if n < 8 {
+            format!("Agy round {idx}，回给 @Claude")
+        } else {
+            format!("Agy round {idx}，收尾完成")
+        };
+        Ok(ok_turn(Vendor::Agy, "sid_a", &text))
     });
 
     let engine = make_engine(
@@ -604,6 +602,7 @@ async fn auto_chat_respects_max_rounds_and_forces_readonly() {
         agy_fn,
     );
 
+    // 1. Explicit cap (`Some(3)`) still stops at 3 auto-chat rounds, inheriting write mode.
     let created = engine
         .create_room(CreateRoomRequest {
             title: "互聊测试".to_string(),
@@ -615,11 +614,10 @@ async fn auto_chat_respects_max_rounds_and_forces_readonly() {
         .unwrap();
     let rid = created.room.room_id;
 
-    // Even when user grants write for initial turn, all auto-chat rounds MUST stay read-only.
     engine
         .send_room_message(SendRoomMessageRequest {
             room_id: rid.clone(),
-            text: "@Claude 开始讨论".to_string(),
+            text: "@Claude 开始讨论并改代码".to_string(),
             allow_write: true,
             ..Default::default()
         })
@@ -637,17 +635,17 @@ async fn auto_chat_respects_max_rounds_and_forces_readonly() {
 
     {
         let recs = recorded.lock().unwrap();
-        // 1 initial (Claude, write) + 3 bounded auto-chat rounds (Codex, Agy, Claude — ALL readonly)
+        // 1 initial (Claude, write) + 3 bounded auto-chat rounds (inheriting write mode)
         assert_eq!(recs.len(), 4);
         assert_eq!(recs[0].vendor, Vendor::Claude);
         assert!(!recs[0].readonly);
 
         assert_eq!(recs[1].vendor, Vendor::Codex);
-        assert!(recs[1].readonly, "auto-chat round 1 MUST be read-only");
+        assert!(!recs[1].readonly, "auto-chat round 1 inherits write mode");
         assert_eq!(recs[2].vendor, Vendor::Agy);
-        assert!(recs[2].readonly, "auto-chat round 2 MUST be read-only");
+        assert!(!recs[2].readonly, "auto-chat round 2 inherits write mode");
         assert_eq!(recs[3].vendor, Vendor::Claude);
-        assert!(recs[3].readonly, "auto-chat round 3 MUST be read-only");
+        assert!(!recs[3].readonly, "auto-chat round 3 inherits write mode");
     }
 
     let detail = engine.get_room_detail(&rid, 50, None).unwrap();
@@ -661,9 +659,45 @@ async fn auto_chat_respects_max_rounds_and_forces_readonly() {
     assert_eq!(ai_msgs[1].auto_round, 1);
     assert_eq!(ai_msgs[2].auto_round, 2);
     assert_eq!(ai_msgs[3].auto_round, 3);
-    assert_eq!(ai_msgs[1].mode, RoomTurnMode::Readonly);
-    assert_eq!(ai_msgs[2].mode, RoomTurnMode::Readonly);
-    assert_eq!(ai_msgs[3].mode, RoomTurnMode::Readonly);
+    assert_eq!(ai_msgs[1].mode, RoomTurnMode::Write);
+    assert_eq!(ai_msgs[2].mode, RoomTurnMode::Write);
+    assert_eq!(ai_msgs[3].mode, RoomTurnMode::Write);
+
+    // 2. Default (`None` -> 0 = unlimited) runs past the old 6-round limit until AIs stop tagging.
+    total_calls.store(0, Ordering::SeqCst);
+    recorded.lock().unwrap().clear();
+    let unlimited = engine
+        .create_room(CreateRoomRequest {
+            title: "无限互聊测试".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unlimited.room.auto_chat_max_rounds, 0);
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: unlimited.room.room_id.clone(),
+            text: "@Claude 一直讨论到收尾".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let settled2 = engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: unlimited.room.room_id.clone(),
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert!(settled2.settled);
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        8,
+        "unlimited auto-chat must continue past 6 rounds until AIs stop @mentioning"
+    );
 
     engine.shutdown().await;
 }
@@ -1000,51 +1034,66 @@ async fn isolated_write_turn_flags_uncommitted_work_it_cannot_see() {
 /// Regression (review 2026-12-13): "allow code edits" without an @ in a Direct room made all
 /// members implement the same request one after another in the shared working tree.
 #[tokio::test]
-async fn direct_room_write_needs_exactly_one_member() {
+async fn direct_room_multi_member_writes_run_sequentially_with_peer_visibility() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     std::fs::create_dir_all(&repo_dir).unwrap();
     init_repo(&repo_dir);
-    let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+
+    let claude_fn: ScriptFn = Arc::new(|_req, _idx| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_c_seq",
+            "CLAUDE_FIRST_REPLY_TOKEN: created draft module",
+        ))
+    });
+    let codex_fn: ScriptFn = Arc::new(|_req, _idx| {
+        Ok(ok_turn(
+            Vendor::Codex,
+            "sid_x_seq",
+            "CODEX_SECOND_REPLY_TOKEN: reviewed Claude's draft",
+        ))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
     let rid = h
         .engine
         .create_room(CreateRoomRequest {
             repo_path: repo_dir.to_string_lossy().to_string(),
             edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Codex],
             ..Default::default()
         })
         .unwrap()
         .room
         .room_id;
-    let send = |text: &str, allow_write: bool| SendRoomMessageRequest {
-        room_id: rid.clone(),
-        text: text.to_string(),
-        allow_write,
-        ..Default::default()
-    };
 
-    let err = h.engine.send_room_message(send("implement it", true)).await.unwrap_err();
-    assert!(err.to_string().contains("only one member"), "{err}");
-    assert!(h.engine.send_room_message(send("@Claude @Codex implement it", true)).await.is_err());
-    assert_eq!(
-        h.engine.get_room_detail(&rid, 10, None).unwrap().messages.len(),
-        0,
-        "a rejected send leaves nothing in the timeline"
+    // Multi-member write in Direct mode succeeds WITHOUT mandatory @mention, executing sequentially.
+    let ok = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "implement it together".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok.targets, vec![Vendor::Claude, Vendor::Codex]);
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+
+    let recs = h.recorded.lock().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].vendor, Vendor::Claude);
+    assert_eq!(recs[1].vendor, Vendor::Codex);
+    assert!(
+        recs[1].prompt.contains("CLAUDE_FIRST_REPLY_TOKEN"),
+        "second member in sequential direct write must see the first member's reply: {}",
+        recs[1].prompt
     );
-
-    // One member may write; everyone may still discuss.
-    let ok = h.engine.send_room_message(send("@Claude implement it", true)).await.unwrap();
-    assert_eq!(ok.targets, vec![Vendor::Claude]);
-    h.engine
-        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
-        .await
-        .unwrap();
-    let ok = h.engine.send_room_message(send("thoughts?", false)).await.unwrap();
-    assert_eq!(ok.targets.len(), 3);
-    h.engine
-        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
-        .await
-        .unwrap();
+    drop(recs);
     h.engine.shutdown().await;
 }
 
@@ -8081,4 +8130,708 @@ async fn recover_room_slot_refuses_main_repo_or_out_of_jail_worktree_path() {
     );
 
     h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_folder_unborn_git_and_default_workspace_writes_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let recorded: Arc<Mutex<Vec<RecordedTurn>>> = Arc::new(Mutex::new(Vec::new()));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+
+    let claude_fn: ScriptFn = Arc::new(|req, _idx| {
+        if !req.readonly {
+            std::fs::write(req.cwd.join("created_by_ai.txt"), "hello world\n").unwrap();
+            let existing = req.cwd.join("notes.txt");
+            if existing.is_file() {
+                std::fs::write(&existing, "line 1\nline 2 edited\n").unwrap();
+            }
+        }
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sess-claude-folder",
+            "Done editing files.",
+        ))
+    });
+    let noop_fn: ScriptFn = Arc::new(|req, _idx| {
+        Ok(ok_turn(req.vendor, "sess-peer", "Noted."))
+    });
+
+    let engine = make_engine(
+        &tmp.path().join("home"),
+        recorded.clone(),
+        cleanups.clone(),
+        claude_fn,
+        noop_fn.clone(),
+        noop_fn,
+    );
+
+    // 1. Default workspace (no external folder bound): write enabled for single @Claude works,
+    //    produces a real code_change diff card, and reverts cleanly in one click.
+    let default_room = engine
+        .create_room(CreateRoomRequest {
+            title: "默认工作区可写测试".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let drid = default_room.room.room_id.clone();
+    assert!(!default_room.room.is_git_repo);
+    assert!(!default_room.room.has_git_head);
+
+    let sent_def = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: drid.clone(),
+            text: "@Claude create a scratch file".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let def_msg_id = sent_def.triggered_messages[0].msg_id;
+    let w_def = engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: drid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert!(w_def.settled);
+    let default_ws = tmp.path().join("home").join("rooms").join(&drid).join("workspace");
+    assert!(default_ws.join("created_by_ai.txt").is_file());
+    {
+        let recs = recorded.lock().unwrap();
+        let last = recs.last().unwrap();
+        assert!(!last.readonly);
+        assert!(last.skip_git_repo_check);
+        assert!(!last.disable_all_tools);
+    }
+    let def_detail = engine.get_room_detail(&drid, 20, None).unwrap();
+    let def_ai = def_detail
+        .messages
+        .iter()
+        .find(|m| m.msg_id == def_msg_id)
+        .unwrap();
+    let def_att = def_ai
+        .attachment
+        .as_ref()
+        .expect("default workspace write should produce code_change card");
+    assert_eq!(def_att.kind, "code_change");
+    assert!(def_att.changed_files.contains(&"created_by_ai.txt".to_string()));
+    assert!(!def_att.direct_snapshot_path.is_empty());
+
+    let rev_def = engine.revert_room_message(&drid, def_msg_id).await.unwrap();
+    assert!(rev_def.reverted);
+    assert!(!default_ws.join("created_by_ai.txt").exists());
+
+    // 2. Plain non-Git folder: register_repo, list_repo_files, create_room, write, diff, revert,
+    //    and optional init_room_git_repo upgrade all succeed seamlessly.
+    let plain_dir = tmp.path().join("plain_project");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::write(plain_dir.join("notes.txt"), "line 1\n").unwrap();
+
+    let reg = engine
+        .register_repo(&plain_dir.to_string_lossy(), "PlainProject")
+        .unwrap();
+    let live = reg.live.as_ref().unwrap();
+    assert!(!live.is_git_repo);
+    assert!(!live.has_commits);
+    let files = engine.list_repo_files(&reg.repo_id, "", 100).unwrap();
+    assert!(files.files.contains(&"notes.txt".to_string()));
+
+    let plain_room = engine
+        .create_room(CreateRoomRequest {
+            title: "普通目录小项目".to_string(),
+            repo_path: plain_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let prid = plain_room.room.room_id.clone();
+    assert!(!plain_room.room.is_git_repo);
+    assert!(!plain_room.room.has_git_head);
+    assert!(plain_room.room.base_branch.is_empty());
+
+    let health = engine.get_room_workspace_health(&prid).unwrap();
+    assert!(health.paused_git_op.is_none());
+    assert!(health.broken_slots.is_empty());
+
+    let sent_plain = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: prid.clone(),
+            text: "@Claude update notes and add file".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let plain_msg_id = sent_plain.triggered_messages[0].msg_id;
+    let w_plain = engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: prid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert!(w_plain.settled);
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("notes.txt")).unwrap(),
+        "line 1\nline 2 edited\n"
+    );
+    assert!(plain_dir.join("created_by_ai.txt").is_file());
+
+    let diff = engine.get_room_message_diff(&prid, plain_msg_id).unwrap();
+    assert!(diff.total_files >= 2);
+
+    let rev_plain = engine.revert_room_message(&prid, plain_msg_id).await.unwrap();
+    assert!(rev_plain.reverted);
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("notes.txt")).unwrap(),
+        "line 1\n"
+    );
+    assert!(!plain_dir.join("created_by_ai.txt").exists());
+
+    // Optional upgrade to Git with initial commit unlocks isolated Git status.
+    let upgraded = engine.init_room_git_repo(&prid).unwrap();
+    assert!(upgraded.is_git_repo);
+    assert!(upgraded.has_git_head);
+    assert!(!upgraded.base_branch.is_empty());
+
+    // 3. 0-commit unborn Git repo: binds cleanly without HEAD error and writes cleanly even when
+    //    edit_mode is Isolated (auto-falls back to Direct until first commit exists).
+    let unborn_dir = tmp.path().join("unborn_repo");
+    std::fs::create_dir_all(&unborn_dir).unwrap();
+    run_git(&unborn_dir, &["init"], true).unwrap();
+
+    let unborn_reg = engine
+        .register_repo(&unborn_dir.to_string_lossy(), "UnbornRepo")
+        .unwrap();
+    assert!(unborn_reg.live.as_ref().unwrap().is_git_repo);
+    assert!(!unborn_reg.live.as_ref().unwrap().has_commits);
+
+    let unborn_room = engine
+        .create_room(CreateRoomRequest {
+            title: "空Git仓库测试".to_string(),
+            repo_path: unborn_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Isolated,
+            ..Default::default()
+        })
+        .unwrap();
+    let urid = unborn_room.room.room_id.clone();
+    assert!(unborn_room.room.is_git_repo);
+    assert!(!unborn_room.room.has_git_head);
+
+    let sent_unborn = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: urid.clone(),
+            text: "@Claude write initial file".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let w_unborn = engine
+        .wait_for_room(RoomWaitRequest {
+            room_id: urid.clone(),
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert!(w_unborn.settled);
+    assert!(unborn_dir.join("created_by_ai.txt").is_file());
+    let unborn_detail = engine.get_room_detail(&urid, 10, None).unwrap();
+    let unborn_ai = unborn_detail
+        .messages
+        .iter()
+        .find(|m| m.msg_id == sent_unborn.triggered_messages[0].msg_id)
+        .unwrap();
+    assert_eq!(unborn_ai.status, RoomMessageStatus::Done);
+    assert_eq!(
+        unborn_ai.attachment.as_ref().map(|a| a.kind.as_str()),
+        Some("code_change")
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rewind_reverts_files_cleans_sessions_restores_text_and_choices_pause_auto_chat() {
+    let tmp = TempDir::new().unwrap();
+    let plain_dir = tmp.path().join("project_plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::write(plain_dir.join("note.txt"), "initial\n").unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+
+    // Turn 1: Antigravity tags backticked `@Claude` -> auto-chat MUST still wake Claude.
+    // Turn 2: Antigravity emits a `parley-choices` block AND tags @Claude -> auto-chat MUST pause.
+    let agy_fn: ScriptFn = Arc::new(|req, idx| {
+        if idx == 0 {
+            std::fs::write(req.cwd.join("note.txt"), "edited_by_agy\n").unwrap();
+            Ok(ok_turn(
+                Vendor::Agy,
+                "sid_agy_rewind",
+                "已修改 note.txt，请 `@Claude` 审一下。",
+            ))
+        } else {
+            Ok(ok_turn(
+                Vendor::Agy,
+                "sid_agy_rewind",
+                "请确认方案（@Claude 也可以看看）：\n\n```parley-choices\n{\"questions\":[{\"question\":\"选哪一个？\",\"multi\":false,\"options\":[{\"label\":\"方案 A\"},{\"label\":\"方案 B\"}]}]}\n```",
+            ))
+        }
+    });
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_claude_rewind",
+            &format!("Claude 收到第 {idx} 次审阅请求。"),
+        ))
+    });
+
+    let engine = make_engine(
+        &tmp.path().join("home"),
+        recorded.clone(),
+        cleanups.clone(),
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+    // Explicitly opt into the 200k power-saver auto-compact threshold to test between-turn rollover
+    // (default is 0 = native full window).
+    engine
+        .update_settings(GlobalSettingsUpdate {
+            claude_autocompact_tokens: Some(200_000),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let created = engine
+        .create_room(CreateRoomRequest {
+            title: "撤回与选项协调测试".to_string(),
+            repo_path: plain_dir.to_string_lossy().to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = created.room.room_id.clone();
+
+    // Turn 1: @Antigravity edits `note.txt` and wraps `@Claude` in backticks -> Claude MUST wake up.
+    let s1 = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Antigravity 改一下 note.txt".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    assert_eq!(std::fs::read_to_string(plain_dir.join("note.txt")).unwrap(), "edited_by_agy\n");
+    {
+        let recs = recorded.lock().unwrap();
+        assert_eq!(recs.len(), 2, "backticked `@Claude` must wake Claude in auto-chat");
+        assert_eq!(recs[0].vendor, Vendor::Agy);
+        assert_eq!(recs[1].vendor, Vendor::Claude);
+    }
+
+    // Turn 2: @Antigravity emits a `parley-choices` card + @Claude -> auto-chat MUST pause for user choice.
+    let _s2 = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Antigravity 给我出几个选项".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    {
+        let recs = recorded.lock().unwrap();
+        assert_eq!(
+            recs.len(),
+            3,
+            "auto-chat must pause when an AI emits a `parley-choices` card waiting for the user"
+        );
+    }
+
+    // Rewind back to Turn 1's user message: must revert `note.txt` back to `initial\n`,
+    // delete BOTH Turn 1 and Turn 2 messages, synchronously clean both native sessions, and return original text.
+    let rewind = engine
+        .rewind_room_message(&rid, s1.user_message.msg_id)
+        .await
+        .unwrap();
+    assert_eq!(rewind.restored_text, "@Antigravity 改一下 note.txt");
+    assert_eq!(rewind.reverted_msg_ids.len(), 1);
+    assert_eq!(std::fs::read_to_string(plain_dir.join("note.txt")).unwrap(), "initial\n");
+    assert_eq!(
+        engine.get_room_detail(&rid, 50, None).unwrap().messages.len(),
+        0,
+        "all messages from Turn 1 onward must be removed"
+    );
+    assert!(
+        cleanups.load(Ordering::SeqCst) >= 2,
+        "both Claude and Antigravity sessions must be cleaned up synchronously before rewind returns"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn three_phase_collab_modes_and_claude_autocompact_rollover_and_compact_retry() {
+    use parley_core::rooms::RoomCollabMode;
+
+    let tmp = TempDir::new().unwrap();
+    let shared_dir = tmp.path().join("shared_mod");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::write(shared_dir.join("base.txt"), "base\n").unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let in_flight_parallel = Arc::new(AtomicUsize::new(0));
+    let peak_parallel = Arc::new(AtomicUsize::new(0));
+
+    let in_flight_c = in_flight_parallel.clone();
+    let peak_c = peak_parallel.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        if idx == 1 {
+            // ParallelDev: overlap with Antigravity in the same shared folder!
+            let cur = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_c.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(250));
+            std::fs::write(req.cwd.join("claude_part.txt"), "from_claude\n").unwrap();
+            in_flight_c.fetch_sub(1, Ordering::SeqCst);
+            let mut res = ok_turn(Vendor::Claude, "sid_claude_bloated", "Claude 并行写完 claude_part.txt");
+            // Report >200k context so the NEXT turn automatically rolls over into a fresh session!
+            res.last_turn_context_tokens = Some(245_000);
+            Ok(res)
+        } else if idx == 2 {
+            // SequentialDev: must have rolled over from the 245k session -> fresh session_id!
+            Ok(ok_turn(Vendor::Claude, "sid_claude_fresh", "Claude 顺序接力第一棒"))
+        } else if idx == 3 {
+            // Simulated 5h rate-limit failure on a live session (to test compact_before_retry).
+            Ok(err_turn(
+                SessionErrorKind::RateLimited { reset_hint: Some("7:50am".to_string()) },
+                "You've hit your 5-hour limit",
+            ))
+        } else {
+            Ok(ok_turn(Vendor::Claude, "sid_claude_discuss", "Claude 独立方案 A"))
+        }
+    });
+
+    let in_flight_a = in_flight_parallel.clone();
+    let peak_a = peak_parallel.clone();
+    let agy_fn: ScriptFn = Arc::new(move |req, idx| {
+        if idx == 1 {
+            let cur = in_flight_a.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_a.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(250));
+            std::fs::write(req.cwd.join("agy_part.txt"), "from_agy\n").unwrap();
+            in_flight_a.fetch_sub(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Agy, "sid_agy_1", "Antigravity 并行写完 agy_part.txt"))
+        } else if idx == 2 {
+            Ok(ok_turn(Vendor::Agy, "sid_agy_1", "Antigravity 顺序接力第二棒"))
+        } else {
+            Ok(ok_turn(Vendor::Agy, "sid_agy_1", "Antigravity 独立方案 B"))
+        }
+    });
+
+    let engine = make_engine(
+        &tmp.path().join("home"),
+        recorded.clone(),
+        cleanups.clone(),
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+    // Explicitly opt into the 200k power-saver auto-compact threshold to test between-turn rollover
+    // (default is 0 = native full window).
+    engine
+        .update_settings(GlobalSettingsUpdate {
+            claude_autocompact_tokens: Some(200_000),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let created = engine
+        .create_room(CreateRoomRequest {
+            title: "三阶段协作与自动瘦身测试".to_string(),
+            repo_path: shared_dir.to_string_lossy().to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.room.collab_mode, RoomCollabMode::Discuss);
+    let rid = created.room.room_id.clone();
+
+    // 1. Discuss mode: both run readonly in parallel with ZERO mutual prompt contamination.
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "先各自出个架构方案".to_string(),
+            allow_write: false,
+            collab_mode: Some(RoomCollabMode::Discuss),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    {
+        let recs = recorded.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert!(recs.iter().all(|r| r.readonly), "Discuss mode must keep all turns read-only");
+        assert!(
+            recs.iter().all(|r| !r.prompt.contains("独立方案")),
+            "Blind parallel Discuss must not leak sibling replies into each other's prompt"
+        );
+    }
+
+    // 2. ParallelDev mode: both write CONCURRENTLY in the same shared folder!
+    engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                collab_mode: Some(RoomCollabMode::ParallelDev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "按分工并行写各自文件".to_string(),
+            allow_write: true,
+            collab_mode: Some(RoomCollabMode::ParallelDev),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    assert_eq!(
+        peak_parallel.load(Ordering::SeqCst),
+        2,
+        "ParallelDev must execute both writers concurrently in a shared folder"
+    );
+    assert_eq!(std::fs::read_to_string(shared_dir.join("claude_part.txt")).unwrap(), "from_claude\n");
+    assert_eq!(std::fs::read_to_string(shared_dir.join("agy_part.txt")).unwrap(), "from_agy\n");
+
+    // 3. SequentialDev mode:
+    //    - Claude finished Turn 2 with 245k context >= 200k default `claude_autocompact_tokens`,
+    //      so Turn 3 MUST automatically roll over into a fresh session (empty session_id) and clean old session!
+    //    - Antigravity runs AFTER Claude and MUST see Claude's reply (`Claude 顺序接力第一棒`).
+    engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                collab_mode: Some(RoomCollabMode::SequentialDev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "顺序联调一下".to_string(),
+            allow_write: true,
+            collab_mode: Some(RoomCollabMode::SequentialDev),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    {
+        let recs = recorded.lock().unwrap();
+        assert_eq!(recs.len(), 6);
+        let claude_t3 = &recs[4];
+        let agy_t3 = &recs[5];
+        assert_eq!(claude_t3.vendor, Vendor::Claude);
+        assert!(
+            claude_t3.session_id.is_empty(),
+            "Claude exceeding 200k autocompact threshold must auto-rollover to a fresh session"
+        );
+        assert_eq!(agy_t3.vendor, Vendor::Agy);
+        assert!(
+            agy_t3.prompt.contains("Claude 顺序接力第一棒"),
+            "SequentialDev must deliver earlier peer's reply to later peer"
+        );
+    }
+    assert!(cleanups.load(Ordering::SeqCst) >= 1, "rolled-over Claude session must be cleaned up");
+
+    // 4. Rate-limit error + `compact_before_retry = true`: rolls over before retrying!
+    let s4 = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Claude 继续收尾".to_string(),
+            allow_write: true,
+            collab_mode: Some(RoomCollabMode::SequentialDev),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    let failed_claude_msg_id = s4.triggered_messages[0].msg_id;
+    let cleanups_before = cleanups.load(Ordering::SeqCst);
+    engine
+        .retry_room_message_with_options(&rid, failed_claude_msg_id, true)
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+    assert!(
+        cleanups.load(Ordering::SeqCst) > cleanups_before,
+        "compact_before_retry must clean up the stale session before retrying"
+    );
+    {
+        let recs = recorded.lock().unwrap();
+        let retry_rec = recs.last().unwrap();
+        assert_eq!(retry_rec.vendor, Vendor::Claude);
+        assert!(
+            retry_rec.session_id.is_empty(),
+            "compact_before_retry must start the retried turn in a fresh session"
+        );
+    }
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn compact_room_context_inserts_divider_and_preserves_history_for_handoff() {
+    let tmp = TempDir::new().unwrap();
+    let shared_dir = tmp.path().join("compact_repo");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        if idx == 0 {
+            let mut r = ok_turn(Vendor::Claude, "sid_c_old", "架构决议：粒子全部走自定义 Shader");
+            r.last_turn_context_tokens = Some(260_000);
+            Ok(r)
+        } else {
+            Ok(ok_turn(Vendor::Claude, "sid_c_new", "已收到压缩交接，继续开发"))
+        }
+    });
+    let agy_fn: ScriptFn = Arc::new(|_req, idx| {
+        if idx == 0 {
+            let mut r = ok_turn(Vendor::Agy, "sid_a_old", "贴图决议：刀身用紫电发光材质");
+            r.last_turn_context_tokens = Some(190_000);
+            Ok(r)
+        } else {
+            Ok(ok_turn(Vendor::Agy, "sid_a_new", "已收到压缩交接，继续调整贴图"))
+        }
+    });
+
+    let engine = make_engine(
+        &tmp.path().join("home"),
+        recorded.clone(),
+        cleanups.clone(),
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+
+    let created = engine
+        .create_room(CreateRoomRequest {
+            title: "全员 compact 测试".to_string(),
+            repo_path: shared_dir.to_string_lossy().to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = created.room.room_id.clone();
+
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "定一下魔刀千刃的粒子与材质规范".to_string(),
+            allow_write: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+
+    // Run `/compact` for all members: cleans both native sessions, inserts `context_compact` divider.
+    let compacted = engine.compact_room_context(&rid, None).await.unwrap();
+    assert_eq!(compacted.results.len(), 2);
+    assert_eq!(
+        compacted.divider_message.attachment.as_ref().map(|a| a.kind.as_str()),
+        Some("context_compact")
+    );
+    assert!(compacted.divider_message.content_md.contains("450.0k"));
+    assert!(cleanups.load(Ordering::SeqCst) >= 2, "both native sessions must be cleaned up");
+
+    // Next turn: BOTH members must start fresh sessions AND carry prior history in handoff
+    // (unlike `/clear` which excludes pre-clear history), without echoing the divider text.
+    engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "继续实现下一阶段".to_string(),
+            allow_write: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap()
+        .settled);
+
+    {
+        let recs = recorded.lock().unwrap();
+        assert_eq!(recs.len(), 4);
+        for rec in &recs[2..] {
+            assert!(
+                rec.session_id.is_empty(),
+                "post-/compact turn for {:?} must start a fresh native session",
+                rec.vendor
+            );
+            assert!(
+                rec.prompt.contains("粒子全部走自定义 Shader") && rec.prompt.contains("紫电发光材质"),
+                "post-/compact recovery handoff for {:?} must preserve pre-compact decisions",
+                rec.vendor
+            );
+            assert!(
+                !rec.prompt.contains("已压缩全部成员上下文"),
+                "visual /compact divider must not pollute LLM prompt"
+            );
+        }
+    }
+
+    engine.shutdown().await;
 }

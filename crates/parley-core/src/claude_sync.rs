@@ -287,6 +287,25 @@ pub fn write_claude_runtime_settings_with_hook(
     user_claude_settings: Option<&Path>,
     pre_tool_use_hook: Option<(&str, &str)>,
 ) -> Result<ClaudeEnvSyncReport> {
+    write_claude_runtime_settings_with_options(
+        dest_path,
+        target_claude_home,
+        user_claude_settings,
+        pre_tool_use_hook,
+        false,
+    )
+}
+
+/// Full variant of [`write_claude_runtime_settings_with_hook`] that optionally preserves the user's
+/// `enabledPlugins`, `skillOverrides`, and `autoMode` keys (while still stripping user `hooks` so
+/// headless Parley turns never fire desktop notification hooks and repo hooks stay blocked).
+pub fn write_claude_runtime_settings_with_options(
+    dest_path: &Path,
+    target_claude_home: &Path,
+    user_claude_settings: Option<&Path>,
+    pre_tool_use_hook: Option<(&str, &str)>,
+    include_user_plugins_and_skills: bool,
+) -> Result<ClaudeEnvSyncReport> {
     let src = user_claude_settings
         .map(PathBuf::from)
         .or_else(|| default_user_claude_settings(target_claude_home));
@@ -326,6 +345,15 @@ pub fn write_claude_runtime_settings_with_hook(
             if let Some(v) = obj.get(key) {
                 if !v.is_null() {
                     out_map.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        if include_user_plugins_and_skills {
+            for key in ["enabledPlugins", "skillOverrides", "autoMode"] {
+                if let Some(v) = obj.get(key) {
+                    if !v.is_null() {
+                        out_map.insert(key.to_string(), v.clone());
+                    }
                 }
             }
         }

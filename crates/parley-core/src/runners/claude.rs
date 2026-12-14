@@ -15,6 +15,7 @@ use crate::claude_sync::{
     atomic_write_file, ensure_claude_folder_trusted, has_claude_env_auth,
     inspect_claude_user_settings, is_claude_dir_authenticated, resolve_active_claude_dir,
     resolve_source_claude_dir, sync_claude_env_block, write_claude_runtime_settings_with_hook,
+    write_claude_runtime_settings_with_options,
 };
 use crate::config::{normalize_path, strip_verbatim_prefix, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
@@ -1425,11 +1426,12 @@ impl ClaudeRunner {
             ClaudeHookMode::WriteSafeAllow => "claude-runtime-settings-ws.json",
         };
         let dest = hooks_dir.join(filename);
-        let _ = write_claude_runtime_settings_with_hook(
+        let _ = write_claude_runtime_settings_with_options(
             &dest,
             &cfg.claude_home(),
             None,
             hook_spec.as_ref().map(|(m, c)| (*m, c.as_str())),
+            cfg.claude_inherit_user_mcp_and_skills,
         )?;
         Ok(dest)
     }
@@ -1518,8 +1520,10 @@ impl ClaudeRunner {
         managed_mcp_path: &Path,
         user_claude_dir: Option<&Path>,
     ) -> Result<Vec<String>> {
-        let empty_mcp = self.ensure_empty_mcp()?;
         let cfg = self.cfg();
+        let inherit_native_mcp_skills = cfg.claude_inherit_user_mcp_and_skills
+            && !req.disable_all_tools
+            && !cfg.isolate_claude_home;
 
         let mut argv = vec![
             exe,
@@ -1527,18 +1531,19 @@ impl ClaudeRunner {
             "--output-format".to_string(),
             "stream-json".to_string(),
             "--verbose".to_string(),
-            "--mcp-config".to_string(),
-            empty_mcp.to_string_lossy().to_string(),
         ];
 
-        if should_use_strict_mcp_config(managed_mcp_path) {
-            argv.push("--strict-mcp-config".to_string());
+        if !inherit_native_mcp_skills {
+            let empty_mcp = self.ensure_empty_mcp()?;
+            argv.push("--mcp-config".to_string());
+            argv.push(empty_mcp.to_string_lossy().to_string());
+            if should_use_strict_mcp_config(managed_mcp_path) {
+                argv.push("--strict-mcp-config".to_string());
+            }
+            argv.push("--disable-slash-commands".to_string());
         }
 
-        argv.extend([
-            "--disable-slash-commands".to_string(),
-            "--exclude-dynamic-system-prompt-sections".to_string(),
-        ]);
+        argv.push("--exclude-dynamic-system-prompt-sections".to_string());
 
         if req.stream_partial_text {
             argv.push("--include-partial-messages".to_string());
@@ -1637,20 +1642,34 @@ impl ClaudeRunner {
         } else if req.readonly {
             // Repo-bound read-only turn: keep tool definitions IDENTICAL across read-only and
             // write turns to preserve Anthropic prompt cache! Enforce read-only via PreToolUse hook.
-            argv.extend([
-                "--permission-mode".to_string(),
-                "acceptEdits".to_string(),
-                "--disallowedTools".to_string(),
-                "Bash(git push:*)".to_string(),
-                "--permission-prompts".to_string(),
-                "none".to_string(),
-            ]);
+            match cfg.claude_write_permission {
+                ClaudeWritePermission::FullAccess => {
+                    // Under FullAccess, bypass permission prompts so Claude can read external
+                    // reference folders and run WebSearch during parallel discussion while
+                    // `ClaudeHookMode::ReadOnly` strictly blocks edits and mutating shell commands.
+                    argv.push("--dangerously-skip-permissions".to_string());
+                }
+                ClaudeWritePermission::SafeWrite | ClaudeWritePermission::EditsOnly => {
+                    argv.extend([
+                        "--permission-mode".to_string(),
+                        "acceptEdits".to_string(),
+                        "--allowedTools".to_string(),
+                        "Read,Glob,Grep,WebSearch,WebFetch".to_string(),
+                        "--disallowedTools".to_string(),
+                        "Bash(git push:*)".to_string(),
+                        "--permission-prompts".to_string(),
+                        "none".to_string(),
+                    ]);
+                }
+            }
         } else {
             match cfg.claude_write_permission {
                 ClaudeWritePermission::SafeWrite | ClaudeWritePermission::EditsOnly => {
                     argv.extend([
                         "--permission-mode".to_string(),
                         "acceptEdits".to_string(),
+                        "--allowedTools".to_string(),
+                        "Read,Glob,Grep,WebSearch,WebFetch".to_string(),
                         "--disallowedTools".to_string(),
                         "Bash(git push:*)".to_string(),
                         "--permission-prompts".to_string(),
@@ -1658,13 +1677,14 @@ impl ClaudeRunner {
                     ]);
                 }
                 ClaudeWritePermission::FullAccess => {
-                    argv.extend([
-                        "--dangerously-skip-permissions".to_string(),
-                        "--disallowedTools".to_string(),
-                        "Bash(git push:*)".to_string(),
-                    ]);
+                    argv.push("--dangerously-skip-permissions".to_string());
                 }
             }
+        }
+
+        if cfg.claude_autocompact_tokens >= 100_000 {
+            argv.push("--autocompact".to_string());
+            argv.push(cfg.claude_autocompact_tokens.clamp(100_000, 1_000_000).to_string());
         }
 
         if !req.model.is_empty() {
@@ -1836,19 +1856,29 @@ impl ClaudeRunner {
                         }
                     }
                     if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-                        input_tokens = usage.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        let raw_input = usage
+                            .get("input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let cc_raw = usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64);
+                        // Cache-creation tokens are uncached prompt misses billed separately from
+                        // `input_tokens`; include them in uncached `input_tokens` so total input
+                        // and prompt-cache hit ratio reflect reality instead of reporting ~100%.
+                        input_tokens = raw_input + cc_raw.unwrap_or(0) as i64;
                         cache_read_tokens = usage
                             .get("cache_read_input_tokens")
                             .and_then(Value::as_i64)
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .max(0);
                         output_tokens = usage
                             .get("output_tokens")
                             .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        if let Some(cc) = usage
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                        {
+                            .unwrap_or(0)
+                            .max(0);
+                        if let Some(cc) = cc_raw {
                             cache_creation_tokens = Some(cc);
                         }
                     }
@@ -2208,10 +2238,23 @@ impl VendorRunner for ClaudeRunner {
                     }
                 }
             }
-            for sub in ["file-history", "session-env"] {
+            for sub in ["file-history", "session-env", "tasks"] {
                 let p = home.join(sub).join(sid);
                 if std::fs::symlink_metadata(&p).is_ok() {
                     targets.push(p);
+                }
+            }
+            let todos = home.join("todos");
+            if todos.is_dir() && !is_symlink_or_reparse(&todos) {
+                if let Ok(entries) = std::fs::read_dir(&todos) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            if name == sid || name.starts_with(&format!("{sid}-")) || name.starts_with(&format!("{sid}.")) {
+                                targets.push(p);
+                            }
+                        }
+                    }
                 }
             }
 

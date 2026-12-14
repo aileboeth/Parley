@@ -56,6 +56,7 @@ pub struct RoomForm {
     pub archived: bool,
     pub error: Option<SharedString>,
     pub saving: bool,
+    pub init_git_busy: bool,
     pub confirm_delete: bool,
     _subs: Vec<Subscription>,
 }
@@ -252,26 +253,12 @@ impl Workbench {
         if !agy.available {
             return None;
         }
-        let id_low = opt.id.to_ascii_lowercase();
-        let label_low = opt.label.to_ascii_lowercase();
-        agy.quotas.iter().find_map(|q| {
-            let group_low = q.group.to_ascii_lowercase();
-            let metric_low = q.metric.to_ascii_lowercase();
-            let hit = (!group_low.is_empty()
-                && (group_low == id_low
-                    || group_low == label_low
-                    || group_low.contains(&label_low)
-                    || label_low.contains(&group_low)))
-                || (!metric_low.is_empty()
-                    && (metric_low == id_low
-                        || metric_low == label_low
-                        || metric_low.contains(&label_low)
-                        || label_low.contains(&metric_low)))
-                || opt.effort_model_ids.values().any(|vid| {
-                    vid.eq_ignore_ascii_case(&q.group) || vid.eq_ignore_ascii_case(&q.metric)
-                });
-            hit.then_some(q.remaining_pct).flatten()
-        })
+        let hint = if !opt.id.trim().is_empty() {
+            opt.id.as_str()
+        } else {
+            opt.label.as_str()
+        };
+        parley_core::usage::agy_remaining_pct_for_model(&agy.quotas, hint)
     }
 
     fn new_form(
@@ -307,9 +294,9 @@ impl Workbench {
                     "可选：例如「优先写单元测试」「避免引入新依赖」",
                     "Optional: e.g. \"Prefer unit tests\", \"Avoid adding new crates\"",
                 ),
-                3,
+                2,
             )
-            .auto_grow(6)
+            .auto_grow(5)
         });
         subs.push(cx.subscribe(&custom_prompt, |wb, _, ev: &InputEvent, cx| {
             if *ev == InputEvent::Cancel && !wb.close_modal_dropdown(cx) {
@@ -350,11 +337,12 @@ impl Workbench {
             custom_model_inputs,
             open_dropdown: None,
             show_overflow: [false; 3],
-            auto_chat: false,
-            max_rounds: 3,
+            auto_chat: true,
+            max_rounds: 0,
             archived: false,
             error: None,
             saving: false,
+            init_git_busy: false,
             confirm_delete: false,
             _subs: subs,
         }
@@ -495,15 +483,31 @@ impl Workbench {
     }
 
     pub(crate) fn open_edit_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rv) = self.room.as_ref() else { return };
+        let Some(rid) = self.room.as_ref().map(|rv| rv.room.room_id.clone()) else {
+            return;
+        };
+        self.open_edit_room_by_id(rid, window, cx);
+    }
+
+    pub(crate) fn open_edit_room_by_id(&mut self, room_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = if let Some(rv) = self.room.as_ref().filter(|rv| rv.room.room_id == room_id) {
+            Some((rv.room.clone(), rv.members.clone()))
+        } else {
+            Self::engine(cx)
+                .get_room_detail(&room_id, 1, None)
+                .ok()
+                .map(|d| (d.room, d.members))
+        };
+        let Some((room, member_list)) = detail else {
+            return;
+        };
         self.room_menu = None;
         self.member_popover = None;
-        let room = rv.room.clone();
         let mut members = [false; 3];
         let mut models = [String::new(), String::new(), String::new()];
         let mut efforts = [String::new(), String::new(), String::new()];
         let mut custom_modes = [false; 3];
-        for m in &rv.members {
+        for m in &member_list {
             let ix = member_ix(m.vendor);
             members[ix] = m.enabled;
             let cat = self.model_catalog_for(m.vendor);
@@ -531,7 +535,7 @@ impl Workbench {
         form.edit_mode = room.edit_mode;
         form.members = members;
         form.auto_chat = room.auto_chat_enabled;
-        form.max_rounds = room.auto_chat_max_rounds.clamp(1, 6);
+        form.max_rounds = 0;
         form.archived = room.archived;
         self.load_repo_trust(form.repo.clone(), true, cx);
         self.modal = Some(Modal::EditRoom(form));
@@ -597,7 +601,6 @@ impl Workbench {
         let repo = form.repo.clone().unwrap_or_default();
         let mode = form.edit_mode;
         let auto = form.auto_chat;
-        let rounds = form.max_rounds;
         let members = form.members;
         let editing = form.editing.clone();
 
@@ -625,9 +628,10 @@ impl Workbench {
                     edit_mode: mode,
                     members: enabled,
                     auto_chat_enabled: auto,
-                    auto_chat_max_rounds: Some(rounds),
+                    auto_chat_max_rounds: Some(0),
                     write_lock_sticky: false,
                     custom_system_prompt: (!custom_prompt_text.is_empty()).then_some(custom_prompt_text),
+                    collab_mode: None,
                 };
                 self.run_blocking(
                     cx,
@@ -684,7 +688,13 @@ impl Workbench {
                     .room
                     .as_ref()
                     .filter(|r| r.room.room_id == room_id)
-                    .map(|r| (r.room.clone(), r.members.clone()));
+                    .map(|r| (r.room.clone(), r.members.clone()))
+                    .or_else(|| {
+                        Self::engine(cx)
+                            .get_room_detail(&room_id, 1, None)
+                            .ok()
+                            .map(|d| (d.room, d.members))
+                    });
                 let Some((room, old_members)) = current else {
                     if let Some(f) = self.form_mut() {
                         f.error = Some(l.t("这个群已不存在。", "This room no longer exists.").into());
@@ -709,7 +719,7 @@ impl Workbench {
                     repo_path: (repo != room.repo_path).then(|| repo.clone()),
                     edit_mode: (mode != room.edit_mode && !repo.is_empty()).then_some(mode),
                     auto_chat_enabled: (auto != room.auto_chat_enabled).then_some(auto),
-                    auto_chat_max_rounds: (rounds != room.auto_chat_max_rounds).then_some(rounds),
+                    auto_chat_max_rounds: (auto && room.auto_chat_max_rounds != 0).then_some(0),
                     write_lock_sticky: (mode_or_repo_changed && room.write_lock_sticky)
                         .then_some(false),
                     custom_system_prompt: (custom_prompt_text != room.custom_system_prompt)
@@ -783,28 +793,95 @@ impl Workbench {
         let l = self.lang;
         let pick = cx
             .global::<ParleyHost>()
-            .pick_repo_folder(l.t("选择 git 仓库", "Select a git repository"));
+            .pick_repo_folder(l.t(
+                "选择工作文件夹（普通文件夹或 Git 仓库均可）",
+                "Choose a workspace folder (plain folder or Git repo)",
+            ));
         cx.spawn(async move |this, cx| {
             let Ok(Some(path)) = pick.await else { return };
             let path_str = path.to_string_lossy().to_string();
             let _ = this.update(cx, |wb, cx| {
-                wb.run_blocking(cx, move |eng| eng.register_repo(&path_str, ""), |wb, res, cx| match res {
-                    Ok(detail) => {
-                        if let Some(f) = wb.form_mut() {
-                            f.repo = Some(detail.path.clone());
+                wb.run_blocking(
+                    cx,
+                    move |_| {
+                        let p = std::path::Path::new(&path_str);
+                        parley_core::git_ops::validate_workspace_dir(p)?;
+                        Ok(parley_core::normalize_path(p).to_string_lossy().to_string())
+                    },
+                    |wb, res, cx| match res {
+                        Ok(norm_path) => {
+                            if let Some(f) = wb.form_mut() {
+                                f.repo = Some(norm_path.clone());
+                                f.error = None;
+                            }
+                            wb.load_repo_trust(Some(norm_path), true, cx);
                         }
-                        wb.load_repo_trust(Some(detail.path.clone()), true, cx);
+                        Err(e) => {
+                            if let Some(f) = wb.form_mut() {
+                                f.error = Some(e.into());
+                            }
+                        }
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn init_git_for_form(&mut self, folder: String, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let editing_id = self.form_mut().and_then(|f| f.editing.clone());
+        if let Some(f) = self.form_mut() {
+            if f.init_git_busy {
+                return;
+            }
+            f.init_git_busy = true;
+            f.error = None;
+        }
+        let folder_for_bg = folder.clone();
+        self.run_blocking(
+            cx,
+            move |eng| {
+                let branch = parley_core::git_ops::init_git_repo_with_initial_commit(
+                    std::path::Path::new(&folder_for_bg),
+                )?;
+                if let Some(rid) = editing_id.as_deref() {
+                    if let Ok(detail) = eng.get_room_detail(rid, 1, None) {
+                        if detail.room.repo_path.eq_ignore_ascii_case(&folder_for_bg) {
+                            let _ = eng.init_room_git_repo(rid);
+                        }
+                    }
+                }
+                Ok(branch)
+            },
+            move |wb, res, cx| {
+                if let Some(f) = wb.form_mut() {
+                    f.init_git_busy = false;
+                }
+                match res {
+                    Ok(branch) => {
                         wb.load_repos(cx);
+                        wb.reload_rooms(cx);
+                        if let Some(rid) = wb.current_room_id().map(str::to_string) {
+                            wb.load_room(rid, false, cx);
+                        }
+                        let msg = match l {
+                            Lang::Zh => format!("已初始化 Git 仓库（分支 {branch}），现在可选用隔离分支模式。"),
+                            Lang::En => format!("Initialized Git repository (branch {branch}); isolated branch mode is now available."),
+                        };
+                        wb.notify_user(Tone::Success, msg);
                     }
                     Err(e) => {
                         if let Some(f) = wb.form_mut() {
                             f.error = Some(e.into());
+                        } else {
+                            wb.notify_user(Tone::Danger, e);
                         }
                     }
-                });
-            });
-        })
-        .detach();
+                }
+            },
+        );
+        cx.notify();
     }
 
     pub(crate) fn archive_room_by_id(&mut self, id: String, archived: bool, cx: &mut Context<Self>) {
@@ -1030,7 +1107,8 @@ impl Workbench {
             .id("modal-card")
             .w(px(width))
             .max_w(relative(0.94))
-            .max_h(relative(0.88))
+            .max_h(relative(0.90))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .rounded(px(10.))
@@ -1113,16 +1191,6 @@ impl Workbench {
 
     fn render_room_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.lang;
-        let mut repos: Vec<(String, String, String)> = self
-            .repos
-            .ready()
-            .map(|list| list.iter().map(|r| (r.repo_id.clone(), r.name.clone(), r.path.clone())).collect())
-            .unwrap_or_default();
-        for r in &self.rooms {
-            if !r.repo_path.is_empty() && !repos.iter().any(|(_, _, p)| p.eq_ignore_ascii_case(&r.repo_path)) {
-                repos.push((format!("room-{}", r.room_id), format::repo_name(&r.repo_path), r.repo_path.clone()));
-            }
-        }
         let Some(form) = (match self.modal.as_ref() {
             Some(Modal::NewRoom(f)) | Some(Modal::EditRoom(f)) => Some(f),
             _ => None,
@@ -1170,7 +1238,7 @@ impl Workbench {
             .flex_col()
             .gap(px(1.))
             .p(px(4.))
-            .max_h(px(200.))
+            .max_h(px(164.))
             .overflow_y_scroll()
             .rounded(px(theme::p().R_CARD))
             .border_1()
@@ -1180,45 +1248,42 @@ impl Workbench {
                     .on_click(cx.listener(|wb, _, _, cx| {
                         if let Some(f) = wb.form_mut() {
                             f.repo = None;
+                            f.error = None;
                         }
                         cx.notify();
                     }))
                     .child(icon("message", 14., theme::p().ICON))
-                    .child(div().flex_1().child(l.t("纯讨论，不绑定仓库", "Discussion only, no repository"))),
+                    .child(div().flex_1().child(l.t(
+                        "不指定文件夹（使用群默认工作区，随时可改代码）",
+                        "No external folder (use room default workspace)",
+                    ))),
             );
-        let mut listed_chosen = false;
-        for (key, name, path) in &repos {
-            let on = chosen.as_deref().map(|c| c.eq_ignore_ascii_case(path)).unwrap_or(false);
-            listed_chosen |= on;
-            let pick = path.clone();
-            repo_list = repo_list.child(
-                row(SharedString::from(format!("repo-{key}")), on)
-                    .on_click(cx.listener(move |wb, _, _, cx| {
-                        if let Some(f) = wb.form_mut() {
-                            f.repo = Some(pick.clone());
-                        }
-                        wb.load_repo_trust(Some(pick.clone()), true, cx);
-                        cx.notify();
-                    }))
-                    .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(name))))
-                    .child(div().flex_none().child(name.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .font_family(theme::p().FONT_MONO)
-                            .text_size(px(theme::p().TEXT_XS))
-                            .text_color(c(theme::p().FAINT))
-                            .child(path.clone()),
-                    ),
-            );
-        }
-        if let (Some(p), false) = (&chosen, listed_chosen) {
+        if let Some(p) = &chosen {
+            let (is_git, has_head) = parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(p));
+            let kind_badge = if !is_git {
+                Some(l.t("文件夹", "folder"))
+            } else if !has_head {
+                Some(l.t("空 Git", "empty git"))
+            } else {
+                None
+            };
             repo_list = repo_list.child(
                 row("repo-current".into(), true)
                     .child(div().size(px(8.)).flex_none().rounded(px(2.5)).bg(c(theme::swatch(&format::repo_name(p)))))
                     .child(div().flex_none().child(format::repo_name(p)))
+                    .when_some(kind_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(c(theme::p().SEGMENT_BG))
+                                .text_size(px(11.))
+                                .text_color(c(theme::p().MUTED))
+                                .child(badge),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1245,38 +1310,104 @@ impl Workbench {
                 .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
                 .on_click(cx.listener(|wb, _, _, cx| wb.pick_repo_for_form(cx)))
                 .child(icon("folder-plus", 14., theme::p().ICON))
-                .child(l.t("选择其他文件夹…", "Choose another folder…")),
+                .child(if chosen.is_some() {
+                    l.t("更换本地文件夹…", "Change local folder…")
+                } else {
+                    l.t("选择本地文件夹…", "Choose local folder…")
+                }),
         );
 
         let mode = form.edit_mode;
-        let mode_block = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(field_label(l.t("代码怎么改", "How code changes land")))
-            .child(
-                div().flex().child(
-                    segmented()
-                        .child(segment("mode-iso", l.t("隔离分支（推荐）", "Isolated branch (recommended)"), mode == RoomEditMode::Isolated).on_click(cx.listener(|wb, _, _, cx| {
-                            if let Some(f) = wb.form_mut() {
-                                f.edit_mode = RoomEditMode::Isolated;
-                            }
-                            cx.notify();
-                        })))
-                        .child(segment("mode-direct", l.t("直接改工作区", "Edit working tree"), mode == RoomEditMode::Direct).on_click(cx.listener(|wb, _, _, cx| {
-                            if let Some(f) = wb.form_mut() {
-                                f.edit_mode = RoomEditMode::Direct;
-                            }
-                            cx.notify();
-                        }))),
-                ),
-            )
-            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if mode == RoomEditMode::Isolated {
-                l.t("每家在自己的后台分支上改，改完出一张卡片：看 Diff、预览合并、再合并到主分支。", "Each member works on its own background branch; a card lets you diff, preview the merge and merge.")
+        let init_git_busy = form.init_git_busy;
+        let chosen_git_status = chosen
+            .as_deref()
+            .map(|p| parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(p)))
+            .unwrap_or((false, false));
+        let mode_block: AnyElement = if chosen_git_status == (true, true) {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(field_label(l.t("代码怎么改", "How code changes land")))
+                .child(
+                    div().flex().child(
+                        segmented()
+                            .child(segment("mode-iso", l.t("隔离分支（推荐）", "Isolated branch (recommended)"), mode == RoomEditMode::Isolated).on_click(cx.listener(|wb, _, _, cx| {
+                                if let Some(f) = wb.form_mut() {
+                                    f.edit_mode = RoomEditMode::Isolated;
+                                }
+                                cx.notify();
+                            })))
+                            .child(segment("mode-direct", l.t("直接改工作区", "Edit working tree"), mode == RoomEditMode::Direct).on_click(cx.listener(|wb, _, _, cx| {
+                                if let Some(f) = wb.form_mut() {
+                                    f.edit_mode = RoomEditMode::Direct;
+                                }
+                                cx.notify();
+                            }))),
+                    ),
+                )
+                .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(if mode == RoomEditMode::Isolated {
+                    l.t("每家在自己的后台分支上改，改完出一张卡片：看 Diff、预览合并、再合并到主分支。", "Each member works on its own background branch; a card lets you diff, preview the merge and merge.")
+                } else {
+                    l.t("改动直接写进仓库的工作区，每一轮都能一键撤回（不会动你自己没提交的改动）。", "Edits land in the working tree; each turn can be reverted in one click (your own uncommitted edits stay).")
+                }))
+                .when(editing, |d| d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(l.t("切换后三家会带着最近的聊天记录重新开始会话。", "Switching restarts the members' sessions with the recent transcript."))))
+                .into_any_element()
+        } else {
+            let folder_for_init = chosen.clone().unwrap_or_default();
+            let (desc, btn_label) = if !chosen_git_status.0 {
+                (
+                    l.t(
+                        "普通文件夹模式：改动直接写入此目录，每轮都支持看 Diff 和一键撤回，无需 Git。如需多 AI 隔离分支并行修改，可随时初始化 Git。",
+                        "Local folder mode: edits write directly here with per-turn diff & one-click revert—no Git required. Initialize Git anytime if you want isolated branches.",
+                    ),
+                    l.t("初始化 Git（可选）", "Init Git (optional)"),
+                )
             } else {
-                l.t("改动直接写进仓库的工作区，每一轮都能一键撤回（不会动你自己没提交的改动）。", "Edits land in the working tree; each turn can be reverted in one click (your own uncommitted edits stay).")
-            }))
-            .when(editing, |d| d.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(l.t("切换后三家会带着最近的聊天记录重新开始会话。", "Switching restarts the members' sessions with the recent transcript."))));
+                (
+                    l.t(
+                        "该 Git 仓库尚无初始提交，改动将直接写入工作区（支持 Diff 与撤回）。创建初始提交后即可使用隔离分支模式。",
+                        "This Git repository has no commits yet; edits write directly with diff & revert. Create an initial commit to unlock isolated branches.",
+                    ),
+                    l.t("创建初始提交（可选）", "Create initial commit (optional)"),
+                )
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(field_label(l.t("代码怎么改", "How code changes land")))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(10.))
+                        .rounded(px(theme::p().R_CARD))
+                        .bg(c(theme::p().SUBTLE))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.))
+                                .text_size(px(theme::p().TEXT_SM))
+                                .text_color(c(theme::p().TEXT_2))
+                                .child(desc),
+                        )
+                        .child(if init_git_busy {
+                            button_disabled("room-init-git", l.t("初始化中…", "Initializing…")).into_any_element()
+                        } else {
+                            button_icon("room-init-git", "git-branch", btn_label, BtnKind::Secondary)
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.init_git_for_form(folder_for_init.clone(), cx);
+                                }))
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element()
+        };
 
         // --- Members, auto-detected models & effort pickers ---
         let doctor = self.doctor.ready();
@@ -1615,34 +1746,27 @@ impl Workbench {
             );
 
         let auto = form.auto_chat;
-        let rounds = form.max_rounds;
         let auto_block = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(12.))
             .child(
-                check_box("auto-chat", auto, l.t("AI 在回复里 @ 别人时，让对方接着说（只读）", "When an AI @mentions another, let it answer (read-only)")).on_click(cx.listener(|wb, _, _, cx| {
+                check_box(
+                    "auto-chat",
+                    auto,
+                    l.t(
+                        "AI 在回复里 @ 别人时，让对方接着说（不限轮次，随时可停）",
+                        "When an AI @mentions another, let it answer (unlimited rounds, stoppable anytime)",
+                    ),
+                )
+                .on_click(cx.listener(|wb, _, _, cx| {
                     if let Some(f) = wb.form_mut() {
                         f.auto_chat = !f.auto_chat;
                     }
                     cx.notify();
                 })),
-            )
-            .child(div().flex_1())
-            .when(auto, |d| {
-                d.child(
-                    segmented().children((1u8..=6).map(|n| {
-                        segment(("rounds", n as usize), n.to_string(), n == rounds).on_click(cx.listener(move |wb, _, _, cx| {
-                            if let Some(f) = wb.form_mut() {
-                                f.max_rounds = n;
-                            }
-                            cx.notify();
-                        }))
-                    })),
-                )
-                .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(l.t("轮", "rounds")))
-            });
+            );
 
         let trust_block = chosen.as_ref().and_then(|repo| {
             let trust_err = self.repo_trust_error.get(repo).cloned();
@@ -1837,16 +1961,17 @@ impl Workbench {
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(14.))
             .px(px(22.))
-            .py(px(18.))
-            .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("群名", "Name"))).child(form.title.clone()))
-            .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("仓库", "Repository"))).child(repo_list))
+            .pt(px(16.))
+            .pb(px(22.))
+            .child(div().flex().flex_col().gap(px(6.)).child(field_label(l.t("群名", "Name"))).child(form.title.clone()))
+            .child(div().flex().flex_col().gap(px(6.)).child(field_label(l.t("工作文件夹（可选）", "Workspace folder (optional)"))).child(repo_list))
             .when(chosen.is_some(), |d| d.child(mode_block))
             .when_some(trust_block, |d, b| d.child(b))
-            .child(div().flex().flex_col().gap(px(8.)).child(members_header).child(members))
+            .child(div().flex().flex_col().gap(px(6.)).child(members_header).child(members))
             .child(prompt_block)
-            .child(div().flex().flex_col().gap(px(10.)).child(field_label(l.t("自动互聊", "Auto-chat"))).child(auto_block));
+            .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("自动互聊", "Auto-chat"))).child(auto_block));
 
         if editing {
             let archived = form.archived;

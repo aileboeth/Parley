@@ -16,14 +16,15 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::claude_sync::{sync_claude_env_block, write_claude_runtime_settings};
+use crate::claude_sync::{sync_claude_env_block, write_claude_runtime_settings_with_options};
 use crate::config::{normalize_path, repo_slug, ParleyConfig, RepoConfig};
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_live_log_line, EventBus};
 use crate::git_ops::{
     build_seat_env, ensure_pre_push_hook, get_current_branch, get_symbolic_branch,
     inspect_repo_live, is_ancestor, list_parley_branches, list_tracked_files, resolve_commit,
-    run_git, validate_git_repo, ReadonlySnapshot, SnapshotBase, WorktreeManager,
+    run_git, validate_git_repo, validate_workspace_dir, ReadonlySnapshot, SnapshotBase,
+    WorktreeManager,
 };
 use crate::model_catalog::{ModelCatalogManager, ModelCatalogSnapshot};
 use crate::models::{
@@ -451,11 +452,12 @@ impl ParleyEngine {
         if cfg.isolate_claude_home {
             sync_claude_env_block(&cfg.claude_home(), None);
         } else {
-            let _ = write_claude_runtime_settings(
+            let _ = write_claude_runtime_settings_with_options(
                 &cfg.hooks_dir().join("claude-runtime-settings.json"),
                 &cfg.claude_home(),
                 None,
                 None,
+                cfg.claude_inherit_user_mcp_and_skills,
             );
         }
         Ok(())
@@ -625,11 +627,12 @@ impl ParleyEngine {
         let claude_sync = if cfg.isolate_claude_home {
             sync_claude_env_block(&cfg.claude_home(), None)
         } else {
-            write_claude_runtime_settings(
+            write_claude_runtime_settings_with_options(
                 &cfg.hooks_dir().join("claude-runtime-settings.json"),
                 &cfg.claude_home(),
                 None,
                 None,
+                cfg.claude_inherit_user_mcp_and_skills,
             )
             .unwrap_or_else(|_| crate::models::ClaudeEnvSyncReport {
                 synced_env_keys: Vec::new(),
@@ -694,15 +697,17 @@ impl ParleyEngine {
             let events = self.inner.events.clone();
             handles.push(tokio::task::spawn_blocking(move || {
                 let diag = runner.as_ref().map(|r| r.detect());
-                let catalog = mgr.refresh_vendor(v, force, diag.as_ref());
-                events.emit(
-                    "models.updated",
-                    json!({
-                        "vendor": v.as_str(),
-                        "catalog": catalog,
-                    }),
-                    "",
-                );
+                let (catalog, refreshed) = mgr.refresh_vendor_with_status(v, force, diag.as_ref());
+                if refreshed || force {
+                    events.emit(
+                        "models.updated",
+                        json!({
+                            "vendor": v.as_str(),
+                            "catalog": catalog,
+                        }),
+                        "",
+                    );
+                }
                 catalog
             }));
         }
@@ -803,6 +808,16 @@ impl ParleyEngine {
             if let Some(max_t) = req.max_turn_timeout_sec {
                 next.max_turn_timeout_sec = max_t.clamp(0, 14_400);
             }
+            if let Some(compact_toks) = req.claude_autocompact_tokens {
+                next.claude_autocompact_tokens = if compact_toks == 0 {
+                    0
+                } else {
+                    compact_toks.clamp(100_000, 1_000_000)
+                };
+            }
+            if let Some(inherit_mcp) = req.claude_inherit_user_mcp_and_skills {
+                next.claude_inherit_user_mcp_and_skills = inherit_mcp;
+            }
             // Persist before swapping in-memory state so disk-write failures never leave
             // unsaved settings active in memory/UI.
             next.save_global_overrides()?;
@@ -882,7 +897,7 @@ impl ParleyEngine {
     /// Inspect effective repository configuration, preferring the user's off-repo local override
     /// under `<parley_home>/data/repos/` and falling back to `<repo>/.parley.toml`.
     pub fn get_repo_config(&self, repo_path: &Path) -> Result<RepoConfig> {
-        let p = validate_git_repo(repo_path)?;
+        let p = validate_workspace_dir(repo_path)?;
         let parley_home = self.config_snapshot().parley_home;
         if let Some(cfg) = RepoConfig::load_local_override(&parley_home, &p)? {
             return Ok(cfg);
@@ -891,7 +906,7 @@ impl ParleyEngine {
     }
 
     pub fn register_repo(&self, path_str: &str, name: &str) -> Result<RepoDetail> {
-        let resolved = validate_git_repo(Path::new(path_str))?;
+        let resolved = validate_workspace_dir(Path::new(path_str))?;
         let rid = repo_slug(&resolved);
         let fallback_name = resolved
             .file_name()
@@ -993,7 +1008,7 @@ impl ParleyEngine {
         repo_path: &Path,
         cfg: RepoConfig,
     ) -> Result<(PathBuf, RepoConfig)> {
-        let p = validate_git_repo(repo_path)?;
+        let p = validate_workspace_dir(repo_path)?;
         let clean = cfg.sanitized();
         let parley_home = self.config_snapshot().parley_home;
         let saved = clean.save_local_override(&parley_home, &p)?;
@@ -1032,7 +1047,7 @@ impl ParleyEngine {
     /// Remove the off-repo local override for `repo_path` so runs fall back to `<repo>/.parley.toml`.
     /// Returns `Ok(true)` if an override existed and was deleted, `Ok(false)` otherwise.
     pub fn clear_repo_local_config(&self, repo_path: &Path) -> Result<bool> {
-        let p = validate_git_repo(repo_path)?;
+        let p = validate_workspace_dir(repo_path)?;
         let parley_home = self.config_snapshot().parley_home;
         let cleared = RepoConfig::clear_local_override(&parley_home, &p)?;
         let repo_id = repo_slug(&p);
@@ -1062,7 +1077,7 @@ impl ParleyEngine {
 
     /// Whether the commands in `<repo>/.parley.toml` may run (and what they are).
     pub fn repo_config_trust(&self, repo_path: &str) -> Result<crate::config::RepoConfigTrust> {
-        let p = validate_git_repo(Path::new(repo_path))?;
+        let p = validate_workspace_dir(Path::new(repo_path))?;
         Ok(crate::config::repo_config_trust(&self.config_snapshot(), &p))
     }
 
@@ -1073,7 +1088,7 @@ impl ParleyEngine {
         repo_path: &str,
         fingerprint: Option<&str>,
     ) -> Result<crate::config::RepoConfigTrust> {
-        let p = validate_git_repo(Path::new(repo_path))?;
+        let p = validate_workspace_dir(Path::new(repo_path))?;
         let trust = crate::config::trust_repo_config(&self.config_snapshot(), &p, fingerprint)?;
         self.inner.events.emit(
             "repo.updated",
@@ -1094,7 +1109,7 @@ impl ParleyEngine {
             .storage
             .get_repo(repo_id)?
             .ok_or_else(|| ParleyError::NotFound(format!("Repository not found: {repo_id}")))?;
-        let p = validate_git_repo(Path::new(&row.path))?;
+        let p = validate_workspace_dir(Path::new(&row.path))?;
         let files = list_tracked_files(&p, query, limit);
         let count = files.len();
         Ok(RepoFilesResult {

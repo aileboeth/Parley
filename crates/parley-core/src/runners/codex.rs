@@ -324,7 +324,7 @@ impl CodexRunner {
         let sandbox = if req.readonly {
             "read-only"
         } else {
-            "workspace-write"
+            "danger-full-access"
         };
         let ephemeral = req.is_ephemeral();
         let is_resume = !req.session_id.is_empty() && !ephemeral;

@@ -2120,6 +2120,7 @@ fn run_room_command<'a>(
                 auto_chat_max_rounds: Some(max_rounds),
                 write_lock_sticky: false,
                 custom_system_prompt: system_prompt,
+                collab_mode: None,
             };
             let res = backend
                 .call("rooms.create", serde_json::to_value(&req).unwrap())
@@ -2179,6 +2180,7 @@ fn run_room_command<'a>(
                 write_lock_sticky,
                 archived,
                 custom_system_prompt: system_prompt,
+                collab_mode: None,
             };
             let mut payload = serde_json::to_value(&req).unwrap();
             payload["room_id"] = json!(room_id);
@@ -2358,6 +2360,7 @@ fn run_room_command<'a>(
                 reply_to_msg_id: reply_to,
                 files: parsed_files,
                 timeout_sec: timeout,
+                collab_mode: None,
             };
             let res = backend
                 .call("rooms.send", serde_json::to_value(&req).unwrap())

@@ -60,7 +60,18 @@ pub fn build_seat_env(
     port: u16,
     extra: Option<&[(&str, String)]>,
 ) -> Result<HashMap<String, String>> {
-    ensure_pre_push_hook(hooks_dir)?;
+    build_seat_env_with_options(hooks_dir, vendor, port, extra, true)
+}
+
+/// Build subprocess environment for a headless agent seat, optionally injecting the `pre-push`
+/// rejection hook when `block_git_push` is `true`.
+pub fn build_seat_env_with_options(
+    hooks_dir: &Path,
+    vendor: &str,
+    port: u16,
+    extra: Option<&[(&str, String)]>,
+    block_git_push: bool,
+) -> Result<HashMap<String, String>> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     remove_env_key_ci(&mut env, "GIT_ASK_YESNO");
     set_env_key_canonical(&mut env, "NO_PROXY", "127.0.0.1,localhost,::1".to_string());
@@ -73,19 +84,22 @@ pub fn build_seat_env(
     set_env_key_canonical(&mut env, "PYTHONIOENCODING", "utf-8".to_string());
     set_env_key_canonical(&mut env, "PARLEY_SEAT", vendor.to_string());
     set_env_key_canonical(&mut env, "PORT", port.to_string());
-    set_env_key_canonical(&mut env, "GIT_CONFIG_COUNT", "2".to_string());
-    set_env_key_canonical(&mut env, "GIT_CONFIG_KEY_0", "core.hooksPath".to_string());
-    set_env_key_canonical(
-        &mut env,
-        "GIT_CONFIG_VALUE_0",
-        to_posix_string(&normalize_path(hooks_dir)),
-    );
-    set_env_key_canonical(
-        &mut env,
-        "GIT_CONFIG_KEY_1",
-        "credential.helper".to_string(),
-    );
-    set_env_key_canonical(&mut env, "GIT_CONFIG_VALUE_1", String::new());
+    if block_git_push {
+        ensure_pre_push_hook(hooks_dir)?;
+        set_env_key_canonical(&mut env, "GIT_CONFIG_COUNT", "2".to_string());
+        set_env_key_canonical(&mut env, "GIT_CONFIG_KEY_0", "core.hooksPath".to_string());
+        set_env_key_canonical(
+            &mut env,
+            "GIT_CONFIG_VALUE_0",
+            to_posix_string(&normalize_path(hooks_dir)),
+        );
+        set_env_key_canonical(
+            &mut env,
+            "GIT_CONFIG_KEY_1",
+            "credential.helper".to_string(),
+        );
+        set_env_key_canonical(&mut env, "GIT_CONFIG_VALUE_1", String::new());
+    }
 
     if let Some(pairs) = extra {
         for (k, v) in pairs {
@@ -575,6 +589,149 @@ pub fn validate_git_repo(repo_path: &Path) -> Result<PathBuf> {
         )));
     }
     Ok(normalize_path(Path::new(res.stdout.trim())))
+}
+
+/// Validate any local workspace directory: accepts a Git repository (resolving to its top-level
+/// root) as well as a plain non-Git folder.
+pub fn validate_workspace_dir(path: &Path) -> Result<PathBuf> {
+    let resolved = normalize_path(path);
+    if !resolved.is_dir() {
+        return Err(ParleyError::InvalidInput(format!(
+            "Folder path does not exist: {}",
+            resolved.display()
+        )));
+    }
+    if let Ok(git_root) = validate_git_repo(&resolved) {
+        return Ok(git_root);
+    }
+    Ok(resolved)
+}
+
+/// Returns `true` if `path` is inside a Git working tree.
+pub fn is_git_repo(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    run_git(path, &["rev-parse", "--show-toplevel"], false)
+        .map(|r| r.exit_code == 0)
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `path` is a Git repository whose `HEAD` resolves to an existing commit
+/// (false for plain folders and 0-commit unborn Git repositories).
+pub fn has_git_head(path: &Path) -> bool {
+    is_git_repo(path) && resolve_commit(path, "HEAD").is_some()
+}
+
+/// Fast zero-subprocess filesystem probe returning `(is_git_repo, has_git_head)` suitable for
+/// hot paths such as `decorate_room` / `list_rooms`.
+pub fn fast_git_workspace_status(path: &Path) -> (bool, bool) {
+    if !path.is_dir() {
+        return (false, false);
+    }
+    // Walk upwards to find `.git` (directory or gitdir file).
+    let mut cur = Some(path);
+    let mut git_dir: Option<PathBuf> = None;
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            git_dir = Some(dot_git);
+            break;
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(rest) = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.trim().strip_prefix("gitdir:"))
+                {
+                    let gd = PathBuf::from(rest.trim());
+                    let resolved = if gd.is_absolute() { gd } else { dir.join(gd) };
+                    if resolved.is_dir() {
+                        git_dir = Some(resolved);
+                        break;
+                    }
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    let Some(gd) = git_dir else {
+        return (false, false);
+    };
+    let Ok(head_raw) = std::fs::read_to_string(gd.join("HEAD")) else {
+        return (true, false);
+    };
+    let head = head_raw.trim();
+    if head.is_empty() {
+        return (true, false);
+    }
+    let Some(ref_name) = head.strip_prefix("ref:").map(str::trim) else {
+        // Detached HEAD pointing directly at an object hash.
+        let hex_ok = head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
+        return (true, hex_ok);
+    };
+    if gd.join(ref_name).is_file() {
+        return (true, true);
+    }
+    let common_dir = std::fs::read_to_string(gd.join("commondir"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|rel| {
+            let p = PathBuf::from(&rel);
+            if p.is_absolute() { p } else { gd.join(p) }
+        });
+    if let Some(ref cd) = common_dir {
+        if cd.join(ref_name).is_file() {
+            return (true, true);
+        }
+    }
+    for base in [Some(&gd), common_dir.as_ref()].into_iter().flatten() {
+        if let Ok(packed) = std::fs::read_to_string(base.join("packed-refs")) {
+            if packed.lines().any(|line| {
+                let l = line.trim();
+                !l.starts_with('#')
+                    && !l.starts_with('^')
+                    && l.split_whitespace().nth(1) == Some(ref_name)
+            }) {
+                return (true, true);
+            }
+        }
+    }
+    (true, false)
+}
+
+/// Returns the current branch/HEAD label, falling back to the unborn symbolic branch name
+/// (e.g. `"main"`) when the repository has 0 commits, or `""` for plain non-Git folders.
+pub fn get_branch_or_symbolic(path: &Path) -> String {
+    if let Ok(b) = get_current_branch(path) {
+        return b;
+    }
+    get_symbolic_branch(path).unwrap_or_default()
+}
+
+/// Initialize a folder as a Git repository (if not already one) and ensure at least one initial
+/// commit exists so isolated worktree branches can be created immediately.
+pub fn init_git_repo_with_initial_commit(path: &Path) -> Result<String> {
+    let resolved = normalize_path(path);
+    if !resolved.is_dir() {
+        return Err(ParleyError::InvalidInput(format!(
+            "Folder path does not exist: {}",
+            resolved.display()
+        )));
+    }
+    if !is_git_repo(&resolved) {
+        run_git(&resolved, &["init"], true)?;
+    }
+    if resolve_commit(&resolved, "HEAD").is_none() {
+        run_git_with_fallback_identity(
+            &resolved,
+            &["commit", "--allow-empty", "-m", "chore: initial commit"],
+            true,
+        )?;
+    }
+    Ok(get_branch_or_symbolic(&resolved))
 }
 
 pub fn get_current_branch(repo_path: &Path) -> Result<String> {
@@ -1233,38 +1390,133 @@ pub fn list_parley_branches(repo_path: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
-pub fn list_tracked_files(repo_path: &Path, query: &str, limit: usize) -> Vec<String> {
-    let Ok(res) = run_git(repo_path, &["ls-files"], false) else {
-        return Vec::new();
-    };
-    if res.exit_code != 0 {
-        return Vec::new();
-    }
+fn should_skip_plain_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".turbo"
+            | ".cache"
+    )
+}
+
+/// Walk a non-Git (or 0-commit) workspace folder for `@file` completion, skipping heavy build
+/// and VCS directories.
+pub fn list_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<String> {
     let q = query.trim().to_lowercase();
-    res.stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .filter(|l| q.is_empty() || l.to_lowercase().contains(&q))
-        .take(limit)
-        .map(str::to_string)
-        .collect()
+    let mut out = Vec::new();
+    let cap = limit.min(10_000);
+    fn walk(base: &Path, dir: &Path, q: &str, cap: usize, visited: &mut usize, out: &mut Vec<String>) {
+        if out.len() >= cap || *visited >= 20_000 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            if out.len() >= cap || *visited >= 20_000 {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if should_skip_plain_dir_name(&name.to_string_lossy()) {
+                    continue;
+                }
+                walk(base, &path, q, cap, visited, out);
+            } else if ft.is_file() {
+                *visited += 1;
+                if let Ok(rel) = path.strip_prefix(base) {
+                    let s = to_posix_string(rel);
+                    if q.is_empty() || s.to_lowercase().contains(q) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    let mut visited = 0usize;
+    walk(root, root, &q, cap, &mut visited, &mut out);
+    out
+}
+
+pub fn list_tracked_files(repo_path: &Path, query: &str, limit: usize) -> Vec<String> {
+    if let Ok(res) = run_git(repo_path, &["ls-files"], false) {
+        if res.exit_code == 0 {
+            let q = query.trim().to_lowercase();
+            let tracked: Vec<String> = res
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .filter(|l| q.is_empty() || l.to_lowercase().contains(&q))
+                .take(limit)
+                .map(str::to_string)
+                .collect();
+            if !tracked.is_empty() {
+                return tracked;
+            }
+        }
+    }
+    list_workspace_files(repo_path, query, limit)
 }
 
 pub fn inspect_repo_live(repo_path: &Path, storage: &Storage) -> Result<RepoLiveState> {
-    let resolved = validate_git_repo(repo_path)?;
-    let dirty = get_dirty_files(&resolved)?;
+    let resolved = validate_workspace_dir(repo_path)?;
     let resolved_str = resolved.to_string_lossy().to_string();
+    let is_git = is_git_repo(&resolved);
+    if !is_git {
+        return Ok(RepoLiveState {
+            path: resolved_str,
+            current_branch: String::new(),
+            head_sha: String::new(),
+            is_dirty: false,
+            dirty_count: 0,
+            dirty_files: Vec::new(),
+            parley_branches: Vec::new(),
+            has_parley_toml: resolved.join(".parley.toml").is_file(),
+            slots: Vec::new(),
+            is_git_repo: false,
+            has_commits: false,
+        });
+    }
+    let has_commits = resolve_commit(&resolved, "HEAD").is_some();
+    let dirty = get_dirty_files(&resolved).unwrap_or_default();
     Ok(RepoLiveState {
         path: resolved_str.clone(),
-        current_branch: get_current_branch(&resolved)?,
-        head_sha: get_head_sha(&resolved),
+        current_branch: get_branch_or_symbolic(&resolved),
+        head_sha: if has_commits {
+            get_head_sha(&resolved)
+        } else {
+            String::new()
+        },
         is_dirty: !dirty.is_empty(),
         dirty_count: dirty.len(),
         dirty_files: dirty.into_iter().take(50).collect(),
-        parley_branches: list_parley_branches(&resolved),
+        parley_branches: if has_commits {
+            list_parley_branches(&resolved)
+        } else {
+            Vec::new()
+        },
         has_parley_toml: resolved.join(".parley.toml").is_file(),
         slots: storage.list_slots(Some(&resolved_str))?,
+        is_git_repo: true,
+        has_commits,
     })
 }
 

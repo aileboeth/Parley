@@ -297,14 +297,22 @@ pub struct SettingsSnapshot {
     pub idle_timeout_sec: u64,
     #[serde(default)]
     pub max_turn_timeout_sec: u64,
+    #[serde(default = "default_claude_autocompact_tokens")]
+    pub claude_autocompact_tokens: u64,
+    #[serde(default = "default_true")]
+    pub claude_inherit_user_mcp_and_skills: bool,
 }
 
 fn default_agy_window() -> u64 {
-    128_000
+    512_000
+}
+
+fn default_claude_autocompact_tokens() -> u64 {
+    0
 }
 
 fn default_agy_ratio() -> f32 {
-    0.70
+    0.85
 }
 
 fn default_events_cap() -> usize {
@@ -352,6 +360,10 @@ pub struct GlobalSettingsUpdate {
     pub idle_timeout_sec: Option<u64>,
     #[serde(default)]
     pub max_turn_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub claude_autocompact_tokens: Option<u64>,
+    #[serde(default)]
+    pub claude_inherit_user_mcp_and_skills: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,6 +457,10 @@ pub struct RepoLiveState {
     pub parley_branches: Vec<String>,
     pub has_parley_toml: bool,
     pub slots: Vec<WorktreeSlot>,
+    #[serde(default)]
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub has_commits: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -891,9 +907,45 @@ pub struct StatsSnapshot {
     pub vendors: BTreeMap<String, VendorStats>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// Human-readable window label (e.g. "5h", "weekly", "weekly (Opus)").
+    pub label: String,
+    /// Remaining quota percentage in `0.0..=100.0`.
+    pub remaining_pct: f64,
+    /// Optional ISO-8601 reset timestamp.
+    #[serde(default)]
+    pub resets_at: String,
+    /// Optional pool/group label.
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VendorQuotaSnapshot {
+    pub available: bool,
+    /// `"ok"` | `"custom_provider"` | `"no_proxy"` | `"rate_limited"` | `"signed_out"` | `"unavailable"` | `"error"`
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub fetched_at: String,
+    #[serde(default)]
+    pub windows: Vec<QuotaWindow>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageSnapshot {
     pub agy: AgyUsageSnapshot,
+    #[serde(default)]
+    pub claude: VendorQuotaSnapshot,
+    #[serde(default)]
+    pub codex: VendorQuotaSnapshot,
     pub local_stats: StatsSnapshot,
     pub note: String,
 }

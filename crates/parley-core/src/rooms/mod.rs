@@ -16,8 +16,8 @@ pub use context::{
 pub use models::*;
 pub use prompt::{
     blank_markdown_non_prose, build_room_turn_prompt, build_room_turn_prompt_v2, build_state_delta,
-    build_system_protocol, parse_mentions, resolve_auto_chat_targets, resolve_user_targets,
-    ParsedMentions, RoomStateFingerprint, RoomTurnPromptV2Input, RoomTurnPromptV2Output,
-    SystemProtocolInput, MAX_CODEX_SECTION_BYTES, MAX_CORE_PROTOCOL_BYTES,
+    build_system_protocol, contains_choice_block, parse_mentions, resolve_auto_chat_targets,
+    resolve_user_targets, ParsedMentions, RoomStateFingerprint, RoomTurnPromptV2Input,
+    RoomTurnPromptV2Output, SystemProtocolInput, MAX_CODEX_SECTION_BYTES, MAX_CORE_PROTOCOL_BYTES,
     MAX_CUSTOM_SYSTEM_PROMPT_CHARS,
 };

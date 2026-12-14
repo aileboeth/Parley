@@ -831,6 +831,16 @@ async fn dispatch_request(
                 engine.delete_room_message(req).await?,
             )?)
         }
+        "rooms.message.rewind" => {
+            let room_id = require_str(&params, "room_id")?;
+            let msg_id = params
+                .get("msg_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            Ok(serde_json::to_value(
+                engine.rewind_room_message(room_id, msg_id).await?,
+            )?)
+        }
         "rooms.diff" => {
             let room_id = require_str(&params, "room_id")?.to_string();
             let msg_id = params
@@ -929,8 +939,14 @@ async fn dispatch_request(
                 .get("msg_id")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| ParleyError::InvalidInput("Missing required integer `msg_id`".to_string()))?;
+            let compact_before_retry = params
+                .get("compact_before_retry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok(serde_json::to_value(
-                engine.retry_room_message(room_id, msg_id).await?,
+                engine
+                    .retry_room_message_with_options(room_id, msg_id, compact_before_retry)
+                    .await?,
             )?)
         }
         "rooms.clear" => {
@@ -941,6 +957,16 @@ async fn dispatch_request(
             };
             Ok(serde_json::to_value(
                 engine.clear_room_context(room_id, vendor).await?,
+            )?)
+        }
+        "rooms.compact_context" => {
+            let room_id = require_str(&params, "room_id")?;
+            let vendor = match params.get("vendor").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s)?),
+                _ => None,
+            };
+            Ok(serde_json::to_value(
+                engine.compact_room_context(room_id, vendor).await?,
             )?)
         }
         "rooms.fork" => {
@@ -988,6 +1014,14 @@ async fn dispatch_request(
             let room_id = require_str(&params, "room_id")?;
             let aborted_op = engine.abort_main_paused_git_op(room_id).await?;
             Ok(json!({ "room_id": room_id, "aborted_op": aborted_op }))
+        }
+        "rooms.init_git" => {
+            let room_id = require_str(&params, "room_id")?.to_string();
+            let eng = engine.clone();
+            let room = tokio::task::spawn_blocking(move || eng.init_room_git_repo(&room_id))
+                .await
+                .map_err(|e| ParleyError::Git(e.to_string()))??;
+            Ok(serde_json::to_value(room)?)
         }
         other => Err(ParleyError::InvalidInput(format!(
             "Unknown IPC method: {other}"

@@ -169,6 +169,9 @@ pub fn agy_leftover_paths(agy_cli_home: &Path, session_id: &str) -> Vec<PathBuf>
         agy_cli_home
             .join("annotations")
             .join(format!("{session_id}.pbtxt")),
+        agy_cli_home
+            .join("presence")
+            .join(format!("{session_id}.lock")),
     ]
 }
 
@@ -350,10 +353,12 @@ impl AgyRunner {
             "stream-json".to_string(),
             "--output-format".to_string(),
             "stream-json".to_string(),
-            "--disable-slash-commands".to_string(),
             "--print-timeout".to_string(),
             format!("{timeout_i}s"),
         ];
+        if req.disable_all_tools {
+            argv.push("--disable-slash-commands".to_string());
+        }
 
         if !req.session_id.is_empty() && !req.is_ephemeral() {
             argv.push("--conversation".to_string());
@@ -363,9 +368,7 @@ impl AgyRunner {
         if req.readonly {
             argv.push("--mode".to_string());
             argv.push("plan".to_string());
-            argv.push("--sandbox".to_string());
         } else {
-            argv.push("--sandbox".to_string());
             argv.push("--dangerously-skip-permissions".to_string());
         }
 
@@ -401,10 +404,12 @@ impl AgyRunner {
             exe,
             "--output-format".to_string(),
             "stream-json".to_string(),
-            "--disable-slash-commands".to_string(),
             "--print-timeout".to_string(),
             format!("{timeout_i}s"),
         ];
+        if req.disable_all_tools {
+            argv.push("--disable-slash-commands".to_string());
+        }
 
         if !req.session_id.is_empty() && !req.is_ephemeral() {
             argv.push("--conversation".to_string());
@@ -414,9 +419,7 @@ impl AgyRunner {
         if req.readonly {
             argv.push("--mode".to_string());
             argv.push("plan".to_string());
-            argv.push("--sandbox".to_string());
         } else {
-            argv.push("--sandbox".to_string());
             argv.push("--dangerously-skip-permissions".to_string());
         }
 
@@ -454,6 +457,7 @@ impl AgyRunner {
         let mut input_tokens: i64 = 0;
         let mut cache_read_tokens: i64 = 0;
         let mut output_tokens: i64 = 0;
+        let mut last_step_context_tokens: Option<u64> = None;
         let mut last_turn_context_tokens: Option<u64> = None;
         let mut status_str = String::new();
         let mut error_msg = String::new();
@@ -489,6 +493,25 @@ impl AgyRunner {
                                 if !delta.is_empty() {
                                     deltas.push(delta.to_string());
                                 }
+                            }
+                        }
+                        // Each `step_update.usage` holds that single model call's actual context
+                        // window (`input_tokens + cache_read_tokens`), whereas `result.usage`
+                        // sums across all tool steps. Track the final step for context gauges.
+                        if let Some(usage) = su.get("usage").and_then(Value::as_object) {
+                            let inp = usage
+                                .get("input_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            let cr = usage
+                                .get("cache_read_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            let step_ctx = (inp + cr) as u64;
+                            if step_ctx > 0 {
+                                last_step_context_tokens = Some(step_ctx);
                             }
                         }
                     }
@@ -548,7 +571,9 @@ impl AgyRunner {
                             input_tokens = uncached_inp;
                             cache_read_tokens = cr;
                             output_tokens = out;
-                            if ctx_total > 0 {
+                            if let Some(step_ctx) = last_step_context_tokens {
+                                last_turn_context_tokens = Some(step_ctx);
+                            } else if ctx_total > 0 {
                                 last_turn_context_tokens = Some(ctx_total);
                             }
                         }

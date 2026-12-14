@@ -2129,6 +2129,17 @@ impl ModelCatalogManager {
         force: bool,
         diag: Option<&VendorDiagnostic>,
     ) -> VendorModelCatalog {
+        self.refresh_vendor_with_status(vendor, force, diag).0
+    }
+
+    /// Like [`refresh_vendor`], also returning `true` when a fresh live probe was executed
+    /// (as opposed to returning an already-cached in-memory catalog within TTL).
+    pub fn refresh_vendor_with_status(
+        &self,
+        vendor: Vendor,
+        force: bool,
+        diag: Option<&VendorDiagnostic>,
+    ) -> (VendorModelCatalog, bool) {
         let _refresh_guard = self
             .refresh_locks
             .get(&vendor)
@@ -2140,7 +2151,7 @@ impl ModelCatalogManager {
             let mem = self.memory.lock().expect("model catalog memory lock");
             if let Some(entry) = mem.get(&vendor) {
                 if entry.refreshed && entry.fetched.elapsed() < self.cache_ttl {
-                    return entry.catalog.clone();
+                    return (entry.catalog.clone(), false);
                 }
             }
         }
@@ -2189,7 +2200,7 @@ impl ModelCatalogManager {
                 refreshed: true,
             },
         );
-        catalog
+        (catalog, true)
     }
 
     fn read_claude_settings(

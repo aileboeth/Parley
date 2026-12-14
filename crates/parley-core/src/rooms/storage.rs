@@ -8,9 +8,9 @@ use rusqlite::{params, OptionalExtension, Row};
 use crate::error::{ParleyError, Result};
 use crate::models::Vendor;
 use crate::rooms::models::{
-    RoomAttachment, RoomEditMode, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
-    RoomMessageWindow, RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSearchResult, RoomSender,
-    RoomStepRecord, RoomTurnMode,
+    RoomAttachment, RoomCollabMode, RoomEditMode, RoomMemberRecord, RoomMessageRecord,
+    RoomMessageStatus, RoomMessageWindow, RoomRecord, RoomSearchHit, RoomSearchRequest,
+    RoomSearchResult, RoomSender, RoomStepRecord, RoomTurnMode,
 };
 use crate::storage::{utc_now_iso, Storage};
 
@@ -26,6 +26,7 @@ pub struct NewRoomRecord {
     pub write_lock_sticky: bool,
     pub custom_system_prompt: String,
     pub title_is_default: bool,
+    pub collab_mode: RoomCollabMode,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -40,6 +41,7 @@ pub struct RoomUpdateFields {
     pub archived: Option<bool>,
     pub custom_system_prompt: Option<String>,
     pub title_is_default: Option<bool>,
+    pub collab_mode: Option<RoomCollabMode>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -128,7 +130,7 @@ fn row_to_room(r: &Row<'_>) -> rusqlite::Result<RoomRecord> {
         base_branch: r.get("base_branch")?,
         edit_mode: RoomEditMode::from_str(&edit_mode_s).unwrap_or(RoomEditMode::Isolated),
         auto_chat_enabled: r.get::<_, i64>("auto_chat_enabled")? != 0,
-        auto_chat_max_rounds: r.get::<_, i64>("auto_chat_max_rounds")?.clamp(1, 6) as u8,
+        auto_chat_max_rounds: r.get::<_, i64>("auto_chat_max_rounds")?.clamp(0, 255) as u8,
         write_lock_sticky: r.get::<_, i64>("write_lock_sticky")? != 0,
         archived: r.get::<_, i64>("archived")? != 0,
         created_at: r.get("created_at")?,
@@ -149,6 +151,14 @@ fn row_to_room(r: &Row<'_>) -> rusqlite::Result<RoomRecord> {
             .flatten()
             .unwrap_or(0)
             != 0,
+        is_git_repo: false,
+        has_git_head: false,
+        collab_mode: r
+            .get::<_, Option<String>>("collab_mode")
+            .ok()
+            .flatten()
+            .and_then(|s| RoomCollabMode::from_str(&s).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -249,13 +259,18 @@ FROM rooms r
 
 fn ensure_title_is_default_column(conn: &rusqlite::Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(rooms)")?;
-    let has_col = stmt
+    let cols: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(std::result::Result::ok)
-        .any(|name| name.eq_ignore_ascii_case("title_is_default"));
-    if !has_col {
+        .collect();
+    if !cols.iter().any(|name| name.eq_ignore_ascii_case("title_is_default")) {
         conn.execute_batch(
             "ALTER TABLE rooms ADD COLUMN title_is_default INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !cols.iter().any(|name| name.eq_ignore_ascii_case("collab_mode")) {
+        conn.execute_batch(
+            "ALTER TABLE rooms ADD COLUMN collab_mode TEXT NOT NULL DEFAULT 'discuss';",
         )?;
     }
     Ok(())
@@ -311,8 +326,8 @@ impl Storage {
                     room_id, title, repo_path, base_branch, edit_mode,
                     auto_chat_enabled, auto_chat_max_rounds, write_lock_sticky,
                     archived, created_at, updated_at, last_message_at, custom_system_prompt,
-                    title_is_default
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '', ?10, ?11)
+                    title_is_default, collab_mode
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, '', ?10, ?11, ?12)
                 "#,
                 params![
                     rec.room_id,
@@ -321,11 +336,12 @@ impl Storage {
                     rec.base_branch,
                     rec.edit_mode.as_str(),
                     if rec.auto_chat_enabled { 1 } else { 0 },
-                    rec.auto_chat_max_rounds.clamp(1, 6) as i64,
+                    rec.auto_chat_max_rounds as i64,
                     if rec.write_lock_sticky { 1 } else { 0 },
                     now,
                     rec.custom_system_prompt,
                     if rec.title_is_default { 1 } else { 0 },
+                    rec.collab_mode.as_str(),
                 ],
             )?;
 
@@ -431,7 +447,7 @@ impl Storage {
             cur.auto_chat_enabled = ac;
         }
         if let Some(mr) = patch.auto_chat_max_rounds {
-            cur.auto_chat_max_rounds = mr.clamp(1, 6);
+            cur.auto_chat_max_rounds = mr;
         }
         if let Some(ws) = patch.write_lock_sticky {
             cur.write_lock_sticky = ws;
@@ -445,13 +461,16 @@ impl Storage {
         if let Some(tid) = patch.title_is_default {
             cur.title_is_default = tid;
         }
+        if let Some(cm) = patch.collab_mode {
+            cur.collab_mode = cm;
+        }
         conn.execute(
             r#"
             UPDATE rooms
             SET title = ?1, repo_path = ?2, base_branch = ?3, edit_mode = ?4,
                 auto_chat_enabled = ?5, auto_chat_max_rounds = ?6,
                 write_lock_sticky = ?7, archived = ?8, updated_at = ?9,
-                custom_system_prompt = ?11, title_is_default = ?12
+                custom_system_prompt = ?11, title_is_default = ?12, collab_mode = ?13
             WHERE room_id = ?10
             "#,
             params![
@@ -467,6 +486,7 @@ impl Storage {
                 room_id,
                 cur.custom_system_prompt,
                 if cur.title_is_default { 1 } else { 0 },
+                cur.collab_mode.as_str(),
             ],
         )?;
         conn.query_row(&sql, params![room_id], row_to_room)
@@ -962,6 +982,27 @@ impl Storage {
                 out.push(msg);
             }
         }
+        Ok(out)
+    }
+
+    /// Collect every message in `room_id` from `from_msg_id` onward (`msg_id >= from_msg_id`),
+    /// ordered ascending by `msg_id`. Used for checkpoint rewind / user message withdrawal.
+    pub fn list_room_messages_from(
+        &self,
+        room_id: &str,
+        from_msg_id: i64,
+    ) -> Result<Vec<RoomMessageRecord>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT * FROM room_messages
+            WHERE room_id = ?1 AND msg_id >= ?2
+            ORDER BY msg_id ASC
+            "#,
+        )?;
+        let out = stmt
+            .query_map(params![room_id, from_msg_id], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(out)
     }
 

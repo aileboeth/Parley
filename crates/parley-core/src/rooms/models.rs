@@ -18,6 +18,61 @@ pub enum RoomEditMode {
     Direct,
 }
 
+/// Three-phase multi-AI collaboration mode selectable per room / per turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomCollabMode {
+    /// Blind parallel read-only brainstorm: all targets run simultaneously without seeing each
+    /// other's in-flight replies (zero anchor bias, zero accidental edits).
+    #[default]
+    Discuss,
+    /// Parallel development: all targets write concurrently (Isolated Git worktrees have zero
+    /// file/build contention; shared folders follow strict file-ownership boundaries).
+    ParallelDev,
+    /// Sequential relay: targets write one after another so later peers see earlier peers'
+    /// replies and latest disk edits (ideal for shared-file integration & debugging).
+    SequentialDev,
+}
+
+impl RoomCollabMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoomCollabMode::Discuss => "discuss",
+            RoomCollabMode::ParallelDev => "parallel_dev",
+            RoomCollabMode::SequentialDev => "sequential_dev",
+        }
+    }
+
+    pub fn allows_write(&self) -> bool {
+        matches!(self, RoomCollabMode::ParallelDev | RoomCollabMode::SequentialDev)
+    }
+}
+
+impl fmt::Display for RoomCollabMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoomCollabMode {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "discuss" | "parallel_discuss" | "brainstorm" | "readonly" => {
+                Ok(RoomCollabMode::Discuss)
+            }
+            "parallel_dev" | "parallel" | "concurrent" => Ok(RoomCollabMode::ParallelDev),
+            "sequential_dev" | "sequential" | "relay" | "serial" => {
+                Ok(RoomCollabMode::SequentialDev)
+            }
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown collaboration mode `{other}` (expected: discuss, parallel_dev, sequential_dev)"
+            ))),
+        }
+    }
+}
+
 impl RoomEditMode {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -239,6 +294,22 @@ pub struct RoomRecord {
     /// True when `title` is still an auto/placeholder name eligible for first-message auto-titling.
     #[serde(default)]
     pub title_is_default: bool,
+    /// Runtime workspace status: true when `repo_path` points to a Git repository.
+    #[serde(default)]
+    pub is_git_repo: bool,
+    /// Runtime workspace status: true when `repo_path` is a Git repo with at least one commit (`HEAD`).
+    #[serde(default)]
+    pub has_git_head: bool,
+    /// Three-phase collaboration mode (`discuss`, `parallel_dev`, `sequential_dev`).
+    #[serde(default)]
+    pub collab_mode: RoomCollabMode,
+}
+
+impl RoomRecord {
+    /// True when this room can run isolated Git worktree branches (Git repo with a valid HEAD commit).
+    pub fn supports_isolated_git(&self) -> bool {
+        !self.repo_path.is_empty() && self.is_git_repo && self.has_git_head
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +464,8 @@ pub struct CreateRoomRequest {
     pub write_lock_sticky: bool,
     #[serde(default)]
     pub custom_system_prompt: Option<String>,
+    #[serde(default)]
+    pub collab_mode: Option<RoomCollabMode>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -409,6 +482,8 @@ pub struct UpdateRoomRequest {
     /// `Some("")` clears the room's custom system prompt.
     #[serde(default)]
     pub custom_system_prompt: Option<String>,
+    #[serde(default)]
+    pub collab_mode: Option<RoomCollabMode>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -435,6 +510,10 @@ pub struct SendRoomMessageRequest {
     pub files: Vec<String>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+    /// Explicit collaboration mode override for this turn (`discuss` | `parallel_dev` | `sequential_dev`).
+    /// When `None`, falls back to legacy `allow_write` semantics for backward compatibility.
+    #[serde(default)]
+    pub collab_mode: Option<RoomCollabMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +658,16 @@ pub struct RoomClearResult {
     pub cleanups: Vec<CleanupResult>,
 }
 
+/// Result of compacting native context (`/compact`) with a visible timeline divider while keeping
+/// prior room history available for the next turn's budgeted recovery handoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomCompactResult {
+    pub room_id: String,
+    pub vendor: Option<Vendor>,
+    pub divider_message: RoomMessageRecord,
+    pub results: Vec<CompactMemberResult>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForkRoomRequest {
     pub source_room_id: String,
@@ -638,6 +727,8 @@ pub enum DeleteMessageScope {
     Single,
     /// When targeting a user message, delete it and all descendant replies chaining `reply_to_msg_id` back to it.
     Turn,
+    /// Rewind/withdraw from this message onward: delete this message and every subsequent message in the room.
+    FromHere,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,6 +749,12 @@ pub struct DeleteRoomMessageResult {
     /// next turn starts fresh from the surviving room transcript.
     #[serde(default)]
     pub stale_session_vendors: Vec<Vendor>,
+    /// Message IDs whose unsettled code edits were automatically reverted/discarded during rewind.
+    #[serde(default)]
+    pub reverted_msg_ids: Vec<i64>,
+    /// Original user prompt text when rewinding/withdrawing a user message (convenient to restore into composer).
+    #[serde(default)]
+    pub restored_text: String,
     pub room: RoomRecord,
 }
 

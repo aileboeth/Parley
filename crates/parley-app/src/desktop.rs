@@ -21,6 +21,26 @@ pub fn pick_folder_blocking(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
+/// Open a local folder in the native file manager (Windows Explorer).
+pub fn open_folder_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_dir() {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Opening folders is only supported on Windows".to_string())
+    }
+}
+
 /// Copy `src` into a fixed-size null-terminated UTF-16 buffer, never splitting a UTF-16 surrogate
 /// pair and always leaving at least one trailing NUL code unit (at most `N - 1` code units).
 /// When `src` exceeds `N - 1` UTF-16 code units, truncates cleanly with a trailing `…`.

@@ -430,7 +430,10 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
     assert!(should_use_strict_mcp_config(&missing_managed));
     assert!(!should_use_strict_mcp_config(&present_managed));
 
-    // 2. Repo-bound Read <-> Write turns keep tool schema flags IDENTICAL (no --tools toggle!).
+    // 2. Default System Default mode inherits user MCP/Skills/plugins (no --strict-mcp-config /
+    //    --disable-slash-commands / --autocompact) while keeping RO/RW tool flags identical.
+    assert!(cfg.claude_inherit_user_mcp_and_skills);
+    assert_eq!(cfg.claude_autocompact_tokens, 0);
     let mut ro_req = sample_turn_request(Vendor::Claude, tmp.path());
     ro_req.readonly = true;
     ro_req.disable_all_tools = false;
@@ -458,10 +461,40 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         )
         .unwrap();
 
-    assert!(ro_argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!ro_argv.iter().any(|a| a == "--strict-mcp-config"));
     assert!(!rw_argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!ro_argv.iter().any(|a| a == "--disable-slash-commands"));
+    assert!(!rw_argv.iter().any(|a| a == "--disable-slash-commands"));
+    assert!(!ro_argv.iter().any(|a| a == "--autocompact"));
+    assert!(!rw_argv.iter().any(|a| a == "--autocompact"));
     assert!(!ro_argv.iter().any(|a| a == "--tools"));
     assert!(!rw_argv.iter().any(|a| a == "--tools"));
+
+    // Opting out of native MCP/Skills re-enables strict empty MCP isolation (gated on managed-mcp)
+    // and `--disable-slash-commands`, and setting a custom autocompact cap passes `--autocompact`.
+    let mut strict_cfg = cfg.clone();
+    strict_cfg.claude_inherit_user_mcp_and_skills = false;
+    strict_cfg.claude_autocompact_tokens = 200_000;
+    let strict_runner = ClaudeRunner::new(strict_cfg);
+    let strict_ro_argv = strict_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &ro_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+        )
+        .unwrap();
+    let strict_rw_argv = strict_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &rw_req,
+            "11111111-2222-3333-4444-555555555555",
+            &present_managed,
+        )
+        .unwrap();
+    assert!(strict_ro_argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!strict_rw_argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(strict_ro_argv.iter().any(|a| a == "--disable-slash-commands"));
 
     let flag_val = |argv: &[String], flag: &str| -> Option<String> {
         argv.iter()
@@ -469,23 +502,30 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
             .and_then(|i| argv.get(i + 1))
             .cloned()
     };
+    // Under default FullAccess, both RO and RW turns pass `--dangerously-skip-permissions`
+    // (preserving prompt cache parity & allowing external reference reads / WebSearch in
+    // parallel discussion) while RO attaches the strict ReadOnly PreToolUse hook.
+    assert!(ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert!(rw_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert_eq!(flag_val(&strict_ro_argv, "--autocompact").as_deref(), Some("200000"));
+    assert_eq!(flag_val(&strict_rw_argv, "--autocompact").as_deref(), Some("200000"));
+    let ro_settings_val: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&ro_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        flag_val(&ro_argv, "--permission-mode"),
-        flag_val(&rw_argv, "--permission-mode")
-    );
-    assert_eq!(
-        flag_val(&ro_argv, "--disallowedTools"),
-        flag_val(&rw_argv, "--disallowedTools")
+        ro_settings_val["hooks"]["PreToolUse"][0]["matcher"],
+        "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
     );
     assert_eq!(
         flag_val(&ro_argv, "--append-system-prompt").as_deref(),
         Some("Concise L1 protocol")
     );
     // Default System Default mode passes `--setting-sources ""` and managed `--settings` on both
-    // RO and RW turns (with ReadOnly PreToolUse on RO turns and SafeWrite PreToolUse on RW turns)
+    // RO and RW turns (with ReadOnly PreToolUse on RO turns and FullAccess on RW turns by default)
     // so user hooks never fire.
     assert!(!cfg.isolate_claude_home);
-    assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::SafeWrite);
+    assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::FullAccess);
     assert_eq!(flag_val(&ro_argv, "--setting-sources").as_deref(), Some(""));
     assert_eq!(flag_val(&rw_argv, "--setting-sources").as_deref(), Some(""));
     assert!(flag_val(&ro_argv, "--settings").is_some());
@@ -494,8 +534,41 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         &std::fs::read_to_string(flag_val(&rw_argv, "--settings").unwrap()).unwrap(),
     )
     .unwrap();
+    assert_eq!(rw_settings_val["hooks"], json!({}));
+
+    // SafeWrite mode attaches the WriteSafeAllow PreToolUse hook on write turns and `acceptEdits`
+    // on read-only turns; setting `claude_autocompact_tokens = 0` omits `--autocompact`.
+    let mut safe_cfg = cfg.clone();
+    safe_cfg.claude_write_permission = ClaudeWritePermission::SafeWrite;
+    safe_cfg.claude_autocompact_tokens = 0;
+    let safe_runner = ClaudeRunner::new(safe_cfg);
+    let safe_ro_argv = safe_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &ro_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+        )
+        .unwrap();
     assert_eq!(
-        rw_settings_val["hooks"]["PreToolUse"][0]["matcher"],
+        flag_val(&safe_ro_argv, "--permission-mode").as_deref(),
+        Some("acceptEdits")
+    );
+    assert!(!safe_ro_argv.iter().any(|a| a == "--autocompact"));
+    let safe_rw_argv = safe_runner
+        .build_argv_for_binary(
+            "claude.exe".to_string(),
+            &rw_req,
+            "11111111-2222-3333-4444-555555555555",
+            &present_managed,
+        )
+        .unwrap();
+    let safe_rw_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_val(&safe_rw_argv, "--settings").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        safe_rw_settings["hooks"]["PreToolUse"][0]["matcher"],
         "Bash|PowerShell"
     );
 
@@ -806,10 +879,24 @@ fn codex_shadow_home_sync_isolates_sessions_and_parley_config_defaults() {
     let tmp = TempDir::new().unwrap();
     let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
     assert!(cfg.isolate_codex_home);
-    assert_eq!(cfg.agy_context_window_tokens, 128_000);
-    assert!((cfg.agy_auto_rollover_ratio - 0.70).abs() < 1e-5);
+    assert_eq!(cfg.agy_context_window_tokens, 512_000);
+    assert_eq!(cfg.claude_autocompact_tokens, 0);
+    assert!(cfg.claude_inherit_user_mcp_and_skills);
+    assert!((cfg.agy_auto_rollover_ratio - 0.85).abs() < 1e-5);
     assert_eq!(cfg.events_max_rows, 20_000);
     assert_eq!(cfg.spill_ttl_days, 14);
+
+    // Antigravity runner keeps native skill expansion on normal turns and only disables slash
+    // commands on zero-tool pure-chat turns.
+    let agy_runner = AgyRunner::new(cfg.clone());
+    let mut agy_normal = sample_turn_request(Vendor::Agy, tmp.path());
+    agy_normal.disable_all_tools = false;
+    let agy_argv = agy_runner.build_stream_argv_for_binary("agy.exe".into(), &agy_normal, None);
+    assert!(!agy_argv.iter().any(|a| a == "--disable-slash-commands"));
+    let mut agy_notools = agy_normal;
+    agy_notools.disable_all_tools = true;
+    let agy_nt_argv = agy_runner.build_stream_argv_for_binary("agy.exe".into(), &agy_notools, None);
+    assert!(agy_nt_argv.iter().any(|a| a == "--disable-slash-commands"));
 
     // Seed mock source ~/.codex with both config/auth and private session files.
     let src = tmp.path().join("user-codex");
@@ -1035,6 +1122,7 @@ fn agy_stream_json_env_cleanup_and_error_classification() {
     std::fs::create_dir_all(cli_home.join("brain").join(sid).join("scratch")).unwrap();
     std::fs::create_dir_all(cli_home.join("brain").join(sibling)).unwrap();
     std::fs::create_dir_all(cli_home.join("annotations")).unwrap();
+    std::fs::create_dir_all(cli_home.join("presence")).unwrap();
     for suffix in ["db", "db-wal", "db-shm", "db-journal", "meta"] {
         std::fs::write(cli_home.join("conversations").join(format!("{sid}.{suffix}")), b"x")
             .unwrap();
@@ -1047,11 +1135,12 @@ fn agy_stream_json_env_cleanup_and_error_classification() {
     )
     .unwrap();
     std::fs::write(cli_home.join("annotations").join(format!("{sid}.pbtxt")), b"x").unwrap();
+    std::fs::write(cli_home.join("presence").join(format!("{sid}.lock")), b"x").unwrap();
 
-    assert_eq!(agy_leftover_paths(&cli_home, sid).len(), 7);
+    assert_eq!(agy_leftover_paths(&cli_home, sid).len(), 8);
     let (removed, errors) = cleanup_agy_leftover_files(&cli_home, sid);
     assert!(errors.is_empty(), "Unexpected errors: {errors:?}");
-    assert_eq!(removed.len(), 7);
+    assert_eq!(removed.len(), 8);
     for p in agy_leftover_paths(&cli_home, sid) {
         assert!(!p.exists(), "Expected {} to be removed", p.display());
     }
@@ -1508,16 +1597,21 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let mut ro_req = sample_turn_request(Vendor::Claude, tmp.path());
     ro_req.readonly = true;
 
-    // 1. SafeWrite (default): acceptEdits + PreToolUse WriteSafeAllow + --setting-sources "".
+    // 1. SafeWrite (opt-in): acceptEdits + Read/WebSearch allowedTools + PreToolUse WriteSafeAllow + --setting-sources "".
     let mut cfg_safe = ParleyConfig::new(tmp.path().join("ph-safe"));
     cfg_safe.claude_load_project_instructions = false;
-    assert_eq!(cfg_safe.claude_write_permission, ClaudeWritePermission::SafeWrite);
+    assert_eq!(cfg_safe.claude_write_permission, ClaudeWritePermission::FullAccess);
+    cfg_safe.claude_write_permission = ClaudeWritePermission::SafeWrite;
     let safe_runner = ClaudeRunner::new(cfg_safe);
     let safe_argv = safe_runner
         .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
         .unwrap();
     assert_eq!(flag_val(&safe_argv, "--setting-sources").as_deref(), Some(""));
     assert_eq!(flag_val(&safe_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
+    assert_eq!(
+        flag_val(&safe_argv, "--allowedTools").as_deref(),
+        Some("Read,Glob,Grep,WebSearch,WebFetch")
+    );
     assert_eq!(flag_val(&safe_argv, "--disallowedTools").as_deref(), Some("Bash(git push:*)"));
     assert_eq!(flag_val(&safe_argv, "--permission-prompts").as_deref(), Some("none"));
     assert!(!safe_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
@@ -1548,7 +1642,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     .unwrap();
     assert_eq!(edits_settings["hooks"], json!({}));
 
-    // 3. FullAccess: --dangerously-skip-permissions --disallowedTools "Bash(git push:*)" (no acceptEdits, no PreToolUse),
+    // 3. FullAccess (default): --dangerously-skip-permissions (no acceptEdits, no PreToolUse, allows user-requested git push),
     //    while READ-ONLY turns STILL keep acceptEdits + ReadOnly hook + --setting-sources ""!
     let mut cfg_full = ParleyConfig::new(tmp.path().join("ph-full"));
     cfg_full.claude_load_project_instructions = false;
@@ -1559,7 +1653,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
         .unwrap();
     assert_eq!(flag_val(&full_rw_argv, "--setting-sources").as_deref(), Some(""));
     assert!(full_rw_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
-    assert_eq!(flag_val(&full_rw_argv, "--disallowedTools").as_deref(), Some("Bash(git push:*)"));
+    assert!(flag_val(&full_rw_argv, "--disallowedTools").is_none());
     assert!(flag_val(&full_rw_argv, "--permission-mode").is_none());
     let full_rw_settings: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(flag_val(&full_rw_argv, "--settings").unwrap()).unwrap(),
@@ -1570,8 +1664,9 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let full_ro_argv = full_runner
         .build_argv_for_binary("claude.exe".to_string(), &ro_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
         .unwrap();
-    assert_eq!(flag_val(&full_ro_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
-    assert!(!full_ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert_eq!(flag_val(&full_ro_argv, "--setting-sources").as_deref(), Some(""));
+    assert!(full_ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert!(flag_val(&full_ro_argv, "--permission-mode").is_none());
     let full_ro_settings: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(flag_val(&full_ro_argv, "--settings").unwrap()).unwrap(),
     )
@@ -1785,24 +1880,24 @@ fn timeout_config_persistence_agy_ceiling_runner_messages_and_p04_models() {
 
     // 1. Defaults & persistence under [rooms] with clamping.
     let mut cfg = ParleyConfig::new(home.clone());
-    assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::SafeWrite);
+    assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::FullAccess);
     assert!(cfg.claude_load_project_instructions);
     assert_eq!(cfg.idle_timeout_sec, 600);
     assert_eq!(cfg.max_turn_timeout_sec, 0);
 
-    cfg.claude_write_permission = ClaudeWritePermission::FullAccess;
+    cfg.claude_write_permission = ClaudeWritePermission::SafeWrite;
     cfg.claude_load_project_instructions = false;
     cfg.idle_timeout_sec = 240;
     cfg.max_turn_timeout_sec = 1800;
     cfg.save_global_overrides().unwrap();
 
     let reloaded = ParleyConfig::new(home.clone());
-    assert_eq!(reloaded.claude_write_permission, ClaudeWritePermission::FullAccess);
+    assert_eq!(reloaded.claude_write_permission, ClaudeWritePermission::SafeWrite);
     assert!(!reloaded.claude_load_project_instructions);
     assert_eq!(reloaded.idle_timeout_sec, 240);
     assert_eq!(reloaded.max_turn_timeout_sec, 1800);
     let snap = reloaded.settings_snapshot();
-    assert_eq!(snap.claude_write_permission, ClaudeWritePermission::FullAccess);
+    assert_eq!(snap.claude_write_permission, ClaudeWritePermission::SafeWrite);
     assert!(!snap.claude_load_project_instructions);
     assert_eq!(snap.idle_timeout_sec, 240);
     assert_eq!(snap.max_turn_timeout_sec, 1800);
@@ -2180,4 +2275,45 @@ fn model_catalog_end_to_end_parsers_roundtrip_and_signed_out_agy_skip() {
     assert_eq!(agy_res.source, CatalogSource::Fallback);
     assert!(!agy_res.models.is_empty());
     assert!(agy_res.error.to_ascii_lowercase().contains("not signed in"));
+}
+
+#[test]
+fn claude_cache_creation_and_agy_step_context_accounting_are_accurate() {
+    // 1. Claude: `cache_creation_input_tokens` (36,785) must be added into uncached `input_tokens`
+    //    so total input is 137,656 and cache ratio is 73% instead of a misleading 100%.
+    let claude_proc = ProcessResult {
+        exit_code: 0,
+        stdout_lines: vec![
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"11111111-2222-3333-4444-555555555555","result":"ok","usage":{"input_tokens":12,"cache_creation_input_tokens":36785,"cache_read_input_tokens":100859,"output_tokens":3171}}"#.to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: false,
+        duration_sec: 1.0,
+    };
+    let c_res = ClaudeRunner::parse_stream_json(&claude_proc, "");
+    assert_eq!(c_res.input_tokens, 36_797);
+    assert_eq!(c_res.cache_read_tokens, 100_859);
+    assert_eq!(c_res.cache_creation_tokens, Some(36_785));
+
+    // 2. Antigravity: `last_turn_context_tokens` must use the final `step_update.usage`
+    //    (2,882 + 86,767 = 89,649), NOT the cumulative `result.usage` sum (597,980).
+    let agy_proc = ProcessResult {
+        exit_code: 0,
+        stdout_lines: vec![
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_ctx","step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":15790,"cache_read_tokens":0,"output_tokens":1173}}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_ctx","step_index":52,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2882,"cache_read_tokens":86767,"output_tokens":9628}}}"#.to_string(),
+            r#"{"event":"result","result":{"conversation_id":"conv_ctx","status":"SUCCESS","response":"done","usage":{"input_tokens":91930,"cache_read_tokens":506050,"output_tokens":16832}}}"#.to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: false,
+        duration_sec: 2.0,
+    };
+    let a_res = AgyRunner::parse_stream_json(&agy_proc, "");
+    assert_eq!(a_res.last_turn_context_tokens, Some(89_649));
+    assert_eq!(a_res.input_tokens, 91_930);
+    assert_eq!(a_res.cache_read_tokens, 506_050);
 }

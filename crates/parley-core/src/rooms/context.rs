@@ -62,10 +62,10 @@ impl VendorContextProfile {
             },
             Vendor::Agy => Self {
                 vendor,
-                max_delta_tokens: 5_500,
-                max_single_peer_tokens: 1_800,
-                max_handoff_tokens: 5_000,
-                max_diff_chars: 6_000,
+                max_delta_tokens: 20_000,
+                max_single_peer_tokens: 6_000,
+                max_handoff_tokens: 14_000,
+                max_diff_chars: 14_000,
                 command_tail_chars: 2_000,
                 neutralize_slash_commands: true,
             },
@@ -2163,6 +2163,9 @@ mod tests {
             auto_chat_round: 0,
             custom_system_prompt: String::new(),
             title_is_default: false,
+            is_git_repo: !repo_path.is_empty(),
+            has_git_head: !repo_path.is_empty(),
+            collab_mode: Default::default(),
         }
     }
 
@@ -2224,10 +2227,10 @@ mod tests {
         assert!(!codex.neutralize_slash_commands);
 
         let agy = VendorContextProfile::for_vendor(Vendor::Agy);
-        assert_eq!(agy.max_delta_tokens, 5_500);
-        assert_eq!(agy.max_single_peer_tokens, 1_800);
-        assert_eq!(agy.max_handoff_tokens, 5_000);
-        assert_eq!(agy.max_diff_chars, 6_000);
+        assert_eq!(agy.max_delta_tokens, 20_000);
+        assert_eq!(agy.max_single_peer_tokens, 6_000);
+        assert_eq!(agy.max_handoff_tokens, 14_000);
+        assert_eq!(agy.max_diff_chars, 14_000);
         assert!(agy.neutralize_slash_commands);
     }
 
