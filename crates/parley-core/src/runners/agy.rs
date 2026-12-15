@@ -661,6 +661,8 @@ impl AgyRunner {
                 last_turn_context_tokens,
                 cache_creation_tokens: None,
                 quota: None,
+                api_calls: None,
+                session_cost_usd: None,
             },
             observed_conv_id,
         )

@@ -517,6 +517,25 @@ impl ParleyEngine {
         }
     }
 
+    /// Quota note + usage-log line for a delegate / consult / review turn.
+    pub(crate) fn record_job_turn(
+        &self,
+        kind: &str,
+        job_id: &str,
+        vendor: Vendor,
+        t_res: &crate::runners::TurnResult,
+    ) {
+        self.note_claude_quota(vendor, t_res);
+        crate::usage_log::append_usage_event(
+            &self.config_snapshot(),
+            "job_turn",
+            crate::usage_log::with_fields(
+                crate::usage_log::turn_usage_fields(t_res),
+                serde_json::json!({ "job_kind": kind, "job_id": job_id, "vendor": vendor.as_str() }),
+            ),
+        );
+    }
+
     pub fn config_snapshot(&self) -> ParleyConfig {
         self.inner.config.read().expect("config read lock").clone()
     }
@@ -1943,7 +1962,7 @@ impl ParleyEngine {
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("runner join error: {e}")))??;
-            self.note_claude_quota(vendor, &t_res);
+            self.record_job_turn("delegate", &job_id, vendor, &t_res);
             // The agent stopped mid-way (timeout or cancel): its partial edits are WIP.
             let interrupted = t_res.timed_out || cancel_flag.load(Ordering::SeqCst);
 
@@ -2429,7 +2448,7 @@ impl ParleyEngine {
                 warnings.push(w);
             }
             let t_res = t_res?;
-            self.note_claude_quota(vendor, &t_res);
+            self.record_job_turn("consult", &job_id, vendor, &t_res);
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let status = if cancelled {
@@ -2667,7 +2686,7 @@ impl ParleyEngine {
                 warnings.push(w);
             }
             let t_res = t_res?;
-            self.note_claude_quota(reviewer, &t_res);
+            self.record_job_turn("review", &job_id, reviewer, &t_res);
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let status = if cancelled {

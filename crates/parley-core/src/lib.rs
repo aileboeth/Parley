@@ -21,6 +21,7 @@ pub mod storage;
 pub mod terminal;
 pub mod updater;
 pub mod usage;
+pub mod usage_log;
 pub mod win_job;
 
 pub use config::{default_parley_home, normalize_path, repo_slug, ParleyConfig, RepoConfig};

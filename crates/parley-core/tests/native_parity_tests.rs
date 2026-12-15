@@ -160,3 +160,32 @@ fn the_natively_loaded_global_claude_md_is_never_injected_again() {
     assert!(!deduped.contains("GLOBAL RULE"));
     assert!(deduped.contains("HOME REPO RULE"));
 }
+
+#[test]
+fn usage_log_appends_json_lines_and_rotates() {
+    use parley_core::config::ParleyConfig;
+    use parley_core::usage_log::{append_usage_event, usage_log_path, USAGE_LOG_MAX_BYTES};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().to_path_buf());
+    append_usage_event(&cfg, "room_turn", serde_json::json!({ "room_id": "rm_1", "output_tokens": 5 }));
+    append_usage_event(&cfg, "compaction", serde_json::json!({ "mode": "native_compact" }));
+    let path = usage_log_path(&cfg);
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["kind"], "room_turn");
+    assert_eq!(lines[0]["room_id"], "rm_1");
+    assert!(lines[0]["ts"].as_str().unwrap().ends_with('Z') || lines[0]["ts"].as_str().unwrap().contains('+'));
+    assert_eq!(lines[1]["mode"], "native_compact");
+
+    // Past the size cap the file moves to `.1` and a fresh one starts.
+    let big = vec![b'x'; (USAGE_LOG_MAX_BYTES + 1) as usize];
+    std::fs::write(&path, big).unwrap();
+    append_usage_event(&cfg, "rollover", serde_json::json!({}));
+    let rotated = path.with_file_name("usage-events.1.jsonl");
+    assert!(std::fs::metadata(&rotated).unwrap().len() > USAGE_LOG_MAX_BYTES);
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+}

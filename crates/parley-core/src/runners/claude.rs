@@ -1914,6 +1914,8 @@ impl ClaudeRunner {
         let mut last_assistant_cache_creation: Option<u64> = None;
         let mut rate_limit_hint: Option<String> = None;
         let mut quota: Option<QuotaObservation> = None;
+        let mut message_ids: HashSet<String> = HashSet::new();
+        let mut session_cost_usd: Option<f64> = None;
         let mut api_error_code = String::new();
         let mut error_msg = String::new();
         let mut is_error_event = false;
@@ -1948,6 +1950,11 @@ impl ClaudeRunner {
                         }
                     }
                     if let Some(msg) = obj.get("message").and_then(Value::as_object) {
+                        if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                            if msg.get("model").and_then(Value::as_str) != Some("<synthetic>") {
+                                message_ids.insert(id.to_string());
+                            }
+                        }
                         if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                             for b in blocks {
                                 if b.get("type").and_then(Value::as_str) == Some("text") {
@@ -2048,6 +2055,9 @@ impl ClaudeRunner {
                 Some("result") => {
                     if obj.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
                         is_error_event = true;
+                    }
+                    if let Some(c) = obj.get("total_cost_usd").and_then(Value::as_f64) {
+                        session_cost_usd = Some(c);
                     }
                     if let Some(ae) = obj.get("api_error").and_then(Value::as_str) {
                         if !ae.is_empty() {
@@ -2215,6 +2225,8 @@ impl ClaudeRunner {
             last_turn_context_tokens,
             cache_creation_tokens,
             quota,
+            api_calls: (!message_ids.is_empty()).then(|| message_ids.len() as u32),
+            session_cost_usd,
         }
     }
 

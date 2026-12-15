@@ -254,6 +254,12 @@ pub struct TurnResult {
     pub cache_creation_tokens: Option<u64>,
     /// Subscription quota windows the vendor reported during the turn (Claude `rate_limit_event`).
     pub quota: Option<QuotaObservation>,
+    /// Model requests made during the turn, when the vendor reports them (Claude: distinct
+    /// assistant message ids).
+    pub api_calls: Option<u32>,
+    /// The vendor's own list-price cost figure (Claude `total_cost_usd`; cumulative over a
+    /// resumed session, so per-turn cost is the difference between consecutive turns).
+    pub session_cost_usd: Option<f64>,
 }
 
 /// Five-hour subscription quota use reported while a turn ran (`0.0..=1.0`).

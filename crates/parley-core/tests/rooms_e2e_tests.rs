@@ -9532,3 +9532,57 @@ async fn idle_compaction_is_skipped_once_the_quota_brake_is_on() {
     assert!(h.compact_cwds.lock().unwrap().is_empty(), "no background request at >= 90%");
     h.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_usage_log_records_turns_brakes_and_compactions() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        Ok(TurnResult {
+            last_turn_context_tokens: Some(300_000),
+            api_calls: Some(12),
+            session_cost_usd: Some(1.25),
+            ..quota_turn("sid_claude_log", "写完了 @Antigravity 你来接", 0.92)
+        })
+    });
+    let agy_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Agy, "sid_agy_log", "资源好了 @Claude 该你了")));
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude 开始").await;
+    h.engine.compact_room_member(&rid, Vendor::Claude, false).await.unwrap();
+
+    let path = parley_core::usage_log::usage_log_path(&h.engine.config_snapshot());
+    let events: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let of = |kind: &str| events.iter().filter(|e| e["kind"] == kind).cloned().collect::<Vec<_>>();
+    let turns = of("room_turn");
+    let claude_turn = turns.iter().find(|e| e["vendor"] == "claude").expect("claude turn logged");
+    assert_eq!(claude_turn["room_id"], rid.as_str());
+    assert_eq!(claude_turn["api_calls"], 12);
+    assert_eq!(claude_turn["context_tokens"], 300_000);
+    assert_eq!(claude_turn["session_cost_usd"], 1.25);
+    assert_eq!(claude_turn["quota_five_hour_end"], 0.92);
+    assert!(claude_turn["ts"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(turns.iter().any(|e| e["vendor"] == "agy"), "every vendor's turns are logged");
+    let brake = of("quota_brake");
+    assert_eq!(brake.len(), 1);
+    assert_eq!(brake[0]["quota_five_hour"], 0.92);
+    let compaction = of("compaction");
+    assert_eq!(compaction.len(), 1);
+    assert_eq!(compaction[0]["trigger"], "manual");
+    assert_eq!(compaction[0]["mode"], "native_compact");
+    assert_eq!(compaction[0]["context_after"], MOCK_POST_COMPACT_TOKENS);
+    h.engine.shutdown().await;
+}

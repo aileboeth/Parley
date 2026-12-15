@@ -3766,6 +3766,47 @@ impl ParleyEngine {
         force_rollover: bool,
         idle_sweep: bool,
     ) -> Result<CompactMemberResult> {
+        let started = Instant::now();
+        let res = self
+            .compact_room_member_locked_inner(room_id, vendor, force_rollover, idle_sweep)
+            .await;
+        if let Ok(r) = &res {
+            if r.previous_session_id.is_some() {
+                let after = self
+                    .inner
+                    .storage
+                    .get_room_member(room_id, vendor)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.last_turn_context_tokens);
+                let quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                crate::usage_log::append_usage_event(
+                    &self.config_snapshot(),
+                    "compaction",
+                    json!({
+                        "room_id": room_id,
+                        "vendor": vendor.as_str(),
+                        "trigger": if idle_sweep { "idle" } else if force_rollover { "forced" } else { "manual" },
+                        "mode": r.mode,
+                        "freed_tokens": r.cleared_context_tokens,
+                        "context_after": after,
+                        "message": r.message.chars().take(200).collect::<String>(),
+                        "duration_sec": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                        "quota_five_hour": quota.map(|q| q.five_hour_end),
+                    }),
+                );
+            }
+        }
+        res
+    }
+
+    async fn compact_room_member_locked_inner(
+        &self,
+        room_id: &str,
+        vendor: Vendor,
+        force_rollover: bool,
+        idle_sweep: bool,
+    ) -> Result<CompactMemberResult> {
         let Some(room) = self.inner.storage.get_room(room_id)? else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
@@ -5105,6 +5146,17 @@ impl ParleyEngine {
                 if claude_quota_brake_engaged(q, now_unix) {
                     let q = q.unwrap_or_default();
                     braked = Some(q);
+                    crate::usage_log::append_usage_event(
+                        &self.config_snapshot(),
+                        "quota_brake",
+                        json!({
+                            "room_id": room_id,
+                            "reply_to_msg_id": reply_to_id,
+                            "skipped_vendor": "claude",
+                            "quota_five_hour": q.five_hour_end,
+                            "quota_resets_at": q.resets_at,
+                        }),
+                    );
                     self.inner.events.emit(
                         "room.auto_chat.state",
                         json!({
@@ -5708,6 +5760,18 @@ impl ParleyEngine {
                             vendor.display_name()
                         ),
                     );
+                    crate::usage_log::append_usage_event(
+                        &cfg,
+                        "rollover",
+                        json!({
+                            "room_id": room_id,
+                            "msg_id": msg_id,
+                            "vendor": vendor.as_str(),
+                            "reason": "threshold",
+                            "context_before": old_ctx,
+                            "threshold": threshold,
+                        }),
+                    );
                     rollover_info = Some((old_sid, old_ctx, "threshold"));
                 }
             }
@@ -5726,6 +5790,18 @@ impl ParleyEngine {
                 self.inner.storage.clear_room_member_session(room_id, vendor)?;
                 clear_member_session_local(&mut member);
                 handoff_reason = Some(HandoffReason::CacheExpired);
+                crate::usage_log::append_usage_event(
+                    &cfg,
+                    "rollover",
+                    json!({
+                        "room_id": room_id,
+                        "msg_id": msg_id,
+                        "vendor": vendor.as_str(),
+                        "reason": "cache_expired",
+                        "context_before": old_ctx,
+                        "idle_minutes": idle,
+                    }),
+                );
                 self.push_info_step(
                     room_id,
                     msg_id,
@@ -8189,6 +8265,25 @@ impl ParleyEngine {
             // A successful Claude turn without any quota event (API key / provider login) clears
             // an older subscription reading, so it cannot keep the relay braked.
             self.note_claude_quota(vendor, &t_res);
+            crate::usage_log::append_usage_event(
+                &cfg,
+                "room_turn",
+                crate::usage_log::with_fields(
+                    crate::usage_log::turn_usage_fields(&t_res),
+                    json!({
+                        "room_id": room_id,
+                        "msg_id": msg_id,
+                        "vendor": vendor.as_str(),
+                        "model": model,
+                        "effort": effort,
+                        "mode": mode,
+                        "auto_round": auto_round,
+                        "status": format!("{status:?}"),
+                        "resumed_session": !member.native_session_id.is_empty(),
+                        "session_id": session_after,
+                    }),
+                ),
+            );
             if vendor == Vendor::Claude {
                 if let Some(q) = t_res.quota {
                     self.push_info_step(
