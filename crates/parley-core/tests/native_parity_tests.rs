@@ -189,3 +189,42 @@ fn usage_log_appends_json_lines_and_rotates() {
     assert!(std::fs::metadata(&rotated).unwrap().len() > USAGE_LOG_MAX_BYTES);
     assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
 }
+
+/// Gemini review #3 H2: the `<synthetic>` rate-limit notice carries all-zero usage and must not
+/// overwrite the real context; cut-off requests still count as API calls.
+#[test]
+fn synthetic_zero_usage_messages_do_not_erase_the_real_context() {
+    let mut p = proc(&[
+        r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":2,"cache_read_input_tokens":400000,"cache_creation_input_tokens":20000}}}}"#,
+        r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":2,"cache_read_input_tokens":400000,"cache_creation_input_tokens":20000,"output_tokens":50}}}"#,
+        r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}"#,
+        r#"{"type":"assistant","message":{"id":"synthetic_1","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit"}],"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}"#,
+        r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit","total_cost_usd":12.5}"#,
+    ]);
+    p.exit_code = 1;
+    let res = ClaudeRunner::parse_stream_json(&p, "11111111-2222-3333-4444-555555555555");
+    assert_eq!(res.last_turn_context_tokens, Some(420_002));
+    assert_eq!(res.api_calls, Some(2), "msg_1 + the cut-off msg_2; the synthetic notice is not a call");
+    assert_eq!(res.session_cost_usd, Some(12.5));
+    assert!(matches!(res.session_error_kind, Some(SessionErrorKind::RateLimited { .. })));
+}
+
+#[test]
+fn rejections_inside_unified_windows_and_limit_texts_are_rate_limits() {
+    let mut p = proc(&[
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"status":"allowed","utilization":0.5},"seven_day":{"status":"rejected","resetsAt":1797724800}}}}"#,
+        r#"{"type":"result","is_error":true,"result":"request failed"}"#,
+    ]);
+    p.exit_code = 1;
+    let res = ClaudeRunner::parse_stream_json(&p, "11111111-2222-3333-4444-555555555555");
+    match res.session_error_kind {
+        Some(SessionErrorKind::RateLimited { reset_hint }) => {
+            assert_eq!(reset_hint.as_deref(), Some("1797724800"))
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    assert!(matches!(
+        parley_core::runners::claude::classify_claude_error("You've hit your 5-hour limit · resets 7:50am", "", None),
+        SessionErrorKind::RateLimited { .. }
+    ));
+}

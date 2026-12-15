@@ -363,6 +363,33 @@ pub(crate) struct EngineInner {
     pub(crate) claude_quota: Mutex<Option<crate::runners::QuotaObservation>>,
     /// Idle periods (`session@last_active_at`) the idle-compaction sweep already tried.
     pub(crate) idle_compact_attempts: Mutex<std::collections::HashSet<String>>,
+    /// Rooms whose auto-relay skipped Claude at the quota brake and still wait for the user.
+    /// Kept here (not only in a window) so it survives the window being rebuilt from the tray.
+    pub(crate) quota_pauses: Mutex<HashMap<String, QuotaPause>>,
+}
+
+/// A room whose auto-relay stopped handing turns to Claude at the 90% five-hour quota brake.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QuotaPause {
+    /// Five-hour utilization (0..1) when the relay paused.
+    pub util: f64,
+    /// Window reset as unix seconds (0 = unknown).
+    pub resets_at: u64,
+    /// Unix seconds when the pause was recorded (bounds a pause whose reset time is unknown).
+    pub observed_at: u64,
+    /// The skipped relay was a write turn.
+    pub write: bool,
+}
+
+impl QuotaPause {
+    /// Still relevant: its five-hour window has not reset (unknown reset: at most five hours).
+    pub fn still_current(&self, now_unix: u64) -> bool {
+        if self.resets_at > 0 {
+            now_unix < self.resets_at
+        } else {
+            now_unix < self.observed_at.saturating_add(5 * 3600)
+        }
+    }
 }
 
 /// `bg_tasks` key of the endless idle-compaction sweep (aborted, not awaited, on shutdown).
@@ -447,6 +474,7 @@ impl ParleyEngine {
                 state_notify: Notify::new(),
                 claude_quota: Mutex::new(None),
                 idle_compact_attempts: Mutex::new(std::collections::HashSet::new()),
+                quota_pauses: Mutex::new(HashMap::new()),
             }),
         };
         engine.startup()?;
@@ -510,10 +538,85 @@ impl ParleyEngine {
             return;
         }
         let mut slot = self.inner.claude_quota.lock().expect("claude_quota lock");
-        if t_res.quota.is_some() {
-            *slot = t_res.quota;
+        match (t_res.quota, *slot) {
+            // Two turns can finish out of order: keep the reading taken last, unless the new one
+            // belongs to another five-hour window (account switch / reset).
+            (Some(new), Some(old))
+                if new.resets_at == old.resets_at && new.observed_at < old.observed_at => {}
+            (Some(new), _) => *slot = Some(new),
+            (None, _) if t_res.ok => *slot = None,
+            (None, _) => {}
+        }
+        let current = *slot;
+        drop(slot);
+        // A fresh reading under the brake (or none: API key) ends every pending quota pause.
+        let fresh = t_res.quota.is_some() || t_res.ok;
+        if fresh
+            && current.map_or(true, |q| {
+                q.five_hour_end < crate::rooms::orchestrator::AUTO_CHAT_CLAUDE_QUOTA_BRAKE
+            })
+        {
+            let rooms: Vec<String> = self
+                .inner
+                .quota_pauses
+                .lock()
+                .expect("quota_pauses lock")
+                .keys()
+                .cloned()
+                .collect();
+            for room_id in rooms {
+                self.clear_quota_pause(&room_id);
+            }
+        }
+        // Lets every window drop quota pauses that no longer apply (jobs and compactions
+        // update the reading too, not only room turns).
+        if let Some(q) = current {
+            self.inner.events.emit_ephemeral(
+                "claude.quota",
+                serde_json::json!({
+                    "five_hour_end": q.five_hour_end,
+                    "resets_at": q.resets_at,
+                    "observed_at": q.observed_at,
+                }),
+                "",
+            );
         } else if t_res.ok {
-            *slot = None;
+            self.inner.events.emit_ephemeral("claude.quota", serde_json::json!({ "cleared": true }), "");
+        }
+    }
+
+    /// Rooms currently paused at the Claude quota brake (expired pauses are dropped).
+    pub fn quota_pauses(&self) -> HashMap<String, QuotaPause> {
+        let now = crate::runners::claude::unix_now_secs();
+        let mut map = self.inner.quota_pauses.lock().expect("quota_pauses lock");
+        map.retain(|_, p| p.still_current(now));
+        map.clone()
+    }
+
+    /// Record a quota pause for a room (auto-relay skipped Claude).
+    pub(crate) fn set_quota_pause(&self, room_id: &str, pause: QuotaPause) {
+        self.inner
+            .quota_pauses
+            .lock()
+            .expect("quota_pauses lock")
+            .insert(room_id.to_string(), pause);
+    }
+
+    /// Drop a room's quota pause (the user answered it, or the room went away) and tell windows.
+    pub fn clear_quota_pause(&self, room_id: &str) {
+        let removed = self
+            .inner
+            .quota_pauses
+            .lock()
+            .expect("quota_pauses lock")
+            .remove(room_id)
+            .is_some();
+        if removed {
+            self.inner.events.emit_ephemeral(
+                "room.quota_pause.cleared",
+                serde_json::json!({ "room_id": room_id }),
+                room_id,
+            );
         }
     }
 
@@ -825,6 +928,10 @@ impl ParleyEngine {
                 next.isolate_codex_home = iso;
             }
             if let Some(iso) = req.isolate_claude_home {
+                if iso != next.isolate_claude_home {
+                    // Another Claude home can mean another account: the old reading is stale.
+                    *self.inner.claude_quota.lock().expect("claude_quota lock") = None;
+                }
                 next.isolate_claude_home = iso;
             }
             if let Some(win) = req.agy_context_window_tokens {

@@ -1542,8 +1542,7 @@ impl Workbench {
         // Nothing to continue in an archived room or without an enabled Claude; and once the
         // five-hour window has reset the pause no longer applies.
         let claude_enabled = rv.member(Vendor::Claude).is_some_and(|m| m.enabled);
-        let window_reset = pause.resets_at > 0
-            && chrono::Utc::now().timestamp() >= pause.resets_at as i64;
+        let window_reset = !pause.still_current(chrono::Utc::now().timestamp().max(0) as u64);
         if rv.room.archived || !claude_enabled || window_reset {
             return None;
         }
@@ -1599,9 +1598,15 @@ impl Workbench {
                         let Some(pause) = wb.quota_paused.remove(&rid_go) else {
                             return;
                         };
+                        // Viewing an older slice (search jump): go back to the latest messages.
+                        let mut reload_latest = false;
                         if let Some(rv) = wb.room.as_mut() {
-                            if rv.room.room_id == rid_go && !rv.has_newer {
-                                rv.list.set_follow_mode(FollowMode::Tail);
+                            if rv.room.room_id == rid_go {
+                                if rv.has_newer {
+                                    reload_latest = true;
+                                } else {
+                                    rv.list.set_follow_mode(FollowMode::Tail);
+                                }
                             }
                         }
                         // Continue in the mode of the relay that was skipped (a write relay started
@@ -1617,6 +1622,9 @@ impl Workbench {
                             collab_mode: None,
                         };
                         wb.dispatch(req, None, cx);
+                        if reload_latest {
+                            wb.load_room(rid_go.clone(), false, cx);
+                        }
                         cx.notify();
                     }))
                     .child(l.t("继续", "Continue")),
@@ -4063,8 +4071,9 @@ const CLAUDE_CONTEXT_WARN_TOKENS: u64 = 200_000;
 /// Amber point for Claude's context: 200k, or 75% of a stricter auto-compact cap / window. A
 /// stricter cap never warns later than the default (300k / 500k caps used to warn at 225k / 375k).
 fn claude_context_warn_at(autocompact_tokens: u64, native_window: u64) -> u64 {
+    // A cap above the model's own window (e.g. 500k on a 200k model) can't be reached.
     let limit = if autocompact_tokens >= 100_000 {
-        autocompact_tokens
+        autocompact_tokens.min(native_window.max(1))
     } else {
         native_window
     };

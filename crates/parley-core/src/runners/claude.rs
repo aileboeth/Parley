@@ -125,11 +125,25 @@ process.stdin.on('end', () => {
     // MCP tools reach outside the repo (memory stores, mail, issue trackers...). In a read-only
     // turn only clearly read-only ones pass; anything that may change state, or can't be told
     // apart, is denied.
-    const name = tool.split('__').pop().replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+    // Classify only the tool part of mcp__<server>__<tool> (the tool part may contain "__").
+    const name = tool.split('__').slice(2).join('_')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+      .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+      .toLowerCase();
     const words = name.split(/[^a-z0-9]+/).filter(Boolean);
-    const writeWords = new Set(MCP_WRITE_WORDS);
-    const readWords = new Set(MCP_READ_WORDS);
-    if (words.some((w) => writeWords.has(w)) || !words.some((w) => readWords.has(w))) {
+    const strong = new Set(MCP_STRONG_WORDS);
+    const ambiguous = new Set(MCP_AMBIGUOUS_WORDS);
+    const modifiers = new Set(MCP_MODIFIER_WORDS);
+    const read = new Set(MCP_READ_WORDS);
+    let i = 0;
+    while (i < words.length - 1 && modifiers.has(words[i])) i++;
+    const first = words[i] || '';
+    const last = words[words.length - 1] || '';
+    // Strong write verbs anywhere deny; otherwise the verb is the first word (get_commit) or,
+    // for noun_verb names, the last word (memory_search) unless the first word is a verb itself.
+    const readOnly = !words.some((w) => strong.has(w))
+      && (read.has(first) || (!ambiguous.has(first) && read.has(last)));
+    if (!readOnly) {
       deny(`Parley read-only turn: MCP tool "${tool}" may change data and is disabled in read-only turns.`);
       return;
     }
@@ -211,7 +225,7 @@ def allow(reason):
     respond("allow", reason)
 
 try:
-    payload = json.loads(sys.stdin.read() or "{}")
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
 except Exception:
     deny("Parley read-only guard: failed to parse hook payload.")
 
@@ -220,11 +234,23 @@ if tool in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
     deny(f'Parley read-only turn: tool "{tool}" is disabled.')
 
 if tool.startswith("mcp__"):
-    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tool.split("__")[-1]).lower()
+    name = "_".join(tool.split("__")[2:])
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
     words = [w for w in re.split(r"[^a-z0-9]+", name) if w]
-    write_words = set(MCP_WRITE_WORDS)
-    read_words = set(MCP_READ_WORDS)
-    if any(w in write_words for w in words) or not any(w in read_words for w in words):
+    strong = set(MCP_STRONG_WORDS)
+    ambiguous = set(MCP_AMBIGUOUS_WORDS)
+    modifiers = set(MCP_MODIFIER_WORDS)
+    read = set(MCP_READ_WORDS)
+    i = 0
+    while i < len(words) - 1 and words[i] in modifiers:
+        i += 1
+    first = words[i] if words else ""
+    last = words[-1] if words else ""
+    read_only = not any(w in strong for w in words) and (
+        first in read or (first not in ambiguous and last in read)
+    )
+    if not read_only:
         deny(f'Parley read-only turn: MCP tool "{tool}" may change data and is disabled in read-only turns.')
     sys.exit(0)
 
@@ -263,6 +289,7 @@ if tool in {"Bash", "PowerShell"}:
 "#;
 
 const READONLY_GUARD_PS1: &str = r#"# Managed by Parley: enforces read-only Claude turns without mutating the tool schema.
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $raw = [Console]::In.ReadToEnd()
 function Respond([string]$decision, [string]$reason) {
   $obj = @{
@@ -288,13 +315,21 @@ if ($tool -in @("Edit", "Write", "MultiEdit", "NotebookEdit")) {
 }
 if ($tool.StartsWith("mcp__")) {
   $parts = $tool -split '__'
-  $name = ($parts[$parts.Length - 1] -creplace '([a-z0-9])([A-Z])', '$1_$2').ToLowerInvariant()
+  $name = (@($parts | Select-Object -Skip 2) -join '_')
+  $name = $name -creplace '([A-Z]+)([A-Z][a-z])', '$1_$2'
+  $name = ($name -creplace '([a-z0-9])([A-Z])', '$1_$2').ToLowerInvariant()
   $words = @($name -split '[^a-z0-9]+' | Where-Object { $_ -ne "" })
-  $writeWords = @(MCP_WRITE_WORDS)
-  $readWords = @(MCP_READ_WORDS)
-  $hasWrite = @($words | Where-Object { $writeWords -contains $_ }).Count -gt 0
-  $hasRead = @($words | Where-Object { $readWords -contains $_ }).Count -gt 0
-  if ($hasWrite -or -not $hasRead) {
+  $strong = @(MCP_STRONG_WORDS)
+  $ambiguous = @(MCP_AMBIGUOUS_WORDS)
+  $modifiers = @(MCP_MODIFIER_WORDS)
+  $read = @(MCP_READ_WORDS)
+  $i = 0
+  while ($i -lt ($words.Count - 1) -and ($modifiers -contains $words[$i])) { $i++ }
+  $first = if ($words.Count -gt 0) { $words[$i] } else { "" }
+  $last = if ($words.Count -gt 0) { $words[$words.Count - 1] } else { "" }
+  $hasStrong = @($words | Where-Object { $strong -contains $_ }).Count -gt 0
+  $readOnly = (-not $hasStrong) -and (($read -contains $first) -or ((-not ($ambiguous -contains $first)) -and ($read -contains $last)))
+  if (-not $readOnly) {
     Deny "Parley read-only turn: MCP tool `"$tool`" may change data and is disabled in read-only turns."
   }
   exit 0
@@ -343,31 +378,40 @@ if ($tool -in @("Bash", "PowerShell")) {
 exit 0
 "#;
 
-/// Words in an MCP tool name that mean it may change state (checked first; any hit denies the tool
-/// in a read-only turn).
-pub const MCP_WRITE_WORDS: &[&str] = &[
+/// Words that make an MCP tool state-changing wherever they appear in its name.
+pub const MCP_STRONG_WORDS: &[&str] = &[
     "create", "update", "delete", "remove", "send", "store", "write", "edit", "add", "set", "put",
-    "post", "patch", "insert", "upload", "move", "rename", "trash", "untrash", "archive",
-    "unarchive", "apply", "label", "unlabel", "mark", "unmark", "publish", "commit", "push",
-    "merge", "reply", "forward", "cleanup", "consolidate", "resolve", "run", "exec", "execute",
-    "deploy", "install", "uninstall", "kill", "stop", "start", "restart", "reset", "drop", "clear",
-    "purge", "approve", "reject", "assign", "close", "save", "sync", "import", "restore",
-    "quarantine", "unquarantine", "pin", "unpin", "share", "unshare", "invite", "schedule",
+    "insert", "upload", "move", "rename", "trash", "untrash", "archive", "unarchive", "apply",
+    "mark", "unmark", "publish", "push", "merge", "reply", "forward", "cleanup", "consolidate",
+    "resolve", "exec", "execute", "deploy", "install", "uninstall", "kill", "stop", "start",
+    "restart", "reset", "drop", "clear", "purge", "approve", "reject", "assign", "close", "save",
+    "sync", "import", "restore", "quarantine", "unquarantine", "unpin", "unshare", "invite",
     "cancel", "transfer", "pay", "submit", "modify", "replace", "append", "revert", "distill",
     "maintain", "toggle", "enable", "disable", "grant", "revoke", "register", "unregister",
-    "subscribe", "unsubscribe", "block", "unblock", "mute", "unmute", "watch", "unwatch",
-    "declare", "copy", "rewind", "compact", "fork", "init", "link", "unlink", "attach", "detach",
-    "generate", "trigger", "dispatch", "notify", "comment", "react", "vote", "follow", "unfollow",
-    "login", "logout", "authorize", "refresh", "rotate", "migrate", "truncate", "lock", "unlock",
-    "spawn", "launch", "open", "batch", "mutate", "upsert", "increment", "decrement", "download",
+    "subscribe", "unsubscribe", "unblock", "mute", "unmute", "unwatch", "declare", "copy",
+    "rewind", "compact", "fork", "init", "unlink", "attach", "detach", "generate", "trigger",
+    "dispatch", "notify", "react", "vote", "unfollow", "login", "logout", "authorize", "refresh",
+    "rotate", "migrate", "truncate", "unlock", "spawn", "launch", "mutate", "upsert", "increment",
+    "decrement", "download", "destroy", "wipe", "erase", "prune", "overwrite",
 ];
 
-/// Words in an MCP tool name that mean it only reads (one is required to pass a read-only turn).
+/// Words that are verbs when they lead a tool name (comment_on_issue, run_workflow) but nouns
+/// elsewhere (get_issue_comment, get_workflow_run): they deny only in verb position.
+pub const MCP_AMBIGUOUS_WORDS: &[&str] = &[
+    "commit", "comment", "label", "run", "open", "block", "schedule", "post", "patch", "link",
+    "share", "lock", "watch", "follow", "log", "note", "tag", "flag", "star", "like", "pin",
+    "record", "track", "report", "test", "build", "plan", "draft", "message", "batch",
+];
+
+/// Leading words skipped before picking the verb (batch_get_items, bulk_list_users).
+pub const MCP_MODIFIER_WORDS: &[&str] = &["batch", "bulk", "multi", "async", "try"];
+
+/// Read verbs / read-only nouns: the tool passes a read-only turn when its verb is one of these.
 pub const MCP_READ_WORDS: &[&str] = &[
     "get", "list", "search", "read", "query", "fetch", "find", "describe", "retrieve", "lookup",
     "view", "show", "stats", "health", "explore", "detail", "details", "count", "inspect", "graph",
     "browse", "preview", "status", "info", "check", "whoami", "usage", "profiles", "recall",
-    "guide", "diff", "log", "logs", "history", "summary",
+    "guide", "diff", "logs", "history", "summary", "conflicts",
 ];
 
 fn guard_word_list(words: &[&str], quote: char) -> String {
@@ -378,27 +422,37 @@ fn guard_word_list(words: &[&str], quote: char) -> String {
         .join(", ")
 }
 
+/// Fill the MCP word-list placeholders of a guard script (`[..]` lists for JS / Python, bare
+/// comma lists inside `@(..)` for PowerShell).
+fn render_guard(src: &str, quote: char, bracketed: bool) -> String {
+    let list = |words: &[&str]| {
+        let inner = guard_word_list(words, quote);
+        if bracketed {
+            format!("[{inner}]")
+        } else {
+            inner
+        }
+    };
+    src.replace("MCP_STRONG_WORDS", &list(MCP_STRONG_WORDS))
+        .replace("MCP_AMBIGUOUS_WORDS", &list(MCP_AMBIGUOUS_WORDS))
+        .replace("MCP_MODIFIER_WORDS", &list(MCP_MODIFIER_WORDS))
+        .replace("MCP_READ_WORDS", &list(MCP_READ_WORDS))
+}
+
 /// The read-only `PreToolUse` guard for Node, with the MCP word lists filled in.
 pub fn readonly_guard_js() -> String {
-    READONLY_GUARD_JS
-        .replace("MCP_WRITE_WORDS", &format!("[{}]", guard_word_list(MCP_WRITE_WORDS, '\'')))
-        .replace("MCP_READ_WORDS", &format!("[{}]", guard_word_list(MCP_READ_WORDS, '\'')))
+    render_guard(READONLY_GUARD_JS, '\'', true)
 }
 
 /// The read-only `PreToolUse` guard for Python, with the MCP word lists filled in.
 pub fn readonly_guard_py() -> String {
-    READONLY_GUARD_PY
-        .replace("MCP_WRITE_WORDS", &format!("[{}]", guard_word_list(MCP_WRITE_WORDS, '"')))
-        .replace("MCP_READ_WORDS", &format!("[{}]", guard_word_list(MCP_READ_WORDS, '"')))
+    render_guard(READONLY_GUARD_PY, '"', true)
 }
 
 /// The read-only `PreToolUse` guard for PowerShell, with the MCP word lists filled in.
 pub fn readonly_guard_ps1() -> String {
-    READONLY_GUARD_PS1
-        .replace("MCP_WRITE_WORDS", &guard_word_list(MCP_WRITE_WORDS, '"'))
-        .replace("MCP_READ_WORDS", &guard_word_list(MCP_READ_WORDS, '"'))
+    render_guard(READONLY_GUARD_PS1, '"', false)
 }
-
 /// `PreToolUse` matcher of the read-only guard: file edits, shells, and every MCP tool.
 pub const READONLY_GUARD_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|mcp__.*";
 
@@ -421,7 +475,7 @@ process.stdin.on('end', () => {
 
 const NO_SHELL_GUARD_PY: &str = r#"# Managed by Parley: EditsOnly write turns allow file edits but no shell commands.
 import json, sys
-sys.stdin.read()
+sys.stdin.buffer.read()
 sys.stdout.write(json.dumps({
     "hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -569,7 +623,7 @@ def allow(reason):
     respond("allow", reason)
 
 try:
-    payload = json.loads(sys.stdin.read() or "{}")
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
 except Exception:
     deny("Parley safe-write guard: failed to parse hook payload.")
 
@@ -633,6 +687,7 @@ allow("Parley safe-write turn: command is in the safe-write allowlist.")
 
 const WRITE_SAFE_GUARD_PS1: &str = r#"# Managed by Parley: auto-allows safe build/test/inspect shell commands in SafeWrite mode
 # while denying destructive commands / metacharacters and letting Edit/Write pass through to acceptEdits.
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $raw = [Console]::In.ReadToEnd()
 function Respond([string]$decision, [string]$reason) {
   $obj = @{
@@ -1163,6 +1218,9 @@ pub fn classify_claude_error(
     }
     if lower.contains("rate_limit")
         || lower.contains("rate limit")
+        || lower.contains("you've hit your")
+        || lower.contains("hit your 5-hour limit")
+        || lower.contains("hit your weekly limit")
         || lower.contains("429")
         || lower.contains("too many requests")
         || lower.contains("usage limit")
@@ -1966,7 +2024,15 @@ impl ClaudeRunner {
                                 }
                             }
                         }
-                        if let Some(usage) = msg.get("usage").and_then(Value::as_object) {
+                        // `<synthetic>` messages (e.g. the rate-limit notice) carry all-zero usage;
+                        // they must not overwrite the real context of the last model request.
+                        let synthetic =
+                            msg.get("model").and_then(Value::as_str) == Some("<synthetic>");
+                        if let Some(usage) = msg
+                            .get("usage")
+                            .and_then(Value::as_object)
+                            .filter(|_| !synthetic)
+                        {
                             let inp = usage
                                 .get("input_tokens")
                                 .and_then(Value::as_u64)
@@ -1979,14 +2045,22 @@ impl ClaudeRunner {
                                 .get("cache_read_input_tokens")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
-                            last_assistant_context_tokens = Some(inp + cc + cr);
-                            last_assistant_cache_creation = Some(cc);
+                            if inp + cc + cr > 0 {
+                                last_assistant_context_tokens = Some(inp + cc + cr);
+                                last_assistant_cache_creation = Some(cc);
+                            }
                         }
                     }
                 }
                 Some("stream_event") => {
                     if let Some(ev) = obj.get("event").and_then(Value::as_object) {
                         if ev.get("type").and_then(Value::as_str) == Some("message_start") {
+                            // Counts requests that were cut off before any full assistant event.
+                            if let Some(id) =
+                                ev.get("message").and_then(|m| m.get("id")).and_then(Value::as_str)
+                            {
+                                message_ids.insert(id.to_string());
+                            }
                             if let Some(usage) = ev
                                 .get("message")
                                 .and_then(|m| m.get("usage"))
@@ -2033,9 +2107,27 @@ impl ClaudeRunner {
                         // turns too ("allowed" / "allowed_warning"). Only a rejected request is a
                         // rate limit; treating every event as one mislabelled later timeouts and
                         // network errors as "rate limit reached".
-                        let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
-                        if rejected && hint.is_some() {
-                            rate_limit_hint = hint;
+                        let is_rejected = |o: Option<&Value>| {
+                            o.and_then(|o| o.get("status")).and_then(Value::as_str)
+                                == Some("rejected")
+                        };
+                        let windows = info.get("unifiedWindows").and_then(Value::as_object);
+                        let rejected = info.get("status").and_then(Value::as_str)
+                            == Some("rejected")
+                            || windows.is_some_and(|w| w.values().any(|v| is_rejected(Some(v))));
+                        if rejected {
+                            // The reset time may sit only inside the rejected window.
+                            let window_reset = windows.and_then(|w| {
+                                w.values()
+                                    .filter(|v| is_rejected(Some(v)))
+                                    .find_map(|v| v.get("resetsAt"))
+                                    .and_then(|v| {
+                                        v.as_str()
+                                            .map(str::to_string)
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                    })
+                            });
+                            rate_limit_hint = Some(hint.or(window_reset).unwrap_or_default());
                         }
                         if let Some((util, resets_at)) = five_hour_utilization(info) {
                             let q = quota.get_or_insert(QuotaObservation {
@@ -2239,11 +2331,18 @@ impl ClaudeRunner {
         let Some(src) = argv.get(pos + 1).cloned() else {
             return Ok(());
         };
-        let mut obj = std::fs::read_to_string(&src)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
+        // Same lock as the runtime-settings writers: concurrent compactions must neither read a
+        // half-written source nor interleave writes of the compact copy.
+        let _guard = readonly_hook_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A source that can't be read must fail the compaction, not silently drop the user's
+        // env / provider settings (ANTHROPIC_BASE_URL, apiKeyHelper...).
+        let raw = std::fs::read_to_string(&src)?;
+        let mut obj = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))?
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ParleyError::Runner(format!("{src} is not a JSON object")))?;
         obj.insert("disableAllHooks".to_string(), Value::Bool(true));
         obj.remove("hooks");
         let dest = self.cfg().hooks_dir().join(if self.cfg().isolate_claude_home {
@@ -2292,6 +2391,11 @@ fn reset_secs(v: Option<&Value>) -> u64 {
             v.as_u64()
                 .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).map(|f| f as u64))
+                .or_else(|| {
+                    v.as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                        .map(|d| d.timestamp().max(0) as u64)
+                })
         })
         .unwrap_or(0);
     if raw > 100_000_000_000 {
@@ -2976,9 +3080,19 @@ mod tests {
         };
         for read_tool in [
             "mcp__memory__memory_search",
+            "mcp__memory__memory_conflicts",
             "mcp__claude_ai_Gmail__search_threads",
             "mcp__claude_ai_Gmail__get_message",
             "mcp__github__listIssues",
+            // Noun-like words after a read verb are nouns (Gemini review #3 false positives).
+            "mcp__github__get_commit",
+            "mcp__github__get_workflow_run",
+            "mcp__github__get_issue_comment",
+            "mcp__github__list_open_issues",
+            "mcp__notion__retrieve_block",
+            "mcp__store__batch_get_items",
+            "mcp__cal__get_schedule",
+            "mcp__drive__get_share_link",
         ] {
             assert_eq!(mcp(read_tool), None, "expected pass-through for `{read_tool}`");
         }
@@ -2990,6 +3104,14 @@ mod tests {
             "mcp__github__createIssue",
             "mcp__memory__memory_search_and_delete",
             "mcp__x__frobnicate",
+            // Bypasses from Gemini review #3.
+            "mcp__foo__delete__summary",
+            "mcp__github__getPRMerge",
+            "mcp__jira__log_work",
+            "mcp__memory__prune_history",
+            "mcp__x__search_and_destroy",
+            "mcp__github__comment_on_issue",
+            "mcp__github__run_workflow",
         ] {
             assert_eq!(mcp(write_tool).as_deref(), Some("deny"), "expected RO deny for `{write_tool}`");
         }

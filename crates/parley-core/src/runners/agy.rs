@@ -674,6 +674,16 @@ pub(crate) fn run_agy_helper_bounded(
     args: &[&str],
     timeout_sec: f64,
 ) -> Result<ProcessResult> {
+    run_agy_helper_cancellable(exe, args, timeout_sec, None)
+}
+
+/// [`run_agy_helper_bounded`] that also stops (kills the process tree) when `cancel` is set.
+pub(crate) fn run_agy_helper_cancellable(
+    exe: &str,
+    args: &[&str],
+    timeout_sec: f64,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<ProcessResult> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     sanitize_agy_env(&mut env);
     env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
@@ -690,7 +700,7 @@ pub(crate) fn run_agy_helper_bounded(
         stdin_text: None,
         timeout_sec,
         log_path: None,
-        cancel: None,
+        cancel,
         on_stdout_line: None,
     })
 }
@@ -828,7 +838,7 @@ impl VendorRunner for AgyRunner {
         Ok(result)
     }
 
-    fn compact_session(&self, session_id: &str, _ctx: &CompactContext) -> CompactResult {
+    fn compact_session(&self, session_id: &str, ctx: &CompactContext) -> CompactResult {
         let sid = session_id.trim();
         if sid.is_empty() {
             return CompactResult {
@@ -871,7 +881,12 @@ impl VendorRunner for AgyRunner {
         };
 
         // Call `agy conversations compact -y <id>` with NO trailing instruction text.
-        match run_agy_helper_bounded(&exe, &["conversations", "compact", "-y", sid], 60.0) {
+        match run_agy_helper_cancellable(
+            &exe,
+            &["conversations", "compact", "-y", sid],
+            60.0,
+            ctx.cancel.clone(),
+        ) {
             Ok(res) if res.timed_out => CompactResult {
                 supported: true,
                 compacted: false,

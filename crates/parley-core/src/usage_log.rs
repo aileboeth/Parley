@@ -54,9 +54,16 @@ pub fn append_usage_event(cfg: &ParleyConfig, kind: &str, fields: Value) {
         }
     }
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > USAGE_LOG_MAX_BYTES {
+        // Move the full log aside first; only once that worked replace the old backup, so a
+        // rename that fails (file held open on Windows) never costs the previous backup.
         let rotated = path.with_file_name("usage-events.1.jsonl");
-        let _ = std::fs::remove_file(&rotated);
-        let _ = std::fs::rename(&path, &rotated);
+        let pending = path.with_file_name("usage-events.rotating.jsonl");
+        if std::fs::rename(&path, &pending).is_ok() {
+            let _ = std::fs::remove_file(&rotated);
+            if std::fs::rename(&pending, &rotated).is_err() {
+                let _ = std::fs::rename(&pending, &path);
+            }
+        }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{line}");

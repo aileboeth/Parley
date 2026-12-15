@@ -8837,10 +8837,10 @@ async fn compact_room_context_inserts_divider_and_preserves_history_for_handoff(
     let compacted = engine.compact_room_context(&rid, None).await.unwrap();
     assert_eq!(compacted.results.len(), 2);
     assert_eq!(
-        compacted.divider_message.attachment.as_ref().map(|a| a.kind.as_str()),
+        compacted.divider_message.as_ref().unwrap().attachment.as_ref().map(|a| a.kind.as_str()),
         Some("context_compact")
     );
-    assert!(compacted.divider_message.content_md.contains("450.0k"));
+    assert!(compacted.divider_message.as_ref().unwrap().content_md.contains("450.0k"));
     assert!(cleanups.load(Ordering::SeqCst) >= 2, "both native sessions must be cleaned up");
 
     // Next turn: BOTH members must start fresh sessions AND carry prior history in handoff
@@ -9192,14 +9192,14 @@ async fn manual_compact_of_a_cold_large_claude_session_rolls_over_instead_of_rea
         300_000 - MOCK_POST_COMPACT_TOKENS,
         "freed = before - after, not the whole context"
     );
-    assert!(!warm.divider_message.content_md.contains("交接"));
+    assert!(!warm.divider_message.as_ref().unwrap().content_md.contains("交接"));
     assert_eq!(h.compact_cwds.lock().unwrap().len(), 1);
 
     // Cold (90 min, large again): roll over without asking Claude to re-read the context.
     age_member(&h.engine, &rid, Vendor::Claude, 90, Some(300_000));
     let cold = h.engine.compact_room_context(&rid, Some(Vendor::Claude)).await.unwrap();
     assert_eq!(cold.results[0].mode, "rollover");
-    assert!(cold.divider_message.content_md.contains("下轮带摘要交接继续"));
+    assert!(cold.divider_message.as_ref().unwrap().content_md.contains("下轮带摘要交接继续"));
     assert_eq!(h.compact_cwds.lock().unwrap().len(), 1, "no compaction call on a cold cache");
     assert!(claude_member(&h.engine, &rid).native_session_id.is_empty());
     h.engine.shutdown().await;
@@ -9456,7 +9456,7 @@ async fn a_running_compaction_can_be_stopped_and_keeps_the_session() {
     );
     assert!(h.engine.stop_room_member(&rid, Vendor::Claude).await.unwrap() >= 1);
     let res = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
-    assert_eq!(res.mode, "noop");
+    assert_eq!(res.mode, "cancelled");
     let m = claude_member(&h.engine, &rid);
     assert_eq!(m.native_session_id, "sid_claude_big", "a stopped compaction must not roll over");
     assert_eq!(m.last_turn_context_tokens, 300_000);
@@ -9584,5 +9584,84 @@ async fn the_usage_log_records_turns_brakes_and_compactions() {
     assert_eq!(compaction[0]["trigger"], "manual");
     assert_eq!(compaction[0]["mode"], "native_compact");
     assert_eq!(compaction[0]["context_after"], MOCK_POST_COMPACT_TOKENS);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stopped_compact_writes_no_divider_and_stops_the_other_members() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn_ctx("sid_c", "c", 300_000)));
+    let agy_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn_ctx("sid_a", "a", 200_000)));
+    let h = make_harness(
+        tmp.path(),
+        |_| {},
+        &[Vendor::Claude, Vendor::Agy],
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude, Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "hello both").await;
+    let before = h.engine.get_room_detail(&rid, 100, None).unwrap().messages.len();
+
+    h.compact_gate.store(true, Ordering::SeqCst);
+    let eng = h.engine.clone();
+    let rid_bg = rid.clone();
+    let task = tokio::spawn(async move { eng.compact_room_context(&rid_bg, None).await });
+    for _ in 0..200 {
+        if !h.compact_cwds.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.engine.stop_room(&rid).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    h.compact_gate.store(false, Ordering::SeqCst);
+    assert_eq!(res.results.len(), 1, "Stop must not go on to the next member");
+    assert_eq!(res.results[0].mode, "cancelled");
+    assert!(res.divider_message.is_none(), "nothing was compacted, so no divider");
+    assert_eq!(h.compact_cwds.lock().unwrap().len(), 1);
+    assert_eq!(h.engine.get_room_detail(&rid, 100, None).unwrap().messages.len(), before);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_quota_pause_is_kept_by_the_engine_and_cleared_by_any_send() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(if idx == 0 {
+            quota_turn("sid_claude_p", "写完了 @Antigravity 你来接", 0.92)
+        } else {
+            quota_turn("sid_claude_p", "继续收尾", 0.93)
+        })
+    });
+    let agy_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Agy, "sid_agy_p", "好了 @Claude 该你了")));
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude 开始").await;
+    let pauses = h.engine.quota_pauses();
+    let p = pauses.get(&rid).expect("the brake records a pause the window can restore");
+    assert!((p.util - 0.92).abs() < 1e-9);
+    // A message sent any way (here straight through the engine, as CLI / IPC do) answers it.
+    send_and_wait(&h.engine, &rid, "@Claude 继续").await;
+    assert!(!h.engine.quota_pauses().contains_key(&rid));
     h.engine.shutdown().await;
 }

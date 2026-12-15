@@ -664,7 +664,8 @@ pub struct RoomClearResult {
 pub struct RoomCompactResult {
     pub room_id: String,
     pub vendor: Option<Vendor>,
-    pub divider_message: RoomMessageRecord,
+    /// `None` when nothing was compacted (stopped, no session, member busy): no divider then.
+    pub divider_message: Option<RoomMessageRecord>,
     pub results: Vec<CompactMemberResult>,
 }
 

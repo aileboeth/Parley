@@ -964,7 +964,25 @@ impl Workbench {
         self.run_async(cx, async move { engine.compact_room_member(&id, vendor, false).await }, move |wb, res, cx| match res {
             Ok(r) => {
                 wb.refresh_room_members(&id_done, cx);
-                wb.notify_user(Tone::Neutral, r.message);
+                // The engine's message is English; say it in the UI language.
+                let l = wb.lang;
+                let name = format::member_name(vendor);
+                let msg = match r.mode.as_str() {
+                    "native_compact" => match l {
+                        Lang::Zh => format!("已原地压缩 {name} 的会话，原会话接着用。"),
+                        Lang::En => format!("Compacted {name}'s session in place."),
+                    },
+                    "rollover" => match l {
+                        Lang::Zh => format!("已为 {name} 换了新会话，下轮带摘要交接。"),
+                        Lang::En => format!("Started a fresh {name} session; the next turn gets a summary handoff."),
+                    },
+                    "cancelled" => l.t("压缩已停止，会话保持原样。", "Compaction stopped; the session is unchanged.").to_string(),
+                    _ => match l {
+                        Lang::Zh => format!("{name} 没有需要压缩的会话。"),
+                        Lang::En => format!("{name} has no session to compact."),
+                    },
+                };
+                wb.notify_user(Tone::Neutral, msg);
             }
             Err(e) => wb.notify_user(Tone::Danger, e),
         });

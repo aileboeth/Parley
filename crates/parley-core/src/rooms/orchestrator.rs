@@ -160,6 +160,9 @@ impl CompactionRun {
 
 impl Drop for CompactionRun {
     fn drop(&mut self) {
+        // When the awaiting task is aborted (shutdown), the blocking compaction keeps running;
+        // raising the flag makes the runner kill claude.exe instead of letting it finish.
+        self.flag.store(true, Ordering::SeqCst);
         self.ctrl.unregister_cancel(self.id);
     }
 }
@@ -3335,6 +3338,7 @@ impl ParleyEngine {
             )));
         }
         let mut del_guard = DeletingFlagGuard::new(ctrl.clone());
+        self.clear_quota_pause(room_id);
 
         let reset = self.reset_room_sessions(room_id, None).await?;
         let tasks = ctrl.drain_tasks();
@@ -3751,6 +3755,17 @@ impl ParleyEngine {
         }
         let member_lock = self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
         let _member_guard = member_lock.lock().await;
+        // A request that queued behind a turn may find the room deleted or archived by now.
+        if self.room_control(room_id).is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
+        if self.inner.storage.get_room(room_id)?.map_or(true, |r| r.archived) {
+            return Err(ParleyError::InvalidInput(format!(
+                "Room `{room_id}` is archived or gone; nothing to compact"
+            )));
+        }
         self.compact_room_member_locked(room_id, vendor, force_rollover, false)
             .await
     }
@@ -3771,7 +3786,8 @@ impl ParleyEngine {
             .compact_room_member_locked_inner(room_id, vendor, force_rollover, idle_sweep)
             .await;
         if let Ok(r) = &res {
-            if r.previous_session_id.is_some() {
+            // `busy` = not attempted (shared worktree slot in use): nothing happened to log.
+            if r.previous_session_id.is_some() && r.mode != "busy" {
                 let after = self
                     .inner
                     .storage
@@ -3779,7 +3795,12 @@ impl ParleyEngine {
                     .ok()
                     .flatten()
                     .map(|m| m.last_turn_context_tokens);
-                let quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                // Claude's account-wide reading means nothing for another vendor's compaction.
+                let quota = if vendor == Vendor::Claude {
+                    *self.inner.claude_quota.lock().expect("claude_quota lock")
+                } else {
+                    None
+                };
                 crate::usage_log::append_usage_event(
                     &self.config_snapshot(),
                     "compaction",
@@ -3857,7 +3878,7 @@ impl ParleyEngine {
                             return Ok(CompactMemberResult {
                                 room_id: room_id.to_string(),
                                 vendor,
-                                mode: "noop".to_string(),
+                                mode: "busy".to_string(),
                                 previous_session_id: Some(sid),
                                 cleared_context_tokens: 0,
                                 message: "The worktree slot is busy; skipped.".to_string(),
@@ -3885,13 +3906,16 @@ impl ParleyEngine {
             let res = tokio::task::spawn_blocking(move || runner.compact_session(&sid_c, &ctx))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("compact join error: {e}")))?;
+            // Read before `drop(run)`, which raises the flag itself (to stop a still-running
+            // process when the awaiting task is aborted).
+            let user_cancelled = cancel_flag.load(Ordering::SeqCst);
             drop(run);
-            if cancel_flag.load(Ordering::SeqCst) {
+            if user_cancelled {
                 // Stopped by the user (or shutdown): leave the session exactly as it was.
                 return Ok(CompactMemberResult {
                     room_id: room_id.to_string(),
                     vendor,
-                    mode: "noop".to_string(),
+                    mode: "cancelled".to_string(),
                     previous_session_id: Some(sid),
                     cleared_context_tokens: 0,
                     message: "Compaction cancelled.".to_string(),
@@ -4039,7 +4063,8 @@ impl ParleyEngine {
         let Ok(rooms) = self.inner.storage.list_rooms(false, None) else {
             return Vec::new();
         };
-        let mut tasks = Vec::new();
+        let compacted_rooms: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut done_signals = Vec::new();
         for room in rooms {
             if self.room_control(&room.room_id).is_deleting() {
                 continue;
@@ -4054,17 +4079,24 @@ impl ParleyEngine {
                 let eng = self.clone();
                 let room_id = room.room_id.clone();
                 let vendor = m.vendor;
-                tasks.push(tokio::spawn(async move {
-                    eng.idle_compact_member(&room_id, vendor).await.then_some(room_id)
-                }));
+                let out = compacted_rooms.clone();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                let handle = tokio::spawn(async move {
+                    if eng.idle_compact_member(&room_id, vendor).await {
+                        out.lock().expect("compacted rooms lock").push(room_id);
+                    }
+                    let _ = done_tx.send(());
+                });
+                // Tracked as a room task: shutdown / room deletion wait for it briefly and then
+                // abort it, which (via CompactionRun's drop) also kills a running claude.exe.
+                self.room_control(&room.room_id).push_task(handle);
+                done_signals.push(done_rx);
             }
         }
-        let mut compacted = Vec::new();
-        for t in tasks {
-            if let Ok(Some(room_id)) = t.await {
-                compacted.push(room_id);
-            }
+        for rx in done_signals {
+            let _ = rx.await;
         }
+        let mut compacted = compacted_rooms.lock().expect("compacted rooms lock").clone();
         compacted.sort();
         compacted
     }
@@ -4084,13 +4116,19 @@ impl ParleyEngine {
         }
         // One attempt per idle period: a failed compaction is not retried every minute (each
         // try is a real Claude request); the period changes once the session is used.
-        if !self.note_idle_attempt(&idle_attempt_key(&fresh)) {
+        let key = idle_attempt_key(&fresh);
+        if !self.note_idle_attempt(&key) {
             return false;
         }
-        let Ok(res) = self
+        let res = self
             .compact_room_member_locked(room_id, vendor, false, true)
-            .await
-        else {
+            .await;
+        // Not attempted at all (the shared worktree slot was busy, or the session changed):
+        // leave this idle period open for the next sweep minute.
+        if res.as_ref().map_or(true, |r| r.mode == "busy" || r.mode == "noop") {
+            self.forget_idle_attempt(&key);
+        }
+        let Ok(res) = res else {
             return false;
         };
         if res.mode != "native_compact" {
@@ -4105,6 +4143,14 @@ impl ParleyEngine {
             }
         }
         true
+    }
+
+    fn forget_idle_attempt(&self, key: &str) {
+        self.inner
+            .idle_compact_attempts
+            .lock()
+            .expect("idle_compact_attempts lock")
+            .remove(key);
     }
 
     /// Record an idle-compaction attempt; false when that idle period was already tried.
@@ -4288,6 +4334,8 @@ impl ParleyEngine {
                 "Room is archived; unarchive it before sending messages.".to_string(),
             ));
         }
+        // Any message the user sends (window, CLI or IPC) answers a quota pause in this room.
+        self.clear_quota_pause(&room_id);
 
         let members = self.inner.storage.list_room_members(&room_id)?;
         let enabled_members: Vec<Vendor> = members
@@ -4567,6 +4615,7 @@ impl ParleyEngine {
                 "Room `{room_id}` is currently being deleted"
             )));
         }
+        self.clear_quota_pause(&room_id);
         // Destructive, so only now that the retry is certain to run.
         if compact_before_retry || rate_limited_large_claude {
             let _ = self.compact_room_member(&room_id, vendor, true).await?;
@@ -4688,7 +4737,26 @@ impl ParleyEngine {
         };
         let mut results = Vec::with_capacity(targets.len());
         for v in targets {
-            results.push(self.compact_room_member(room_id, v, false).await?);
+            let r = self.compact_room_member(room_id, v, false).await?;
+            let stopped = r.mode == "cancelled";
+            results.push(r);
+            // Stop cancels the member being compacted; don't go on with the others.
+            if stopped {
+                break;
+            }
+        }
+        // Nothing was compacted (stopped, nothing to compact, busy): no divider, which would
+        // otherwise be a permanent "compacted" note for something that did not happen.
+        if !results
+            .iter()
+            .any(|r| r.mode == "native_compact" || r.mode == "rollover")
+        {
+            return Ok(RoomCompactResult {
+                room_id: room_id.to_string(),
+                vendor,
+                divider_message: None,
+                results,
+            });
         }
         let total_cleared: u64 = results.iter().map(|r| r.cleared_context_tokens).sum();
         let cleared_label = if total_cleared >= 1_000_000 {
@@ -4739,7 +4807,7 @@ impl ParleyEngine {
         Ok(RoomCompactResult {
             room_id: room_id.to_string(),
             vendor,
-            divider_message: divider,
+            divider_message: Some(divider),
             results,
         })
     }
@@ -5146,6 +5214,15 @@ impl ParleyEngine {
                 if claude_quota_brake_engaged(q, now_unix) {
                     let q = q.unwrap_or_default();
                     braked = Some(q);
+                    self.set_quota_pause(
+                        &room_id,
+                        crate::engine::QuotaPause {
+                            util: q.five_hour_end,
+                            resets_at: q.resets_at,
+                            observed_at: now_unix,
+                            write: mode == RoomTurnMode::Write,
+                        },
+                    );
                     crate::usage_log::append_usage_event(
                         &self.config_snapshot(),
                         "quota_brake",
@@ -6137,9 +6214,44 @@ impl ParleyEngine {
                     && !res.timed_out
                     && !cancel_flag.load(Ordering::SeqCst);
                 if can_retry {
+                    // The discarded attempt still used quota: log it before retrying in-turn.
+                    let log_discarded = |reason: &str, context_before: u64| {
+                        crate::usage_log::append_usage_event(
+                            &cfg,
+                            "room_turn",
+                            crate::usage_log::with_fields(
+                                crate::usage_log::turn_usage_fields(&res),
+                                json!({
+                                    "room_id": room_id,
+                                    "msg_id": msg_id,
+                                    "vendor": vendor.as_str(),
+                                    "model": model,
+                                    "effort": effort,
+                                    "mode": mode,
+                                    "auto_round": auto_round,
+                                    "status": "retried_in_turn",
+                                    "retry_reason": reason,
+                                    "resumed_session": true,
+                                    "session_id": member.native_session_id,
+                                }),
+                            ),
+                        );
+                        crate::usage_log::append_usage_event(
+                            &cfg,
+                            "rollover",
+                            json!({
+                                "room_id": room_id,
+                                "msg_id": msg_id,
+                                "vendor": vendor.as_str(),
+                                "reason": reason,
+                                "context_before": context_before,
+                            }),
+                        );
+                    };
                     match res.session_error_kind {
                         Some(SessionErrorKind::SessionMissing)
                         | Some(SessionErrorKind::SessionArchived) => {
+                            log_discarded("session_missing", member.last_turn_context_tokens);
                             let old_sid = member.native_session_id.clone();
                             self.inner.storage.clear_room_member_session(room_id, vendor)?;
                             clear_member_session_local(&mut member);
@@ -6163,6 +6275,7 @@ impl ParleyEngine {
                             let old_ctx = member
                                 .last_turn_context_tokens
                                 .max(res.last_turn_context_tokens.unwrap_or(0));
+                            log_discarded("context_full", old_ctx);
                             let _ = self
                                 .cleanup_native_session(vendor, &old_sid, &member.session_cwd)
                                 .await;
@@ -8367,8 +8480,10 @@ impl ParleyEngine {
                     // Only a turn that actually reached the model refreshes the session's prompt
                     // cache; an instant rejection / network / auth failure must not reset the idle
                     // clock that the idle compaction and the cold-cache rollover rely on.
-                    last_active_at: (done || t_res.last_turn_context_tokens.is_some())
-                        .then(utc_now_iso),
+                    last_active_at: (done
+                        || t_res.last_turn_context_tokens.is_some_and(|c| c > 0)
+                        || t_res.api_calls.is_some_and(|n| n > 0))
+                    .then(utc_now_iso),
                     ..Default::default()
                 },
             )?;
