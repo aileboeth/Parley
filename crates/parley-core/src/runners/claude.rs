@@ -66,6 +66,11 @@ const DEFAULT_MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 /// Maximum total byte budget for `<parley-project-instructions>` (`CLAUDE.md` + `.claude/rules/*.md`).
 pub const MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
+/// Hard cap for a headless `/compact` run (native compactions took 52-87 s in the user's logs).
+pub const CLAUDE_COMPACT_TIMEOUT_SEC: f64 = 600.0;
+/// A `/compact` run that prints nothing for this long is treated as stuck.
+pub const CLAUDE_COMPACT_IDLE_TIMEOUT_SEC: f64 = 240.0;
+
 /// Maximum inline `--append-system-prompt` size before staging into `--append-system-prompt-file`.
 pub const MAX_INLINE_SYSTEM_PROMPT_BYTES: usize = 4_096;
 
@@ -75,6 +80,10 @@ pub enum ClaudeHookMode {
     Off,
     ReadOnly,
     WriteSafeAllow,
+    /// EditsOnly write turns: deny every shell command (file edits pass to acceptEdits). A hook,
+    /// not `--disallowedTools`, so the tool list (and the prompt cache) stays the same, and the
+    /// user's own `permissions.allow` (loaded by `--setting-sources user`) cannot re-allow shells.
+    NoShell,
 }
 
 const READONLY_GUARD_JS: &str = r#"// Managed by Parley: enforces read-only Claude turns without mutating the tool schema.
@@ -109,6 +118,22 @@ process.stdin.on('end', () => {
   const writeTools = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
   if (writeTools.has(tool)) {
     deny(`Parley read-only turn: tool "${tool}" is disabled. Ask the user to enable write mode if file edits are needed.`);
+    return;
+  }
+
+  if (tool.startsWith('mcp__')) {
+    // MCP tools reach outside the repo (memory stores, mail, issue trackers...). In a read-only
+    // turn only clearly read-only ones pass; anything that may change state, or can't be told
+    // apart, is denied.
+    const name = tool.split('__').pop().replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+    const words = name.split(/[^a-z0-9]+/).filter(Boolean);
+    const writeWords = new Set(MCP_WRITE_WORDS);
+    const readWords = new Set(MCP_READ_WORDS);
+    if (words.some((w) => writeWords.has(w)) || !words.some((w) => readWords.has(w))) {
+      deny(`Parley read-only turn: MCP tool "${tool}" may change data and is disabled in read-only turns.`);
+      return;
+    }
+    process.exit(0);
     return;
   }
 
@@ -194,6 +219,15 @@ tool = str(payload.get("tool_name") or "")
 if tool in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
     deny(f'Parley read-only turn: tool "{tool}" is disabled.')
 
+if tool.startswith("mcp__"):
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tool.split("__")[-1]).lower()
+    words = [w for w in re.split(r"[^a-z0-9]+", name) if w]
+    write_words = set(MCP_WRITE_WORDS)
+    read_words = set(MCP_READ_WORDS)
+    if any(w in write_words for w in words) or not any(w in read_words for w in words):
+        deny(f'Parley read-only turn: MCP tool "{tool}" may change data and is disabled in read-only turns.')
+    sys.exit(0)
+
 if tool in {"Bash", "PowerShell"}:
     cmd = str((payload.get("tool_input") or {}).get("command") or "").strip()
     if not cmd:
@@ -252,6 +286,19 @@ $tool = [string]$payload.tool_name
 if ($tool -in @("Edit", "Write", "MultiEdit", "NotebookEdit")) {
   Deny "Parley read-only turn: tool `"$tool`" is disabled."
 }
+if ($tool.StartsWith("mcp__")) {
+  $parts = $tool -split '__'
+  $name = ($parts[$parts.Length - 1] -creplace '([a-z0-9])([A-Z])', '$1_$2').ToLowerInvariant()
+  $words = @($name -split '[^a-z0-9]+' | Where-Object { $_ -ne "" })
+  $writeWords = @(MCP_WRITE_WORDS)
+  $readWords = @(MCP_READ_WORDS)
+  $hasWrite = @($words | Where-Object { $writeWords -contains $_ }).Count -gt 0
+  $hasRead = @($words | Where-Object { $readWords -contains $_ }).Count -gt 0
+  if ($hasWrite -or -not $hasRead) {
+    Deny "Parley read-only turn: MCP tool `"$tool`" may change data and is disabled in read-only turns."
+  }
+  exit 0
+}
 if ($tool -in @("Bash", "PowerShell")) {
   $cmd = ([string]$payload.tool_input.command).Trim()
   if ([string]::IsNullOrEmpty($cmd)) {
@@ -293,6 +340,108 @@ if ($tool -in @("Bash", "PowerShell")) {
   }
   Allow "Parley read-only turn: command is in the read-only allowlist."
 }
+exit 0
+"#;
+
+/// Words in an MCP tool name that mean it may change state (checked first; any hit denies the tool
+/// in a read-only turn).
+pub const MCP_WRITE_WORDS: &[&str] = &[
+    "create", "update", "delete", "remove", "send", "store", "write", "edit", "add", "set", "put",
+    "post", "patch", "insert", "upload", "move", "rename", "trash", "untrash", "archive",
+    "unarchive", "apply", "label", "unlabel", "mark", "unmark", "publish", "commit", "push",
+    "merge", "reply", "forward", "cleanup", "consolidate", "resolve", "run", "exec", "execute",
+    "deploy", "install", "uninstall", "kill", "stop", "start", "restart", "reset", "drop", "clear",
+    "purge", "approve", "reject", "assign", "close", "save", "sync", "import", "restore",
+    "quarantine", "unquarantine", "pin", "unpin", "share", "unshare", "invite", "schedule",
+    "cancel", "transfer", "pay", "submit", "modify", "replace", "append", "revert", "distill",
+    "maintain", "toggle", "enable", "disable", "grant", "revoke", "register", "unregister",
+    "subscribe", "unsubscribe", "block", "unblock", "mute", "unmute", "watch", "unwatch",
+    "declare", "copy", "rewind", "compact", "fork", "init", "link", "unlink", "attach", "detach",
+    "generate", "trigger", "dispatch", "notify", "comment", "react", "vote", "follow", "unfollow",
+    "login", "logout", "authorize", "refresh", "rotate", "migrate", "truncate", "lock", "unlock",
+    "spawn", "launch", "open", "batch", "mutate", "upsert", "increment", "decrement", "download",
+];
+
+/// Words in an MCP tool name that mean it only reads (one is required to pass a read-only turn).
+pub const MCP_READ_WORDS: &[&str] = &[
+    "get", "list", "search", "read", "query", "fetch", "find", "describe", "retrieve", "lookup",
+    "view", "show", "stats", "health", "explore", "detail", "details", "count", "inspect", "graph",
+    "browse", "preview", "status", "info", "check", "whoami", "usage", "profiles", "recall",
+    "guide", "diff", "log", "logs", "history", "summary",
+];
+
+fn guard_word_list(words: &[&str], quote: char) -> String {
+    words
+        .iter()
+        .map(|w| format!("{quote}{w}{quote}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The read-only `PreToolUse` guard for Node, with the MCP word lists filled in.
+pub fn readonly_guard_js() -> String {
+    READONLY_GUARD_JS
+        .replace("MCP_WRITE_WORDS", &format!("[{}]", guard_word_list(MCP_WRITE_WORDS, '\'')))
+        .replace("MCP_READ_WORDS", &format!("[{}]", guard_word_list(MCP_READ_WORDS, '\'')))
+}
+
+/// The read-only `PreToolUse` guard for Python, with the MCP word lists filled in.
+pub fn readonly_guard_py() -> String {
+    READONLY_GUARD_PY
+        .replace("MCP_WRITE_WORDS", &format!("[{}]", guard_word_list(MCP_WRITE_WORDS, '"')))
+        .replace("MCP_READ_WORDS", &format!("[{}]", guard_word_list(MCP_READ_WORDS, '"')))
+}
+
+/// The read-only `PreToolUse` guard for PowerShell, with the MCP word lists filled in.
+pub fn readonly_guard_ps1() -> String {
+    READONLY_GUARD_PS1
+        .replace("MCP_WRITE_WORDS", &guard_word_list(MCP_WRITE_WORDS, '"'))
+        .replace("MCP_READ_WORDS", &guard_word_list(MCP_READ_WORDS, '"'))
+}
+
+/// `PreToolUse` matcher of the read-only guard: file edits, shells, and every MCP tool.
+pub const READONLY_GUARD_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|mcp__.*";
+
+const NO_SHELL_GUARD_JS: &str = r#"// Managed by Parley: EditsOnly write turns allow file edits but no shell commands.
+'use strict';
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { raw += chunk; });
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Parley edits-only mode: shell commands are disabled in write turns.',
+    },
+  }) + '\n');
+  process.exit(0);
+});
+"#;
+
+const NO_SHELL_GUARD_PY: &str = r#"# Managed by Parley: EditsOnly write turns allow file edits but no shell commands.
+import json, sys
+sys.stdin.read()
+sys.stdout.write(json.dumps({
+    "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "Parley edits-only mode: shell commands are disabled in write turns.",
+    }
+}) + "\n")
+sys.exit(0)
+"#;
+
+const NO_SHELL_GUARD_PS1: &str = r#"# Managed by Parley: EditsOnly write turns allow file edits but no shell commands.
+$null = [Console]::In.ReadToEnd()
+$obj = @{
+  hookSpecificOutput = @{
+    hookEventName = "PreToolUse"
+    permissionDecision = "deny"
+    permissionDecisionReason = "Parley edits-only mode: shell commands are disabled in write turns."
+  }
+}
+[Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
 exit 0
 "#;
 
@@ -1195,12 +1344,29 @@ pub fn load_claude_project_instructions(
     cwd: &Path,
     user_claude_dir: Option<&Path>,
 ) -> Option<String> {
+    load_claude_project_instructions_excluding(cwd, user_claude_dir, None)
+}
+
+/// [`load_claude_project_instructions`] that also skips one file Claude Code already loads by
+/// itself (`~/.claude/CLAUDE.md` under `--setting-sources user`), e.g. when the room folder is
+/// the home directory and `<cwd>/.claude/CLAUDE.md` is that same file.
+pub fn load_claude_project_instructions_excluding(
+    cwd: &Path,
+    user_claude_dir: Option<&Path>,
+    already_loaded: Option<&Path>,
+) -> Option<String> {
     const HEADER: &str = "<parley-project-instructions>\n";
     const FOOTER: &str = "\n</parley-project-instructions>";
     const TRUNC_NOTICE: &str =
         "\n\n[Truncated by Parley: project instructions exceeded 32 KiB limit]";
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some(canon) = already_loaded
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(strip_verbatim_prefix)
+    {
+        seen.insert(canon);
+    }
     let mut sections: Vec<String> = Vec::new();
 
     let mut push_file = |root: &Path, parts: &[&str], label: &str| {
@@ -1349,9 +1515,9 @@ impl ClaudeRunner {
     fn ensure_readonly_guard_cmd(&self) -> Result<String> {
         self.ensure_guard_cmd(
             "claude-readonly-guard",
-            READONLY_GUARD_JS,
-            READONLY_GUARD_PY,
-            READONLY_GUARD_PS1,
+            &readonly_guard_js(),
+            &readonly_guard_py(),
+            &readonly_guard_ps1(),
         )
     }
 
@@ -1379,7 +1545,7 @@ impl ClaudeRunner {
             "hooks": {
                 "PreToolUse": [
                     {
-                        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+                        "matcher": READONLY_GUARD_MATCHER,
                         "hooks": [
                             {
                                 "type": "command",
@@ -1401,12 +1567,21 @@ impl ClaudeRunner {
         match mode {
             ClaudeHookMode::Off => Ok(None),
             ClaudeHookMode::ReadOnly => Ok(Some((
-                "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+                READONLY_GUARD_MATCHER,
                 self.ensure_readonly_guard_cmd()?,
             ))),
             ClaudeHookMode::WriteSafeAllow => Ok(Some((
                 "Bash|PowerShell",
                 self.ensure_write_safe_guard_cmd()?,
+            ))),
+            ClaudeHookMode::NoShell => Ok(Some((
+                "Bash|PowerShell",
+                self.ensure_guard_cmd(
+                    "claude-no-shell-guard",
+                    NO_SHELL_GUARD_JS,
+                    NO_SHELL_GUARD_PY,
+                    NO_SHELL_GUARD_PS1,
+                )?,
             ))),
         }
     }
@@ -1425,6 +1600,7 @@ impl ClaudeRunner {
             ClaudeHookMode::Off => "claude-runtime-settings.json",
             ClaudeHookMode::ReadOnly => "claude-runtime-settings-ro.json",
             ClaudeHookMode::WriteSafeAllow => "claude-runtime-settings-ws.json",
+            ClaudeHookMode::NoShell => "claude-runtime-settings-ns.json",
         };
         let dest = hooks_dir.join(filename);
         let _ = write_claude_runtime_settings_with_options(
@@ -1452,6 +1628,7 @@ impl ClaudeRunner {
             ClaudeHookMode::Off => "claude-isolated-settings.json",
             ClaudeHookMode::ReadOnly => "claude-isolated-settings-ro.json",
             ClaudeHookMode::WriteSafeAllow => "claude-isolated-settings-ws.json",
+            ClaudeHookMode::NoShell => "claude-isolated-settings-ns.json",
         };
         let dest = hooks_dir.join(filename);
         let isolated_src = cfg.claude_home().join("settings.json");
@@ -1565,7 +1742,18 @@ impl ClaudeRunner {
             } else {
                 None
             };
-            load_claude_project_instructions(&req.cwd, effective_user_dir)
+            // Under the user source Claude Code loads ~/.claude/CLAUDE.md itself; never inject it
+            // again, even when the room folder resolves to that same file.
+            let natively_loaded = if inherit_native_mcp_skills {
+                user_claude_dir.map(|d| d.join("CLAUDE.md"))
+            } else {
+                None
+            };
+            load_claude_project_instructions_excluding(
+                &req.cwd,
+                effective_user_dir,
+                natively_loaded.as_deref(),
+            )
         } else {
             None
         };
@@ -1615,9 +1803,8 @@ impl ClaudeRunner {
         } else {
             match cfg.claude_write_permission {
                 ClaudeWritePermission::SafeWrite => ClaudeHookMode::WriteSafeAllow,
-                ClaudeWritePermission::EditsOnly | ClaudeWritePermission::FullAccess => {
-                    ClaudeHookMode::Off
-                }
+                ClaudeWritePermission::EditsOnly => ClaudeHookMode::NoShell,
+                ClaudeWritePermission::FullAccess => ClaudeHookMode::Off,
             }
         };
 
@@ -1835,7 +2022,12 @@ impl ClaudeRunner {
                                     .map(str::to_string)
                                     .or_else(|| v.as_u64().map(|n| n.to_string()))
                             });
-                        if hint.is_some() {
+                        // Subscription accounts get a rate_limit_event (with `resetsAt`) on normal
+                        // turns too ("allowed" / "allowed_warning"). Only a rejected request is a
+                        // rate limit; treating every event as one mislabelled later timeouts and
+                        // network errors as "rate limit reached".
+                        let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+                        if rejected && hint.is_some() {
                             rate_limit_hint = hint;
                         }
                         if let Some((util, resets_at)) = five_hour_utilization(info) {
@@ -1843,8 +2035,10 @@ impl ClaudeRunner {
                                 five_hour_start: util,
                                 five_hour_end: util,
                                 resets_at,
+                                observed_at: unix_now_secs(),
                             });
                             q.five_hour_end = util;
+                            q.observed_at = unix_now_secs();
                             if resets_at > 0 {
                                 q.resets_at = resets_at;
                             }
@@ -2024,6 +2218,35 @@ impl ClaudeRunner {
         }
     }
 
+    /// Point `--settings` at a copy of the chosen runtime settings with `disableAllHooks: true`
+    /// (verified on 2.1.346 to stop hooks; flag settings outrank the user source).
+    fn use_hookless_settings(&self, argv: &mut [String]) -> Result<()> {
+        let Some(pos) = argv.iter().position(|a| a == "--settings") else {
+            return Ok(());
+        };
+        let Some(src) = argv.get(pos + 1).cloned() else {
+            return Ok(());
+        };
+        let mut obj = std::fs::read_to_string(&src)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("disableAllHooks".to_string(), Value::Bool(true));
+        obj.remove("hooks");
+        let dest = self.cfg().hooks_dir().join(if self.cfg().isolate_claude_home {
+            "claude-compact-settings-isolated.json"
+        } else {
+            "claude-compact-settings.json"
+        });
+        write_if_changed(
+            &dest,
+            &format!("{}\n", serde_json::to_string_pretty(&Value::Object(obj))?),
+        )?;
+        argv[pos + 1] = dest.to_string_lossy().to_string();
+        Ok(())
+    }
+
     /// Environment for a Claude child process (seat env, host-session scrubbing, isolated home).
     fn child_env(&self, cfg: &ParleyConfig, req: &TurnRequest) -> Result<HashMap<String, String>> {
         let mut env = build_seat_env(&cfg.hooks_dir(), self.vendor().as_str(), req.port, None)?;
@@ -2041,13 +2264,37 @@ impl ClaudeRunner {
     }
 }
 
+/// Current Unix time in seconds.
+pub fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Normalise a reset timestamp to Unix seconds: accepts seconds or milliseconds, as a number or a
+/// numeric string (anything else is `0` = unknown).
+fn reset_secs(v: Option<&Value>) -> u64 {
+    let raw = v
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).map(|f| f as u64))
+        })
+        .unwrap_or(0);
+    if raw > 100_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
 /// Read the five-hour window from a `rate_limit_event` payload: `(utilization, resets_at_unix)`.
 /// Prefers `unifiedWindows.five_hour`; falls back to the top-level fields when the event itself
-/// is about the five-hour window.
+/// is about the five-hour window. A rejected five-hour window without a number counts as full.
 pub fn five_hour_utilization(info: &serde_json::Map<String, Value>) -> Option<(f64, u64)> {
-    let as_secs = |v: Option<&Value>| -> u64 {
-        v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-            .unwrap_or(0)
+    let is_rejected = |o: &serde_json::Map<String, Value>| {
+        o.get("status").and_then(Value::as_str) == Some("rejected")
     };
     if let Some(w) = info
         .get("unifiedWindows")
@@ -2055,22 +2302,38 @@ pub fn five_hour_utilization(info: &serde_json::Map<String, Value>) -> Option<(f
         .and_then(Value::as_object)
     {
         if let Some(util) = w.get("utilization").and_then(Value::as_f64) {
-            return Some((util, as_secs(w.get("resetsAt"))));
+            return Some((util, reset_secs(w.get("resetsAt"))));
+        }
+        if is_rejected(w) {
+            return Some((1.0, reset_secs(w.get("resetsAt"))));
         }
     }
     if info.get("rateLimitType").and_then(Value::as_str) == Some("five_hour") {
         if let Some(util) = info.get("utilization").and_then(Value::as_f64) {
-            return Some((util, as_secs(info.get("resetsAt"))));
+            return Some((util, reset_secs(info.get("resetsAt"))));
+        }
+        if is_rejected(info) {
+            return Some((1.0, reset_secs(info.get("resetsAt"))));
         }
     }
     None
 }
 
-/// Read `/compact` output: `(compacted, post_tokens, error)`.
-pub fn parse_claude_compact_output(lines: &[String]) -> (bool, Option<u64>, String) {
-    let mut compacted = false;
-    let mut post_tokens = None;
-    let mut error = String::new();
+/// What a headless `/compact` run printed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClaudeCompactOutput {
+    /// A `compact_boundary` was printed and the result was not an error.
+    pub compacted: bool,
+    pub post_tokens: Option<u64>,
+    pub error: String,
+    /// Five-hour quota reported by the compaction request itself.
+    pub quota: Option<QuotaObservation>,
+}
+
+/// Read `/compact` output (stream-json lines).
+pub fn parse_claude_compact_output(lines: &[String]) -> ClaudeCompactOutput {
+    let mut out = ClaudeCompactOutput::default();
+    let mut boundary = false;
     for line in lines {
         let s = line.trim();
         if !s.starts_with('{') {
@@ -2084,28 +2347,53 @@ pub fn parse_claude_compact_output(lines: &[String]) -> (bool, Option<u64>, Stri
             val.get("subtype").and_then(Value::as_str),
         ) {
             (Some("system"), Some("compact_boundary")) => {
-                compacted = true;
+                boundary = true;
                 let md = val
                     .get("compact_metadata")
                     .or_else(|| val.get("compactMetadata"));
-                post_tokens = md
+                out.post_tokens = md
                     .and_then(|m| m.get("post_tokens").or_else(|| m.get("postTokens")))
                     .and_then(Value::as_u64);
             }
+            (Some("rate_limit_event"), _) => {
+                if let Some((util, resets_at)) = val
+                    .get("rate_limit_info")
+                    .and_then(Value::as_object)
+                    .and_then(five_hour_utilization)
+                {
+                    let q = out.quota.get_or_insert(QuotaObservation {
+                        five_hour_start: util,
+                        five_hour_end: util,
+                        resets_at,
+                        observed_at: unix_now_secs(),
+                    });
+                    q.five_hour_end = util;
+                    if resets_at > 0 {
+                        q.resets_at = resets_at;
+                    }
+                }
+            }
             (Some("result"), _) => {
                 if val.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-                    error = val
+                    let listed: Vec<&str> = val
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    out.error = val
                         .get("result")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("Claude reported an error while compacting")
-                        .to_string();
+                        .map(str::to_string)
+                        .or_else(|| (!listed.is_empty()).then(|| listed.join("; ")))
+                        .unwrap_or_else(|| "Claude reported an error while compacting".to_string());
                 }
             }
             _ => {}
         }
     }
-    (compacted && error.is_empty(), post_tokens, error)
+    out.compacted = boundary && out.error.is_empty();
+    out
 }
 
 impl VendorRunner for ClaudeRunner {
@@ -2320,30 +2608,46 @@ impl VendorRunner for ClaudeRunner {
             .find(|w| w[0] == "--append-system-prompt-file")
             .map(|w| PathBuf::from(&w[1]));
         let _staged_guard = TempFileGuard(staged);
+        // No hooks while compacting: with the user source loaded, the user's own
+        // UserPromptSubmit / Stop / Notification hooks would otherwise fire for a background
+        // compaction nobody asked for (e.g. desktop notifications 50 minutes after a chat).
+        if let Err(e) = self.use_hookless_settings(&mut argv) {
+            return fail(format!("could not prepare compact settings: {e}"));
+        }
         let env = match self.child_env(&cfg, &req) {
             Ok(e) => e,
             Err(e) => return fail(format!("could not prepare the environment: {e}")),
         };
-        let proc_res = match run_process_in_job(RunProcessOptions {
-            cmd: ProcessCommand::Argv(argv),
-            cwd: &cwd,
-            env: &env,
-            stdin_text: Some("/compact"),
-            timeout_sec: 600.0,
-            log_path: None,
-            cancel: None,
-            on_stdout_line: None,
-        }) {
+        let proc_res = match run_process_in_job_with_idle(
+            RunProcessOptions {
+                cmd: ProcessCommand::Argv(argv),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: Some("/compact"),
+                timeout_sec: CLAUDE_COMPACT_TIMEOUT_SEC,
+                log_path: None,
+                cancel: ctx.cancel.clone(),
+                on_stdout_line: None,
+            },
+            Some(CLAUDE_COMPACT_IDLE_TIMEOUT_SEC),
+        ) {
             Ok(r) => r,
             Err(e) => return fail(format!("could not start Claude Code: {e}")),
         };
-        let (compacted, post_tokens, error) = parse_claude_compact_output(&proc_res.stdout_lines);
+        let parsed = parse_claude_compact_output(&proc_res.stdout_lines);
+        // A boundary line alone is not enough: the process must also have exited cleanly.
+        let compacted = parsed.compacted
+            && proc_res.exit_code == 0
+            && !proc_res.timed_out
+            && !proc_res.cancelled;
         let reason = if compacted {
             String::new()
+        } else if proc_res.cancelled {
+            "Cancelled".to_string()
         } else if proc_res.timed_out {
-            "Claude Code did not finish compacting within 10 minutes".to_string()
-        } else if !error.is_empty() {
-            error
+            "Claude Code did not finish compacting in time".to_string()
+        } else if !parsed.error.is_empty() {
+            parsed.error.clone()
         } else if proc_res.exit_code != 0 {
             let tail: String = proc_res.stderr_text.trim().chars().take(300).collect();
             format!("Claude Code exited with code {}: {tail}", proc_res.exit_code)
@@ -2358,7 +2662,8 @@ impl VendorRunner for ClaudeRunner {
             stdout: String::new(),
             stderr: proc_res.stderr_text.chars().take(2000).collect(),
             reason,
-            post_tokens,
+            post_tokens: parsed.post_tokens,
+            quota: parsed.quota,
         }
     }
 
@@ -2631,6 +2936,117 @@ mod tests {
         ] {
             assert_eq!(decision(bad_cmd), "deny", "expected RO deny for `{bad_cmd}`");
         }
+
+        // MCP tools in a read-only turn: clearly read-only ones pass through (empty output),
+        // anything that may change state, or can't be told apart, is denied.
+        let mcp = |tool: &str| -> Option<String> {
+            let payload = json!({ "tool_name": tool, "tool_input": {} }).to_string();
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: cmd.clone(),
+                cwd,
+                env: &env,
+                stdin_text: Some(&payload),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+            let out = res.stdout_lines.join("\n");
+            if out.trim().is_empty() {
+                return None;
+            }
+            let val: Value = serde_json::from_str(&out).unwrap();
+            val["hookSpecificOutput"]["permissionDecision"]
+                .as_str()
+                .map(str::to_string)
+        };
+        for read_tool in [
+            "mcp__memory__memory_search",
+            "mcp__claude_ai_Gmail__search_threads",
+            "mcp__claude_ai_Gmail__get_message",
+            "mcp__github__listIssues",
+        ] {
+            assert_eq!(mcp(read_tool), None, "expected pass-through for `{read_tool}`");
+        }
+        for write_tool in [
+            "mcp__memory__memory_delete",
+            "mcp__memory__memory_store",
+            "mcp__claude_ai_Gmail__send_message",
+            "mcp__claude_ai_Gmail__create_draft",
+            "mcp__github__createIssue",
+            "mcp__memory__memory_search_and_delete",
+            "mcp__x__frobnicate",
+        ] {
+            assert_eq!(mcp(write_tool).as_deref(), Some("deny"), "expected RO deny for `{write_tool}`");
+        }
+    }
+
+    fn assert_no_shell_guard_denies(cmd: ProcessCommand, cwd: &Path) {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        for tool in ["Bash", "PowerShell"] {
+            let payload = json!({ "tool_name": tool, "tool_input": { "command": "cargo test" } })
+                .to_string();
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: cmd.clone(),
+                cwd,
+                env: &env,
+                stdin_text: Some(&payload),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n")).unwrap();
+            assert_eq!(val["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+    }
+
+    #[test]
+    fn edits_only_no_shell_guard_denies_shells_in_every_language() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        if let Ok(node) = which::which("node") {
+            let js = tmp.path().join("ns.js");
+            std::fs::write(&js, NO_SHELL_GUARD_JS).unwrap();
+            assert_no_shell_guard_denies(
+                ProcessCommand::Argv(vec![
+                    node.to_string_lossy().to_string(),
+                    js.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+        }
+        if let Some(py) = find_non_stub_python() {
+            let script = tmp.path().join("ns.py");
+            std::fs::write(&script, NO_SHELL_GUARD_PY).unwrap();
+            assert_no_shell_guard_denies(
+                ProcessCommand::Argv(vec![
+                    py.to_string_lossy().to_string(),
+                    script.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+        }
+        #[cfg(windows)]
+        {
+            let script = tmp.path().join("ns.ps1");
+            std::fs::write(&script, NO_SHELL_GUARD_PS1).unwrap();
+            assert_no_shell_guard_denies(
+                ProcessCommand::Argv(vec![
+                    "powershell.exe".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    script.to_string_lossy().to_string(),
+                ]),
+                tmp.path(),
+            );
+        }
     }
 
     #[test]
@@ -2641,7 +3057,7 @@ mod tests {
             let ws_js = tmp.path().join("ws_guard.js");
             let ro_js = tmp.path().join("ro_guard.js");
             std::fs::write(&ws_js, WRITE_SAFE_GUARD_JS).unwrap();
-            std::fs::write(&ro_js, READONLY_GUARD_JS).unwrap();
+            std::fs::write(&ro_js, readonly_guard_js()).unwrap();
             assert_write_safe_guard_behavior(
                 ProcessCommand::Argv(vec![
                     node.to_string_lossy().to_string(),
@@ -2662,7 +3078,7 @@ mod tests {
             let ws_py = tmp.path().join("ws_guard.py");
             let ro_py = tmp.path().join("ro_guard.py");
             std::fs::write(&ws_py, WRITE_SAFE_GUARD_PY).unwrap();
-            std::fs::write(&ro_py, READONLY_GUARD_PY).unwrap();
+            std::fs::write(&ro_py, readonly_guard_py()).unwrap();
             assert_write_safe_guard_behavior(
                 ProcessCommand::Argv(vec![
                     py.to_string_lossy().to_string(),
@@ -2684,7 +3100,7 @@ mod tests {
             let ws_ps1 = tmp.path().join("ws_guard.ps1");
             let ro_ps1 = tmp.path().join("ro_guard.ps1");
             std::fs::write(&ws_ps1, WRITE_SAFE_GUARD_PS1).unwrap();
-            std::fs::write(&ro_ps1, READONLY_GUARD_PS1).unwrap();
+            std::fs::write(&ro_ps1, readonly_guard_ps1()).unwrap();
             let ps_cmd = |script: &Path| {
                 ProcessCommand::Argv(vec![
                     "powershell.exe".to_string(),

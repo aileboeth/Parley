@@ -5,8 +5,8 @@
 
 use gpui::{
     div, list, point, prelude::*, px, relative, AnimationExt, AnyElement, BoxShadow,
-    ClipboardItem, Context, Div, ElementId, Focusable, FontWeight, MouseButton, SharedString,
-    SpringAnimation, SpringConfig, Stateful, Window,
+    ClipboardItem, Context, Div, ElementId, Focusable, FollowMode, FontWeight, MouseButton,
+    SharedString, SpringAnimation, SpringConfig, Stateful, Window,
 };
 use parley_core::{
     BrokenSlotInfo, DeleteMessageScope, PausedGitOp, RoomCollabMode, RoomMessageStatus, RoomSender,
@@ -827,6 +827,10 @@ impl Workbench {
         } else {
             None
         };
+        // Same amber point as the composer pill (200k for Claude unless a stricter cap is set).
+        let ctx_warn = v == Vendor::Claude
+            && m.last_turn_context_tokens
+                >= claude_context_warn_at(cfg_snap.claude_autocompact_tokens, ctx_window);
 
         let mut card = div()
             .id("member-popover")
@@ -1274,7 +1278,7 @@ impl Workbench {
                                             .h_full()
                                             .w(relative(ratio))
                                             .rounded(px(2.))
-                                            .bg(c(if ratio > 0.75 { theme::p().AMBER_INK } else { theme::p().BLUE })),
+                                            .bg(c(if ratio > 0.75 || ctx_warn { theme::p().AMBER_INK } else { theme::p().BLUE })),
                                     ),
                             )
                         })
@@ -1289,11 +1293,17 @@ impl Workbench {
                                     .border_color(c(theme::p().AMBER_LINE))
                                     .text_size(px(theme::p().TEXT_XS))
                                     .text_color(c(theme::p().AMBER_INK))
-                                    .child(match l {
-                                        Lang::Zh => format!(
+                                    .child(match (l, v) {
+                                        (Lang::Zh, Vendor::Claude) => format!(
+                                            "距上次发言已 {mins} 分钟（缓存已过期）。下一轮会自动换新会话并带上群聊摘要，不会白交冷建缓存费。"
+                                        ),
+                                        (Lang::En, Vendor::Claude) => format!(
+                                            "Idle for {mins}m (prompt cache expired). The next turn starts a fresh session with a room summary, so no cold cache-rebuild cost."
+                                        ),
+                                        (Lang::Zh, _) => format!(
                                             "距上次发言已 {mins} 分钟（缓存大概率已过期），建议先点「压缩会话」或输入 /compact，避免白交冷建缓存费。"
                                         ),
-                                        Lang::En => format!(
+                                        (Lang::En, _) => format!(
                                             "Idle for {mins}m (prompt cache likely expired). Compact or run /compact before continuing to avoid cold cache-rebuild cost."
                                         ),
                                     }),
@@ -1528,7 +1538,16 @@ impl Workbench {
     fn render_quota_pause_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rv = self.room.as_ref()?;
         let room_id = rv.room.room_id.clone();
-        let &(util, resets_at) = self.quota_paused.get(&room_id)?;
+        let pause = *self.quota_paused.get(&room_id)?;
+        // Nothing to continue in an archived room or without an enabled Claude; and once the
+        // five-hour window has reset the pause no longer applies.
+        let claude_enabled = rv.member(Vendor::Claude).is_some_and(|m| m.enabled);
+        let window_reset = pause.resets_at > 0
+            && chrono::Utc::now().timestamp() >= pause.resets_at as i64;
+        if rv.room.archived || !claude_enabled || window_reset {
+            return None;
+        }
+        let (util, resets_at) = (pause.util, pause.resets_at);
         let l = self.lang;
         let pct = (util * 100.0).round() as i64;
         let reset_txt = quota_reset_clock(resets_at);
@@ -1574,23 +1593,28 @@ impl Workbench {
                     .child(l.t("知道了", "Dismiss")),
             )
             .child(
-                small_solid("quota-pause-continue", true)
+                small_solid("quota-pause-continue", false)
                     .on_click(cx.listener(move |wb, _, _, cx| {
-                        wb.quota_paused.remove(&rid_go);
-                        let collab_mode = wb
-                            .room
-                            .as_ref()
-                            .map(|rv| rv.room.collab_mode)
-                            .unwrap_or_default();
+                        // Taking the entry out first also swallows a second click in the same frame.
+                        let Some(pause) = wb.quota_paused.remove(&rid_go) else {
+                            return;
+                        };
+                        if let Some(rv) = wb.room.as_mut() {
+                            if rv.room.room_id == rid_go && !rv.has_newer {
+                                rv.list.set_follow_mode(FollowMode::Tail);
+                            }
+                        }
+                        // Continue in the mode of the relay that was skipped (a write relay started
+                        // from a Discuss room stays a write turn), not the room's default mode.
                         let req = SendRoomMessageRequest {
                             room_id: rid_go.clone(),
-                            text: "@Claude 继续".to_string(),
+                            text: wb.lang.t("@Claude 继续", "@Claude continue").to_string(),
                             targets: vec![Vendor::Claude],
-                            allow_write: collab_mode.allows_write(),
+                            allow_write: pause.write,
                             reply_to_msg_id: None,
                             files: Vec::new(),
                             timeout_sec: None,
-                            collab_mode: Some(collab_mode),
+                            collab_mode: None,
                         };
                         wb.dispatch(req, None, cx);
                         cx.notify();
@@ -2933,10 +2957,9 @@ impl Workbench {
                     Vendor::Codex => 272_000,
                 });
             let warn_at = match v {
-                Vendor::Claude if cfg_snap.claude_autocompact_tokens >= 100_000 => {
-                    (cfg_snap.claude_autocompact_tokens as f64 * 0.75) as u64
+                Vendor::Claude => {
+                    claude_context_warn_at(cfg_snap.claude_autocompact_tokens, native_window)
                 }
-                Vendor::Claude => CLAUDE_CONTEXT_WARN_TOKENS.min((native_window as f64 * 0.75) as u64),
                 Vendor::Agy => ((cfg_snap.agy_context_window_tokens as f64)
                     * (cfg_snap.agy_auto_rollover_ratio as f64)
                     * 0.75) as u64,
@@ -2950,10 +2973,10 @@ impl Workbench {
                 Lang::Zh => {
                     if let Some(mins) = stale_mins {
                         format!(
-                            "{} · {pill_text} · 上下文 {}（已空闲 {} 分钟，缓存大概率过期，建议先点此压缩或输入 /compact）",
+                            "{} · {pill_text} · 上下文 {}（{}）",
                             format::member_name(v),
                             format::tokens(ctx_toks as i64),
-                            mins
+                            stale_cache_note(v, mins, l)
                         )
                     } else if ctx_toks > 0 {
                         format!(
@@ -2971,10 +2994,10 @@ impl Workbench {
                 Lang::En => {
                     if let Some(mins) = stale_mins {
                         format!(
-                            "{} · {pill_text} · context {} (idle {}m, prompt cache likely expired — click to compact or run /compact)",
+                            "{} · {pill_text} · context {} ({})",
                             format::member_name(v),
                             format::tokens(ctx_toks as i64),
-                            mins
+                            stale_cache_note(v, mins, l)
                         )
                     } else if ctx_toks > 0 {
                         format!(
@@ -4009,6 +4032,21 @@ fn is_rate_limit_error(error: &str) -> bool {
         || error.contains("限额")
 }
 
+/// Pill tooltip note for a member idle past its prompt-cache lifetime. Claude rolls over to a fresh
+/// session with a room summary by itself (engine), the others still benefit from a manual compact.
+fn stale_cache_note(v: Vendor, mins: i64, l: Lang) -> String {
+    match (l, v) {
+        (Lang::Zh, Vendor::Claude) => format!(
+            "已空闲 {mins} 分钟，缓存已过期：下一轮会自动换新会话并带上群聊摘要，不会重写整个上下文"
+        ),
+        (Lang::En, Vendor::Claude) => format!(
+            "idle {mins}m, cache expired — the next turn starts a fresh session with a room summary instead of rewriting the context"
+        ),
+        (Lang::Zh, _) => format!("已空闲 {mins} 分钟，缓存大概率过期，建议先点此压缩或输入 /compact"),
+        (Lang::En, _) => format!("idle {mins}m, prompt cache likely expired — click to compact or run /compact"),
+    }
+}
+
 /// Local wall-clock time (`HH:MM`) of a quota window reset given as unix seconds.
 fn quota_reset_clock(resets_at: u64) -> Option<String> {
     if resets_at == 0 {
@@ -4018,14 +4056,32 @@ fn quota_reset_clock(resets_at: u64) -> Option<String> {
     Some(dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
 }
 
-/// Claude context size at which the composer pill turns amber when no auto-compact cap is set:
-/// every tool call re-reads the whole context, so cost climbs long before the 1M window fills.
+/// Claude context size at which the context pill / bar turn amber at the latest: every tool call
+/// re-reads the whole context, so cost climbs long before the 1M window fills.
 const CLAUDE_CONTEXT_WARN_TOKENS: u64 = 200_000;
 
-/// Returns how many minutes a member's large native session (`>= 150k` tokens) has been idle
-/// once it crosses 60 minutes (when prompt caches like Anthropic's 1h ephemeral cache expire).
+/// Amber point for Claude's context: 200k, or 75% of a stricter auto-compact cap / window. A
+/// stricter cap never warns later than the default (300k / 500k caps used to warn at 225k / 375k).
+fn claude_context_warn_at(autocompact_tokens: u64, native_window: u64) -> u64 {
+    let limit = if autocompact_tokens >= 100_000 {
+        autocompact_tokens
+    } else {
+        native_window
+    };
+    CLAUDE_CONTEXT_WARN_TOKENS.min((limit as f64 * 0.75) as u64)
+}
+
+/// Returns how many minutes a member's large native session has been idle once it crosses
+/// 60 minutes (when prompt caches like Anthropic's 1h ephemeral cache expire). "Large" is the
+/// engine's own threshold for Claude (`CLAUDE_IDLE_COMPACT_MIN_TOKENS`, where it rolls over by
+/// itself) and 150k for the other members.
 fn member_stale_cache_minutes(m: &parley_core::RoomMemberRecord) -> Option<i64> {
-    if m.native_session_id.is_empty() || m.last_turn_context_tokens < 150_000 {
+    let large = if m.vendor == Vendor::Claude {
+        parley_core::rooms::orchestrator::CLAUDE_IDLE_COMPACT_MIN_TOKENS
+    } else {
+        150_000
+    };
+    if m.native_session_id.is_empty() || m.last_turn_context_tokens < large {
         return None;
     }
     let ts_raw = m

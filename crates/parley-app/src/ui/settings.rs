@@ -1281,8 +1281,8 @@ impl Workbench {
                     "claude-load-instructions",
                     claude_instructions,
                     l.t(
-                        "加载 CLAUDE.md 与 .claude/rules（阻断仓库 Hook）",
-                        "Load CLAUDE.md & .claude/rules (repo hooks stay blocked)",
+                        "加载项目里的 CLAUDE.md 与 .claude/rules（阻断仓库 Hook；继承你的 Claude 设置时，你的全局 CLAUDE.md 由 Claude Code 自己加载）",
+                        "Load the project's CLAUDE.md & .claude/rules (repo hooks stay blocked; when inheriting your Claude setup, Claude Code loads your global CLAUDE.md itself)",
                     ),
                 )
                 .min_w(px(0.))

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,6 +64,10 @@ struct ScriptedRunner {
     compactable: bool,
     /// Every `compact_session` call: (session id, folder, model passed in the compact context).
     compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>, String)>>>,
+    /// While true, `compact_session` blocks until cancelled.
+    compact_gate: Arc<AtomicBool>,
+    /// Context size a successful compaction reports.
+    compact_post: Arc<AtomicU64>,
 }
 
 /// Context size the mock reports after a successful native compaction.
@@ -85,6 +89,8 @@ impl ScriptedRunner {
             cleaned_ids: Arc::new(Mutex::new(Vec::new())),
             compactable: false,
             compact_cwds: Arc::new(Mutex::new(Vec::new())),
+            compact_gate: Arc::new(AtomicBool::new(false)),
+            compact_post: Arc::new(AtomicU64::new(MOCK_POST_COMPACT_TOKENS)),
         }
     }
 }
@@ -152,6 +158,19 @@ impl VendorRunner for ScriptedRunner {
             .lock()
             .unwrap()
             .push((session_id.to_string(), ctx.cwd.clone(), ctx.model.clone()));
+        // Optional gate: stay "compacting" until the test opens it or the run is cancelled.
+        while self.compact_gate.load(Ordering::SeqCst) {
+            if ctx.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return CompactResult {
+                    supported: true,
+                    compacted: false,
+                    session_id: session_id.to_string(),
+                    reason: "Cancelled".to_string(),
+                    ..Default::default()
+                };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         CompactResult {
             supported: self.compactable,
             compacted: self.compactable,
@@ -164,7 +183,8 @@ impl VendorRunner for ScriptedRunner {
             } else {
                 "mock unsupported".to_string()
             },
-            post_tokens: self.compactable.then_some(MOCK_POST_COMPACT_TOKENS),
+            post_tokens: self.compactable.then(|| self.compact_post.load(Ordering::SeqCst)),
+            quota: None,
         }
     }
 }
@@ -232,6 +252,8 @@ struct Harness {
     cleanups: Arc<AtomicUsize>,
     cleaned_ids: Arc<Mutex<Vec<String>>>,
     compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>, String)>>>,
+    compact_gate: Arc<AtomicBool>,
+    compact_post: Arc<AtomicU64>,
 }
 
 fn make_harness(
@@ -246,6 +268,8 @@ fn make_harness(
     let cleanups = Arc::new(AtomicUsize::new(0));
     let cleaned_ids = Arc::new(Mutex::new(Vec::new()));
     let compact_cwds = Arc::new(Mutex::new(Vec::new()));
+    let compact_gate = Arc::new(AtomicBool::new(false));
+    let compact_post = Arc::new(AtomicU64::new(MOCK_POST_COMPACT_TOKENS));
     let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
     for (vendor, handler) in [
         (Vendor::Claude, claude_fn),
@@ -256,6 +280,8 @@ fn make_harness(
         r.cleaned_ids = cleaned_ids.clone();
         r.compactable = compactable.contains(&vendor);
         r.compact_cwds = compact_cwds.clone();
+        r.compact_gate = compact_gate.clone();
+        r.compact_post = compact_post.clone();
         runners.insert(vendor, Arc::new(r));
     }
     let mut cfg = ParleyConfig::new(home.to_path_buf());
@@ -267,6 +293,8 @@ fn make_harness(
         cleanups,
         cleaned_ids,
         compact_cwds,
+        compact_gate,
+        compact_post,
     }
 }
 
@@ -1921,7 +1949,8 @@ async fn compact_room_member_native_and_forced_rollover() {
     let r1 = h.engine.compact_room_member(&rid, Vendor::Agy, false).await.unwrap();
     assert_eq!(r1.mode, "native_compact");
     assert_eq!(r1.previous_session_id.as_deref(), Some("sid_a1"));
-    assert_eq!(r1.cleared_context_tokens, 5_000);
+    // Freed = before - after (the mock reports 12,345 after compaction, more than the 5k before).
+    assert_eq!(r1.cleared_context_tokens, 5_000u64.saturating_sub(MOCK_POST_COMPACT_TOKENS));
     let agy = member_of(&h.engine, &rid, Vendor::Agy);
     assert_eq!(agy.native_session_id, "sid_a1");
     // Occupancy becomes what the vendor reported after compacting (0 when it reports nothing).
@@ -8994,6 +9023,7 @@ fn quota_turn(sid: &str, text: &str, end: f64) -> TurnResult {
             five_hour_start: 0.10,
             five_hour_end: end,
             resets_at: now + 3600,
+            observed_at: now,
         }),
         ..ok_turn(Vendor::Claude, sid, text)
     }
@@ -9157,6 +9187,11 @@ async fn manual_compact_of_a_cold_large_claude_session_rolls_over_instead_of_rea
     age_member(&h.engine, &rid, Vendor::Claude, 20, None);
     let warm = h.engine.compact_room_context(&rid, Some(Vendor::Claude)).await.unwrap();
     assert_eq!(warm.results[0].mode, "native_compact");
+    assert_eq!(
+        warm.results[0].cleared_context_tokens,
+        300_000 - MOCK_POST_COMPACT_TOKENS,
+        "freed = before - after, not the whole context"
+    );
     assert!(!warm.divider_message.content_md.contains("交接"));
     assert_eq!(h.compact_cwds.lock().unwrap().len(), 1);
 
@@ -9202,12 +9237,298 @@ async fn compaction_runs_on_the_same_model_as_the_members_turns() {
         .room_id;
     send_and_wait(&h.engine, &rid, "build").await;
     age_member(&h.engine, &rid, Vendor::Claude, 52, None);
+    h.compact_post.store(20_000, Ordering::SeqCst);
     assert_eq!(h.engine.compact_idle_claude_sessions().await, vec![rid.clone()]);
+    assert_eq!(claude_member(&h.engine, &rid).last_turn_context_tokens, 20_000);
     let calls = h.compact_cwds.lock().unwrap();
     assert_eq!(
         calls[0].2, "claude-sonnet-5-5",
         "the prompt cache is per model, so compaction must use the turns' resolved model"
     );
     drop(calls);
+    h.engine.shutdown().await;
+}
+
+// --- 2026-12-14 fixes from Gemini's review of the compaction / quota work ---
+
+fn failed_turn_keeping(sid: &str, kind: SessionErrorKind, msg: &str, ctx: Option<u64>) -> TurnResult {
+    TurnResult {
+        ok: false,
+        exit_code: 1,
+        session_id: sid.to_string(),
+        error: msg.to_string(),
+        session_error_kind: Some(kind),
+        last_turn_context_tokens: ctx,
+        duration_sec: 0.01,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_failed_turn_records_how_far_its_context_grew() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(match idx {
+            0 => ok_turn_ctx("sid_claude", "skeleton", 50_000),
+            // 32 minutes of tool calls took it to 420k before the five-hour limit hit.
+            1 => failed_turn_keeping(
+                "sid_claude",
+                SessionErrorKind::RateLimited { reset_hint: Some("1797263400".to_string()) },
+                "You've hit your 5-hour limit",
+                Some(420_000),
+            ),
+            _ => ok_turn(Vendor::Claude, "sid_claude_fresh", "done"),
+        })
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "start").await;
+    let second = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "write all the Java".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    let m = claude_member(&h.engine, &rid);
+    assert_eq!(m.native_session_id, "sid_claude");
+    assert_eq!(
+        m.last_turn_context_tokens, 420_000,
+        "the failed turn's real context size must be stored, not the 50k from before"
+    );
+    // So the rate-limit retry now recognises a large session and starts fresh.
+    h.engine
+        .retry_room_message(&rid, second.triggered_messages[0].msg_id)
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    assert!(h.recorded.lock().unwrap()[2].session_id.is_empty());
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_instant_failure_does_not_reset_the_idle_clock() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(match idx {
+            0 => ok_turn_ctx("sid_claude_big", "built", 300_000),
+            // Refused before any model request: no usage, so no cache refresh either.
+            _ => failed_turn_keeping("sid_claude_big", SessionErrorKind::Other, "connection refused", None),
+        })
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    age_member(&h.engine, &rid, Vendor::Claude, 54, None);
+    send_and_wait(&h.engine, &rid, "one more thing").await;
+    let m = claude_member(&h.engine, &rid);
+    let last = chrono::DateTime::parse_from_rfc3339(m.last_active_at.as_deref().unwrap()).unwrap();
+    let idle = (chrono::Utc::now() - last.with_timezone(&chrono::Utc)).num_minutes();
+    assert!(idle >= 53, "an instant failure must not look like fresh activity (idle {idle} min)");
+    // The idle compaction still catches the session inside its window.
+    assert_eq!(h.engine.compact_idle_claude_sessions().await, vec![rid.clone()]);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn retrying_a_timeout_keeps_a_warm_large_session() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(match idx {
+            0 => ok_turn_ctx("sid_claude_big", "built", 300_000),
+            1 => failed_turn_keeping(
+                "sid_claude_big",
+                SessionErrorKind::Other,
+                "Claude turn timed out after 600s of no output",
+                Some(310_000),
+            ),
+            _ => ok_turn_ctx("sid_claude_big", "recovered", 320_000),
+        })
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    let second = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "go on".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    h.engine
+        .retry_room_message(&rid, second.triggered_messages[0].msg_id)
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.recorded.lock().unwrap()[2].session_id,
+        "sid_claude_big",
+        "a timeout is not a rate limit: the retry resumes the warm session"
+    );
+    assert!(h.cleaned_ids.lock().unwrap().is_empty());
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_running_compaction_can_be_stopped_and_keeps_the_session() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built", 300_000)));
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    let sent = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "build".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+
+    h.compact_gate.store(true, Ordering::SeqCst);
+    let eng = h.engine.clone();
+    let rid_bg = rid.clone();
+    let task = tokio::spawn(async move { eng.compact_room_member(&rid_bg, Vendor::Claude, false).await });
+    let mut seen_busy = false;
+    for _ in 0..200 {
+        if h.engine.get_room_detail(&rid, 5, None).unwrap().room.active_run_count > 0 {
+            seen_busy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen_busy, "a compaction shows up as a running member");
+    let blocked = h
+        .engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: sent.triggered_messages[0].msg_id,
+            scope: Default::default(),
+            allow_unsettled: false,
+        })
+        .await;
+    assert!(
+        blocked.unwrap_err().to_string().contains("stop it first"),
+        "deleting during a compaction asks to stop first — and Stop now works:"
+    );
+    assert!(h.engine.stop_room_member(&rid, Vendor::Claude).await.unwrap() >= 1);
+    let res = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(res.mode, "noop");
+    let m = claude_member(&h.engine, &rid);
+    assert_eq!(m.native_session_id, "sid_claude_big", "a stopped compaction must not roll over");
+    assert_eq!(m.last_turn_context_tokens, 300_000);
+    assert_eq!(h.engine.get_room_detail(&rid, 5, None).unwrap().room.active_run_count, 0);
+    h.compact_gate.store(false, Ordering::SeqCst);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_compaction_result_is_dropped_when_the_session_was_reset_meanwhile() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built", 300_000)));
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    h.compact_gate.store(true, Ordering::SeqCst);
+    let eng = h.engine.clone();
+    let rid_bg = rid.clone();
+    let task = tokio::spawn(async move { eng.compact_room_member(&rid_bg, Vendor::Claude, false).await });
+    for _ in 0..200 {
+        if !h.compact_cwds.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The user resets the member while the compaction runs (no lock needed for the DB reset).
+    h.engine
+        .storage()
+        .update_room_member(
+            &rid,
+            Vendor::Claude,
+            &parley_core::rooms::storage::RoomMemberUpdateFields {
+                native_session_id: Some(String::new()),
+                last_turn_context_tokens: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.compact_gate.store(false, Ordering::SeqCst);
+    let res = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(res.mode, "noop");
+    let m = claude_member(&h.engine, &rid);
+    assert!(m.native_session_id.is_empty());
+    assert_eq!(m.last_turn_context_tokens, 0, "the stale result must not be written back");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_compaction_is_skipped_once_the_quota_brake_is_on() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        Ok(TurnResult {
+            last_turn_context_tokens: Some(300_000),
+            ..quota_turn("sid_claude_big", "built", 0.95)
+        })
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    age_member(&h.engine, &rid, Vendor::Claude, 52, None);
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    assert!(h.compact_cwds.lock().unwrap().is_empty(), "no background request at >= 90%");
     h.engine.shutdown().await;
 }

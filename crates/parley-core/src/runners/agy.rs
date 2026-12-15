@@ -838,6 +838,7 @@ impl VendorRunner for AgyRunner {
                 stderr: String::new(),
                 reason: "no conversation_id to compact".to_string(),
                 post_tokens: None,
+                quota: None,
             };
         }
         if !is_safe_agy_session_id(sid) {
@@ -850,6 +851,7 @@ impl VendorRunner for AgyRunner {
                 stderr: String::new(),
                 reason: format!("Refused: unexpected agy conversation id {sid:?}"),
                 post_tokens: None,
+                quota: None,
             };
         }
         let Some(exe) = find_agy_binary() else {
@@ -862,6 +864,7 @@ impl VendorRunner for AgyRunner {
                 stderr: String::new(),
                 reason: "agy binary not found".to_string(),
                 post_tokens: None,
+                quota: None,
             };
         };
 
@@ -882,6 +885,7 @@ impl VendorRunner for AgyRunner {
                 stderr: res.stderr_text.trim().chars().take(300).collect(),
                 reason: "agy conversations compact timed out after 60s".to_string(),
                 post_tokens: None,
+                quota: None,
             },
             Ok(res) => CompactResult {
                 supported: true,
@@ -898,6 +902,7 @@ impl VendorRunner for AgyRunner {
                 stderr: res.stderr_text.trim().chars().take(300).collect(),
                 reason: String::new(),
                 post_tokens: None,
+                quota: None,
             },
             Err(e) => CompactResult {
                 supported: true,
@@ -908,6 +913,7 @@ impl VendorRunner for AgyRunner {
                 stderr: String::new(),
                 reason: e.to_string(),
                 post_tokens: None,
+                quota: None,
             },
         }
     }

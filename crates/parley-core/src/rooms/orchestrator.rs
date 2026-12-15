@@ -118,21 +118,50 @@ pub(crate) fn claude_resume_would_be_cold(
         && member_idle_minutes(m, now).is_some_and(|mins| mins >= CLAUDE_CACHE_TTL_MIN)
 }
 
+/// Identifies one idle period of a member's session for the idle-compaction sweep.
+fn idle_attempt_key(m: &RoomMemberRecord) -> String {
+    format!(
+        "{}@{}",
+        m.native_session_id,
+        m.last_active_at.as_deref().unwrap_or(m.updated_at.as_str())
+    )
+}
+
 /// True when a stored message error is a vendor rate-limit / usage-limit failure.
 pub(crate) fn is_rate_limit_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains("rate limit reached")
         || lower.contains("usage limit")
+        || lower.contains("you've hit your")
         || lower.contains("hit your 5-hour limit")
         || lower.contains("hit your weekly limit")
 }
 
 /// True when the latest Claude quota reading says auto-relay must not hand Claude another turn.
 pub(crate) fn claude_quota_brake_engaged(q: Option<QuotaObservation>, now_unix: u64) -> bool {
-    q.is_some_and(|q| {
-        let window_still_open = q.resets_at == 0 || now_unix < q.resets_at;
-        window_still_open && q.five_hour_end >= AUTO_CHAT_CLAUDE_QUOTA_BRAKE
-    })
+    q.is_some_and(|q| q.still_current(now_unix) && q.five_hour_end >= AUTO_CHAT_CLAUDE_QUOTA_BRAKE)
+}
+
+/// A compaction registered in `RoomControl::active_cancels` under a reserved negative id, so it
+/// can be cancelled like a reply; unregistered on drop (also when the awaiting task is aborted).
+struct CompactionRun {
+    ctrl: Arc<RoomControl>,
+    id: i64,
+    flag: Arc<AtomicBool>,
+}
+
+impl CompactionRun {
+    fn register(ctrl: Arc<RoomControl>, vendor: Vendor) -> Self {
+        let id = i64::MIN + vendor_epoch_idx(vendor) as i64;
+        let flag = ctrl.get_or_register_cancel(id, vendor);
+        Self { ctrl, id, flag }
+    }
+}
+
+impl Drop for CompactionRun {
+    fn drop(&mut self) {
+        self.ctrl.unregister_cancel(self.id);
+    }
 }
 
 fn vendor_epoch_idx(vendor: Vendor) -> usize {
@@ -3772,14 +3801,85 @@ impl ParleyEngine {
                 RepoConfig::load_for_run(&self.config_snapshot(), Path::new(&room.repo_path)).0
             };
             let (model, effort) = self.room_model_and_effort(&member, &repo_cfg);
+            // A session living in a shared isolated worktree slot: hold the slot like a turn
+            // does, so a sibling room's checkout / reset / slot removal never races this process.
+            let in_slot = !member.session_cwd.is_empty()
+                && !room.repo_path.is_empty()
+                && normalize_path(Path::new(&member.session_cwd))
+                    .starts_with(normalize_path(&self.config_snapshot().worktrees_dir()));
+            let _slot_guard = if in_slot {
+                let slot_lock = self.slot_resource_lock(&PathBuf::from(&room.repo_path), vendor);
+                if idle_sweep {
+                    match slot_lock.try_lock_owned() {
+                        Ok(g) => Some(g),
+                        Err(_) => {
+                            return Ok(CompactMemberResult {
+                                room_id: room_id.to_string(),
+                                vendor,
+                                mode: "noop".to_string(),
+                                previous_session_id: Some(sid),
+                                cleared_context_tokens: 0,
+                                message: "The worktree slot is busy; skipped.".to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    Some(slot_lock.lock_owned().await)
+                }
+            } else {
+                None
+            };
+            // Registered like a running reply: Stop / Stop all, room deletion and shutdown can
+            // cancel it, and delete / rewind see the member as busy instead of failing obscurely.
+            let ctrl = self.room_control(room_id);
+            let epoch = ctrl.session_epoch(vendor);
+            let run = CompactionRun::register(ctrl.clone(), vendor);
             let ctx = CompactContext {
                 cwd: (!member.session_cwd.is_empty()).then(|| PathBuf::from(&member.session_cwd)),
                 model,
                 effort,
+                cancel: Some(run.flag.clone()),
             };
+            let cancel_flag = run.flag.clone();
             let res = tokio::task::spawn_blocking(move || runner.compact_session(&sid_c, &ctx))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("compact join error: {e}")))?;
+            drop(run);
+            if cancel_flag.load(Ordering::SeqCst) {
+                // Stopped by the user (or shutdown): leave the session exactly as it was.
+                return Ok(CompactMemberResult {
+                    room_id: room_id.to_string(),
+                    vendor,
+                    mode: "noop".to_string(),
+                    previous_session_id: Some(sid),
+                    cleared_context_tokens: 0,
+                    message: "Compaction cancelled.".to_string(),
+                });
+            }
+            if vendor == Vendor::Claude {
+                if let Some(q) = res.quota {
+                    *self.inner.claude_quota.lock().expect("claude_quota lock") = Some(q);
+                }
+            }
+            // The room may have been archived / deleted, or the session reset, while compacting:
+            // never write the result back onto a member that moved on.
+            let still_current = ctrl.session_epoch(vendor) == epoch
+                && !ctrl.is_deleting()
+                && matches!(self.inner.storage.get_room(room_id)?, Some(ref r) if !r.archived)
+                && matches!(
+                    self.inner.storage.get_room_member(room_id, vendor)?,
+                    Some(ref m) if m.native_session_id == sid
+                );
+            if !still_current {
+                return Ok(CompactMemberResult {
+                    room_id: room_id.to_string(),
+                    vendor,
+                    mode: "noop".to_string(),
+                    previous_session_id: Some(sid),
+                    cleared_context_tokens: 0,
+                    message: "The session changed while compacting; result discarded.".to_string(),
+                });
+            }
             if res.supported && res.compacted {
                 let updated = self.inner.storage.update_room_member(
                     room_id,
@@ -3806,7 +3906,7 @@ impl ParleyEngine {
                     vendor,
                     mode: "native_compact".to_string(),
                     previous_session_id: Some(sid),
-                    cleared_context_tokens: prev_ctx,
+                    cleared_context_tokens: prev_ctx.saturating_sub(res.post_tokens.unwrap_or(0)),
                     message: format!("Compacted {} native session in place.", vendor.display_name()),
                 });
             }
@@ -3885,12 +3985,20 @@ impl ParleyEngine {
     }
 
     /// One sweep of [`Self::spawn_idle_compactor`]: compact every enabled Claude member whose large
-    /// session is inside the idle window and not in a turn. Returns the room ids it compacted.
+    /// session is inside the idle window and not in a turn. Members are compacted concurrently, so
+    /// one slow compaction cannot push the others past the cache lifetime. Returns the room ids
+    /// it compacted (sorted).
     pub async fn compact_idle_claude_sessions(&self) -> Vec<String> {
-        let mut compacted = Vec::new();
+        // At >= 90% of the five-hour quota (the auto-relay brake), don't spend more of it on
+        // background compactions: an expired session rolls over to a fresh one for free.
+        let quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
+        if claude_quota_brake_engaged(quota, crate::runners::claude::unix_now_secs()) {
+            return Vec::new();
+        }
         let Ok(rooms) = self.inner.storage.list_rooms(false, None) else {
-            return compacted;
+            return Vec::new();
         };
+        let mut tasks = Vec::new();
         for room in rooms {
             if self.room_control(&room.room_id).is_deleting() {
                 continue;
@@ -3902,48 +4010,74 @@ impl ParleyEngine {
                 .into_iter()
                 .filter(|m| claude_needs_idle_compact(m, chrono::Utc::now()))
             {
-                let lock =
-                    self.resource_lock(&format!("room:{}:{}", room.room_id, m.vendor.as_str()));
-                // A running turn holds this lock; never wait on it (the session is in use).
-                let Ok(_guard) = lock.try_lock() else {
-                    continue;
-                };
-                let Ok(Some(fresh)) = self.inner.storage.get_room_member(&room.room_id, m.vendor)
-                else {
-                    continue;
-                };
-                if !claude_needs_idle_compact(&fresh, chrono::Utc::now()) {
-                    continue;
-                }
-                // One attempt per idle period: a failed compaction is not retried every minute
-                // (each try is a real Claude request); the period changes once the session is used.
-                let attempt_key = format!(
-                    "{}@{}",
-                    fresh.native_session_id,
-                    fresh.last_active_at.as_deref().unwrap_or(fresh.updated_at.as_str())
-                );
-                if !self
-                    .inner
-                    .idle_compact_attempts
-                    .lock()
-                    .expect("idle_compact_attempts lock")
-                    .insert(attempt_key)
-                {
-                    continue;
-                }
-                if let Ok(res) = self
-                    .compact_room_member_locked(&room.room_id, m.vendor, false, true)
-                    .await
-                {
-                    if res.mode == "native_compact" {
-                        compacted.push(room.room_id.clone());
-                    }
-                }
+                let eng = self.clone();
+                let room_id = room.room_id.clone();
+                let vendor = m.vendor;
+                tasks.push(tokio::spawn(async move {
+                    eng.idle_compact_member(&room_id, vendor).await.then_some(room_id)
+                }));
             }
         }
+        let mut compacted = Vec::new();
+        for t in tasks {
+            if let Ok(Some(room_id)) = t.await {
+                compacted.push(room_id);
+            }
+        }
+        compacted.sort();
         compacted
     }
 
+    /// Compact one idle member if nothing is using it; true when it was compacted natively.
+    async fn idle_compact_member(&self, room_id: &str, vendor: Vendor) -> bool {
+        let lock = self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
+        // A running turn holds this lock; never wait on it (the session is in use).
+        let Ok(_guard) = lock.try_lock() else {
+            return false;
+        };
+        let Ok(Some(fresh)) = self.inner.storage.get_room_member(room_id, vendor) else {
+            return false;
+        };
+        if !claude_needs_idle_compact(&fresh, chrono::Utc::now()) {
+            return false;
+        }
+        // One attempt per idle period: a failed compaction is not retried every minute (each
+        // try is a real Claude request); the period changes once the session is used.
+        if !self.note_idle_attempt(&idle_attempt_key(&fresh)) {
+            return false;
+        }
+        let Ok(res) = self
+            .compact_room_member_locked(room_id, vendor, false, true)
+            .await
+        else {
+            return false;
+        };
+        if res.mode != "native_compact" {
+            return false;
+        }
+        // A compaction that left the session still large would qualify again ~50 minutes later
+        // and loop all night; mark its new idle period as tried, so it is left to the cold
+        // rollover instead.
+        if let Ok(Some(after)) = self.inner.storage.get_room_member(room_id, vendor) {
+            if after.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS {
+                self.note_idle_attempt(&idle_attempt_key(&after));
+            }
+        }
+        true
+    }
+
+    /// Record an idle-compaction attempt; false when that idle period was already tried.
+    fn note_idle_attempt(&self, key: &str) -> bool {
+        let mut tried = self
+            .inner
+            .idle_compact_attempts
+            .lock()
+            .expect("idle_compact_attempts lock");
+        if tried.len() > 4096 {
+            tried.clear();
+        }
+        tried.insert(key.to_string())
+    }
     async fn cleanup_native_session(
         &self,
         vendor: Vendor,
@@ -4327,12 +4461,10 @@ impl ParleyEngine {
         // Retrying a Claude turn that hit its rate limit usually means another account (its own
         // prompt cache) or a wait past the reset (cache expired): resuming a large session then
         // rewrites the whole context into the cache. Start fresh with a room handoff by default.
+        // (Done below, only once the retry is known to go ahead.)
         let rate_limited_large_claude = vendor == Vendor::Claude
             && is_rate_limit_error(&orig.error)
             && member.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS;
-        if compact_before_retry || rate_limited_large_claude {
-            let _ = self.compact_room_member(&room_id, vendor, true).await?;
-        }
         let mode = orig.mode;
 
         // Locate the triggering user message (walk reply chain, else latest user msg before `orig`).
@@ -4393,6 +4525,10 @@ impl ParleyEngine {
             return Err(ParleyError::Conflict(format!(
                 "Room `{room_id}` is currently being deleted"
             )));
+        }
+        // Destructive, so only now that the retry is certain to run.
+        if compact_before_retry || rate_limited_large_claude {
+            let _ = self.compact_room_member(&room_id, vendor, true).await?;
         }
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
         ctrl.auto_chat_round.store(0, Ordering::SeqCst);
@@ -4935,6 +5071,7 @@ impl ParleyEngine {
         }
 
         let mut round: u8 = 0;
+        let mut braked: Option<QuotaObservation> = None;
         while let Some((next_vendor, reply_to_id, ceiling_id)) = queue.pop_front() {
             if ctrl.generation.load(Ordering::SeqCst) != my_generation {
                 break;
@@ -4967,6 +5104,7 @@ impl ParleyEngine {
                     .unwrap_or(0);
                 if claude_quota_brake_engaged(q, now_unix) {
                     let q = q.unwrap_or_default();
+                    braked = Some(q);
                     self.inner.events.emit(
                         "room.auto_chat.state",
                         json!({
@@ -4977,6 +5115,7 @@ impl ParleyEngine {
                             "resets_at": q.resets_at,
                             "skipped_vendor": "claude",
                             "reply_to_msg_id": reply_to_id,
+                            "mode": mode,
                         }),
                         &room_id,
                     );
@@ -5059,16 +5198,26 @@ impl ParleyEngine {
 
         if round > 0 && ctrl.generation.load(Ordering::SeqCst) == my_generation {
             ctrl.auto_chat_round.store(0, Ordering::SeqCst);
-            self.inner.events.emit(
-                "room.auto_chat.state",
-                json!({
+            // A relay that skipped Claude for its quota ended paused, not completed.
+            let ev = match braked {
+                Some(q) => json!({
+                    "room_id": room_id,
+                    "active": false,
+                    "round": round,
+                    "reason": "claude_quota",
+                    "paused_reason": "claude_quota",
+                    "five_hour": q.five_hour_end,
+                    "resets_at": q.resets_at,
+                    "mode": mode,
+                }),
+                None => json!({
                     "room_id": room_id,
                     "active": false,
                     "round": round,
                     "reason": "completed",
                 }),
-                &room_id,
-            );
+            };
+            self.inner.events.emit("room.auto_chat.state", ev, &room_id);
         }
 
         ctrl.active_orchestrations.fetch_sub(1, Ordering::SeqCst);
@@ -8037,9 +8186,11 @@ impl ParleyEngine {
                 Some(_) => Some(String::new()),
                 None => None,
             };
+            // A successful Claude turn without any quota event (API key / provider login) clears
+            // an older subscription reading, so it cannot keep the relay braked.
+            self.note_claude_quota(vendor, &t_res);
             if vendor == Vendor::Claude {
                 if let Some(q) = t_res.quota {
-                    *self.inner.claude_quota.lock().expect("claude_quota lock") = Some(q);
                     self.push_info_step(
                         room_id,
                         msg_id,
@@ -8099,6 +8250,13 @@ impl ParleyEngine {
                         Some(0)
                     } else if done {
                         Some(ctx_tokens)
+                    } else if !session_after.is_empty() {
+                        // A failed / cancelled turn that kept its session still grew it (a turn
+                        // can run from 100k to 420k of tool calls before a rate limit); without
+                        // this the cold-cache and rate-limit protections judged it by stale size.
+                        t_res
+                            .last_turn_context_tokens
+                            .filter(|&c| c > member.last_turn_context_tokens)
                     } else {
                         None
                     },
@@ -8111,7 +8269,11 @@ impl ParleyEngine {
                     } else {
                         None
                     },
-                    last_active_at: Some(utc_now_iso()),
+                    // Only a turn that actually reached the model refreshes the session's prompt
+                    // cache; an instant rejection / network / auth failure must not reset the idle
+                    // clock that the idle compaction and the cold-cache rollover rely on.
+                    last_active_at: (done || t_res.last_turn_context_tokens.is_some())
+                        .then(utc_now_iso),
                     ..Default::default()
                 },
             )?;

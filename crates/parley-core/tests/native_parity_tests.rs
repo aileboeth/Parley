@@ -3,8 +3,10 @@
 //! output parsing, and the idle / cold / quota-brake decisions.
 
 use parley_core::runners::claude::{
-    five_hour_utilization, parse_claude_compact_output, ClaudeRunner,
+    five_hour_utilization, load_claude_project_instructions_excluding, parse_claude_compact_output,
+    ClaudeRunner,
 };
+use parley_core::runners::{QuotaObservation, SessionErrorKind};
 use parley_core::win_job::ProcessResult;
 
 fn proc(lines: &[&str]) -> ProcessResult {
@@ -61,21 +63,100 @@ fn headless_compact_output_is_recognised() {
     let ok = vec![
         r#"{"type":"system","subtype":"init","session_id":"ea415beb-635a-4858-b3d7-c7380afcc1a5"}"#.to_string(),
         r#"{"type":"system","subtype":"status","status":"compacting"}"#.to_string(),
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797263400,"unifiedWindows":{"five_hour":{"utilization":0.41,"resetsAt":1797263400}}}}"#.to_string(),
         r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":53197,"post_tokens":1075,"cumulative_dropped_tokens":52122,"duration_ms":7417}}"#.to_string(),
         r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#.to_string(),
     ];
-    assert_eq!(parse_claude_compact_output(&ok), (true, Some(1075), String::new()));
+    let out = parse_claude_compact_output(&ok);
+    assert!(out.compacted);
+    assert_eq!(out.post_tokens, Some(1075));
+    assert!(out.error.is_empty());
+    let q = out.quota.expect("the compaction's own quota reading");
+    assert!((q.five_hour_end - 0.41).abs() < 1e-9);
 
     // Finished without a boundary (e.g. nothing to compact) -> not compacted.
     let no_boundary = vec![r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#.to_string()];
-    assert_eq!(parse_claude_compact_output(&no_boundary).0, false);
+    assert!(!parse_claude_compact_output(&no_boundary).compacted);
 
-    // An error result wins even if a boundary line was printed.
+    // An error result wins even if a boundary line was printed; `errors: [...]` is read too.
     let failed = vec![
         r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":900}}"#.to_string(),
-        r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit"}"#.to_string(),
+        r#"{"type":"result","is_error":true,"result":"","errors":["You've hit your 5-hour limit"]}"#.to_string(),
     ];
-    let (compacted, _, err) = parse_claude_compact_output(&failed);
-    assert!(!compacted);
-    assert!(err.contains("5-hour limit"));
+    let out = parse_claude_compact_output(&failed);
+    assert!(!out.compacted);
+    assert!(out.error.contains("5-hour limit"));
+}
+
+/// Gemini review H1: subscription accounts get "allowed" rate_limit_events (with resetsAt) on
+/// normal turns. A later timeout / network error must not be classified as a rate limit.
+#[test]
+fn normal_quota_events_do_not_turn_later_failures_into_rate_limits() {
+    let mut timed_out = proc(&[
+        r#"{"type":"system","subtype":"init","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797263400,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.3,"resetsAt":1797263400}}}}"#,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1797263400,"rateLimitType":"five_hour","utilization":0.91}}"#,
+    ]);
+    timed_out.exit_code = 1;
+    timed_out.timed_out = true;
+    let res = ClaudeRunner::parse_stream_json(&timed_out, "11111111-2222-3333-4444-555555555555");
+    assert!(!res.ok);
+    assert!(
+        !matches!(res.session_error_kind, Some(SessionErrorKind::RateLimited { .. })),
+        "a timeout after normal quota events is not a rate limit: {:?}",
+        res.session_error_kind
+    );
+    assert!((res.quota.unwrap().five_hour_end - 0.91).abs() < 1e-9);
+
+    let mut rejected = proc(&[
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797263400,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"status":"rejected","resetsAt":1797263400}}}}"#,
+        r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit"}"#,
+    ]);
+    rejected.exit_code = 1;
+    let res = ClaudeRunner::parse_stream_json(&rejected, "11111111-2222-3333-4444-555555555555");
+    assert!(matches!(res.session_error_kind, Some(SessionErrorKind::RateLimited { .. })));
+    // A rejected window without a number counts as full (the brake must not miss it).
+    assert_eq!(res.quota.unwrap().five_hour_end, 1.0);
+}
+
+#[test]
+fn reset_times_in_milliseconds_or_strings_are_normalised_and_unknown_resets_expire() {
+    let ms: serde_json::Value = serde_json::json!({
+        "unifiedWindows": { "five_hour": { "utilization": 0.95, "resetsAt": 1797263400000u64 } }
+    });
+    assert_eq!(five_hour_utilization(ms.as_object().unwrap()), Some((0.95, 1797263400)));
+    let s: serde_json::Value = serde_json::json!({
+        "rateLimitType": "five_hour", "utilization": 0.5, "resetsAt": "1797263400"
+    });
+    assert_eq!(five_hour_utilization(s.as_object().unwrap()), Some((0.5, 1797263400)));
+
+    let now = 1_800_000_000u64;
+    let known = QuotaObservation { five_hour_start: 0.9, five_hour_end: 0.95, resets_at: now + 60, observed_at: now };
+    assert!(known.still_current(now));
+    assert!(!known.still_current(now + 61));
+    // Unknown reset time: trusted for at most five hours after the reading.
+    let unknown = QuotaObservation { resets_at: 0, ..known };
+    assert!(unknown.still_current(now + 4 * 3600));
+    assert!(!unknown.still_current(now + 5 * 3600 + 1));
+}
+
+/// Under `--setting-sources user` Claude Code loads ~/.claude/CLAUDE.md itself; a room folder that
+/// is the home directory must not get that same file injected again as `<cwd>/.claude/CLAUDE.md`.
+#[test]
+fn the_natively_loaded_global_claude_md_is_never_injected_again() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".claude").join("CLAUDE.md"), "GLOBAL RULE").unwrap();
+    std::fs::write(home.join("CLAUDE.md"), "HOME REPO RULE").unwrap();
+    let with_dupe = load_claude_project_instructions_excluding(home, None, None).unwrap();
+    assert!(with_dupe.contains("GLOBAL RULE"));
+    let deduped = load_claude_project_instructions_excluding(
+        home,
+        None,
+        Some(&home.join(".claude").join("CLAUDE.md")),
+    )
+    .unwrap();
+    assert!(!deduped.contains("GLOBAL RULE"));
+    assert!(deduped.contains("HOME REPO RULE"));
 }

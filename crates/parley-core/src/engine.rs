@@ -482,7 +482,8 @@ impl ParleyEngine {
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.inner.bg_tasks.lock().expect("bg_tasks lock");
             // The idle-compaction sweep never finishes on its own; awaiting it would hold exit
-            // until the deadline below.
+            // until the deadline below. Its in-flight compactions run as their own tasks and are
+            // registered as room runs, so `shutdown_rooms` below cancels them (kills claude.exe).
             if let Some(sweep) = map.remove(IDLE_COMPACTOR_TASK) {
                 sweep.abort();
             }
@@ -500,6 +501,20 @@ impl ParleyEngine {
             }
         }
         self.inner.terminals.kill_all();
+    }
+
+    /// Keep the account-wide Claude five-hour reading current from any Claude turn (rooms and
+    /// delegate / consult / review jobs alike); a successful turn reporting none clears it.
+    pub(crate) fn note_claude_quota(&self, vendor: Vendor, t_res: &crate::runners::TurnResult) {
+        if vendor != Vendor::Claude {
+            return;
+        }
+        let mut slot = self.inner.claude_quota.lock().expect("claude_quota lock");
+        if t_res.quota.is_some() {
+            *slot = t_res.quota;
+        } else if t_res.ok {
+            *slot = None;
+        }
     }
 
     pub fn config_snapshot(&self) -> ParleyConfig {
@@ -1928,6 +1943,7 @@ impl ParleyEngine {
             let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("runner join error: {e}")))??;
+            self.note_claude_quota(vendor, &t_res);
             // The agent stopped mid-way (timeout or cancel): its partial edits are WIP.
             let interrupted = t_res.timed_out || cancel_flag.load(Ordering::SeqCst);
 
@@ -2413,6 +2429,7 @@ impl ParleyEngine {
                 warnings.push(w);
             }
             let t_res = t_res?;
+            self.note_claude_quota(vendor, &t_res);
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let status = if cancelled {
@@ -2650,6 +2667,7 @@ impl ParleyEngine {
                 warnings.push(w);
             }
             let t_res = t_res?;
+            self.note_claude_quota(reviewer, &t_res);
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let status = if cancelled {

@@ -82,6 +82,9 @@ pub struct CompactResult {
     /// Context size the vendor reported right after compaction, when it reports one.
     #[serde(default)]
     pub post_tokens: Option<u64>,
+    /// Subscription quota the compaction request itself reported.
+    #[serde(default)]
+    pub quota: Option<QuotaObservation>,
 }
 
 /// What a runner needs to resume a native session just to compact it.
@@ -91,6 +94,8 @@ pub struct CompactContext {
     pub cwd: Option<PathBuf>,
     pub model: String,
     pub effort: String,
+    /// Set to stop the compaction (Stop in the UI, room deletion, shutdown).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Parse a JSON object from raw model output with graceful fallback.
@@ -260,6 +265,21 @@ pub struct QuotaObservation {
     pub five_hour_end: f64,
     /// Unix seconds when the five-hour window resets (`0` = unknown).
     pub resets_at: u64,
+    /// Unix seconds when this reading was taken (bounds a reading whose reset time is unknown).
+    #[serde(default)]
+    pub observed_at: u64,
+}
+
+impl QuotaObservation {
+    /// True while this reading can still describe the current five-hour window: before its reset
+    /// time, or, when the reset time is unknown, for at most five hours after it was taken.
+    pub fn still_current(&self, now_unix: u64) -> bool {
+        if self.resets_at > 0 {
+            now_unix < self.resets_at
+        } else {
+            self.observed_at > 0 && now_unix < self.observed_at.saturating_add(5 * 3600)
+        }
+    }
 }
 
 impl TurnResult {
@@ -292,6 +312,7 @@ pub trait VendorRunner: Send + Sync {
             stderr: String::new(),
             reason: format!("{} does not support CLI session compaction", self.vendor()),
             post_tokens: None,
+            quota: None,
         }
     }
 }

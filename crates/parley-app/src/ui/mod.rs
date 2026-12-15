@@ -270,6 +270,17 @@ impl RoomView {
     }
 }
 
+/// An auto-relay that stopped handing Claude turns because of the 90% five-hour quota brake.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QuotaPause {
+    /// Five-hour utilization (0..1) when the relay paused.
+    pub util: f64,
+    /// Window reset as unix seconds (0 = unknown).
+    pub resets_at: u64,
+    /// The skipped relay was a write turn (so "继续" continues in write mode).
+    pub write: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AutoState {
     pub round: u8,
@@ -376,9 +387,8 @@ pub struct Workbench {
     pub(crate) show_archived: bool,
     pub(crate) room: Option<RoomView>,
     pub(crate) auto: HashMap<String, AutoState>,
-    /// Rooms whose auto-relay paused because Claude's five-hour quota passed the brake:
-    /// room_id → (utilization 0..1, window reset as unix seconds, 0 = unknown).
-    pub(crate) quota_paused: HashMap<String, (f64, u64)>,
+    /// Rooms whose auto-relay paused because Claude's five-hour quota passed the brake.
+    pub(crate) quota_paused: HashMap<String, QuotaPause>,
     /// In-flight replies in every room: msg_id → (room_id, vendor).
     pub(crate) active: HashMap<i64, (String, Vendor)>,
     /// Live streaming buffers across all rooms: msg_id → (room_id, streamed_text).
@@ -2034,11 +2044,31 @@ impl Workbench {
                     self.auto.insert(room_id, st);
                 } else {
                     if p.get("paused_reason").and_then(Value::as_str) == Some("claude_quota") {
-                        let util = p.get("five_hour").and_then(Value::as_f64).unwrap_or(0.0);
-                        let resets = p.get("resets_at").and_then(Value::as_u64).unwrap_or(0);
-                        self.quota_paused.insert(room_id.clone(), (util, resets));
+                        self.quota_paused.insert(
+                            room_id.clone(),
+                            QuotaPause {
+                                util: p.get("five_hour").and_then(Value::as_f64).unwrap_or(0.0),
+                                resets_at: p.get("resets_at").and_then(Value::as_u64).unwrap_or(0),
+                                write: p.get("mode").and_then(Value::as_str) == Some("write"),
+                            },
+                        );
                     }
                     self.auto.remove(&room_id);
+                }
+            }
+            "room.claude_quota" => {
+                // The quota is account-wide: a reading under the brake ends every pause.
+                let end = p.get("five_hour_end").and_then(Value::as_f64).unwrap_or(0.0);
+                if end < 0.90 {
+                    self.quota_paused.clear();
+                } else {
+                    let resets = p.get("resets_at").and_then(Value::as_u64).unwrap_or(0);
+                    for pause in self.quota_paused.values_mut() {
+                        pause.util = end;
+                        if resets > 0 {
+                            pause.resets_at = resets;
+                        }
+                    }
                 }
             }
             "room.member.updated" => {
@@ -2109,6 +2139,7 @@ impl Workbench {
                 self.pending_deltas.retain(|_, (r, _)| *r != room_id);
                 self.stopping_rooms.remove(&room_id);
                 self.auto.remove(&room_id);
+                self.quota_paused.remove(&room_id);
                 self.drafts.remove(&room_id);
                 if self
                     .pending_edit
@@ -2277,8 +2308,8 @@ impl Workbench {
             let l = self.lang;
             let mut items: Vec<Completion> = Vec::new();
             let candidates = [
-                ("/compact", l.t("压缩全部成员上下文，保留摘要交接（省缓存费）", "Compact context for all members with handoff summary")),
-                ("/compact @Claude", l.t("仅压缩 Claude 上下文并保留摘要", "Compact only Claude's context")),
+                ("/compact", l.t("压缩全部成员上下文（能原地压缩的原地压，否则换新会话带摘要）", "Compact every member's context (in place where possible, else a fresh session with a summary)")),
+                ("/compact @Claude", l.t("仅压缩 Claude 上下文（缓存还在时原地压缩，过期了换新会话带摘要）", "Compact only Claude's context (in place while its cache is warm, else a fresh session)")),
                 ("/compact @Codex", l.t("仅压缩 Codex 上下文并保留摘要", "Compact only Codex's context")),
                 ("/compact @Antigravity", l.t("仅压缩 Antigravity 上下文并保留摘要", "Compact only Antigravity's context")),
                 ("/clear", l.t("清空全部成员上下文，开启全新会话", "Clear context for all members")),
@@ -2752,6 +2783,8 @@ impl Workbench {
     pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<(String, bool, Vec<String>)>, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
         let room_id = req.room_id.clone();
+        // Any message the user sends in the room answers a quota pause.
+        self.quota_paused.remove(&room_id);
         self.run_async(cx, async move { engine.send_room_message(req).await }, move |wb, res, cx| match res {
             Ok(result) => {
                 if wb.current_room_id() == Some(room_id.as_str()) {
@@ -3087,6 +3120,7 @@ impl Workbench {
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let room_check = room_id.clone();
         let engine = Self::engine(cx);
+        self.quota_paused.remove(&room_id);
         self.busy.insert((msg_id, "retry"));
         self.run_async(
             cx,
@@ -3158,7 +3192,16 @@ impl Workbench {
                         }
                     }
                 }
-                wb.notify_user_auto(Tone::Neutral, l.t("上下文已压缩，下轮将带摘要交接继续。", "Context compacted; next turn continues with a budgeted handoff."), cx);
+                // Say what actually happened: native compaction keeps the session, a rollover
+                // continues next turn with a summary handoff, noop means nothing to compact.
+                let rolled = compacted.results.iter().any(|r| r.mode == "rollover");
+                let native = compacted.results.iter().any(|r| r.mode == "native_compact");
+                let msg = match (rolled, native) {
+                    (true, _) => l.t("上下文已压缩，下轮将带摘要交接继续。", "Context compacted; next turn continues with a budgeted handoff."),
+                    (false, true) => l.t("已原地压缩会话，原会话接着用。", "Compacted in place; the session continues."),
+                    (false, false) => l.t("没有需要压缩的会话。", "No session needed compacting."),
+                };
+                wb.notify_user_auto(Tone::Neutral, msg, cx);
             }
             Err(e) => wb.notify_user(Tone::Danger, e),
         });

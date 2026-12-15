@@ -515,7 +515,7 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
     .unwrap();
     assert_eq!(
         ro_settings_val["hooks"]["PreToolUse"][0]["matcher"],
-        "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+        "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|mcp__.*"
     );
     assert_eq!(
         flag_val(&ro_argv, "--append-system-prompt").as_deref(),
@@ -575,7 +575,7 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         "Bash|PowerShell"
     );
 
-    // EditsOnly mode leaves `hooks: {}` on write turns (exact prior behavior).
+    // EditsOnly write turns attach the no-shell PreToolUse hook (shell commands stay disabled).
     let mut edits_only_cfg = cfg.clone();
     edits_only_cfg.claude_write_permission = ClaudeWritePermission::EditsOnly;
     let edits_only_runner = ClaudeRunner::new(edits_only_cfg);
@@ -591,7 +591,8 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         &std::fs::read_to_string(flag_val(&edits_rw_argv, "--settings").unwrap()).unwrap(),
     )
     .unwrap();
-    assert_eq!(edits_rw_settings["hooks"], json!({}));
+    // EditsOnly write turns deny shells by hook (tool list unchanged, user allow rules can't re-allow).
+    assert_eq!(edits_rw_settings["hooks"]["PreToolUse"][0]["matcher"], "Bash|PowerShell");
 
     // Opt-in isolated mode ALSO passes `--setting-sources ""` and managed `--settings` on both
     // RO and RW turns so untrusted repo `.claude/settings*.json` hooks can never execute, while
@@ -645,7 +646,8 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         iso_rw_settings["env"]["ANTHROPIC_BASE_URL"],
         "http://127.0.0.1:9999"
     );
-    assert_eq!(iso_rw_settings["hooks"], json!({}));
+    // EditsOnly (set above) keeps shells disabled on write turns via the no-shell hook.
+    assert_eq!(iso_rw_settings["hooks"]["PreToolUse"][0]["matcher"], "Bash|PowerShell");
 
     // 2b. `.cmd` shim with multiline system_prompt uses `--append-system-prompt-file` so cmd.exe
     // never truncates or executes lines after `\n`.
@@ -1650,7 +1652,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     assert_eq!(ws_pre["matcher"], "Bash|PowerShell");
     let ws_guard_cmd = ws_pre["hooks"][0]["command"].as_str().unwrap().to_string();
 
-    // 2. EditsOnly: acceptEdits + empty hooks + --setting-sources user.
+    // 2. EditsOnly: acceptEdits + no-shell PreToolUse hook + --setting-sources user.
     let mut cfg_edits = ParleyConfig::new(tmp.path().join("ph-edits"));
     cfg_edits.claude_load_project_instructions = false;
     cfg_edits.claude_write_permission = ClaudeWritePermission::EditsOnly;
@@ -1667,7 +1669,13 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
         &std::fs::read_to_string(flag_val(&edits_argv, "--settings").unwrap()).unwrap(),
     )
     .unwrap();
-    assert_eq!(edits_settings["hooks"], json!({}));
+    assert_eq!(edits_settings["hooks"]["PreToolUse"][0]["matcher"], "Bash|PowerShell");
+    assert!(
+        edits_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("claude-no-shell-guard")
+    );
 
     // 3. FullAccess (default): --dangerously-skip-permissions (no acceptEdits, no PreToolUse, allows user-requested git push),
     //    while READ-ONLY turns STILL keep acceptEdits + ReadOnly hook + --setting-sources user!
