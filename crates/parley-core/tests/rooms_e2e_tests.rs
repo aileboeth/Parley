@@ -488,7 +488,8 @@ async fn pure_discussion_room_incremental_sync_and_streaming() {
             assert!(rec.readonly);
             assert!(rec.skip_git_repo_check);
             assert!(rec.stream_partial_text);
-            assert!(rec.disable_all_tools);
+            // No folder still means native tools (read-only guarded), never a tool-less turn.
+            assert!(!rec.disable_all_tools);
             assert!(!rec.has_schema);
             assert!(rec.session_id.is_empty());
         }

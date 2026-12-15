@@ -6184,12 +6184,11 @@ impl ParleyEngine {
                     extra_allowed_cmds: extra_allowed_cmds.clone(),
                     skip_git_repo_check: is_plain_folder,
                     stream_partial_text: true,
-                    disable_all_tools: is_default_ws
-                        && mode == RoomTurnMode::Readonly
-                        && pure_chat_baseline
-                            .as_ref()
-                            .map(|b| b.is_empty())
-                            .unwrap_or(false),
+                    // Room turns always keep the native tools, MCP and skills, folder or not:
+                    // a room without a folder is still asked to read files anywhere on disk,
+                    // exactly like a native Claude Code / Antigravity session. Read-only turns
+                    // are held by the read-only guard (and the pure-chat baseline cleanup).
+                    disable_all_tools: false,
                     system_prompt: Some(built.system_protocol),
                     ephemeral_session: false,
                     cancel: Some(cancel_flag.clone()),
