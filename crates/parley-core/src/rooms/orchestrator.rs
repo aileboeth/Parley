@@ -3232,6 +3232,7 @@ impl ParleyEngine {
 
     fn archive_room_sessions(&self, room_id: &str) -> Result<()> {
         let _ = self.stop_room_now(room_id);
+        self.clear_quota_pause(room_id);
         let ctrl = self.room_control(room_id);
         // Any turn still in flight now belongs to a stale epoch and will not re-persist sessions.
         ctrl.bump_all_session_epochs();
@@ -3464,6 +3465,8 @@ impl ParleyEngine {
         if self.inner.storage.get_room(&room_id)?.is_none() {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         }
+        // Deleting / rewinding messages also takes back the relay that the pause was holding.
+        self.clear_quota_pause(&room_id);
 
         // Fast fail if any member in this room is actively running, then acquire per-member locks
         // in canonical `Vendor::ALL` order via `try_lock_owned` so no concurrent turn can start or
@@ -3922,9 +3925,8 @@ impl ParleyEngine {
                 });
             }
             if vendor == Vendor::Claude {
-                if let Some(q) = res.quota {
-                    *self.inner.claude_quota.lock().expect("claude_quota lock") = Some(q);
-                }
+                // Same bookkeeping as turns: monotonic per window, clears pauses, tells windows.
+                self.note_claude_reading(res.quota, res.compacted);
             }
             // The room may have been archived / deleted, or the session reset, while compacting:
             // never write the result back onto a member that moved on.
@@ -4681,6 +4683,7 @@ impl ParleyEngine {
         vendor: Option<Vendor>,
     ) -> Result<RoomClearResult> {
         let reset = self.reset_room_sessions(room_id, vendor).await?;
+        self.clear_quota_pause(room_id);
         let summary = match vendor {
             Some(v) => format!("已清空 {} 上下文 — 新会话开始", v.display_name()),
             None => "已清空全部成员上下文 — 新会话开始".to_string(),
@@ -8410,17 +8413,6 @@ impl ParleyEngine {
                             q.five_hour_start * 100.0,
                             q.five_hour_end * 100.0
                         ),
-                    );
-                    self.inner.events.emit(
-                        "room.claude_quota",
-                        json!({
-                            "room_id": room_id,
-                            "msg_id": msg_id,
-                            "five_hour_start": q.five_hour_start,
-                            "five_hour_end": q.five_hour_end,
-                            "resets_at": q.resets_at,
-                        }),
-                        room_id,
                     );
                 }
             }

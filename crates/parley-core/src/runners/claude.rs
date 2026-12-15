@@ -1227,7 +1227,10 @@ pub fn classify_claude_error(
         || lower.contains("overloaded_error")
         || rate_limit_hint.is_some()
     {
-        let hint = rate_limit_hint.or_else(|| extract_rate_limit_reset_hint(&combined));
+        // An empty hint (rejected without a reset time) must not hide one in the error text.
+        let hint = rate_limit_hint
+            .filter(|h| !h.trim().is_empty())
+            .or_else(|| extract_rate_limit_reset_hint(&combined));
         return SessionErrorKind::RateLimited { reset_hint: hint };
     }
 
@@ -2112,8 +2115,9 @@ impl ClaudeRunner {
                                 == Some("rejected")
                         };
                         let windows = info.get("unifiedWindows").and_then(Value::as_object);
-                        let rejected = info.get("status").and_then(Value::as_str)
-                            == Some("rejected")
+                        let top_rejected =
+                            info.get("status").and_then(Value::as_str) == Some("rejected");
+                        let rejected = top_rejected
                             || windows.is_some_and(|w| w.values().any(|v| is_rejected(Some(v))));
                         if rejected {
                             // The reset time may sit only inside the rejected window.
@@ -2127,7 +2131,14 @@ impl ClaudeRunner {
                                             .or_else(|| v.as_u64().map(|n| n.to_string()))
                                     })
                             });
-                            rate_limit_hint = Some(hint.or(window_reset).unwrap_or_default());
+                            // When only a nested window is rejected, the top-level reset time is
+                            // the allowed window's: take the rejected window's instead.
+                            let best = if top_rejected {
+                                hint.or(window_reset)
+                            } else {
+                                window_reset.or(hint)
+                            };
+                            rate_limit_hint = Some(best.unwrap_or_default());
                         }
                         if let Some((util, resets_at)) = five_hour_utilization(info) {
                             let q = quota.get_or_insert(QuotaObservation {

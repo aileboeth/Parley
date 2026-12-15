@@ -534,23 +534,41 @@ impl ParleyEngine {
     /// Keep the account-wide Claude five-hour reading current from any Claude turn (rooms and
     /// delegate / consult / review jobs alike); a successful turn reporting none clears it.
     pub(crate) fn note_claude_quota(&self, vendor: Vendor, t_res: &crate::runners::TurnResult) {
-        if vendor != Vendor::Claude {
-            return;
+        if vendor == Vendor::Claude {
+            self.note_claude_reading(t_res.quota, t_res.ok);
         }
+    }
+
+    /// The one place Claude's five-hour reading is updated (turns, jobs and compactions).
+    /// `ok` = the run succeeded, so a missing reading means "no subscription quota" (API key).
+    /// Readings are parsed only after claude.exe exits, so arrival order says little: within one
+    /// five-hour window usage never goes down, so the higher reading wins; a reading from an
+    /// older window (earlier `resets_at`) is ignored.
+    pub(crate) fn note_claude_reading(
+        &self,
+        reading: Option<crate::runners::QuotaObservation>,
+        ok: bool,
+    ) {
         let mut slot = self.inner.claude_quota.lock().expect("claude_quota lock");
-        match (t_res.quota, *slot) {
-            // Two turns can finish out of order: keep the reading taken last, unless the new one
-            // belongs to another five-hour window (account switch / reset).
-            (Some(new), Some(old))
-                if new.resets_at == old.resets_at && new.observed_at < old.observed_at => {}
-            (Some(new), _) => *slot = Some(new),
-            (None, _) if t_res.ok => *slot = None,
+        match (reading, *slot) {
+            (Some(new), Some(old)) => {
+                let older_window =
+                    new.resets_at > 0 && old.resets_at > 0 && new.resets_at < old.resets_at;
+                let same_window = new.resets_at > 0 && new.resets_at == old.resets_at;
+                if older_window || (same_window && new.five_hour_end < old.five_hour_end) {
+                    // keep the current reading
+                } else {
+                    *slot = Some(new);
+                }
+            }
+            (Some(new), None) => *slot = Some(new),
+            (None, _) if ok => *slot = None,
             (None, _) => {}
         }
         let current = *slot;
         drop(slot);
         // A fresh reading under the brake (or none: API key) ends every pending quota pause.
-        let fresh = t_res.quota.is_some() || t_res.ok;
+        let fresh = reading.is_some() || ok;
         if fresh
             && current.map_or(true, |q| {
                 q.five_hour_end < crate::rooms::orchestrator::AUTO_CHAT_CLAUDE_QUOTA_BRAKE
@@ -580,7 +598,7 @@ impl ParleyEngine {
                 }),
                 "",
             );
-        } else if t_res.ok {
+        } else if ok {
             self.inner.events.emit_ephemeral("claude.quota", serde_json::json!({ "cleared": true }), "");
         }
     }
@@ -880,6 +898,7 @@ impl ParleyEngine {
     }
 
     pub fn update_settings(&self, req: GlobalSettingsUpdate) -> Result<SettingsSnapshot> {
+        let mut claude_home_switched = false;
         let snap = {
             let mut cfg = self.inner.config.write().expect("config write lock");
             let mut next = cfg.clone();
@@ -928,10 +947,7 @@ impl ParleyEngine {
                 next.isolate_codex_home = iso;
             }
             if let Some(iso) = req.isolate_claude_home {
-                if iso != next.isolate_claude_home {
-                    // Another Claude home can mean another account: the old reading is stale.
-                    *self.inner.claude_quota.lock().expect("claude_quota lock") = None;
-                }
+                claude_home_switched = iso != next.isolate_claude_home;
                 next.isolate_claude_home = iso;
             }
             if let Some(win) = req.agy_context_window_tokens {
@@ -980,6 +996,22 @@ impl ParleyEngine {
             *cfg = next;
             snap
         };
+        if claude_home_switched {
+            // Another Claude home can mean another account: its reading and the quota pauses
+            // recorded under the old one no longer apply (cleared only once the switch is saved).
+            *self.inner.claude_quota.lock().expect("claude_quota lock") = None;
+            let rooms: Vec<String> = self
+                .inner
+                .quota_pauses
+                .lock()
+                .expect("quota_pauses lock")
+                .keys()
+                .cloned()
+                .collect();
+            for room_id in rooms {
+                self.clear_quota_pause(&room_id);
+            }
+        }
         self.inner
             .events
             .emit("settings.updated", serde_json::to_value(&snap)?, "");

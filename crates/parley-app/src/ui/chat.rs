@@ -807,20 +807,20 @@ impl Workbench {
             }
             _ => None,
         };
-        let ctx_window = active_limit.unwrap_or_else(|| {
-            find_model_option(cat.as_ref(), &ui_model)
-                .and_then(|o| o.context_window)
-                .or_else(|| {
-                    cat.as_ref()
-                        .and_then(|c| c.models.iter().find(|o| o.is_default))
-                        .and_then(|o| o.context_window)
-                })
-                .unwrap_or(match v {
-                    Vendor::Claude => 1_000_000,
-                    Vendor::Agy => cfg_snap.agy_context_window_tokens,
-                    Vendor::Codex => 272_000,
-                })
-        });
+        let model_window = find_model_option(cat.as_ref(), &ui_model)
+            .and_then(|o| o.context_window)
+            .or_else(|| {
+                cat.as_ref()
+                    .and_then(|c| c.models.iter().find(|o| o.is_default))
+                    .and_then(|o| o.context_window)
+            })
+            .unwrap_or(match v {
+                Vendor::Claude => 1_000_000,
+                Vendor::Agy => cfg_snap.agy_context_window_tokens,
+                Vendor::Codex => 272_000,
+            });
+        // A cap above the model's own window (500k on a 200k model) can't be reached.
+        let ctx_window = active_limit.map_or(model_window, |limit| limit.min(model_window));
         let stale_mins = member_stale_cache_minutes(m);
         let ctx_ratio = if ctx_window > 0 && m.last_turn_context_tokens > 0 {
             Some((m.last_turn_context_tokens as f32 / ctx_window as f32).clamp(0.02, 1.0))
@@ -830,7 +830,7 @@ impl Workbench {
         // Same amber point as the composer pill (200k for Claude unless a stricter cap is set).
         let ctx_warn = v == Vendor::Claude
             && m.last_turn_context_tokens
-                >= claude_context_warn_at(cfg_snap.claude_autocompact_tokens, ctx_window);
+                >= claude_context_warn_at(cfg_snap.claude_autocompact_tokens, model_window);
 
         let mut card = div()
             .id("member-popover")
@@ -1587,6 +1587,8 @@ impl Workbench {
                 small_btn("quota-pause-dismiss", false)
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         wb.quota_paused.remove(&rid_close);
+                        // Also in the engine, or a window rebuilt from the tray brings it back.
+                        Self::engine(cx).clear_quota_pause(&rid_close);
                         cx.notify();
                     }))
                     .child(l.t("知道了", "Dismiss")),

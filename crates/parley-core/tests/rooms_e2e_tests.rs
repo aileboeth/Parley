@@ -9665,3 +9665,61 @@ async fn a_quota_pause_is_kept_by_the_engine_and_cleared_by_any_send() {
     assert!(!h.engine.quota_pauses().contains_key(&rid));
     h.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_late_lower_reading_from_the_same_window_does_not_release_the_brake() {
+    let tmp = TempDir::new().unwrap();
+    let resets = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let reading = move |end: f64| QuotaObservation {
+        five_hour_start: end,
+        five_hour_end: end,
+        resets_at: resets,
+        observed_at: resets - 3000,
+    };
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let cc = claude_calls.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, idx| {
+        cc.fetch_add(1, Ordering::SeqCst);
+        Ok(TurnResult {
+            quota: Some(reading(if idx == 0 { 0.92 } else { 0.85 })),
+            // The second turn (a slow one that started earlier) reports an older, lower value.
+            ..ok_turn(
+                Vendor::Claude,
+                "sid_claude_m",
+                if idx == 1 { "交给你了 @Antigravity" } else { "好" },
+            )
+        })
+    });
+    let agy_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Agy, "sid_agy_m", "好了 @Claude 该你了")));
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude 一").await;
+    send_and_wait(&h.engine, &rid, "@Claude 二").await;
+    // Usage never goes down within a window: 0.92 stays, so Antigravity's hand-back is braked.
+    assert_eq!(claude_calls.load(Ordering::SeqCst), 2);
+    assert!(h.engine.quota_pauses().contains_key(&rid));
+
+    // Switching the Claude home (maybe another account) drops the reading and the pauses.
+    h.engine
+        .update_settings(GlobalSettingsUpdate {
+            isolate_claude_home: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(h.engine.quota_pauses().is_empty());
+    h.engine.shutdown().await;
+}

@@ -228,3 +228,23 @@ fn rejections_inside_unified_windows_and_limit_texts_are_rate_limits() {
         SessionErrorKind::RateLimited { .. }
     ));
 }
+
+#[test]
+fn a_nested_rejection_takes_the_rejected_windows_reset_time() {
+    let mut p = proc(&[
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1111,"unifiedWindows":{"five_hour":{"status":"allowed","utilization":0.4,"resetsAt":1111},"seven_day":{"status":"rejected","resetsAt":2222}}}}"#,
+        r#"{"type":"result","is_error":true,"result":"request failed"}"#,
+    ]);
+    p.exit_code = 1;
+    match ClaudeRunner::parse_stream_json(&p, "11111111-2222-3333-4444-555555555555").session_error_kind {
+        Some(SessionErrorKind::RateLimited { reset_hint }) => assert_eq!(reset_hint.as_deref(), Some("2222")),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    // An empty hint (rejected without any reset time) is not passed on as a reset time.
+    match parley_core::runners::claude::classify_claude_error("rate limit reached", "", Some(String::new())) {
+        SessionErrorKind::RateLimited { reset_hint } => {
+            assert!(reset_hint.as_deref().map_or(true, |h| !h.is_empty()))
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}

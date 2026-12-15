@@ -1322,6 +1322,8 @@ impl Workbench {
         self.workspace_health = None;
         self.health_busy.clear();
         self.abort_op_confirm = false;
+        // Events may have been missed: take the engine's quota pauses as the truth again.
+        self.quota_paused = Self::engine(cx).quota_pauses();
         self.seed_active(cx);
         if let Some(id) = self.room.as_ref().map(|r| r.room.room_id.clone()) {
             self.load_room(id, false, cx);
@@ -1729,7 +1731,9 @@ impl Workbench {
 
     fn on_event(&mut self, ev: ParleyEvent, cx: &mut Context<Self>) {
         let kind = ev.event_type.as_str();
-        if kind.starts_with("room.") {
+        // `claude.quota` (account-wide, also from jobs / compactions) is handled with the room
+        // quota events.
+        if kind.starts_with("room.") || kind == "claude.quota" {
             self.on_room_event(kind, &ev.payload, cx);
             return;
         }
