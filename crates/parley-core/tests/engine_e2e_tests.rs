@@ -1719,11 +1719,16 @@ async fn delegate_acquires_claude_semaphore_before_slot_lock_and_headless_api_ke
     );
 
     // 5. run_delegate_task acquires claude_exec_semaphore BEFORE slot_lock (no repo starvation):
-    //    holding the global Claude semaphore must NOT block acquiring repo's slot lock, and
+    //    holding all global Claude permits must NOT block acquiring repo's slot lock, and
     //    cancelling the queued delegate job must cancel cleanly without entering run_turn.
     delay_ms.store(0, Ordering::SeqCst);
     let runs_before_del = started.load(Ordering::SeqCst);
-    let held_sem = engine.claude_exec_semaphore().try_acquire_owned().unwrap();
+    let held_sem = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(
+            parley_core::rooms::orchestrator::MAX_CONCURRENT_CLAUDE_EXECUTIONS as u32,
+        )
+        .unwrap();
     let del = engine
         .submit_delegate(DelegateRequest {
             vendor: Vendor::Claude,
@@ -1760,6 +1765,369 @@ async fn delegate_acquires_claude_semaphore_before_slot_lock_and_headless_api_ke
     assert!(is_cancelled, "queued Claude delegate must cancel cleanly");
     assert_eq!(started.load(Ordering::SeqCst), runs_before_del);
     drop(held_sem);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn consult_and_review_acquire_claude_permit_before_snapshot_and_cancel_cleanly() {
+    struct SnapshotInspectRunner {
+        vendor: Vendor,
+        runs: Arc<AtomicUsize>,
+    }
+
+    impl VendorRunner for SnapshotInspectRunner {
+        fn vendor(&self) -> Vendor {
+            self.vendor
+        }
+        fn detect(&self) -> VendorDiagnostic {
+            VendorDiagnostic {
+                vendor: self.vendor,
+                available: true,
+                binary: format!("mock-{}.exe", self.vendor),
+                hint: String::new(),
+                claude_home: None,
+                auth_initialized: Some(true),
+                login_command: None,
+                uses_user_config_toml: None,
+                configured_model: None,
+                model_provider: None,
+                model_reasoning_effort: None,
+                isolated_from_ide: Some(true),
+                auth_method: None,
+                plan_tier: None,
+            }
+        }
+        fn run_turn(&self, req: &TurnRequest) -> parley_core::Result<TurnResult> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            if let Some(parent) = req.log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&req.log_path, "{}\n");
+            match req.kind {
+                JobKind::Consult => {
+                    let hello = std::fs::read_to_string(req.cwd.join("hello.txt"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let queued = std::fs::read_to_string(req.cwd.join("queued_note.txt"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let stance = format!("hello={hello}|queued={queued}");
+                    Ok(TurnResult {
+                        ok: true,
+                        exit_code: 0,
+                        raw_text: stance.clone(),
+                        structured: Some(json!({
+                            "stance": stance,
+                            "proposal": "ok",
+                            "risks": [],
+                            "files_checked": ["hello.txt", "queued_note.txt"]
+                        })),
+                        duration_sec: 0.01,
+                        ..Default::default()
+                    })
+                }
+                JobKind::Review => {
+                    let post_q = std::fs::read_to_string(req.cwd.join("post_queue_review.txt"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let summary = format!("post_queue_review={post_q}");
+                    Ok(TurnResult {
+                        ok: true,
+                        exit_code: 0,
+                        raw_text: summary.clone(),
+                        structured: Some(json!({
+                            "verdict": "approve",
+                            "summary": summary,
+                            "findings": []
+                        })),
+                        duration_sec: 0.01,
+                        ..Default::default()
+                    })
+                }
+                JobKind::Delegate => {
+                    std::fs::write(req.cwd.join("feature.txt"), "v1\n")?;
+                    Ok(TurnResult {
+                        ok: true,
+                        exit_code: 0,
+                        session_id: "sid_del".to_string(),
+                        raw_text: "wrote feature.txt".to_string(),
+                        structured: Some(json!({
+                            "status": "done",
+                            "summary": "wrote feature.txt",
+                            "changed_files": ["feature.txt"],
+                            "questions": [],
+                            "notes": ""
+                        })),
+                        duration_sec: 0.01,
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+        fn cleanup_session(&self, sid: &str, _wt: Option<&Path>) -> CleanupResult {
+            CleanupResult {
+                cleaned: true,
+                reason: String::new(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let claude_runs = Arc::new(AtomicUsize::new(0));
+    let codex_runs = Arc::new(AtomicUsize::new(0));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    runners.insert(
+        Vendor::Claude,
+        Arc::new(SnapshotInspectRunner {
+            vendor: Vendor::Claude,
+            runs: claude_runs.clone(),
+        }),
+    );
+    runners.insert(
+        Vendor::Codex,
+        Arc::new(SnapshotInspectRunner {
+            vendor: Vendor::Codex,
+            runs: codex_runs.clone(),
+        }),
+    );
+
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+    let total_permits =
+        parley_core::rooms::orchestrator::MAX_CONCURRENT_CLAUDE_EXECUTIONS as u32;
+
+    // 1. Consult waits on the Claude semaphore BEFORE marking Running and BEFORE capturing
+    //    ReadonlySnapshot, so edits made while queued appear in the post-queue snapshot baseline
+    //    and are NOT misreported as read-only write violations.
+    let held_sem = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(total_permits)
+        .unwrap();
+    let c1 = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Claude],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "Inspect workspace after queue".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let c1_id = c1.job_ids[0].clone();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(claude_runs.load(Ordering::SeqCst), 0);
+    let c1_queued = engine.get_job_detail(&c1_id, 5).unwrap();
+    assert_eq!(
+        c1_queued.job.status,
+        JobStatus::Queued,
+        "consult waiting on Claude semaphore must remain Queued, not Running"
+    );
+    assert!(
+        c1_queued.turns.is_empty(),
+        "consult waiting on Claude semaphore must not create a turn before acquiring permit"
+    );
+
+    // Mutate workspace while consult is queued behind the Claude semaphore.
+    std::fs::write(repo.join("hello.txt"), "edited_while_queued\n").unwrap();
+    std::fs::write(repo.join("queued_note.txt"), "post_queue_untracked\n").unwrap();
+
+    drop(held_sem);
+    let c1_done = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![c1_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert!(c1_done.done);
+    assert_eq!(c1_done.jobs[0].status, JobStatus::Completed);
+    assert_eq!(
+        c1_done.jobs[0].summary, "hello=edited_while_queued|queued=post_queue_untracked",
+        "consult must capture ReadonlySnapshot AFTER acquiring the Claude permit"
+    );
+    assert!(
+        c1_done.jobs[0].warnings.is_empty(),
+        "post-queue edits must be in baseline with zero readonly violation warnings: {:?}",
+        c1_done.jobs[0].warnings
+    );
+    assert_eq!(claude_runs.load(Ordering::SeqCst), 1);
+
+    // 2. Cancelling a consult while queued on the Claude semaphore cancels cleanly without
+    //    creating a turn or invoking the runner.
+    let held_sem2 = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(total_permits)
+        .unwrap();
+    let c2 = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Claude],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "Cancel while queued".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let c2_id = c2.job_ids[0].clone();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        engine.get_job_detail(&c2_id, 5).unwrap().job.status,
+        JobStatus::Queued
+    );
+    engine.cancel_job(&c2_id).await.unwrap();
+    let c2_done = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![c2_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(c2_done.jobs[0].status, JobStatus::Cancelled);
+    drop(held_sem2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(engine.get_job_detail(&c2_id, 5).unwrap().turns.is_empty());
+    assert_eq!(claude_runs.load(Ordering::SeqCst), 1);
+
+    // 3. Review waits on the Claude semaphore BEFORE marking Running and BEFORE computing diff /
+    //    capturing ReadonlySnapshot, and cancels cleanly while queued.
+    // Restore clean repo before delegate job.
+    std::fs::remove_file(repo.join("queued_note.txt")).unwrap();
+    run_git(&repo, &["checkout", "--", "hello.txt"], true).unwrap();
+
+    let del = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Codex,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "Create feature.txt".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let del_done = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![del.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_done.jobs[0].status, JobStatus::AwaitingReview);
+    let wt_path = std::path::PathBuf::from(&del_done.jobs[0].worktree_path);
+
+    let held_sem3 = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(total_permits)
+        .unwrap();
+    let r1 = engine
+        .submit_review(ReviewRequest {
+            target_job_id: del.job_id.clone(),
+            reviewer: Vendor::Claude,
+            instructions: "Inspect branch after queue".to_string(),
+            model: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(claude_runs.load(Ordering::SeqCst), 1);
+    let r1_queued = engine.get_job_detail(&r1.job_id, 5).unwrap();
+    assert_eq!(
+        r1_queued.job.status,
+        JobStatus::Queued,
+        "review waiting on Claude semaphore must remain Queued, not Running"
+    );
+    assert!(r1_queued.turns.is_empty());
+
+    // Advance target branch while review is queued on the Claude semaphore.
+    std::fs::write(wt_path.join("post_queue_review.txt"), "seen_post_queue\n").unwrap();
+    run_git(&wt_path, &["add", "post_queue_review.txt"], true).unwrap();
+    run_git(&wt_path, &["commit", "-m", "post-queue branch update"], true).unwrap();
+
+    drop(held_sem3);
+    let r1_done = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![r1.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 15.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1_done.jobs[0].status, JobStatus::Completed);
+    assert!(
+        r1_done.jobs[0].raw_text.contains("post_queue_review=seen_post_queue"),
+        "review must capture ReadonlySnapshot AFTER acquiring Claude permit: {}",
+        r1_done.jobs[0].raw_text
+    );
+    assert!(
+        r1_done.jobs[0].diff_stat.contains("post_queue_review.txt"),
+        "review diff_stat must reflect post-queue branch state: {}",
+        r1_done.jobs[0].diff_stat
+    );
+    assert!(r1_done.jobs[0].warnings.is_empty());
+    assert_eq!(claude_runs.load(Ordering::SeqCst), 2);
+
+    // Cancelled queued review transitions cleanly to Cancelled without creating a turn.
+    let held_sem4 = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(total_permits)
+        .unwrap();
+    let r2 = engine
+        .submit_review(ReviewRequest {
+            target_job_id: del.job_id.clone(),
+            reviewer: Vendor::Claude,
+            instructions: "Cancel queued review".to_string(),
+            model: None,
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        engine.get_job_detail(&r2.job_id, 5).unwrap().job.status,
+        JobStatus::Queued
+    );
+    engine.cancel_job(&r2.job_id).await.unwrap();
+    let r2_done = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: vec![r2.job_id.clone()],
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2_done.jobs[0].status, JobStatus::Cancelled);
+    drop(held_sem4);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(engine.get_job_detail(&r2.job_id, 5).unwrap().turns.is_empty());
+    assert_eq!(claude_runs.load(Ordering::SeqCst), 2);
 
     engine.shutdown().await;
 }

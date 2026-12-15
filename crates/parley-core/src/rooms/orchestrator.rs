@@ -49,7 +49,7 @@ use crate::rooms::models::{
     RoomDiscardResult, RoomEditMode,
     RoomFilePreview, RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus,
     RoomMessageWindow, RoomRecord, RoomResetResult, RoomRevertResult, RoomSearchRequest,
-    RoomSearchResult, RoomSender, RoomTurnMode, RoomWaitRequest, RoomWaitResult,
+    RoomSearchResult, RoomSender, RoomStepRecord, RoomTurnMode, RoomWaitRequest, RoomWaitResult,
     SendRoomMessageRequest, SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
@@ -80,6 +80,9 @@ pub const CLAUDE_IDLE_COMPACT_UNTIL_MIN: i64 = 58;
 pub const CLAUDE_CACHE_TTL_MIN: i64 = 60;
 /// Auto-relay stops handing turns to Claude once its five-hour quota reaches this share (user, 12-14).
 pub const AUTO_CHAT_CLAUDE_QUOTA_BRAKE: f64 = 0.90;
+/// Maximum number of local Claude CLI processes allowed to execute concurrently per engine
+/// (shared across all rooms, turns, jobs, and compactions).
+pub const MAX_CONCURRENT_CLAUDE_EXECUTIONS: usize = 3;
 
 /// Minutes since the member's native session was last used, if known.
 pub(crate) fn member_idle_minutes(
@@ -2859,8 +2862,9 @@ impl ParleyEngine {
             .clone()
     }
 
-    /// Global per-engine Claude execution semaphore (1 permit) shared across all rooms,
-    /// turns, and compactions so at most 1 Claude subprocess runs on the account at once.
+    /// Global per-engine Claude execution semaphore (`MAX_CONCURRENT_CLAUDE_EXECUTIONS` permits)
+    /// shared across all rooms, turns, jobs, and compactions so up to 3 local Claude subprocesses
+    /// run concurrently while additional requests queue cleanly.
     pub fn claude_exec_semaphore(&self) -> Arc<Semaphore> {
         let ptr = Arc::as_ptr(&self.inner) as usize;
         let mut map = engine_claude_semaphores()
@@ -2872,7 +2876,7 @@ impl ParleyEngine {
             }
         }
         map.retain(|_, (w, _)| w.strong_count() > 0);
-        let sem = Arc::new(Semaphore::new(1));
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLAUDE_EXECUTIONS));
         map.insert(ptr, (Arc::downgrade(&self.inner), sem.clone()));
         sem
     }
@@ -4129,7 +4133,7 @@ impl ParleyEngine {
                                     mode: "busy".to_string(),
                                     previous_session_id: Some(sid),
                                     cleared_context_tokens: 0,
-                                    message: "Another Claude request is in flight; skipped."
+                                    message: "All Claude execution slots are busy; skipped."
                                         .to_string(),
                                 });
                             }
@@ -4339,6 +4343,8 @@ impl ParleyEngine {
                         .then(|| PathBuf::from(&member.session_cwd)),
                     model,
                     effort,
+                    system_prompt: (!member.frozen_system_prompt.trim().is_empty())
+                        .then(|| member.frozen_system_prompt.clone()),
                     cancel: Some(run.flag.clone()),
                 };
                 let cancel_flag = run.flag.clone();
@@ -4661,13 +4667,39 @@ impl ParleyEngine {
         counter: &AtomicU64,
         label: &str,
         detail: &str,
-    ) {
+    ) -> Option<RoomStepRecord> {
         let step_no = (counter.fetch_add(1, Ordering::SeqCst) + 1) as i64;
         if let Ok(step) = self
             .inner
             .storage
             .append_room_step(msg_id, step_no, "info", label, detail)
         {
+            self.inner.events.emit_ephemeral(
+                "room.message.step",
+                json!({
+                    "room_id": room_id,
+                    "msg_id": msg_id,
+                    "vendor": vendor.as_str(),
+                    "step": step,
+                }),
+                room_id,
+            );
+            Some(step)
+        } else {
+            None
+        }
+    }
+
+    fn update_info_step(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+        vendor: Vendor,
+        step_id: i64,
+        label: &str,
+        detail: &str,
+    ) {
+        if let Ok(Some(step)) = self.inner.storage.update_room_step(step_id, label, detail) {
             self.inner.events.emit_ephemeral(
                 "room.message.step",
                 json!({
@@ -5635,9 +5667,9 @@ impl ParleyEngine {
                         eligible_members.insert(v, (guard, cancel_flag));
                     }
                 }
-                // 2. If Claude is eligible, try acquiring the global Claude permit without blocking.
-                //    If another room holds Claude, exclude Claude from the batch barrier/read lock
-                //    immediately so non-Claude siblings never stall 5s waiting behind another room.
+                // 2. If Claude is eligible, try acquiring a global Claude permit without blocking.
+                //    If all Claude slots are busy, exclude Claude from the batch barrier/read lock
+                //    immediately so non-Claude siblings never stall 5s waiting behind other rooms.
                 let mut pre_claude_permit: Option<OwnedSemaphorePermit> = None;
                 if eligible_members.contains_key(&Vendor::Claude) {
                     match self.claude_exec_semaphore().try_acquire_owned() {
@@ -6158,9 +6190,10 @@ impl ParleyEngine {
             String::new()
         };
 
-        // Acquire the global Claude execution permit BEFORE `slot_lock` / `direct_repo_rwlock` and
-        // BEFORE capturing pre-turn workspace snapshots so a Claude turn queued behind another room
+        // Acquire a global Claude execution permit BEFORE `slot_lock` / `direct_repo_rwlock` and
+        // BEFORE capturing pre-turn workspace snapshots so a Claude turn queued behind other rooms
         // never starves non-Claude siblings / git ops on this repo and never snapshots stale state.
+        let step_counter = Arc::new(AtomicU64::new(0));
         let mut claude_permit: Option<OwnedSemaphorePermit> = if vendor == Vendor::Claude {
             if let Some(p) = pre.claude_permit.take() {
                 Some(p)
@@ -6172,10 +6205,63 @@ impl ParleyEngine {
                     Ok(p) => Some(p),
                     Err(_) => {
                         // Drop any active batch participant / shared read guard before waiting on
-                        // another room's Claude turn so siblings never stall 5s on the barrier.
+                        // other rooms' Claude turns so siblings never stall 5s on the barrier.
                         pre.snapshot_gate = None;
                         pre.direct_read_guard = None;
-                        Some(self.acquire_claude_permit(&cancel_flag).await?)
+                        let limit = MAX_CONCURRENT_CLAUDE_EXECUTIONS;
+                        let wait_started = Instant::now();
+                        let wait_step = self.push_info_step(
+                            room_id,
+                            msg_id,
+                            vendor,
+                            &step_counter,
+                            &format!("排队等待空闲 Claude 槽位（当前 {limit}/{limit} 并发中）..."),
+                            &format!(
+                                "Waiting for an available Claude slot ({limit}/{limit} busy)..."
+                            ),
+                        );
+                        match self.acquire_claude_permit(&cancel_flag).await {
+                            Ok(permit) => {
+                                if let Some(step) = wait_step {
+                                    let waited_s = wait_started.elapsed().as_secs_f64();
+                                    let (done_label, done_detail) = if waited_s >= 0.1 {
+                                        (
+                                            format!("已获得 Claude 槽位（排队 {waited_s:.1}s）"),
+                                            format!(
+                                                "Acquired Claude slot after {waited_s:.1}s; starting turn."
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "已获得 Claude 槽位".to_string(),
+                                            "Acquired Claude slot; starting turn.".to_string(),
+                                        )
+                                    };
+                                    self.update_info_step(
+                                        room_id,
+                                        msg_id,
+                                        vendor,
+                                        step.id,
+                                        &done_label,
+                                        &done_detail,
+                                    );
+                                }
+                                Some(permit)
+                            }
+                            Err(err) => {
+                                if let Some(step) = wait_step {
+                                    self.update_info_step(
+                                        room_id,
+                                        msg_id,
+                                        vendor,
+                                        step.id,
+                                        "排队已取消",
+                                        "Cancelled while waiting for an available Claude slot.",
+                                    );
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
                 }
             }
@@ -6467,7 +6553,6 @@ impl ParleyEngine {
             }
             // --- Native session lifecycle: cold reset, Agy auto-rollover, pending compaction handoffs ---
             let spill_dir = cfg.spills_dir().join(room_id);
-            let step_counter = Arc::new(AtomicU64::new(0));
             // Surface untrusted `.parley.toml` warnings on Write turns, and also on Read-only turns
             // when `review_extra_allowed_cmds`, a `.parley.toml` parse error, or a corrupted local
             // override affected the turn.

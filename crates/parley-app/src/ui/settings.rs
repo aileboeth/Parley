@@ -1306,36 +1306,52 @@ impl Workbench {
                             .child(
                                 segmented()
                                     .child(
-                                        segment("claude-relay-1", "1", claude_relay_cap == 1)
-                                            .on_click(cx.listener(set_claude_relay_cap(1))),
+                                        segment(
+                                            "claude-relay-0",
+                                            claude_auto_relay_preset_label(0, l),
+                                            claude_relay_cap == 0,
+                                        )
+                                        .on_click(cx.listener(set_claude_relay_cap(0))),
                                     )
                                     .child(
-                                        segment("claude-relay-2", "2", claude_relay_cap == 2)
-                                            .on_click(cx.listener(set_claude_relay_cap(2))),
+                                        segment(
+                                            "claude-relay-1",
+                                            claude_auto_relay_preset_label(1, l),
+                                            claude_relay_cap == 1,
+                                        )
+                                        .on_click(cx.listener(set_claude_relay_cap(1))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-relay-2",
+                                            claude_auto_relay_preset_label(2, l),
+                                            claude_relay_cap == 2,
+                                        )
+                                        .on_click(cx.listener(set_claude_relay_cap(2))),
                                     )
                                     .child(
                                         segment(
                                             "claude-relay-3",
-                                            l.t("3（推荐）", "3 (rec)"),
+                                            claude_auto_relay_preset_label(3, l),
                                             claude_relay_cap == 3,
                                         )
                                         .on_click(cx.listener(set_claude_relay_cap(3))),
                                     )
                                     .child(
-                                        segment("claude-relay-5", "5", claude_relay_cap == 5)
-                                            .on_click(cx.listener(set_claude_relay_cap(5))),
-                                    )
-                                    .child(
-                                        segment("claude-relay-10", "10", claude_relay_cap == 10)
-                                            .on_click(cx.listener(set_claude_relay_cap(10))),
+                                        segment(
+                                            "claude-relay-5",
+                                            claude_auto_relay_preset_label(5, l),
+                                            claude_relay_cap == 5,
+                                        )
+                                        .on_click(cx.listener(set_claude_relay_cap(5))),
                                     )
                                     .child(
                                         segment(
-                                            "claude-relay-0",
-                                            l.t("不限", "Unlimited"),
-                                            claude_relay_cap == 0,
+                                            "claude-relay-10",
+                                            claude_auto_relay_preset_label(10, l),
+                                            claude_relay_cap == 10,
                                         )
-                                        .on_click(cx.listener(set_claude_relay_cap(0))),
+                                        .on_click(cx.listener(set_claude_relay_cap(10))),
                                     ),
                             )
                             .when_some(custom_claude_auto_relay_hint(claude_relay_cap, l), |d, hint| {
@@ -1353,10 +1369,7 @@ impl Workbench {
                             .min_w(px(0.))
                             .text_size(px(theme::p().TEXT_SM))
                             .text_color(c(theme::p().TEXT_2))
-                            .child(l.t(
-                                "达到上限后会暂停 Claude 自动互聊并弹出「继续」按钮，防止无人值守跑飞；同时 90% 的 5 小时额度刹车始终生效。",
-                                "Reaching this cap pauses Claude auto-relay with a one-click Continue button while keeping the 90% five-hour quota brake active.",
-                            )),
+                            .child(claude_auto_relay_helper_text(l)),
                     ),
             )
             .child(
@@ -2057,7 +2070,7 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
 
 const IDLE_TIMEOUT_PRESETS: [u64; 4] = [180, 300, 600, 0];
 const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
-const CLAUDE_AUTO_RELAY_PRESETS: [u32; 6] = [1, 2, 3, 5, 10, 0];
+const CLAUDE_AUTO_RELAY_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
 
 fn format_settings_vendor_quota_line(
     v: Vendor,
@@ -2129,6 +2142,25 @@ fn claude_execution_mode_desc(mode: ClaudeExecutionMode, l: Lang) -> &'static st
             "Runs per-turn headless `claude -p` invocations as a compatibility fallback when ConPTY is unavailable.",
         ),
     }
+}
+
+fn claude_auto_relay_preset_label(rounds: u32, l: Lang) -> &'static str {
+    match rounds {
+        0 => l.t("不限 (默认)", "Unlimited (default)"),
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        5 => "5",
+        10 => "10",
+        _ => "",
+    }
+}
+
+fn claude_auto_relay_helper_text(l: Lang) -> &'static str {
+    l.t(
+        "默认不限轮次，90% 5h 额度自动刹车；如需额外护栏可设固定轮次上限，达到后暂停 Claude 自动互聊并弹出「继续」按钮。",
+        "Unlimited by default with automatic 90% 5h quota braking; optionally set a round cap to pause Claude auto-relay with a one-click Continue button.",
+    )
 }
 
 fn custom_claude_auto_relay_hint(rounds: u32, l: Lang) -> Option<String> {
@@ -2321,7 +2353,17 @@ mod tests {
         for r in CLAUDE_AUTO_RELAY_PRESETS {
             assert_eq!(custom_claude_auto_relay_hint(r, Lang::Zh), None);
             assert_eq!(custom_claude_auto_relay_hint(r, Lang::En), None);
+            assert!(!claude_auto_relay_preset_label(r, Lang::Zh).is_empty());
+            assert!(!claude_auto_relay_preset_label(r, Lang::En).is_empty());
         }
+        assert_eq!(claude_auto_relay_preset_label(0, Lang::Zh), "不限 (默认)");
+        assert_eq!(claude_auto_relay_preset_label(0, Lang::En), "Unlimited (default)");
+        assert_eq!(claude_auto_relay_preset_label(3, Lang::Zh), "3");
+        assert_eq!(claude_auto_relay_preset_label(3, Lang::En), "3");
+        assert!(claude_auto_relay_helper_text(Lang::Zh).contains("默认不限轮次"));
+        assert!(claude_auto_relay_helper_text(Lang::Zh).contains("90%"));
+        assert!(claude_auto_relay_helper_text(Lang::En).contains("Unlimited by default"));
+        assert!(claude_auto_relay_helper_text(Lang::En).contains("90%"));
         assert_eq!(
             custom_claude_auto_relay_hint(7, Lang::Zh).as_deref(),
             Some("当前自定义：7 轮（来自 config.toml）")

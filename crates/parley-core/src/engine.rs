@@ -1011,9 +1011,9 @@ impl ParleyEngine {
         self.inner.state_notify.notify_waiters();
     }
 
-    /// Acquire the global per-engine Claude execution permit (max 1 concurrent Claude process
-    /// across rooms and delegate/consult/review jobs) with cooperative cancellation support.
-    /// Returns `Ok(None)` immediately for non-Claude vendors.
+    /// Acquire a global per-engine Claude execution permit from `claude_exec_semaphore()`
+    /// (shared across rooms and delegate/consult/review jobs) with cooperative cancellation
+    /// support. Returns `Ok(None)` immediately for non-Claude vendors.
     async fn acquire_job_claude_permit(
         &self,
         vendor: Vendor,
@@ -2972,8 +2972,28 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
+            // Strict global lock hierarchy: vendor_locks -> claude_exec_sem -> workspace snapshot/locks.
+            // Acquiring the global Claude semaphore BEFORE marking the job running and capturing
+            // `ReadonlySnapshot` ensures queued consults stay `queued` until a slot opens and
+            // capture a fresh post-queue working-tree baseline.
             let vlock = self.inner.vendor_locks[&vendor].clone();
             let _guard = vlock.lock().await;
+
+            let job_opt = self.inner.storage.get_job(&job_id)?;
+            if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
+                return Ok(());
+            }
+
+            let claude_permit = match self.acquire_job_claude_permit(vendor, &cancel_flag).await {
+                Ok(permit) => permit,
+                Err(ParleyError::Cancelled(_)) => {
+                    let cur = self.inner.storage.get_job(&job_id)?;
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = self.cancelled_before_start(&job_id, cur.as_ref(), &cancel_flag);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
 
             let job_opt = self.inner.storage.get_job(&job_id)?;
             if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
@@ -3020,7 +3040,7 @@ impl ParleyEngine {
                     events_for_line.emit_live_log(&jid_for_line, 1, vendor, line_no, raw_line);
                 });
 
-            let port = self.config_snapshot().port_for_vendor(vendor.as_str());
+            let port = cfg.port_for_vendor(vendor.as_str());
             let effective_timeout_sec = resolve_effective_req_timeout_sec(
                 &cfg,
                 Some(&repo_path),
@@ -3056,24 +3076,22 @@ impl ParleyEngine {
             };
 
             let runner = self.inner.runners[&vendor].clone();
-            let mut claude_epoch = self.claude_config_epoch();
-            let t_res = match self.acquire_job_claude_permit(vendor, &cancel_flag).await {
-                Ok(claude_permit) => {
-                    claude_epoch = self.claude_config_epoch();
-                    tokio::task::spawn_blocking(move || {
-                        let _claude_permit = claude_permit;
-                        runner.run_turn(&t_req)
-                    })
-                    .await
-                    .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))?
-                }
-                Err(ParleyError::Cancelled(msg)) => Ok(TurnResult {
+            let claude_epoch = self.claude_config_epoch();
+            let t_res = if cancel_flag.load(Ordering::SeqCst) {
+                drop(claude_permit);
+                Ok(TurnResult {
                     ok: false,
                     exit_code: -1,
-                    error: msg,
+                    error: "Cancelled".to_string(),
                     ..Default::default()
-                }),
-                Err(e) => Err(e),
+                })
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let _claude_permit = claude_permit;
+                    runner.run_turn(&t_req)
+                })
+                .await
+                .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))?
             };
             let mut warnings = self.finish_readonly_snapshot(&job_id, vendor, snapshot).await;
             if let Some(w) = untrusted_cfg_warning {
@@ -3204,8 +3222,28 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
+            // Strict global lock hierarchy: vendor_locks -> claude_exec_sem -> workspace snapshot/locks.
+            // Acquiring the global Claude semaphore BEFORE marking the job running, computing the
+            // diff, and capturing `ReadonlySnapshot` keeps queued reviews in `queued` status until
+            // a slot opens and prevents stale pre-queue snapshots.
             let vlock = self.inner.vendor_locks[&reviewer].clone();
             let _guard = vlock.lock().await;
+
+            let job_opt = self.inner.storage.get_job(&job_id)?;
+            if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
+                return Ok(());
+            }
+
+            let claude_permit = match self.acquire_job_claude_permit(reviewer, &cancel_flag).await {
+                Ok(permit) => permit,
+                Err(ParleyError::Cancelled(_)) => {
+                    let cur = self.inner.storage.get_job(&job_id)?;
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = self.cancelled_before_start(&job_id, cur.as_ref(), &cancel_flag);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
 
             let job_opt = self.inner.storage.get_job(&job_id)?;
             if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
@@ -3272,7 +3310,7 @@ impl ParleyEngine {
                     events_for_line.emit_live_log(&jid_for_line, 1, reviewer, line_no, raw_line);
                 });
 
-            let port = self.config_snapshot().port_for_vendor(reviewer.as_str());
+            let port = cfg.port_for_vendor(reviewer.as_str());
             let effective_timeout_sec = resolve_effective_req_timeout_sec(
                 &cfg,
                 Some(&repo_path),
@@ -3308,24 +3346,22 @@ impl ParleyEngine {
             };
 
             let runner = self.inner.runners[&reviewer].clone();
-            let mut claude_epoch = self.claude_config_epoch();
-            let t_res = match self.acquire_job_claude_permit(reviewer, &cancel_flag).await {
-                Ok(claude_permit) => {
-                    claude_epoch = self.claude_config_epoch();
-                    tokio::task::spawn_blocking(move || {
-                        let _claude_permit = claude_permit;
-                        runner.run_turn(&t_req)
-                    })
-                    .await
-                    .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))?
-                }
-                Err(ParleyError::Cancelled(msg)) => Ok(TurnResult {
+            let claude_epoch = self.claude_config_epoch();
+            let t_res = if cancel_flag.load(Ordering::SeqCst) {
+                drop(claude_permit);
+                Ok(TurnResult {
                     ok: false,
                     exit_code: -1,
-                    error: msg,
+                    error: "Cancelled".to_string(),
                     ..Default::default()
-                }),
-                Err(e) => Err(e),
+                })
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let _claude_permit = claude_permit;
+                    runner.run_turn(&t_req)
+                })
+                .await
+                .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))?
             };
             let mut warnings = self
                 .finish_readonly_snapshot(&job_id, reviewer, snapshot)

@@ -2759,6 +2759,23 @@ pub fn parse_claude_compact_output(lines: &[String]) -> ClaudeCompactOutput {
     out
 }
 
+/// Prepare workspace folder pre-trust for a `HeadlessPrint` (`-p`) turn.
+///
+/// Only pre-trusts inside Parley's isolated `<parley_home>/claude-home/.claude.json` when
+/// `isolate_claude_home == true`. In system-default `HeadlessPrint` mode (`isolate == false`),
+/// `claude -p` never displays an interactive folder-trust dialog and reports quota via
+/// `rate_limit_event`, so Parley must not touch the user's real `~/.claude.json`.
+pub fn prepare_headless_print_folder_trust(
+    claude_home: &Path,
+    isolate_claude_home: bool,
+    workspace_dir: &Path,
+) -> Result<bool> {
+    if !isolate_claude_home {
+        return Ok(false);
+    }
+    ensure_claude_folder_trusted_for_mode(claude_home, true, workspace_dir)
+}
+
 impl VendorRunner for ClaudeRunner {
     fn vendor(&self) -> Vendor {
         Vendor::Claude
@@ -2873,7 +2890,7 @@ impl VendorRunner for ClaudeRunner {
         if isolate {
             sync_claude_env_block(&claude_home, None);
         }
-        let _ = ensure_claude_folder_trusted_for_mode(&claude_home, isolate, &req.cwd);
+        let _ = prepare_headless_print_folder_trust(&claude_home, isolate, &req.cwd);
 
         let assigned_sid = if !req.session_id.is_empty() && !req.is_ephemeral() {
             req.session_id.clone()

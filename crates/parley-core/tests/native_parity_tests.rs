@@ -1181,8 +1181,13 @@ async fn non_room_claude_consult_respects_global_semaphore_and_preserves_interac
     let seeded = engine.sync_claude_quota_from_cache().unwrap();
     assert!((seeded.five_hour_end - 0.93).abs() < 1e-6);
 
-    // Hold the global Claude semaphore (simulating an in-flight room turn).
-    let held = engine.claude_exec_semaphore().try_acquire_owned().unwrap();
+    // Hold all global Claude semaphore permits (simulating full concurrency across room turns).
+    let held = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(
+            parley_core::rooms::orchestrator::MAX_CONCURRENT_CLAUDE_EXECUTIONS as u32,
+        )
+        .unwrap();
     let sub = engine
         .submit_consult(ConsultRequest {
             vendors: vec![Vendor::Claude],
@@ -1227,7 +1232,12 @@ async fn non_room_claude_consult_respects_global_semaphore_and_preserves_interac
     );
 
     // Cancelling a consult waiting on the semaphore unblocks promptly with Cancelled status.
-    let held2 = engine.claude_exec_semaphore().try_acquire_owned().unwrap();
+    let held2 = engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(
+            parley_core::rooms::orchestrator::MAX_CONCURRENT_CLAUDE_EXECUTIONS as u32,
+        )
+        .unwrap();
     let sub2 = engine
         .submit_consult(ConsultRequest {
             vendors: vec![Vendor::Claude],
@@ -2631,4 +2641,199 @@ fn claude_quota_cache_mode_isolation_legacy_fallback_and_sync_shutdown_nonblocki
         })
         .unwrap();
     assert_eq!(nonblocking_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn claude_trust_file_optimistic_concurrency_retries_and_preserves_external_writes() {
+    use parley_core::claude_sync::{
+        claude_trust_project_key, ensure_claude_folder_trusted_at_file_with_pre_rename_hook,
+    };
+    use parley_core::error::ParleyError;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("OccWorkspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_key = claude_trust_project_key(&ws);
+
+    let assert_no_stray_artifacts = |dir: &std::path::Path| {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.contains(".tmp.") && !name.ends_with(".parley.lock"),
+                "stray temp/lock artifact left behind: {name}"
+            );
+        }
+    };
+
+    // 1. External write (e.g. `claude mcp add` + bumped `numStartups`) between read and rename
+    //    triggers full read-merge-write retry and preserves BOTH external writes and Parley trust.
+    let cfg_merge = tmp.path().join("merge.claude.json");
+    std::fs::write(
+        &cfg_merge,
+        r#"{"numStartups": 10, "mcpServers": {"initial": {}}, "projects": {}}"#,
+    )
+    .unwrap();
+    let mut merge_attempts = Vec::new();
+    let updated = ensure_claude_folder_trusted_at_file_with_pre_rename_hook(
+        &cfg_merge,
+        &ws,
+        |attempt| {
+            merge_attempts.push(attempt);
+            if attempt == 0 {
+                std::fs::write(
+                    &cfg_merge,
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "numStartups": 11,
+                        "mcpServers": {
+                            "initial": {},
+                            "added_by_claude": { "command": "npx" }
+                        },
+                        "projects": {
+                            "C:/OtherRepo": { "hasTrustDialogAccepted": true }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert!(updated);
+    assert_eq!(merge_attempts, vec![0, 1]);
+    let merged_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_merge).unwrap()).unwrap();
+    assert_eq!(merged_val["numStartups"], 11);
+    assert_eq!(merged_val["mcpServers"]["added_by_claude"]["command"], "npx");
+    assert_eq!(
+        merged_val["projects"]["C:/OtherRepo"]["hasTrustDialogAccepted"],
+        true
+    );
+    assert_eq!(
+        merged_val["projects"][&ws_key]["hasTrustDialogAccepted"],
+        true
+    );
+    assert_no_stray_artifacts(tmp.path());
+
+    // 2. Same-length AND identical-mtime mutation is still caught via SHA-256 content hash.
+    let cfg_hash = tmp.path().join("same-len-mtime.claude.json");
+    std::fs::write(&cfg_hash, r#"{"numStartups": 10}"#).unwrap();
+    let orig_mtime = std::fs::metadata(&cfg_hash).unwrap().modified().unwrap();
+    let mut hash_attempts = Vec::new();
+    let updated_hash = ensure_claude_folder_trusted_at_file_with_pre_rename_hook(
+        &cfg_hash,
+        &ws,
+        |attempt| {
+            hash_attempts.push(attempt);
+            if attempt == 0 {
+                std::fs::write(&cfg_hash, r#"{"numStartups": 11}"#).unwrap();
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&cfg_hash)
+                    .and_then(|f| f.set_modified(orig_mtime));
+            }
+        },
+    )
+    .unwrap();
+    assert!(updated_hash);
+    assert_eq!(hash_attempts, vec![0, 1]);
+    let hash_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_hash).unwrap()).unwrap();
+    assert_eq!(hash_val["numStartups"], 11);
+    assert_eq!(hash_val["projects"][&ws_key]["hasTrustDialogAccepted"], true);
+    assert_no_stray_artifacts(tmp.path());
+
+    // 3. Previously non-existent file created externally before rename -> retries and merges
+    //    rather than clobbering the newly created config.
+    let cfg_created = tmp.path().join("created-race.claude.json");
+    let mut created_attempts = Vec::new();
+    let updated_created = ensure_claude_folder_trusted_at_file_with_pre_rename_hook(
+        &cfg_created,
+        &ws,
+        |attempt| {
+            created_attempts.push(attempt);
+            if attempt == 0 {
+                std::fs::write(
+                    &cfg_created,
+                    r#"{"numStartups": 1, "oauthAccount": {"email": "dev@example.com"}}"#,
+                )
+                .unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert!(updated_created);
+    assert_eq!(created_attempts, vec![0, 1]);
+    let created_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_created).unwrap()).unwrap();
+    assert_eq!(created_val["oauthAccount"]["email"], "dev@example.com");
+    assert_eq!(
+        created_val["projects"][&ws_key]["hasTrustDialogAccepted"],
+        true
+    );
+    assert_no_stray_artifacts(tmp.path());
+
+    // 4. External writer concurrently trusts the same workspace -> retry sees already-trusted
+    //    and returns Ok(false) without writing or clobbering external fields.
+    let cfg_already = tmp.path().join("already-trusted-race.claude.json");
+    std::fs::write(&cfg_already, r#"{"numStartups": 5}"#).unwrap();
+    let mut already_attempts = Vec::new();
+    let updated_already = ensure_claude_folder_trusted_at_file_with_pre_rename_hook(
+        &cfg_already,
+        &ws,
+        |attempt| {
+            already_attempts.push(attempt);
+            if attempt == 0 {
+                std::fs::write(
+                    &cfg_already,
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "numStartups": 6,
+                        "externalTag": "kept",
+                        "projects": {
+                            &ws_key: { "hasTrustDialogAccepted": true }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert!(!updated_already);
+    assert_eq!(already_attempts, vec![0]);
+    let already_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_already).unwrap()).unwrap();
+    assert_eq!(already_val["externalTag"], "kept");
+    assert_eq!(already_val["numStartups"], 6);
+    assert_no_stray_artifacts(tmp.path());
+
+    // 5. Persistent external modifications across all 5 attempts return Conflict cleanly without
+    //    clobbering the external writer's latest content or leaving temp/lock artifacts.
+    let cfg_exhaust = tmp.path().join("exhaust.claude.json");
+    std::fs::write(&cfg_exhaust, r#"{"numStartups": 99}"#).unwrap();
+    let mut exhaust_attempts = Vec::new();
+    let err = ensure_claude_folder_trusted_at_file_with_pre_rename_hook(
+        &cfg_exhaust,
+        &ws,
+        |attempt| {
+            exhaust_attempts.push(attempt);
+            std::fs::write(&cfg_exhaust, format!(r#"{{"numStartups": {}}}"#, 100 + attempt))
+                .unwrap();
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ParleyError::Conflict(_)),
+        "expected Conflict after 5 concurrent modification attempts, got: {err:?}"
+    );
+    assert_eq!(exhaust_attempts, vec![0, 1, 2, 3, 4]);
+    let final_exhaust: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_exhaust).unwrap()).unwrap();
+    assert_eq!(
+        final_exhaust["numStartups"], 104,
+        "external writer's latest update must not be clobbered"
+    );
+    assert!(final_exhaust.get("projects").is_none());
+    assert_no_stray_artifacts(tmp.path());
 }

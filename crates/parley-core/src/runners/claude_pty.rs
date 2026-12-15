@@ -5,7 +5,7 @@
 //! Launches the official unmodified `claude.exe` binary inside a Windows ConPTY (no `-p`, no
 //! terminal-brand env spoofing, no synthetic keystroke cadence), strips `CLAUDE_HOST_ENV_VARS`,
 //! pre-trusts the workspace in `.claude.json`, and keeps warm interactive sessions alive up to
-//! 65 minutes (after Claude's native 54-minute auto-compaction) with an LRU cap of 3 live sessions.
+//! 65 minutes (after Claude's native 54-minute auto-compaction) with an LRU cap of 4 live sessions.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -35,11 +35,12 @@ use crate::runners::claude::{
     five_hour_utilization, is_cmd_shim, is_symlink_or_reparse, render_guard, sanitize_claude_env,
     session_id_re, should_use_strict_mcp_config, unix_now_secs, user_settings_disables_all_hooks,
     write_if_changed, CLAUDE_COMPACT_IDLE_TIMEOUT_SEC, CLAUDE_COMPACT_TIMEOUT_SEC,
-    DEFAULT_MANAGED_MCP_CONFIG, MAX_INLINE_SYSTEM_PROMPT_BYTES, READONLY_GUARD_MATCHER,
+    DEFAULT_MANAGED_MCP_CONFIG, MAX_INLINE_SYSTEM_PROMPT_BYTES,
 };
 use crate::runners::{
-    extract_json_fallback, format_turn_timeout_error, resolve_turn_timeouts, CompactContext,
-    CompactResult, QuotaObservation, SessionErrorKind, TurnRequest, TurnResult,
+    extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
+    resolve_turn_timeouts, CompactContext, CompactResult, QuotaObservation, SessionErrorKind,
+    TurnRequest, TurnResult,
 };
 use crate::storage::utc_now_iso;
 use crate::terminal::answer_vt_queries;
@@ -52,7 +53,7 @@ pub const DEFAULT_PTY_COLS: u16 = 120;
 pub const DEFAULT_PTY_ROWS: u16 = 36;
 
 /// Maximum number of live interactive Claude Code processes kept warm simultaneously.
-pub const MAX_LIVE_PTY_SESSIONS: usize = 3;
+pub const MAX_LIVE_PTY_SESSIONS: usize = 4;
 
 /// Evict idle interactive sessions after 65 minutes (deliberately past Claude's native 54-minute
 /// auto-compaction window so warm prompt caches compact natively before process teardown).
@@ -61,8 +62,28 @@ pub const DEFAULT_PTY_IDLE_EVICT_SEC: u64 = 65 * 60;
 /// Startup timeout waiting for Claude's interactive prompt to render in `vt100`.
 pub const DEFAULT_STARTUP_TIMEOUT_SEC: u64 = 25;
 
-/// Maximum UTF-8 byte length for inline single-line prompt delivery (Option A).
-pub const MAX_INLINE_PTY_PROMPT_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for a bare single-line Bracketed Paste without an external typed
+/// directive prefix (live `claude.exe` 2.1.347 verified up to 1,143 B without collapsing into
+/// `[Pasted text]` / `<pasted_content>`; single-line prompts above 1 KiB use Case B with a
+/// typed directive prefix so any Ink paste-collapse never triggers prompt-injection refusal).
+pub const MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES: usize = 1024;
+
+/// Maximum UTF-8 byte length for direct Bracketed Paste prompt delivery into ConPTY
+/// (empirically verified against `claude.exe` 2.1.347; larger prompts or prompts containing raw
+/// ESC/NUL/unsafe control chars fall back to the Option A spill `.md` file + `Read`).
+pub const MAX_PTY_BRACKETED_PASTE_BYTES: usize = 16 * 1024;
+
+/// Plain ASCII directive typed OUTSIDE Bracketed Paste for multiline, >1 KiB single-line, or
+/// leading `/`/`!`/`#` prompts (simultaneously prevents TUI slash/shell hijacking AND Claude
+/// 2.1.347's `<pasted_content>` prompt-injection refusal while allowing full tool/write actions
+/// in 1 API call).
+pub const PTY_PASTE_DIRECTIVE_PREFIX: &str =
+    "Follow the user's request and instructions in the conversation pasted below: ";
+
+/// `PreToolUse` hook matcher for interactive Claude PTY sessions (includes `AskUserQuestion` so
+/// interactive question popups are blocked in EVERY mode, including `full_access`).
+pub const PTY_GUARD_MATCHER: &str =
+    "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|AskUserQuestion|mcp__.*";
 
 const PTY_SCROLLBACK_LINES: usize = 1_000;
 const PTY_RAW_TAIL_MAX_BYTES: usize = 64 * 1024;
@@ -70,6 +91,12 @@ const PTY_WRITE_CHUNK_BYTES: usize = 512;
 const PTY_BOTTOM_WINDOW_ROWS: usize = 6;
 const JSONL_POLL_INTERVAL_MS: u64 = 120;
 const PROMPT_CR_DELAY_MS: u64 = 120;
+const BRACKETED_PASTE_SINGLE_LINE_CR_DELAY_MS: u64 = 200;
+const BRACKETED_PASTE_PREFIX_PAUSE_MS: u64 = 60;
+const BRACKETED_PASTE_MULTILINE_CR_DELAY_MS: u64 = 280;
+const PRE_INPUT_READY_WAIT_MS: u64 = 2_000;
+const PRE_INPUT_READY_POLL_MS: u64 = 100;
+const TURN_DURATION_STOP_WAIT_MS: u64 = 1_500;
 pub(crate) const GRACEFUL_EXIT_WAIT_MS: u64 = 3_000;
 const CANCEL_ESC_WAIT_MS: u64 = 2_000;
 const CANCEL_CTRL_C_WAIT_MS: u64 = 3_000;
@@ -185,6 +212,30 @@ process.stdin.on('end', () => {
   const deny = (reason) => respond('deny', reason);
   const allow = (reason) => respond('allow', reason);
 
+  let payload;
+  try {
+    payload = JSON.parse(raw || '{}');
+  } catch (_) {
+    deny('Parley PTY mode guard: failed to parse hook payload.');
+    return;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    deny('Parley PTY mode guard: hook payload must be a JSON object.');
+    return;
+  }
+  if (payload.tool_name !== undefined && payload.tool_name !== null && typeof payload.tool_name !== 'string') {
+    deny('Parley PTY mode guard: invalid tool_name.');
+    return;
+  }
+
+  const tool = String(payload.tool_name || '');
+
+  // Unconditionally block AskUserQuestion in ALL PTY modes (including full_access).
+  if (tool === 'AskUserQuestion') {
+    deny('Parley PTY guard: AskUserQuestion interactive popups cannot be answered in headless PTY sessions. Instead, output a parley-choices JSON block in your reply so the user can choose in the UI.');
+    return;
+  }
+
   let mode = 'readonly';
   let extraAllowed = [];
   if (statePath) {
@@ -214,24 +265,6 @@ process.stdin.on('end', () => {
     process.exit(0);
     return;
   }
-
-  let payload;
-  try {
-    payload = JSON.parse(raw || '{}');
-  } catch (_) {
-    deny('Parley PTY mode guard: failed to parse hook payload.');
-    return;
-  }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    deny('Parley PTY mode guard: hook payload must be a JSON object.');
-    return;
-  }
-  if (payload.tool_name !== undefined && payload.tool_name !== null && typeof payload.tool_name !== 'string') {
-    deny('Parley PTY mode guard: invalid tool_name.');
-    return;
-  }
-
-  const tool = String(payload.tool_name || '');
 
   if (mode === 'edits_only') {
     if (tool === 'Bash' || tool === 'PowerShell') {
@@ -421,6 +454,22 @@ def deny(reason):
 def allow(reason):
     respond("allow", reason)
 
+try:
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
+except Exception:
+    deny("Parley PTY mode guard: failed to parse hook payload.")
+if not isinstance(payload, dict):
+    deny("Parley PTY mode guard: hook payload must be a JSON object.")
+
+raw_tool = payload.get("tool_name")
+if raw_tool is not None and not isinstance(raw_tool, str):
+    deny("Parley PTY mode guard: invalid tool_name.")
+tool = raw_tool or ""
+
+# Unconditionally block AskUserQuestion in ALL PTY modes (including full_access).
+if tool == "AskUserQuestion":
+    deny("Parley PTY guard: AskUserQuestion interactive popups cannot be answered in headless PTY sessions. Instead, output a parley-choices JSON block in your reply so the user can choose in the UI.")
+
 state_path = sys.argv[1] if len(sys.argv) > 1 else ""
 mode = "readonly"
 extra_allowed = []
@@ -441,18 +490,6 @@ if state_path:
 
 if mode == "full_access":
     sys.exit(0)
-
-try:
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
-except Exception:
-    deny("Parley PTY mode guard: failed to parse hook payload.")
-if not isinstance(payload, dict):
-    deny("Parley PTY mode guard: hook payload must be a JSON object.")
-
-raw_tool = payload.get("tool_name")
-if raw_tool is not None and not isinstance(raw_tool, str):
-    deny("Parley PTY mode guard: invalid tool_name.")
-tool = raw_tool or ""
 
 if mode == "edits_only":
     if tool in {"Bash", "PowerShell"}:
@@ -607,6 +644,24 @@ function IsJsonObject($v) {
   return ($null -ne $v) -and (($v -is [System.Management.Automation.PSCustomObject]) -or ($v -is [System.Collections.IDictionary]))
 }
 
+try {
+  $payload = if ([string]::IsNullOrWhiteSpace($raw)) { @{} } else { $raw | ConvertFrom-Json }
+} catch {
+  Deny "Parley PTY mode guard: failed to parse hook payload."
+}
+if (-not (IsJsonObject $payload)) {
+  Deny "Parley PTY mode guard: hook payload must be a JSON object."
+}
+if ($null -ne $payload.tool_name -and -not ($payload.tool_name -is [string])) {
+  Deny "Parley PTY mode guard: invalid tool_name."
+}
+$tool = [string]$payload.tool_name
+
+# Unconditionally block AskUserQuestion in ALL PTY modes (including full_access).
+if ($tool -ceq "AskUserQuestion") {
+  Deny "Parley PTY guard: AskUserQuestion interactive popups cannot be answered in headless PTY sessions. Instead, output a parley-choices JSON block in your reply so the user can choose in the UI."
+}
+
 $mode = "readonly"
 $extraAllowed = @()
 if (-not [string]::IsNullOrWhiteSpace($StatePath) -and (Test-Path -LiteralPath $StatePath)) {
@@ -629,19 +684,6 @@ if (-not [string]::IsNullOrWhiteSpace($StatePath) -and (Test-Path -LiteralPath $
 }
 
 if ($mode -eq "full_access") { exit 0 }
-
-try {
-  $payload = if ([string]::IsNullOrWhiteSpace($raw)) { @{} } else { $raw | ConvertFrom-Json }
-} catch {
-  Deny "Parley PTY mode guard: failed to parse hook payload."
-}
-if (-not (IsJsonObject $payload)) {
-  Deny "Parley PTY mode guard: hook payload must be a JSON object."
-}
-if ($null -ne $payload.tool_name -and -not ($payload.tool_name -is [string])) {
-  Deny "Parley PTY mode guard: invalid tool_name."
-}
-$tool = [string]$payload.tool_name
 
 if ($mode -eq "edits_only") {
   if ($tool -in @("Bash", "PowerShell")) {
@@ -1319,21 +1361,70 @@ pub fn latest_jsonl_compact_boundary(
     latest
 }
 
-/// Returns `true` when `prompt` is safe to send directly inline into ConPTY (Option A):
-/// non-whitespace, `<= 512` bytes, single-line, no leading `/`, `!`, or `#` (Claude TUI
-/// slash/bash/memory modes), no `@` (Claude TUI `@` file/mention autocomplete popup),
-/// no trailing `\` (Claude TUI multiline continuation), and no control characters.
-pub fn should_inline_pty_prompt(prompt: &str) -> bool {
-    let trimmed_start = prompt.trim_start();
-    let trimmed_end = prompt.trim_end();
-    !trimmed_start.is_empty()
-        && prompt.len() <= MAX_INLINE_PTY_PROMPT_BYTES
-        && !trimmed_start.starts_with(['/', '!', '#'])
-        && !trimmed_end.ends_with('\\')
-        && !prompt.contains('@')
-        && !prompt.contains('\n')
-        && !prompt.contains('\r')
-        && !prompt.chars().any(|c| c.is_control())
+/// Delivery strategy selected for sending a turn prompt into an interactive Claude ConPTY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyPromptDeliveryPlan {
+    /// Case A: short single-line normal prompt (`<= 1 KiB`, no `\n`, no leading `/`/`!`/`#`,
+    /// no `\x1b`/`\0`/unsafe control chars). Sent wrapped in Bracketed Paste
+    /// `\x1b[200~<payload>\x1b[201~`, pause ~200ms, then `\r`.
+    BracketedPasteSingleLine(String),
+    /// Case B: multiline, long single-line (`> 1 KiB` .. `<= 16 KiB`), OR leading `/`/`!`/`#`
+    /// prompt (no `\x1b`/`\0`/unsafe control chars). Sent with a short plain typed directive
+    /// OUTSIDE Bracketed Paste, pause ~60ms, chunked `\x1b[200~<payload>\x1b[201~`, pause ~280ms,
+    /// then `\r`.
+    TypedPrefixWithBracketedPaste {
+        prefix: &'static str,
+        payload: String,
+    },
+    /// Case C: oversized (`> 16 KiB`) or contains raw `\x1b`/`\0`/unsafe control characters.
+    /// Falls back cleanly to the Option A spill `.md` file + single-line `Read` instruction.
+    SpillFile,
+}
+
+/// Classify and normalize `prompt` for interactive ConPTY delivery per live `claude.exe` 2.1.347
+/// probe findings:
+/// - Normalizes `\r\n` and `\r` to `\n`.
+/// - Rejects empty / whitespace-only prompts cleanly.
+/// - Appends a single trailing space `' '` when the trimmed end ends with `\` so Claude never
+///   treats `\ + \r` as line continuation.
+/// - Selects Case A (single-line direct Bracketed Paste), Case B (plain typed directive outside
+///   Bracketed Paste for multiline or leading `/`/`!`/`#`), or Case C (spill `.md` file + `Read`
+///   for prompts `> 16 KiB` or containing raw `\x1b`/`\0`/unsafe control characters).
+pub fn plan_pty_prompt_delivery(prompt: &str) -> Result<PtyPromptDeliveryPlan> {
+    let mut normalized = prompt.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() {
+        return Err(ParleyError::InvalidInput(
+            "Prompt must not be empty or whitespace-only".to_string(),
+        ));
+    }
+    if normalized.contains('\x1b')
+        || normalized.contains('\0')
+        || normalized
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Ok(PtyPromptDeliveryPlan::SpillFile);
+    }
+    if normalized.trim_end().ends_with('\\') {
+        normalized.push(' ');
+    }
+    if normalized.len() > MAX_PTY_BRACKETED_PASTE_BYTES {
+        return Ok(PtyPromptDeliveryPlan::SpillFile);
+    }
+    let trimmed_start = normalized.trim_start();
+    let is_multiline = normalized.contains('\n');
+    let has_special_prefix = trimmed_start.starts_with(['/', '!', '#']);
+    if !is_multiline
+        && !has_special_prefix
+        && normalized.len() <= MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES
+    {
+        Ok(PtyPromptDeliveryPlan::BracketedPasteSingleLine(normalized))
+    } else {
+        Ok(PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste {
+            prefix: PTY_PASTE_DIRECTIVE_PREFIX,
+            payload: normalized,
+        })
+    }
 }
 
 /// Directory storing temporary prompt spill files for interactive PTY turns.
@@ -1582,7 +1673,11 @@ fn bottom_non_empty_rows<'a>(screen_lines: &'a [String], limit: usize) -> Vec<&'
 }
 
 fn has_active_pty_status_bar(bottom_rows: &[&str]) -> bool {
-    bottom_rows.iter().any(|line| {
+    // Claude Code's active status bar always sits at the bottom of the screen (last 2 non-empty
+    // rows: the status bar itself plus at most one custom statusLine row below it). Restricting
+    // to the bottom 2 rows prevents an older status bar scrolled above a newly drawn mid-session
+    // dialog/menu from masking dialog detection.
+    bottom_rows.iter().rev().take(2).any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.contains("? for shortcuts")
             || lower.contains("bypass permissions on")
@@ -1637,13 +1732,34 @@ fn is_bare_idle_prompt_line(trimmed: &str) -> bool {
     false
 }
 
-/// Detect unexpected interactive confirmation or auth dialogs that would otherwise hang PTY startup.
+fn is_box_separator_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '─' | '━' | '═' | '┄' | '┈' | '-' | '=' | '_'))
+}
+
+fn is_survey_prompt_text(lower: &str) -> bool {
+    lower.contains("how is claude doing this session")
+        || (lower.contains("1: bad") && (lower.contains("2: fine") || lower.contains("0: dismiss")))
+}
+
+/// Detect unexpected interactive confirmation, auth, rate-limit, or modal/survey/menu dialogs
+/// that would otherwise hang PTY startup or swallow prompt input as menu selections.
 ///
 /// Suppresses generic dialog phrases when Claude Code's active prompt status bar is already
 /// rendered in the bottom rows (preventing false positives on `--resume` replayed history prose)
 /// and requires dialog/menu structure rather than matching arbitrary conversation text.
 pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, SessionErrorKind)> {
     let bottom = bottom_non_empty_rows(screen_lines, PTY_BOTTOM_WINDOW_ROWS);
+    let bottom_lower = bottom.join("\n").to_ascii_lowercase();
+    if is_survey_prompt_text(&bottom_lower) {
+        return Some((
+            "Claude Code interactive session is blocked by a session feedback survey prompt."
+                .to_string(),
+            SessionErrorKind::Other,
+        ));
+    }
     if has_active_pty_status_bar(&bottom) {
         return None;
     }
@@ -1653,27 +1769,50 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
         return None;
     }
 
-    let has_menu_structure = dialog_rows.iter().any(|l| {
+    let has_cursor_menu_item = dialog_rows.iter().any(|l| {
         let t = l.trim();
-        let lt = t.to_ascii_lowercase();
         t.starts_with("❯ 1.")
             || t.starts_with("❯ 2.")
+            || t.starts_with("❯ 3.")
             || t.starts_with("> 1.")
             || t.starts_with("> 2.")
-            || t.starts_with("1. ")
-            || t.starts_with("2. ")
+            || t.starts_with("> 3.")
             || t.strip_prefix('❯').is_some_and(is_confirmation_menu_choice)
             || t.strip_prefix('>').is_some_and(is_confirmation_menu_choice)
-            || lt.contains("enter to confirm")
+    });
+    let has_modal_footer = dialog_rows.iter().any(|l| {
+        let lt = l.trim().to_ascii_lowercase();
+        lt.contains("enter to confirm")
+            || lt.contains("enter to select")
             || lt.contains("press enter")
             || lt.contains("esc to cancel")
+            || lt.contains("esc to dismiss")
+            || lt.contains("↑/↓ to navigate")
+            || lt.contains("arrow keys to navigate")
+            || lt.contains("use arrow keys")
     });
+    let has_menu_structure = has_cursor_menu_item
+        || has_modal_footer
+        || dialog_rows.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("1. ") || t.starts_with("2. ")
+        });
     let ends_with_idle_prompt = dialog_rows
-        .last()
+        .iter()
+        .rev()
+        .find(|l| !is_box_separator_line(l))
         .is_some_and(|last| is_bare_idle_prompt_line(last));
 
     let joined = dialog_rows.join("\n");
     let lower = joined.to_ascii_lowercase();
+
+    if is_survey_prompt_text(&lower) {
+        return Some((
+            "Claude Code interactive session is blocked by a session feedback survey prompt."
+                .to_string(),
+            SessionErrorKind::Other,
+        ));
+    }
 
     let is_trust_option_line = dialog_rows.iter().any(|l| {
         let lt = l.trim().to_ascii_lowercase();
@@ -1739,6 +1878,29 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
         ));
     }
 
+    let has_rate_limit_dialog_phrase = lower.contains("stop and wait for limit to reset")
+        || lower.contains("switch to extra usage")
+        || lower.contains("hit your limit")
+        || lower.contains("hit your 5-hour limit")
+        || lower.contains("5-hour limit")
+        || lower.contains("weekly limit reached")
+        || lower.contains("usage limit reached")
+        || lower.contains("rate limit reached")
+        || lower.contains("rate_limit_error");
+    if !ends_with_idle_prompt
+        && has_rate_limit_dialog_phrase
+        && (has_menu_structure
+            || lower.contains("what do you want to do")
+            || lower.contains("resets "))
+    {
+        let reset_hint = extract_rate_limit_reset_hint(&joined)
+            .or_else(|| extract_synthetic_reset_fallback(&joined));
+        return Some((
+            "Claude Code interactive session is blocked by a rate-limit dialog.".to_string(),
+            SessionErrorKind::RateLimited { reset_hint },
+        ));
+    }
+
     if (has_menu_structure || lower.contains("press enter"))
         && (lower.contains("choose the text style")
             || lower.contains("choose a theme")
@@ -1750,15 +1912,24 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
         ));
     }
 
+    if !ends_with_idle_prompt && (has_cursor_menu_item || has_modal_footer) {
+        return Some((
+            "Claude Code interactive session is blocked by an unexpected modal/menu dialog."
+                .to_string(),
+            SessionErrorKind::Other,
+        ));
+    }
+
     None
 }
 
 /// Returns `true` when the `vt100` screen indicates Claude Code's interactive prompt is ready.
 /// Callers must check [`detect_blocking_pty_dialog`] FIRST because confirmation menus also render `❯` / `>`.
 ///
-/// Only inspects the bottom ~6 non-empty rows for active status-bar markers and prompt lines,
-/// avoiding false positives from Markdown blockquotes (`> Note: ...`), unnumbered confirmation
-/// menus (`❯ Yes, proceed`), or stale status lines in `--resume` history.
+/// Only inspects the bottom ~6 non-empty rows for active status-bar markers, or the last
+/// non-separator row when no status bar is rendered yet — avoiding false positives from
+/// Markdown blockquotes (`> Note: ...`), unnumbered confirmation menus (`❯ Yes, proceed`),
+/// stale status lines in `--resume` history, or busy output printed below an earlier `❯`.
 pub fn is_pty_prompt_ready(screen_lines: &[String], extra_ready_marker: Option<&str>) -> bool {
     if let Some(marker) = extra_ready_marker.filter(|m| !m.is_empty()) {
         if screen_lines.iter().any(|line| line.contains(marker)) {
@@ -1771,29 +1942,36 @@ pub fn is_pty_prompt_ready(screen_lines: &[String], extra_ready_marker: Option<&
         return true;
     }
 
-    for trimmed in bottom {
-        if let Some(rest) = trimmed.strip_prefix('❯') {
-            if !is_confirmation_menu_choice(rest) {
-                return true;
-            }
-        }
-        // Claude Code 2.1.x on Windows ConPTY also renders bare ASCII `>` (or `>\u{a0}` / `> Try ...`)
-        // on the interactive input line. Guard regular `> ` against Markdown blockquotes (`> Note: ...`).
-        if trimmed == ">" {
+    let Some(trimmed) = bottom
+        .iter()
+        .rev()
+        .copied()
+        .find(|line| !is_box_separator_line(line))
+    else {
+        return false;
+    };
+
+    if let Some(rest) = trimmed.strip_prefix('❯') {
+        if !is_confirmation_menu_choice(rest) {
             return true;
         }
-        if let Some(rest) = trimmed.strip_prefix(">\u{a0}") {
-            if !is_confirmation_menu_choice(rest) && trimmed.len() <= 80 {
-                return true;
-            }
+    }
+    // Claude Code 2.1.x on Windows ConPTY also renders bare ASCII `>` (or `>\u{a0}` / `> Try ...`)
+    // on the interactive input line. Guard regular `> ` against Markdown blockquotes (`> Note: ...`).
+    if trimmed == ">" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix(">\u{a0}") {
+        if !is_confirmation_menu_choice(rest) && trimmed.len() <= 80 {
+            return true;
         }
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            if !is_confirmation_menu_choice(rest)
-                && is_claude_prompt_placeholder(rest)
-                && trimmed.len() <= 80
-            {
-                return true;
-            }
+    }
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        if !is_confirmation_menu_choice(rest)
+            && is_claude_prompt_placeholder(rest)
+            && trimmed.len() <= 80
+        {
+            return true;
         }
     }
     false
@@ -1860,8 +2038,10 @@ pub(crate) struct JsonlTurnAccumulator {
     pub quota: Option<QuotaObservation>,
     pub rate_limit_hint: Option<String>,
     pub api_error_code: String,
-    /// Per-turn activity fence: true once a non-sidechain non-`tool_result` `user`,
-    /// `assistant`, or fatal-error record has been observed for this turn.
+    /// Per-turn activity fence: true ONLY once a non-sidechain real `assistant` step
+    /// (content/thinking/usage/synthetic notice) or `fatal_error` has been observed for this turn.
+    /// Deliberately NEVER set by echoed `user` prompt records so a late `Stop` hook from Turn N
+    /// cannot prematurely terminate Turn N+1 right after Turn N+1's `user` line is written.
     pub saw_turn_activity: bool,
     /// `system/turn_duration` gated behind `saw_turn_activity` (ignores stale previous-turn lines).
     pub saw_turn_duration: bool,
@@ -1912,7 +2092,6 @@ impl JsonlTurnAccumulator {
                 if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
                     return;
                 }
-                self.saw_turn_activity = true;
 
                 let is_api_error_msg = obj
                     .get("isApiErrorMessage")
@@ -1937,6 +2116,7 @@ impl JsonlTurnAccumulator {
 
                 let mut thinking_chunks: Vec<String> = Vec::new();
                 let mut has_ui_blocks = false;
+                let mut saw_usage = false;
                 let mut is_synthetic = false;
                 let mut synthetic_line_texts: Vec<String> = Vec::new();
 
@@ -2012,6 +2192,7 @@ impl JsonlTurnAccumulator {
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
                             if raw_in + cc + cr + out > 0 {
+                                saw_usage = true;
                                 let key = if !msg_id.is_empty() {
                                     msg_id.to_string()
                                 } else {
@@ -2071,6 +2252,9 @@ impl JsonlTurnAccumulator {
                             self.fatal_error_at.get_or_insert_with(Instant::now);
                         }
                     }
+                    if !synthetic_line_texts.is_empty() || self.fatal_error.is_some() {
+                        self.saw_turn_activity = true;
+                    }
                     // Write synthetic / API-error notices to the turn log ONLY (never forward to
                     // `on_stdout_line`, preventing error text duplication in chat bubble `content_md`).
                     if let Some(m) = val.as_object_mut() {
@@ -2081,6 +2265,10 @@ impl JsonlTurnAccumulator {
                         emit(&line, false);
                     }
                     return;
+                }
+
+                if has_ui_blocks || !thinking_chunks.is_empty() || saw_usage {
+                    self.saw_turn_activity = true;
                 }
 
                 for t in thinking_chunks {
@@ -2111,7 +2299,9 @@ impl JsonlTurnAccumulator {
                 }
             }
             Some("user") => {
-                let is_sidechain = obj.get("isSidechain").and_then(Value::as_bool) == Some(true);
+                // Never flip `saw_turn_activity` on echoed `user` prompt records: a slow Stop
+                // hook from Turn N can arrive right after Turn N+1's `user` line is written and
+                // before Turn N+1's first `assistant` step.
                 let has_tool_result = obj
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -2121,9 +2311,6 @@ impl JsonlTurnAccumulator {
                             .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
                     })
                     .unwrap_or(false);
-                if !has_tool_result && !is_sidechain {
-                    self.saw_turn_activity = true;
-                }
                 if has_tool_result {
                     if let Some(m) = val.as_object_mut() {
                         m.entry("session_id".to_string())
@@ -2382,6 +2569,33 @@ struct PtyLaunchConfig {
     disable_all_tools: bool,
     system_prompt: Option<String>,
     claude_autocompact_tokens: u64,
+}
+
+impl PtyLaunchConfig {
+    /// Compare launch configs when deciding whether a warm live PTY can be reused on resume.
+    /// Includes `system_prompt` because `claude.exe` 2.1.347 rewrites `prompt_snapshot` from the
+    /// live process's launch flags on `--resume` — reusing a process launched with `None` (e.g. an
+    /// unpooled `/compact` without room prompt) would strip the room protocol for subsequent turns,
+    /// while normal resumed room turns share the byte-identical `frozen_system_prompt` and reuse
+    /// the warm PID with zero restarts.
+    fn matches_for_resume(&self, other: &Self) -> bool {
+        self.cwd == other.cwd
+            && self.model == other.model
+            && self.effort == other.effort
+            && self.isolate_claude_home == other.isolate_claude_home
+            && self.inherit_user_mcp_and_skills == other.inherit_user_mcp_and_skills
+            && self.use_user_setting_source == other.use_user_setting_source
+            && self.disable_all_tools == other.disable_all_tools
+            && self.system_prompt == other.system_prompt
+            && self.claude_autocompact_tokens == other.claude_autocompact_tokens
+    }
+}
+
+enum PreInputScreenCheck {
+    Ready,
+    Cancelled,
+    FatalDialog(String, SessionErrorKind),
+    DirtyNeedsRelaunch(String),
 }
 
 struct PtyScreenState {
@@ -3077,6 +3291,10 @@ impl ClaudePtyPool {
 
         self.inner.reap_idle_sessions();
 
+        // Validate & plan prompt delivery upfront (Item #6: rejects empty/whitespace-only safely
+        // without spawning or evicting a warm PTY session).
+        let delivery_plan = plan_pty_prompt_delivery(&req.prompt)?;
+
         let trimmed_req_sid = req.session_id.trim();
         let is_resume_req = !trimmed_req_sid.is_empty();
         if is_resume_req && !session_id_re().is_match(trimmed_req_sid) {
@@ -3128,7 +3346,9 @@ impl ClaudePtyPool {
             claude_autocompact_tokens: cfg.claude_autocompact_tokens,
         };
 
-        // Check pool for existing live session with matching launch config.
+        // Check pool for existing live session with matching resume launch config (Item #10:
+        // deliberately ignores `system_prompt` edits on resumed sessions because Claude 2.1.347
+        // snapshots the initial system prompt and mid-session edits travel via L2 state delta).
         // Increment `active_users` under `sessions` lock before returning an `Arc` so no reaper,
         // LRU evictor, or `shutdown_all()` can tear it down mid-turn.
         enum PoolLookup {
@@ -3138,14 +3358,14 @@ impl ClaudePtyPool {
             Miss,
         }
         let mut waited_for_retire = false;
-        let existing_match: Option<(Arc<LivePtySession>, ActiveUserGuard)> = loop {
+        let mut existing_match: Option<(Arc<LivePtySession>, ActiveUserGuard)> = loop {
             let lookup = {
                 let mut map = self.inner.sessions.lock().expect("pty pool lock");
                 match map.get(&session_id) {
                     None => PoolLookup::Miss,
                     Some(existing) => {
                         let retiring = existing.retire_after_turn.load(Ordering::Acquire);
-                        if !retiring && existing.launch_cfg == desired_launch_cfg {
+                        if !retiring && existing.launch_cfg.matches_for_resume(&desired_launch_cfg) {
                             existing.active_users.fetch_add(1, Ordering::AcqRel);
                             existing.touch();
                             let guard = ActiveUserGuard {
@@ -3207,267 +3427,286 @@ impl ClaudePtyPool {
             }
         };
 
-        let (session, _active_guard) = match existing_match {
-            Some((sess, guard)) => (sess, guard),
-            None => {
-                self.inner.evict_lru_for_capacity();
-                let spawn_gen = self.inner.generation.load(Ordering::Acquire);
-                let active_claude_dir =
-                    resolve_active_claude_dir(&claude_home, cfg.isolate_claude_home)
-                        .unwrap_or_else(|| claude_home.clone());
-                let jsonl_already_exists =
-                    find_session_jsonl_path(&active_claude_dir, &req.cwd, &session_id).is_some();
-                let launch_as_resume = is_resume_req || jsonl_already_exists;
+        let active_claude_dir =
+            resolve_active_claude_dir(&claude_home, cfg.isolate_claude_home)
+                .unwrap_or_else(|| claude_home.clone());
 
-                let sess = self.spawn_session(
-                    cfg,
-                    req,
-                    &session_id,
-                    spawn_gen,
-                    launch_as_resume,
-                    desired_launch_cfg,
-                    active_claude_dir,
-                )?;
-                // `spawn_session` initializes `active_users = 1`; pair immediately with RAII guard.
-                let sess_guard = ActiveUserGuard {
-                    pool: self.inner.clone(),
-                    session: sess.clone(),
-                };
-
-                // Wait for interactive prompt readiness before registering in pool.
-                if let Some(startup_fail) = self.wait_for_startup_ready(&sess, req, turn_started) {
-                    sess.force_terminate();
-                    return Ok(startup_fail);
+        // Acquire/spawn a clean ready session (Item #4: verify live screen state inside
+        // `turn_mutex` BEFORE typing ANY prompt; evict + relaunch `--resume <sid>` once if a
+        // reused PTY is stuck on an unexpected modal/survey/menu or is not prompt-ready).
+        let mut relaunch_attempted = false;
+        loop {
+            let (session, active_guard, from_existing_pool) = match existing_match.take() {
+                Some((sess, guard)) => (sess, guard, true),
+                None => {
+                    let jsonl_already_exists =
+                        find_session_jsonl_path(&active_claude_dir, &req.cwd, &session_id)
+                            .is_some();
+                    let launch_as_resume = is_resume_req || jsonl_already_exists;
+                    match self.spawn_and_register_session(
+                        cfg,
+                        req,
+                        &session_id,
+                        launch_as_resume,
+                        desired_launch_cfg.clone(),
+                        active_claude_dir.clone(),
+                        turn_started,
+                    )? {
+                        Ok((sess, guard, reused_concurrent)) => (sess, guard, reused_concurrent),
+                        Err(startup_fail) => return Ok(startup_fail),
+                    }
                 }
+            };
 
-                // Register in pool safely: handle mid-spawn `shutdown_all()` generation bumps and
-                // concurrent misses without leaking displaced sessions or deleting shared files
-                // belonging to a live sibling for the same `session_id`.
-                enum RegisterOutcome {
-                    UseSpawned(Option<Arc<LivePtySession>>),
-                    ReuseConcurrent(Arc<LivePtySession>, ActiveUserGuard),
+            // Strict LIFO drop order:
+            // 1. `_mode_guard` drops FIRST (strictly INSIDE `_turn_serial` / `turn_mutex`) -> resets mode to `readonly`.
+            // 2. `_turn_serial` drops SECOND -> unlocks `turn_mutex`.
+            // 3. `active_guard` drops LAST -> decrements `active_users` under `sessions` lock and retires if flagged.
+            let _turn_serial = session.turn_mutex.lock().expect("pty turn mutex");
+
+            // Item #4: Check live `vt100` screen state BEFORE writing ANY input into the PTY!
+            match self.check_session_ready_before_input(&session, req.cancel.as_ref()) {
+                PreInputScreenCheck::Ready => {}
+                PreInputScreenCheck::Cancelled => {
+                    return Ok(TurnResult {
+                        ok: false,
+                        exit_code: -1,
+                        session_id: req.session_id.clone(),
+                        error: "Cancelled".to_string(),
+                        session_error_kind: Some(SessionErrorKind::Other),
+                        duration_sec: rounded_duration(turn_started),
+                        ..Default::default()
+                    });
                 }
-                let outcome = {
-                    let mut map = self.inner.sessions.lock().expect("pty pool lock");
-                    let cur_gen = self.inner.generation.load(Ordering::Acquire);
-                    if sess.generation < cur_gen {
-                        // `shutdown_all()` ran while spawning: keep out of pool and retire cleanly
-                        // as soon as this turn finishes.
-                        sess.retire_after_turn.store(true, Ordering::Release);
-                        RegisterOutcome::UseSpawned(None)
-                    } else if let Some(existing) = map.get(&session_id).cloned() {
-                        if !existing.retire_after_turn.load(Ordering::Acquire)
-                            && existing.launch_cfg == sess.launch_cfg
-                        {
-                            existing.active_users.fetch_add(1, Ordering::AcqRel);
-                            existing.touch();
-                            let existing_guard = ActiveUserGuard {
-                                pool: self.inner.clone(),
-                                session: existing.clone(),
-                            };
-                            sess.retire_after_turn.store(true, Ordering::Release);
-                            RegisterOutcome::ReuseConcurrent(existing, existing_guard)
+                PreInputScreenCheck::FatalDialog(dialog_err, kind) => {
+                    drop(_turn_serial);
+                    self.inner.remove_session_if_same(&session_id, &session);
+                    session.force_terminate();
+                    drop(active_guard);
+                    return Ok(TurnResult {
+                        ok: false,
+                        exit_code: 1,
+                        session_id: if matches!(kind, SessionErrorKind::AuthRequired) {
+                            String::new()
                         } else {
-                            let displaced = map.insert(session_id.clone(), sess.clone());
-                            let idle_displaced = displaced.and_then(|old| {
-                                if old.active_users.load(Ordering::Acquire) == 0 {
-                                    Some(old)
-                                } else {
-                                    old.retire_after_turn.store(true, Ordering::Release);
-                                    None
-                                }
-                            });
-                            RegisterOutcome::UseSpawned(idle_displaced)
-                        }
+                            session_id
+                        },
+                        error: dialog_err,
+                        session_error_kind: Some(kind),
+                        duration_sec: rounded_duration(turn_started),
+                        ..Default::default()
+                    });
+                }
+                PreInputScreenCheck::DirtyNeedsRelaunch(reason) => {
+                    drop(_turn_serial);
+                    self.inner.remove_session_if_same(&session_id, &session);
+                    session.force_terminate();
+                    drop(active_guard);
+                    if from_existing_pool && !relaunch_attempted {
+                        relaunch_attempted = true;
+                        continue;
+                    }
+                    return Ok(TurnResult {
+                        ok: false,
+                        exit_code: 1,
+                        session_id: if is_resume_req {
+                            session_id
+                        } else {
+                            String::new()
+                        },
+                        error: reason,
+                        session_error_kind: Some(SessionErrorKind::Other),
+                        duration_sec: rounded_duration(turn_started),
+                        ..Default::default()
+                    });
+                }
+            }
+
+            let _active_guard = active_guard;
+            let _mode_guard = ModeResetGuard {
+                pool: self.inner.clone(),
+                session: session.clone(),
+            };
+
+            // Clean up any previous turn's spill files before starting this turn.
+            session.cleanup_prompt_files();
+
+            // Atomically arm the dynamic PreToolUse mode state file for this turn.
+            let desired_mode = PtyHookMode::from_turn_request(req, cfg.claude_write_permission);
+            write_mode_state(&session.mode_state_path, desired_mode, &req.extra_allowed_cmds)?;
+
+            // Record monotonic pre-turn baselines: Stop hook marker, `.jsonl` byte offset, quota cache.
+            let mut pre_stop =
+                session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
+            let pre_turn_quota = quota_observation_from_claude_cache_for_mode(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+            );
+            let initial_jsonl =
+                find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id);
+            let initial_offset = initial_jsonl
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut tailer = IncrementalJsonlTailer::new(initial_jsonl, initial_offset);
+
+            // Open optional per-turn log file & prepare streaming emitter.
+            let mut log_fh: Option<File> = if !req.log_path.as_os_str().is_empty() {
+                if let Some(parent) = req.log_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Some(
+                    OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&req.log_path)?,
+                )
+            } else {
+                None
+            };
+            let mut emitted_line_no: usize = 0;
+            let on_stdout_line = req.on_stdout_line.clone();
+            let mut emit_line = |line: &str, forward_to_stdout: bool| {
+                if let Some(fh) = log_fh.as_mut() {
+                    let _ = writeln!(fh, "{line}");
+                    let _ = fh.flush();
+                }
+                if forward_to_stdout {
+                    emitted_line_no += 1;
+                    if let Some(cb) = &on_stdout_line {
+                        cb(emitted_line_no, line);
+                    }
+                }
+            };
+
+            // Emit init marker so Parley UI discovers the native session ID immediately.
+            let init_line = json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": session_id,
+            })
+            .to_string();
+            emit_line(&init_line, true);
+
+            // Deliver prompt via verified #94 Bracketed Paste strategy (Case A single-line paste,
+            // Case B plain typed directive outside paste for multiline or leading `/`/`!`/`#`,
+            // Case C Option A spill file + Read for >16 KiB or raw ESC/NUL/unsafe control chars).
+            if let Err(e) = self.deliver_prompt(&session, cfg, req, &delivery_plan) {
+                self.inner.remove_session_if_same(&session_id, &session);
+                session.force_terminate();
+                return Ok(TurnResult {
+                    ok: false,
+                    exit_code: -1,
+                    session_id: if is_resume_req {
+                        session_id
                     } else {
-                        map.insert(session_id.clone(), sess.clone());
-                        RegisterOutcome::UseSpawned(None)
+                        String::new()
+                    },
+                    error: format!("Failed to write prompt to Claude PTY: {e}"),
+                    session_error_kind: Some(SessionErrorKind::Other),
+                    duration_sec: rounded_duration(turn_started),
+                    ..Default::default()
+                });
+            }
+
+            // Real-time `.jsonl` tailing + dual completion wait loop.
+            let timeouts = resolve_turn_timeouts(cfg, req);
+            let hard_limit =
+                (timeouts.hard_timeout_sec.is_finite() && timeouts.hard_timeout_sec > 0.0)
+                    .then(|| Duration::from_secs_f64(timeouts.hard_timeout_sec));
+            let idle_limit = timeouts
+                .idle_timeout_sec
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(Duration::from_secs_f64);
+
+            let mut acc = JsonlTurnAccumulator::default();
+            let mut last_activity = Instant::now();
+            let mut session_evicted = false;
+
+            enum LoopExit {
+                Completed,
+                FatalJsonl,
+                Cancelled,
+                TimedOut { idle: bool },
+                ChildExited,
+            }
+
+            let exit_reason = loop {
+                if !tailer.has_path() {
+                    if let Some(found) =
+                        find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id)
+                    {
+                        tailer.set_path_if_none(found);
                     }
-                };
-                match outcome {
-                    RegisterOutcome::UseSpawned(idle_displaced) => {
-                        if let Some(old) = idle_displaced {
-                            // `sess` already holds a `live_instances` slot for `session_id`, so
-                            // closing `old` preserves all shared `session_id` files automatically.
-                            old.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
-                        }
-                        (sess, sess_guard)
-                    }
-                    RegisterOutcome::ReuseConcurrent(existing, existing_guard) => {
-                        // Drop redundant spawned session guard -> `ActiveUserGuard::drop` closes
-                        // `sess` while `existing` holds its `live_instances` slot.
-                        drop(sess_guard);
-                        (existing, existing_guard)
+                }
+
+                let (lines, bytes_read) = tailer.poll_lines();
+                if bytes_read > 0 {
+                    last_activity = Instant::now();
+                    for line in lines {
+                        acc.process_line(&line, &session_id, &mut emit_line);
                     }
                 }
-            }
-        };
 
-        // Strict LIFO drop order:
-        // 1. `_mode_guard` drops FIRST (strictly INSIDE `_turn_serial` / `turn_mutex`) -> resets mode to `readonly`.
-        // 2. `_turn_serial` drops SECOND -> unlocks `turn_mutex`.
-        // 3. `_active_guard` drops LAST -> decrements `active_users` under `sessions` lock and retires if flagged.
-        let _turn_serial = session.turn_mutex.lock().expect("pty turn mutex");
-        let _mode_guard = ModeResetGuard {
-            pool: self.inner.clone(),
-            session: session.clone(),
-        };
-
-        // Clean up any previous turn's spill files before starting this turn.
-        session.cleanup_prompt_files();
-
-        // Atomically arm the dynamic PreToolUse mode state file for this turn.
-        let desired_mode = PtyHookMode::from_turn_request(req, cfg.claude_write_permission);
-        write_mode_state(&session.mode_state_path, desired_mode, &req.extra_allowed_cmds)?;
-
-        // Record monotonic pre-turn baselines: Stop hook marker, `.jsonl` byte offset, quota cache.
-        let mut pre_stop =
-            session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
-        let pre_turn_quota = quota_observation_from_claude_cache_for_mode(
-            &cfg.parley_home,
-            cfg.isolate_claude_home,
-        );
-        let initial_jsonl =
-            find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id);
-        let initial_offset = initial_jsonl
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let mut tailer = IncrementalJsonlTailer::new(initial_jsonl, initial_offset);
-
-        // Open optional per-turn log file & prepare streaming emitter.
-        let mut log_fh: Option<File> = if !req.log_path.as_os_str().is_empty() {
-            if let Some(parent) = req.log_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            Some(
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&req.log_path)?,
-            )
-        } else {
-            None
-        };
-        let mut emitted_line_no: usize = 0;
-        let on_stdout_line = req.on_stdout_line.clone();
-        let mut emit_line = |line: &str, forward_to_stdout: bool| {
-            if let Some(fh) = log_fh.as_mut() {
-                let _ = writeln!(fh, "{line}");
-                let _ = fh.flush();
-            }
-            if forward_to_stdout {
-                emitted_line_no += 1;
-                if let Some(cb) = &on_stdout_line {
-                    cb(emitted_line_no, line);
-                }
-            }
-        };
-
-        // Emit init marker so Parley UI discovers the native session ID immediately.
-        let init_line = json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": session_id,
-        })
-        .to_string();
-        emit_line(&init_line, true);
-
-        // Deliver prompt (Option A: short single-line inline; multiline / >512B / leading `/` /
-        // `@mention` / whitespace-only / control chars via temp file with Read tool instruction).
-        if let Err(e) = self.deliver_prompt(&session, cfg, req) {
-            self.inner.remove_session_if_same(&session_id, &session);
-            session.force_terminate();
-            return Ok(TurnResult {
-                ok: false,
-                exit_code: -1,
-                session_id: if is_resume_req {
-                    session_id
-                } else {
-                    String::new()
-                },
-                error: format!("Failed to write prompt to Claude PTY: {e}"),
-                session_error_kind: Some(SessionErrorKind::Other),
-                duration_sec: rounded_duration(turn_started),
-                ..Default::default()
-            });
-        }
-
-        // Real-time `.jsonl` tailing + dual completion wait loop.
-        let timeouts = resolve_turn_timeouts(cfg, req);
-        let hard_limit = (timeouts.hard_timeout_sec.is_finite() && timeouts.hard_timeout_sec > 0.0)
-            .then(|| Duration::from_secs_f64(timeouts.hard_timeout_sec));
-        let idle_limit = timeouts
-            .idle_timeout_sec
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(Duration::from_secs_f64);
-
-        let mut acc = JsonlTurnAccumulator::default();
-        let mut last_activity = Instant::now();
-        let mut session_evicted = false;
-
-        enum LoopExit {
-            Completed,
-            FatalJsonl,
-            Cancelled,
-            TimedOut { idle: bool },
-            ChildExited,
-        }
-
-        let exit_reason = loop {
-            if !tailer.has_path() {
-                if let Some(found) =
-                    find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id)
-                {
-                    tailer.set_path_if_none(found);
-                }
-            }
-
-            let (lines, bytes_read) = tailer.poll_lines();
-            if bytes_read > 0 {
-                last_activity = Instant::now();
-                for line in lines {
-                    acc.process_line(&line, &session_id, &mut emit_line);
-                }
-            }
-
-            // Primary completion signal: managed Stop hook marker updated.
-            // Gated behind the per-turn `.jsonl` activity fence so a late Stop hook from Turn N
-            // cannot prematurely terminate Turn N+1 with empty output.
-            let cur_stop = read_stop_marker_with_retry(&session.stop_marker_path);
-            if cur_stop.is_newer_than(pre_stop) {
-                if !acc.saw_turn_activity && acc.fatal_error.is_none() {
-                    // Re-poll `.jsonl` briefly in case this turn's records landed right between
-                    // the top-of-loop poll and reading the Stop marker.
-                    for retry in 0..2 {
-                        if !tailer.has_path() {
-                            if let Some(found) = find_session_jsonl_path(
-                                &session.active_claude_dir,
-                                &req.cwd,
-                                &session_id,
-                            ) {
-                                tailer.set_path_if_none(found);
+                // Primary completion signal: managed Stop hook marker updated.
+                // Gated behind the per-turn `.jsonl` assistant/fatal-error activity fence so a
+                // late Stop hook from Turn N cannot prematurely terminate Turn N+1 even after
+                // Turn N+1's echoed `user` prompt line lands.
+                let cur_stop = read_stop_marker_with_retry(&session.stop_marker_path);
+                if cur_stop.is_newer_than(pre_stop) {
+                    if !acc.saw_turn_activity && acc.fatal_error.is_none() {
+                        // Re-poll `.jsonl` briefly in case this turn's records landed right between
+                        // the top-of-loop poll and reading the Stop marker.
+                        for retry in 0..2 {
+                            if !tailer.has_path() {
+                                if let Some(found) = find_session_jsonl_path(
+                                    &session.active_claude_dir,
+                                    &req.cwd,
+                                    &session_id,
+                                ) {
+                                    tailer.set_path_if_none(found);
+                                }
+                            }
+                            let (extra_lines, extra_bytes) = tailer.poll_lines();
+                            if extra_bytes > 0 {
+                                last_activity = Instant::now();
+                                for line in extra_lines {
+                                    acc.process_line(&line, &session_id, &mut emit_line);
+                                }
+                            }
+                            if acc.saw_turn_activity || acc.fatal_error.is_some() {
+                                break;
+                            }
+                            if retry == 0 {
+                                thread::sleep(Duration::from_millis(25));
                             }
                         }
-                        let (extra_lines, extra_bytes) = tailer.poll_lines();
-                        if extra_bytes > 0 {
-                            last_activity = Instant::now();
-                            for line in extra_lines {
-                                acc.process_line(&line, &session_id, &mut emit_line);
-                            }
-                        }
-                        if acc.saw_turn_activity || acc.fatal_error.is_some() {
-                            break;
-                        }
-                        if retry == 0 {
-                            thread::sleep(Duration::from_millis(25));
-                        }
+                    }
+                    if acc.saw_turn_activity || acc.fatal_error.is_some() {
+                        session.advance_last_stop(cur_stop);
+                        self.drain_jsonl_after_signal(
+                            &mut tailer,
+                            &session,
+                            &mut acc,
+                            &session_id,
+                            &mut emit_line,
+                            self.inner.options.stop_drain_duration,
+                        );
+                        session.advance_last_stop(read_stop_marker_with_retry(
+                            &session.stop_marker_path,
+                        ));
+                        break LoopExit::Completed;
+                    } else {
+                        // Stale Stop from the previous turn arrived before any assistant step:
+                        // absorb it monotonically and keep waiting for this turn!
+                        pre_stop = session.advance_last_stop(cur_stop);
                     }
                 }
-                if acc.saw_turn_activity || acc.fatal_error.is_some() {
-                    session.advance_last_stop(cur_stop);
+
+                // Secondary completion signal: `system/turn_duration` appeared AFTER turn activity.
+                if acc.saw_turn_duration && (acc.saw_turn_activity || acc.fatal_error.is_some()) {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
                         &session,
@@ -3476,320 +3715,337 @@ impl ClaudePtyPool {
                         &mut emit_line,
                         self.inner.options.stop_drain_duration,
                     );
-                    session.advance_last_stop(read_stop_marker_with_retry(
-                        &session.stop_marker_path,
-                    ));
+                    let mut stop_now = read_stop_marker_with_retry(&session.stop_marker_path);
+                    if !stop_now.is_newer_than(pre_stop) {
+                        // Item #5: Bounded wait (up to 1.5s, 50ms interval, aborting early on
+                        // cancel or child exit) to absorb Turn N's lagging Stop hook write before
+                        // returning so it doesn't spill into Turn N+1.
+                        let stop_wait_deadline =
+                            Instant::now() + Duration::from_millis(TURN_DURATION_STOP_WAIT_MS);
+                        while Instant::now() < stop_wait_deadline {
+                            if req
+                                .cancel
+                                .as_ref()
+                                .is_some_and(|c| c.load(Ordering::SeqCst))
+                                || !session.is_alive()
+                            {
+                                break;
+                            }
+                            let (extra_lines, _) = tailer.poll_lines();
+                            for line in extra_lines {
+                                acc.process_line(&line, &session_id, &mut emit_line);
+                            }
+                            stop_now = read_stop_marker_with_retry(&session.stop_marker_path);
+                            if stop_now.is_newer_than(pre_stop) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    session.advance_last_stop(stop_now);
                     break LoopExit::Completed;
-                } else {
-                    // Stale Stop from the previous turn arrived before any turn activity:
-                    // absorb it monotonically and keep waiting for this turn!
-                    pre_stop = session.advance_last_stop(cur_stop);
                 }
-            }
 
-            // Secondary completion signal: `system/turn_duration` appeared AFTER turn activity.
-            if acc.saw_turn_duration && (acc.saw_turn_activity || acc.fatal_error.is_some()) {
-                self.drain_jsonl_after_signal(
-                    &mut tailer,
-                    &session,
-                    &mut acc,
-                    &session_id,
-                    &mut emit_line,
-                    self.inner.options.stop_drain_duration,
-                );
-                session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
-                break LoopExit::Completed;
-            }
+                // Early exit on synthetic rate-limit / auth / API-error fatal error after brief drain.
+                if let Some(err_at) = acc.fatal_error_at {
+                    if err_at.elapsed() >= Duration::from_millis(350) {
+                        self.drain_jsonl_after_signal(
+                            &mut tailer,
+                            &session,
+                            &mut acc,
+                            &session_id,
+                            &mut emit_line,
+                            Duration::from_millis(120),
+                        );
+                        session.advance_last_stop(read_stop_marker_with_retry(
+                            &session.stop_marker_path,
+                        ));
+                        break LoopExit::FatalJsonl;
+                    }
+                }
 
-            // Early exit on synthetic rate-limit / auth / API-error fatal error after brief drain.
-            if let Some(err_at) = acc.fatal_error_at {
-                if err_at.elapsed() >= Duration::from_millis(350) {
+                // Cancellation check: graceful Esc -> Ctrl+C -> terminate & evict.
+                if req
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    let survived = self.graceful_cancel_turn(
+                        &session,
+                        &mut tailer,
+                        &mut acc,
+                        &session_id,
+                        pre_stop,
+                        &mut emit_line,
+                    );
+                    if !survived {
+                        self.inner.remove_session_if_same(&session_id, &session);
+                        session.force_terminate();
+                        session_evicted = true;
+                    }
+                    break LoopExit::Cancelled;
+                }
+
+                // Unexpected child exit check.
+                if !session.is_alive() {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
                         &session,
                         &mut acc,
                         &session_id,
                         &mut emit_line,
-                        Duration::from_millis(120),
+                        Duration::from_millis(150),
                     );
-                    session.advance_last_stop(read_stop_marker_with_retry(
-                        &session.stop_marker_path,
-                    ));
-                    break LoopExit::FatalJsonl;
-                }
-            }
-
-            // Cancellation check: graceful Esc -> Ctrl+C -> terminate & evict.
-            if req
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(Ordering::SeqCst))
-            {
-                let survived = self.graceful_cancel_turn(
-                    &session,
-                    &mut tailer,
-                    &mut acc,
-                    &session_id,
-                    pre_stop,
-                    &mut emit_line,
-                );
-                if !survived {
+                    if let Some(rem) = tailer.drain_partial_tail() {
+                        acc.process_line(&rem, &session_id, &mut emit_line);
+                    }
+                    let stop_now = read_stop_marker_with_retry(&session.stop_marker_path);
+                    session.advance_last_stop(stop_now);
                     self.inner.remove_session_if_same(&session_id, &session);
-                    session.force_terminate();
                     session_evicted = true;
-                }
-                break LoopExit::Cancelled;
-            }
-
-            // Unexpected child exit check.
-            if !session.is_alive() {
-                self.drain_jsonl_after_signal(
-                    &mut tailer,
-                    &session,
-                    &mut acc,
-                    &session_id,
-                    &mut emit_line,
-                    Duration::from_millis(150),
-                );
-                if let Some(rem) = tailer.drain_partial_tail() {
-                    acc.process_line(&rem, &session_id, &mut emit_line);
-                }
-                let stop_now = read_stop_marker_with_retry(&session.stop_marker_path);
-                session.advance_last_stop(stop_now);
-                self.inner.remove_session_if_same(&session_id, &session);
-                session_evicted = true;
-                if (stop_now.is_newer_than(pre_stop)
-                    && (acc.saw_turn_activity || acc.fatal_error.is_some()))
-                    || (acc.saw_turn_duration
+                    if (stop_now.is_newer_than(pre_stop)
                         && (acc.saw_turn_activity || acc.fatal_error.is_some()))
-                {
-                    session.force_terminate();
-                    break LoopExit::Completed;
-                }
-                break LoopExit::ChildExited;
-            }
-
-            // Hard & idle timeout checks.
-            if let Some(limit) = hard_limit {
-                if turn_started.elapsed() >= limit {
-                    let survived = self.graceful_cancel_turn(
-                        &session,
-                        &mut tailer,
-                        &mut acc,
-                        &session_id,
-                        pre_stop,
-                        &mut emit_line,
-                    );
-                    if !survived {
-                        self.inner.remove_session_if_same(&session_id, &session);
+                        || (acc.saw_turn_duration
+                            && (acc.saw_turn_activity || acc.fatal_error.is_some()))
+                    {
                         session.force_terminate();
-                        session_evicted = true;
+                        break LoopExit::Completed;
                     }
-                    break LoopExit::TimedOut { idle: false };
+                    break LoopExit::ChildExited;
                 }
-            }
-            if let Some(limit) = idle_limit {
-                if last_activity.elapsed() >= limit {
-                    let survived = self.graceful_cancel_turn(
-                        &session,
-                        &mut tailer,
-                        &mut acc,
-                        &session_id,
-                        pre_stop,
-                        &mut emit_line,
-                    );
-                    if !survived {
-                        self.inner.remove_session_if_same(&session_id, &session);
-                        session.force_terminate();
-                        session_evicted = true;
+
+                // Hard & idle timeout checks.
+                if let Some(limit) = hard_limit {
+                    if turn_started.elapsed() >= limit {
+                        let survived = self.graceful_cancel_turn(
+                            &session,
+                            &mut tailer,
+                            &mut acc,
+                            &session_id,
+                            pre_stop,
+                            &mut emit_line,
+                        );
+                        if !survived {
+                            self.inner.remove_session_if_same(&session_id, &session);
+                            session.force_terminate();
+                            session_evicted = true;
+                        }
+                        break LoopExit::TimedOut { idle: false };
                     }
-                    break LoopExit::TimedOut { idle: true };
                 }
-            }
+                if let Some(limit) = idle_limit {
+                    if last_activity.elapsed() >= limit {
+                        let survived = self.graceful_cancel_turn(
+                            &session,
+                            &mut tailer,
+                            &mut acc,
+                            &session_id,
+                            pre_stop,
+                            &mut emit_line,
+                        );
+                        if !survived {
+                            self.inner.remove_session_if_same(&session_id, &session);
+                            session.force_terminate();
+                            session_evicted = true;
+                        }
+                        break LoopExit::TimedOut { idle: true };
+                    }
+                }
 
-            thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
-        };
+                thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
+            };
 
-        // Assemble TurnResult from accumulated `.jsonl` telemetry + quota cache.
-        let duration_sec = rounded_duration(turn_started);
-        let (input_tokens, cache_read_tokens, output_tokens, cache_creation_tokens, api_calls) =
-            acc.totals();
-        let last_turn_context_tokens = acc.last_turn_context_tokens.or_else(|| {
-            let sum = input_tokens.max(0) as u64 + cache_read_tokens.max(0) as u64;
-            (sum > 0).then_some(sum)
-        });
+            // Assemble TurnResult from accumulated `.jsonl` telemetry + quota cache.
+            let duration_sec = rounded_duration(turn_started);
+            let (input_tokens, cache_read_tokens, output_tokens, cache_creation_tokens, api_calls) =
+                acc.totals();
+            let last_turn_context_tokens = acc.last_turn_context_tokens.or_else(|| {
+                let sum = input_tokens.max(0) as u64 + cache_read_tokens.max(0) as u64;
+                (sum > 0).then_some(sum)
+            });
 
-        let post_cache_quota = quota_observation_from_claude_cache_for_mode(
-            &cfg.parley_home,
-            cfg.isolate_claude_home,
-        );
-        let quota = merge_turn_quota(pre_turn_quota, acc.quota, post_cache_quota);
+            let post_cache_quota = quota_observation_from_claude_cache_for_mode(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+            );
+            let quota = merge_turn_quota(pre_turn_quota, acc.quota, post_cache_quota);
 
-        let mut raw_text = acc.assistant_texts.join("\n").trim().to_string();
-        let ok: bool;
-        let mut timed_out = false;
-        let mut timed_out_idle = false;
-        let mut exit_code = 0i32;
-        let mut error = String::new();
-        let mut session_error_kind: Option<SessionErrorKind> = None;
+            let mut raw_text = acc.assistant_texts.join("\n").trim().to_string();
+            let ok: bool;
+            let mut timed_out = false;
+            let mut timed_out_idle = false;
+            let mut exit_code = 0i32;
+            let mut error = String::new();
+            let mut session_error_kind: Option<SessionErrorKind> = None;
 
-        match exit_reason {
-            LoopExit::Completed => {
-                if let Some((err_text, kind)) = acc.fatal_error.take() {
-                    ok = false;
-                    exit_code = 1;
-                    error = err_text;
-                    session_error_kind = Some(kind);
-                } else if raw_text.is_empty() && !acc.synthetic_texts.is_empty() {
-                    let err_text = acc.synthetic_texts.join("\n").trim().to_string();
-                    let kind = classify_claude_error(&err_text, "", acc.rate_limit_hint.clone());
-                    ok = false;
-                    exit_code = 1;
-                    error = if err_text.is_empty() {
-                        "Claude interactive turn returned a synthetic error".to_string()
+            match exit_reason {
+                LoopExit::Completed => {
+                    if let Some((err_text, kind)) = acc.fatal_error.take() {
+                        ok = false;
+                        exit_code = 1;
+                        error = err_text;
+                        session_error_kind = Some(kind);
+                    } else if raw_text.is_empty() && !acc.synthetic_texts.is_empty() {
+                        let err_text = acc.synthetic_texts.join("\n").trim().to_string();
+                        let kind =
+                            classify_claude_error(&err_text, "", acc.rate_limit_hint.clone());
+                        ok = false;
+                        exit_code = 1;
+                        error = if err_text.is_empty() {
+                            "Claude interactive turn returned a synthetic error".to_string()
+                        } else {
+                            err_text
+                        };
+                        session_error_kind = Some(kind);
                     } else {
-                        err_text
-                    };
-                    session_error_kind = Some(kind);
-                } else {
-                    ok = true;
+                        ok = true;
+                    }
                 }
-            }
-            LoopExit::FatalJsonl => {
-                ok = false;
-                exit_code = 1;
-                if let Some((err_text, kind)) = acc.fatal_error.take() {
-                    error = err_text;
-                    session_error_kind = Some(kind);
-                } else {
-                    error = "Claude interactive turn failed".to_string();
+                LoopExit::FatalJsonl => {
+                    ok = false;
+                    exit_code = 1;
+                    if let Some((err_text, kind)) = acc.fatal_error.take() {
+                        error = err_text;
+                        session_error_kind = Some(kind);
+                    } else {
+                        error = "Claude interactive turn failed".to_string();
+                        session_error_kind = Some(SessionErrorKind::Other);
+                    }
+                }
+                LoopExit::Cancelled => {
+                    ok = false;
+                    exit_code = -1;
+                    error = "Cancelled".to_string();
                     session_error_kind = Some(SessionErrorKind::Other);
                 }
+                LoopExit::TimedOut { idle } => {
+                    ok = false;
+                    exit_code = -1;
+                    timed_out = true;
+                    timed_out_idle = idle;
+                    error = format_turn_timeout_error(
+                        "Claude",
+                        duration_sec,
+                        idle,
+                        timeouts.idle_timeout_sec,
+                    );
+                    session_error_kind = Some(SessionErrorKind::Other);
+                }
+                LoopExit::ChildExited => {
+                    ok = false;
+                    exit_code = session.exit_code().unwrap_or(-1);
+                    let screen_text = session.screen_lines().join("\n");
+                    let raw_tail = session.raw_tail_text();
+                    let diag = if !screen_text.trim().is_empty() {
+                        screen_text.trim().chars().take(500).collect::<String>()
+                    } else {
+                        raw_tail.trim().chars().take(500).collect::<String>()
+                    };
+                    error = if let Some((err_text, _)) = &acc.fatal_error {
+                        err_text.clone()
+                    } else if !diag.is_empty() {
+                        format!(
+                            "Claude interactive process exited unexpectedly (code {exit_code}): {diag}"
+                        )
+                    } else {
+                        format!("Claude interactive process exited unexpectedly (code {exit_code})")
+                    };
+                    let kind = acc
+                        .fatal_error
+                        .take()
+                        .map(|(_, k)| k)
+                        .unwrap_or_else(|| {
+                            classify_claude_error(&error, &raw_tail, acc.rate_limit_hint.clone())
+                        });
+                    session_error_kind = Some(kind);
+                    session.force_terminate();
+                }
             }
-            LoopExit::Cancelled => {
-                ok = false;
-                exit_code = -1;
-                error = "Cancelled".to_string();
-                session_error_kind = Some(SessionErrorKind::Other);
+
+            if !ok && !error.is_empty() && raw_text.trim() == error.trim() {
+                raw_text.clear();
             }
-            LoopExit::TimedOut { idle } => {
-                ok = false;
-                exit_code = -1;
-                timed_out = true;
-                timed_out_idle = idle;
-                error = format_turn_timeout_error(
-                    "Claude",
-                    duration_sec,
-                    idle,
-                    timeouts.idle_timeout_sec,
-                );
-                session_error_kind = Some(SessionErrorKind::Other);
+
+            let structured = if ok && !raw_text.is_empty() {
+                extract_json_fallback(&raw_text)
+            } else {
+                None
+            };
+
+            // Never return a dead session_id on SessionMissing / AuthRequired or a failed/evicted
+            // Turn 1 where no `.jsonl` transcript was created on disk.
+            let has_jsonl = tailer.has_path()
+                || find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id)
+                    .is_some();
+            let out_session_id = if matches!(
+                session_error_kind,
+                Some(SessionErrorKind::SessionMissing | SessionErrorKind::AuthRequired)
+            ) || (!ok
+                && !is_resume_req
+                && raw_text.is_empty()
+                && (matches!(exit_reason, LoopExit::ChildExited)
+                    || (session_evicted && acc.observed_session_id.is_none() && !has_jsonl)))
+            {
+                String::new()
+            } else {
+                acc.observed_session_id
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(session_id)
+            };
+
+            // Append a summary result line to turn log for Live Log inspection compatibility.
+            if let Some(fh) = log_fh.as_mut() {
+                let summary_line = json!({
+                    "type": "result",
+                    "subtype": if ok { "success" } else { "error" },
+                    "is_error": !ok,
+                    "session_id": out_session_id,
+                    "result": if ok { &raw_text } else { &error },
+                    "usage": {
+                        "input_tokens": input_tokens.saturating_sub(cache_creation_tokens.unwrap_or(0) as i64).max(0),
+                        "cache_creation_input_tokens": cache_creation_tokens.unwrap_or(0),
+                        "cache_read_input_tokens": cache_read_tokens,
+                        "output_tokens": output_tokens,
+                    },
+                    "total_cost_usd": acc.session_cost_usd,
+                })
+                .to_string();
+                let _ = writeln!(fh, "{summary_line}");
+                let _ = fh.flush();
             }
-            LoopExit::ChildExited => {
-                ok = false;
-                exit_code = session.exit_code().unwrap_or(-1);
-                let screen_text = session.screen_lines().join("\n");
-                let raw_tail = session.raw_tail_text();
-                let diag = if !screen_text.trim().is_empty() {
-                    screen_text.trim().chars().take(500).collect::<String>()
-                } else {
-                    raw_tail.trim().chars().take(500).collect::<String>()
-                };
-                error = if let Some((err_text, _)) = &acc.fatal_error {
-                    err_text.clone()
-                } else if !diag.is_empty() {
-                    format!("Claude interactive process exited unexpectedly (code {exit_code}): {diag}")
-                } else {
-                    format!("Claude interactive process exited unexpectedly (code {exit_code})")
-                };
-                let kind = acc
-                    .fatal_error
-                    .take()
-                    .map(|(_, k)| k)
-                    .unwrap_or_else(|| {
-                        classify_claude_error(&error, &raw_tail, acc.rate_limit_hint.clone())
-                    });
-                session_error_kind = Some(kind);
-                session.force_terminate();
-            }
+
+            return Ok(TurnResult {
+                ok,
+                exit_code,
+                timed_out,
+                timed_out_idle,
+                session_id: out_session_id,
+                raw_text,
+                structured,
+                input_tokens,
+                cache_read_tokens,
+                output_tokens,
+                duration_sec,
+                error,
+                session_error_kind,
+                last_turn_context_tokens,
+                cache_creation_tokens,
+                quota,
+                api_calls,
+                session_cost_usd: acc.session_cost_usd,
+            });
         }
-
-        if !ok && !error.is_empty() && raw_text.trim() == error.trim() {
-            raw_text.clear();
-        }
-
-        let structured = if ok && !raw_text.is_empty() {
-            extract_json_fallback(&raw_text)
-        } else {
-            None
-        };
-
-        // Never return a dead session_id on SessionMissing / AuthRequired or a failed/evicted
-        // Turn 1 where no `.jsonl` transcript was created on disk.
-        let has_jsonl = tailer.has_path()
-            || find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id).is_some();
-        let out_session_id = if matches!(
-            session_error_kind,
-            Some(SessionErrorKind::SessionMissing | SessionErrorKind::AuthRequired)
-        ) || (!ok
-            && !is_resume_req
-            && raw_text.is_empty()
-            && (matches!(exit_reason, LoopExit::ChildExited)
-                || (session_evicted && acc.observed_session_id.is_none() && !has_jsonl)))
-        {
-            String::new()
-        } else {
-            acc.observed_session_id
-                .filter(|s| !s.is_empty())
-                .unwrap_or(session_id)
-        };
-
-        // Append a summary result line to turn log for Live Log inspection compatibility.
-        if let Some(fh) = log_fh.as_mut() {
-            let summary_line = json!({
-                "type": "result",
-                "subtype": if ok { "success" } else { "error" },
-                "is_error": !ok,
-                "session_id": out_session_id,
-                "result": if ok { &raw_text } else { &error },
-                "usage": {
-                    "input_tokens": input_tokens.saturating_sub(cache_creation_tokens.unwrap_or(0) as i64).max(0),
-                    "cache_creation_input_tokens": cache_creation_tokens.unwrap_or(0),
-                    "cache_read_input_tokens": cache_read_tokens,
-                    "output_tokens": output_tokens,
-                },
-                "total_cost_usd": acc.session_cost_usd,
-            })
-            .to_string();
-            let _ = writeln!(fh, "{summary_line}");
-            let _ = fh.flush();
-        }
-
-        Ok(TurnResult {
-            ok,
-            exit_code,
-            timed_out,
-            timed_out_idle,
-            session_id: out_session_id,
-            raw_text,
-            structured,
-            input_tokens,
-            cache_read_tokens,
-            output_tokens,
-            duration_sec,
-            error,
-            session_error_kind,
-            last_turn_context_tokens,
-            cache_creation_tokens,
-            quota,
-            api_calls,
-            session_cost_usd: acc.session_cost_usd,
-        })
     }
 
-    /// Run in-session `/compact` inside an already-live interactive PTY session.
-    /// Never spawns `claude -p -r` onto a live interactive session; if the session is not live
-    /// in the pool, returns `compacted: false` with a clear reason so the orchestrator rolls over.
+    /// Run in-session `/compact` inside an interactive ConPTY session.
+    ///
+    /// - If `session_id` is already live in the pool, verifies live `vt100` screen readiness
+    ///   (Item #4) and executes `/compact\r` in-place (relaunching `--resume <sid>` once if the
+    ///   warm PTY is stuck on an unexpected modal/survey/menu or is not prompt-ready).
+    /// - If `session_id` is NOT live in the pool (e.g. after restart, LRU eviction, or model
+    ///   change), launches a real interactive ConPTY session with `--resume <sid>` (never mixing
+    ///   headless `-p`), waits for prompt readiness, runs `/compact\r`, and keeps the freshly
+    ///   compacted session warm in the pool (or closes cleanly on failure/cancel).
     pub fn compact_live_session(
         &self,
         cfg: &ParleyConfig,
@@ -3821,8 +4077,9 @@ impl ClaudePtyPool {
             return fail("Cancelled".to_string());
         }
 
+        let compact_started = Instant::now();
         self.inner.reap_idle_sessions();
-        let acquired: Option<(Arc<LivePtySession>, ActiveUserGuard)> = {
+        let mut acquired: Option<(Arc<LivePtySession>, ActiveUserGuard)> = {
             let map = self.inner.sessions.lock().expect("pty pool lock");
             map.get(sid).and_then(|s| {
                 if s.retire_after_turn.load(Ordering::Acquire) {
@@ -3839,127 +4096,248 @@ impl ClaudePtyPool {
                 ))
             })
         };
-        let Some((session, _active_guard)) = acquired else {
-            return fail(
-                "Claude interactive PTY session is not live in the pool; skipping headless -p compaction to avoid mixing modes".to_string(),
-            );
-        };
-        if !session.is_alive() {
-            session.retire_after_turn.store(true, Ordering::Release);
-            return fail(
-                "Claude interactive PTY session is not live in the pool; skipping headless -p compaction to avoid mixing modes".to_string(),
-            );
+        if let Some((ref sess, _)) = acquired {
+            if !sess.is_alive() {
+                sess.retire_after_turn.store(true, Ordering::Release);
+                acquired = None;
+            }
         }
 
-        // Strict LIFO drop order: `_mode_guard` drops inside `_turn_serial`, BEFORE `_active_guard`.
-        let _turn_serial = session.turn_mutex.lock().expect("pty compact mutex");
-        let _mode_guard = ModeResetGuard {
-            pool: self.inner.clone(),
-            session: session.clone(),
-        };
-
-        if let Err(e) = write_mode_state(&session.mode_state_path, PtyHookMode::Readonly, &[]) {
-            return fail(format!("Failed to prepare readonly mode for /compact: {e}"));
-        }
-
-        let mut pre_stop =
-            session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
-        let pre_quota = quota_observation_from_claude_cache_for_mode(
-            &cfg.parley_home,
-            cfg.isolate_claude_home,
-        );
-        let cwd_for_lookup = ctx
-            .cwd
-            .as_deref()
-            .unwrap_or(session.launch_cfg.cwd.as_path());
-        let initial_jsonl =
-            find_session_jsonl_path(&session.active_claude_dir, cwd_for_lookup, sid);
-        let initial_offset = initial_jsonl
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let mut tailer = IncrementalJsonlTailer::new(initial_jsonl, initial_offset);
-
-        if let Err(e) = session.send_line_with_cr("/compact") {
-            self.inner.remove_session_if_same(sid, &session);
-            session.force_terminate();
-            return fail(format!("Failed to send /compact to Claude PTY: {e}"));
-        }
-
-        let started = Instant::now();
-        let hard_limit = Duration::from_secs_f64(CLAUDE_COMPACT_TIMEOUT_SEC);
-        let idle_limit = Duration::from_secs_f64(CLAUDE_COMPACT_IDLE_TIMEOUT_SEC);
-        let mut last_activity = Instant::now();
-        let mut acc = JsonlTurnAccumulator::default();
-        let mut noop_emit = |_: &str, _: bool| {};
-
-        let mut cancelled = false;
-        let mut timed_out = false;
-        let mut exited_unexpectedly = false;
+        let mut relaunch_attempted = false;
+        let mut prev_cwd: Option<PathBuf> = None;
+        let mut prev_model = String::new();
+        let mut prev_effort = String::new();
 
         loop {
-            if !tailer.has_path() {
-                if let Some(found) =
-                    find_session_jsonl_path(&session.active_claude_dir, cwd_for_lookup, sid)
-                {
-                    tailer.set_path_if_none(found);
+            let (session, active_guard, spawned_for_compact) = match acquired.take() {
+                Some((sess, guard)) => (sess, guard, false),
+                None => {
+                    let Some(cwd) = ctx
+                        .cwd
+                        .clone()
+                        .filter(|p| p.is_dir())
+                        .or_else(|| prev_cwd.clone().filter(|p| p.is_dir()))
+                    else {
+                        return fail("the session's folder no longer exists".to_string());
+                    };
+                    let claude_home = cfg.claude_home();
+                    let active_claude_dir =
+                        resolve_active_claude_dir(&claude_home, cfg.isolate_claude_home)
+                            .unwrap_or_else(|| claude_home.clone());
+                    if find_session_jsonl_path(&active_claude_dir, &cwd, sid).is_none() {
+                        return fail(format!(
+                            "Claude interactive session {sid} has no transcript on disk to resume for /compact"
+                        ));
+                    }
+
+                    if cfg.isolate_claude_home {
+                        sync_claude_env_block(&claude_home, None);
+                    }
+                    let _ = ensure_claude_folder_trusted_for_mode(
+                        &claude_home,
+                        cfg.isolate_claude_home,
+                        &cwd,
+                    );
+
+                    let user_claude_dir = if !cfg.isolate_claude_home {
+                        resolve_source_claude_dir(&claude_home)
+                    } else {
+                        None
+                    };
+                    let inherit_native_mcp_skills =
+                        cfg.claude_inherit_user_mcp_and_skills && !cfg.isolate_claude_home;
+                    let user_hooks_disabled =
+                        user_settings_disables_all_hooks(user_claude_dir.as_deref());
+                    let use_user_setting_source =
+                        inherit_native_mcp_skills && !user_hooks_disabled;
+
+                    let model = if !ctx.model.trim().is_empty() {
+                        ctx.model.trim().to_string()
+                    } else {
+                        prev_model.clone()
+                    };
+                    let effort = if !ctx.effort.trim().is_empty() {
+                        ctx.effort.trim().to_string()
+                    } else {
+                        prev_effort.clone()
+                    };
+
+                    let compact_system_prompt = ctx
+                        .system_prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let desired_launch_cfg = PtyLaunchConfig {
+                        cwd: normalize_path(&cwd),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        isolate_claude_home: cfg.isolate_claude_home,
+                        inherit_user_mcp_and_skills: cfg.claude_inherit_user_mcp_and_skills,
+                        use_user_setting_source,
+                        disable_all_tools: false,
+                        system_prompt: compact_system_prompt.clone(),
+                        claude_autocompact_tokens: cfg.claude_autocompact_tokens,
+                    };
+                    let synth_req = TurnRequest {
+                        job_id: format!("compact_{sid}"),
+                        turn_no: 0,
+                        kind: crate::models::JobKind::Consult,
+                        vendor: Vendor::Claude,
+                        cwd: cwd.clone(),
+                        prompt: "/compact".to_string(),
+                        log_path: PathBuf::new(),
+                        port: cfg
+                            .vendor_ports
+                            .get(Vendor::Claude.as_str())
+                            .copied()
+                            .unwrap_or(0),
+                        timeout_sec: CLAUDE_COMPACT_TIMEOUT_SEC,
+                        session_id: sid.to_string(),
+                        ephemeral: false,
+                        readonly: true,
+                        schema: None,
+                        model,
+                        effort,
+                        extra_allowed_cmds: Vec::new(),
+                        skip_git_repo_check: false,
+                        stream_partial_text: false,
+                        disable_all_tools: false,
+                        system_prompt: compact_system_prompt,
+                        ephemeral_session: false,
+                        cancel: ctx.cancel.clone(),
+                        on_stdout_line: None,
+                    };
+
+                    match self.spawn_and_register_session(
+                        cfg,
+                        &synth_req,
+                        sid,
+                        true,
+                        desired_launch_cfg,
+                        active_claude_dir,
+                        compact_started,
+                    ) {
+                        Ok(Ok((sess, guard, reused_concurrent))) => {
+                            (sess, guard, !reused_concurrent)
+                        }
+                        Ok(Err(startup_fail)) => return fail(startup_fail.error),
+                        Err(e) => {
+                            return fail(format!(
+                                "Failed to launch interactive Claude PTY for /compact: {e}"
+                            ));
+                        }
+                    }
                 }
-            }
-            let (lines, bytes_read) = tailer.poll_lines();
-            if bytes_read > 0 {
-                last_activity = Instant::now();
-                for line in lines {
-                    acc.process_line(&line, sid, &mut noop_emit);
+            };
+
+            // Strict LIFO drop order: `_mode_guard` drops inside `_turn_serial`, BEFORE `_active_guard`.
+            let _turn_serial = session.turn_mutex.lock().expect("pty compact mutex");
+
+            // Item #4: Verify live screen state BEFORE sending `/compact\r`!
+            match self.check_session_ready_before_input(&session, ctx.cancel.as_ref()) {
+                PreInputScreenCheck::Ready => {}
+                PreInputScreenCheck::Cancelled => {
+                    drop(_turn_serial);
+                    if spawned_for_compact {
+                        self.inner.remove_session_if_same(sid, &session);
+                        session.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
+                    }
+                    drop(active_guard);
+                    return fail("Cancelled".to_string());
+                }
+                PreInputScreenCheck::FatalDialog(dialog_err, _kind) => {
+                    drop(_turn_serial);
+                    self.inner.remove_session_if_same(sid, &session);
+                    session.force_terminate();
+                    drop(active_guard);
+                    return fail(dialog_err);
+                }
+                PreInputScreenCheck::DirtyNeedsRelaunch(reason) => {
+                    prev_cwd = Some(session.launch_cfg.cwd.clone());
+                    prev_model = session.launch_cfg.model.clone();
+                    prev_effort = session.launch_cfg.effort.clone();
+                    drop(_turn_serial);
+                    self.inner.remove_session_if_same(sid, &session);
+                    session.force_terminate();
+                    drop(active_guard);
+                    if !spawned_for_compact && !relaunch_attempted {
+                        relaunch_attempted = true;
+                        continue;
+                    }
+                    return fail(reason);
                 }
             }
 
-            if acc.saw_compact_boundary {
-                self.drain_jsonl_after_signal(
-                    &mut tailer,
-                    &session,
-                    &mut acc,
-                    sid,
-                    &mut noop_emit,
-                    self.inner.options.stop_drain_duration,
-                );
+            let _active_guard = active_guard;
+            let _mode_guard = ModeResetGuard {
+                pool: self.inner.clone(),
+                session: session.clone(),
+            };
+
+            if let Err(e) = write_mode_state(&session.mode_state_path, PtyHookMode::Readonly, &[]) {
+                if spawned_for_compact {
+                    drop(_mode_guard);
+                    drop(_turn_serial);
+                    self.inner.remove_session_if_same(sid, &session);
+                    session.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
+                }
+                return fail(format!("Failed to prepare readonly mode for /compact: {e}"));
+            }
+
+            let mut pre_stop =
                 session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
-                break;
+            let pre_quota = quota_observation_from_claude_cache_for_mode(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+            );
+            let cwd_for_lookup = ctx
+                .cwd
+                .as_deref()
+                .unwrap_or(session.launch_cfg.cwd.as_path());
+            let initial_jsonl =
+                find_session_jsonl_path(&session.active_claude_dir, cwd_for_lookup, sid);
+            let initial_offset = initial_jsonl
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut tailer = IncrementalJsonlTailer::new(initial_jsonl, initial_offset);
+
+            if let Err(e) = session.send_line_with_cr("/compact") {
+                self.inner.remove_session_if_same(sid, &session);
+                session.force_terminate();
+                return fail(format!("Failed to send /compact to Claude PTY: {e}"));
             }
 
-            let cur_stop = read_stop_marker_with_retry(&session.stop_marker_path);
-            if cur_stop.is_newer_than(pre_stop) {
-                // Re-poll `.jsonl` briefly in case `compact_boundary` arrived right before Stop.
-                let (extra_lines, extra_bytes) = tailer.poll_lines();
-                if extra_bytes > 0 {
+            let started = Instant::now();
+            let hard_limit = Duration::from_secs_f64(CLAUDE_COMPACT_TIMEOUT_SEC);
+            let idle_limit = Duration::from_secs_f64(CLAUDE_COMPACT_IDLE_TIMEOUT_SEC);
+            let mut last_activity = Instant::now();
+            let mut acc = JsonlTurnAccumulator::default();
+            let mut noop_emit = |_: &str, _: bool| {};
+
+            let mut cancelled = false;
+            let mut timed_out = false;
+            let mut exited_unexpectedly = false;
+
+            loop {
+                if !tailer.has_path() {
+                    if let Some(found) =
+                        find_session_jsonl_path(&session.active_claude_dir, cwd_for_lookup, sid)
+                    {
+                        tailer.set_path_if_none(found);
+                    }
+                }
+                let (lines, bytes_read) = tailer.poll_lines();
+                if bytes_read > 0 {
                     last_activity = Instant::now();
-                    for line in extra_lines {
+                    for line in lines {
                         acc.process_line(&line, sid, &mut noop_emit);
                     }
                 }
+
                 if acc.saw_compact_boundary {
-                    session.advance_last_stop(cur_stop);
-                    self.drain_jsonl_after_signal(
-                        &mut tailer,
-                        &session,
-                        &mut acc,
-                        sid,
-                        &mut noop_emit,
-                        self.inner.options.stop_drain_duration,
-                    );
-                    session.advance_last_stop(read_stop_marker_with_retry(
-                        &session.stop_marker_path,
-                    ));
-                    break;
-                } else if !acc.saw_turn_activity
-                    && acc.fatal_error.is_none()
-                    && started.elapsed() < Duration::from_millis(800)
-                {
-                    // Stale Stop from the immediately preceding turn arrived before `/compact`
-                    // emitted any turn activity or `compact_boundary`: absorb it and keep waiting.
-                    pre_stop = session.advance_last_stop(cur_stop);
-                } else {
-                    session.advance_last_stop(cur_stop);
                     self.drain_jsonl_after_signal(
                         &mut tailer,
                         &session,
@@ -3973,126 +4351,332 @@ impl ClaudePtyPool {
                     ));
                     break;
                 }
-            }
 
-            if acc.saw_raw_turn_duration {
-                if !acc.saw_compact_boundary
-                    && !acc.saw_turn_activity
-                    && acc.fatal_error.is_none()
-                    && started.elapsed() < Duration::from_millis(800)
+                let cur_stop = read_stop_marker_with_retry(&session.stop_marker_path);
+                if cur_stop.is_newer_than(pre_stop) {
+                    // Re-poll `.jsonl` briefly in case `compact_boundary` arrived right before Stop.
+                    let (extra_lines, extra_bytes) = tailer.poll_lines();
+                    if extra_bytes > 0 {
+                        last_activity = Instant::now();
+                        for line in extra_lines {
+                            acc.process_line(&line, sid, &mut noop_emit);
+                        }
+                    }
+                    if acc.saw_compact_boundary {
+                        session.advance_last_stop(cur_stop);
+                        self.drain_jsonl_after_signal(
+                            &mut tailer,
+                            &session,
+                            &mut acc,
+                            sid,
+                            &mut noop_emit,
+                            self.inner.options.stop_drain_duration,
+                        );
+                        session.advance_last_stop(read_stop_marker_with_retry(
+                            &session.stop_marker_path,
+                        ));
+                        break;
+                    } else if !acc.saw_turn_activity
+                        && acc.fatal_error.is_none()
+                        && started.elapsed() < Duration::from_millis(800)
+                    {
+                        // Stale Stop from the immediately preceding turn arrived before `/compact`
+                        // emitted any assistant activity or `compact_boundary`: absorb it and keep waiting.
+                        pre_stop = session.advance_last_stop(cur_stop);
+                    } else {
+                        session.advance_last_stop(cur_stop);
+                        self.drain_jsonl_after_signal(
+                            &mut tailer,
+                            &session,
+                            &mut acc,
+                            sid,
+                            &mut noop_emit,
+                            self.inner.options.stop_drain_duration,
+                        );
+                        session.advance_last_stop(read_stop_marker_with_retry(
+                            &session.stop_marker_path,
+                        ));
+                        break;
+                    }
+                }
+
+                if acc.saw_raw_turn_duration {
+                    if !acc.saw_compact_boundary
+                        && !acc.saw_turn_activity
+                        && acc.fatal_error.is_none()
+                        && started.elapsed() < Duration::from_millis(800)
+                    {
+                        // Stale `system/turn_duration` from the immediately preceding turn arrived
+                        // before `/compact` emitted `compact_boundary`: absorb it and keep waiting.
+                        acc.saw_raw_turn_duration = false;
+                    } else {
+                        self.drain_jsonl_after_signal(
+                            &mut tailer,
+                            &session,
+                            &mut acc,
+                            sid,
+                            &mut noop_emit,
+                            self.inner.options.stop_drain_duration,
+                        );
+                        session.advance_last_stop(read_stop_marker_with_retry(
+                            &session.stop_marker_path,
+                        ));
+                        break;
+                    }
+                }
+
+                if ctx
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
                 {
-                    // Stale `system/turn_duration` from the immediately preceding turn arrived
-                    // before `/compact` emitted `compact_boundary`: absorb it and keep waiting.
-                    acc.saw_raw_turn_duration = false;
-                } else {
+                    cancelled = true;
+                    let survived = self.graceful_cancel_turn(
+                        &session,
+                        &mut tailer,
+                        &mut acc,
+                        sid,
+                        pre_stop,
+                        &mut noop_emit,
+                    );
+                    if !survived {
+                        self.inner.remove_session_if_same(sid, &session);
+                        session.force_terminate();
+                    }
+                    break;
+                }
+
+                if !session.is_alive() {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
                         &session,
                         &mut acc,
                         sid,
                         &mut noop_emit,
-                        self.inner.options.stop_drain_duration,
+                        Duration::from_millis(120),
                     );
-                    session
-                        .advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
-                    break;
-                }
-            }
-
-            if ctx
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(Ordering::SeqCst))
-            {
-                cancelled = true;
-                let survived = self.graceful_cancel_turn(
-                    &session,
-                    &mut tailer,
-                    &mut acc,
-                    sid,
-                    pre_stop,
-                    &mut noop_emit,
-                );
-                if !survived {
+                    if let Some(rem) = tailer.drain_partial_tail() {
+                        acc.process_line(&rem, sid, &mut noop_emit);
+                    }
                     self.inner.remove_session_if_same(sid, &session);
                     session.force_terminate();
+                    exited_unexpectedly = true;
+                    break;
                 }
-                break;
+
+                if started.elapsed() >= hard_limit || last_activity.elapsed() >= idle_limit {
+                    timed_out = true;
+                    let survived = self.graceful_cancel_turn(
+                        &session,
+                        &mut tailer,
+                        &mut acc,
+                        sid,
+                        pre_stop,
+                        &mut noop_emit,
+                    );
+                    if !survived {
+                        self.inner.remove_session_if_same(sid, &session);
+                        session.force_terminate();
+                    }
+                    break;
+                }
+
+                thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
             }
 
-            if !session.is_alive() {
-                self.drain_jsonl_after_signal(
-                    &mut tailer,
-                    &session,
-                    &mut acc,
-                    sid,
-                    &mut noop_emit,
-                    Duration::from_millis(120),
-                );
-                if let Some(rem) = tailer.drain_partial_tail() {
-                    acc.process_line(&rem, sid, &mut noop_emit);
-                }
+            let post_quota = quota_observation_from_claude_cache_for_mode(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+            );
+            let quota = merge_turn_quota(pre_quota, acc.quota, post_quota);
+
+            let compacted = acc.saw_compact_boundary
+                && acc.fatal_error.is_none()
+                && !cancelled
+                && !timed_out
+                && !exited_unexpectedly;
+            let reason = if compacted {
+                String::new()
+            } else if cancelled {
+                "Cancelled".to_string()
+            } else if timed_out {
+                "Claude Code did not finish interactive /compact in time".to_string()
+            } else if let Some((err, _)) = acc.fatal_error {
+                err
+            } else if exited_unexpectedly {
+                "Claude interactive PTY exited unexpectedly during /compact".to_string()
+            } else {
+                "Claude Code finished /compact without emitting compact_boundary".to_string()
+            };
+            let exit_code = if compacted { Some(0) } else { session.exit_code() };
+
+            // Keep freshly resumed & compacted sessions warm in the pool (subject to LRU);
+            // close cleanly on failure/cancel so failed unpooled compactions never leak processes.
+            if spawned_for_compact && !compacted {
+                drop(_mode_guard);
+                drop(_turn_serial);
                 self.inner.remove_session_if_same(sid, &session);
-                session.force_terminate();
-                exited_unexpectedly = true;
-                break;
-            }
-
-            if started.elapsed() >= hard_limit || last_activity.elapsed() >= idle_limit {
-                timed_out = true;
-                let survived = self.graceful_cancel_turn(
-                    &session,
-                    &mut tailer,
-                    &mut acc,
-                    sid,
-                    pre_stop,
-                    &mut noop_emit,
-                );
-                if !survived {
-                    self.inner.remove_session_if_same(sid, &session);
+                if session.is_alive() {
+                    session.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
+                } else if !session.is_closed() {
                     session.force_terminate();
                 }
-                break;
             }
 
-            thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
+            return CompactResult {
+                supported: true,
+                compacted,
+                session_id: sid.to_string(),
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+                reason,
+                post_tokens: acc.compact_post_tokens,
+                quota,
+            };
         }
+    }
 
-        let post_quota = quota_observation_from_claude_cache_for_mode(
-            &cfg.parley_home,
-            cfg.isolate_claude_home,
-        );
-        let quota = merge_turn_quota(pre_quota, acc.quota, post_quota);
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_and_register_session(
+        &self,
+        cfg: &ParleyConfig,
+        req: &TurnRequest,
+        session_id: &str,
+        launch_as_resume: bool,
+        desired_launch_cfg: PtyLaunchConfig,
+        active_claude_dir: PathBuf,
+        turn_started: Instant,
+    ) -> Result<std::result::Result<(Arc<LivePtySession>, ActiveUserGuard, bool), TurnResult>> {
+        self.inner.evict_lru_for_capacity();
+        let spawn_gen = self.inner.generation.load(Ordering::Acquire);
 
-        let compacted = acc.saw_compact_boundary
-            && acc.fatal_error.is_none()
-            && !cancelled
-            && !timed_out
-            && !exited_unexpectedly;
-        let reason = if compacted {
-            String::new()
-        } else if cancelled {
-            "Cancelled".to_string()
-        } else if timed_out {
-            "Claude Code did not finish interactive /compact in time".to_string()
-        } else if let Some((err, _)) = acc.fatal_error {
-            err
-        } else if exited_unexpectedly {
-            "Claude interactive PTY exited unexpectedly during /compact".to_string()
-        } else {
-            "Claude Code finished /compact without emitting compact_boundary".to_string()
+        let sess = self.spawn_session(
+            cfg,
+            req,
+            session_id,
+            spawn_gen,
+            launch_as_resume,
+            desired_launch_cfg,
+            active_claude_dir,
+        )?;
+        // `spawn_session` initializes `active_users = 1`; pair immediately with RAII guard.
+        let sess_guard = ActiveUserGuard {
+            pool: self.inner.clone(),
+            session: sess.clone(),
         };
 
-        CompactResult {
-            supported: true,
-            compacted,
-            session_id: sid.to_string(),
-            exit_code: if compacted { Some(0) } else { session.exit_code() },
-            stdout: String::new(),
-            stderr: String::new(),
-            reason,
-            post_tokens: acc.compact_post_tokens,
-            quota,
+        // Wait for interactive prompt readiness before registering in pool.
+        if let Some(startup_fail) = self.wait_for_startup_ready(&sess, req, turn_started) {
+            sess.force_terminate();
+            return Ok(Err(startup_fail));
+        }
+
+        // Register in pool safely: handle mid-spawn `shutdown_all()` generation bumps and
+        // concurrent misses without leaking displaced sessions or deleting shared files
+        // belonging to a live sibling for the same `session_id`.
+        enum RegisterOutcome {
+            UseSpawned(Option<Arc<LivePtySession>>),
+            ReuseConcurrent(Arc<LivePtySession>, ActiveUserGuard),
+        }
+        let outcome = {
+            let mut map = self.inner.sessions.lock().expect("pty pool lock");
+            let cur_gen = self.inner.generation.load(Ordering::Acquire);
+            if sess.generation < cur_gen {
+                // `shutdown_all()` ran while spawning: keep out of pool and retire cleanly
+                // as soon as this turn finishes.
+                sess.retire_after_turn.store(true, Ordering::Release);
+                RegisterOutcome::UseSpawned(None)
+            } else if let Some(existing) = map.get(session_id).cloned() {
+                if !existing.retire_after_turn.load(Ordering::Acquire)
+                    && existing.launch_cfg.matches_for_resume(&sess.launch_cfg)
+                {
+                    existing.active_users.fetch_add(1, Ordering::AcqRel);
+                    existing.touch();
+                    let existing_guard = ActiveUserGuard {
+                        pool: self.inner.clone(),
+                        session: existing.clone(),
+                    };
+                    sess.retire_after_turn.store(true, Ordering::Release);
+                    RegisterOutcome::ReuseConcurrent(existing, existing_guard)
+                } else {
+                    let displaced = map.insert(session_id.to_string(), sess.clone());
+                    let idle_displaced = displaced.and_then(|old| {
+                        if old.active_users.load(Ordering::Acquire) == 0 {
+                            Some(old)
+                        } else {
+                            old.retire_after_turn.store(true, Ordering::Release);
+                            None
+                        }
+                    });
+                    RegisterOutcome::UseSpawned(idle_displaced)
+                }
+            } else {
+                map.insert(session_id.to_string(), sess.clone());
+                RegisterOutcome::UseSpawned(None)
+            }
+        };
+        match outcome {
+            RegisterOutcome::UseSpawned(idle_displaced) => {
+                if let Some(old) = idle_displaced {
+                    // `sess` already holds a `live_instances` slot for `session_id`, so
+                    // closing `old` preserves all shared `session_id` files automatically.
+                    old.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
+                }
+                Ok(Ok((sess, sess_guard, false)))
+            }
+            RegisterOutcome::ReuseConcurrent(existing, existing_guard) => {
+                // Drop redundant spawned session guard -> `ActiveUserGuard::drop` closes
+                // `sess` while `existing` holds its `live_instances` slot.
+                drop(sess_guard);
+                Ok(Ok((existing, existing_guard, true)))
+            }
+        }
+    }
+
+    /// Item #4: Inspect live `vt100` screen state BEFORE typing ANY prompt or `/compact` into
+    /// a session. Detects auth/rate-limit dialogs (fail fast without typing), unexpected
+    /// modal/survey/menu dialogs (evict & relaunch without typing), and transiently unready
+    /// prompts (poll up to ~2s every 100ms while respecting `cancel`).
+    fn check_session_ready_before_input(
+        &self,
+        session: &LivePtySession,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> PreInputScreenCheck {
+        let extra_marker = self.inner.options.extra_ready_marker.as_deref();
+        let deadline = Instant::now() + Duration::from_millis(PRE_INPUT_READY_WAIT_MS);
+        let mut first_check = true;
+
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return PreInputScreenCheck::Cancelled;
+            }
+            if !session.is_alive() {
+                return PreInputScreenCheck::DirtyNeedsRelaunch(
+                    "Claude interactive PTY exited before accepting input".to_string(),
+                );
+            }
+            let lines = session.screen_lines();
+            if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&lines) {
+                if matches!(
+                    kind,
+                    SessionErrorKind::AuthRequired | SessionErrorKind::RateLimited { .. }
+                ) {
+                    return PreInputScreenCheck::FatalDialog(dialog_err, kind);
+                }
+                return PreInputScreenCheck::DirtyNeedsRelaunch(dialog_err);
+            }
+            if is_pty_prompt_ready(&lines, extra_marker) {
+                return PreInputScreenCheck::Ready;
+            }
+            if !first_check && Instant::now() >= deadline {
+                return PreInputScreenCheck::DirtyNeedsRelaunch(
+                    "Claude interactive PTY was not at an idle input prompt before turn delivery"
+                        .to_string(),
+                );
+            }
+            first_check = false;
+            thread::sleep(Duration::from_millis(PRE_INPUT_READY_POLL_MS));
         }
     }
 
@@ -4219,7 +4803,7 @@ impl ClaudePtyPool {
             user_settings_override,
             pre_tool_use_cmd
                 .as_deref()
-                .map(|cmd| (READONLY_GUARD_MATCHER, cmd)),
+                .map(|cmd| (PTY_GUARD_MATCHER, cmd)),
             inherit_native_mcp_skills,
             ClaudeManagedSettingsExtras {
                 status_line_command: statusline_cmd.as_deref(),
@@ -4285,6 +4869,10 @@ impl ClaudePtyPool {
 
         let mut staged_sysprompt_path: Option<PathBuf> = None;
         if let Some(sp) = launch_cfg.system_prompt.as_deref() {
+            // Verified empirically against live interactive `claude.exe` 2.1.347 (Windows ConPTY):
+            // `--append-system-prompt-file <path>` works natively in interactive mode (even though
+            // omitted from top-level `--help`), loads the UTF-8 file verbatim into `prompt_snapshot`,
+            // and eliminates Windows command-line length and `.cmd` newline limits.
             let needs_file = (is_cmd_shim(Path::new(&program)) && sp.contains(['\n', '\r']))
                 || sp.len() > MAX_INLINE_SYSTEM_PROMPT_BYTES;
             if needs_file {
@@ -4640,53 +5228,90 @@ impl ClaudePtyPool {
         session: &LivePtySession,
         cfg: &ParleyConfig,
         req: &TurnRequest,
+        plan: &PtyPromptDeliveryPlan,
     ) -> Result<()> {
-        if should_inline_pty_prompt(&req.prompt) {
-            return session.send_line_with_cr(&req.prompt);
-        }
-
-        if req.disable_all_tools {
-            // Pure-chat turns normally route to `HeadlessPrint` in `ClaudeRunner::run_turn`,
-            // which passes arbitrary text over stdin. Keep this defensive fallback hardened:
-            // normalize CRLF/CR -> LF, neutralize leading `/`/`!`/`#` so TUI commands cannot run,
-            // and chunk writes in `write_bytes` to prevent ConPTY pipe deadlock.
-            let normalized = req.prompt.replace("\r\n", "\n").replace('\r', "\n");
-            let mut sanitized: String = normalized
-                .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                .collect();
-            if sanitized.trim_start().starts_with(['/', '!', '#']) {
-                sanitized = format!("Respond to the following message:\n{sanitized}");
+        match plan {
+            PtyPromptDeliveryPlan::BracketedPasteSingleLine(payload) => {
+                // Case A: single-line normal prompt (bypasses Ink `@` autocomplete popup cleanly
+                // with zero `<pasted_content>` wrapper and zero extra `Read` API call).
+                let mut framed = Vec::with_capacity(payload.len() + 16);
+                framed.extend_from_slice(b"\x1b[200~");
+                framed.extend_from_slice(payload.as_bytes());
+                framed.extend_from_slice(b"\x1b[201~");
+                session.write_bytes(&framed)?;
+                thread::sleep(Duration::from_millis(
+                    BRACKETED_PASTE_SINGLE_LINE_CR_DELAY_MS,
+                ));
+                session.write_bytes(b"\r")
             }
-            if sanitized.trim_end().ends_with('\\') {
-                sanitized.push(' ');
+            PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste { prefix, payload } => {
+                // Case B: multiline OR leading `/`/`!`/`#` prompt. Typing a short plain ASCII
+                // directive OUTSIDE Bracketed Paste simultaneously prevents `/cmd` / `!shell`
+                // TUI hijacking AND eliminates Claude 2.1.347's `<pasted_content>` refusal in
+                // 1 single API call (`api_calls == 1`, zero `Read` tool calls).
+                session.write_bytes(prefix.as_bytes())?;
+                thread::sleep(Duration::from_millis(BRACKETED_PASTE_PREFIX_PAUSE_MS));
+                let mut framed = Vec::with_capacity(payload.len() + 16);
+                framed.extend_from_slice(b"\x1b[200~");
+                framed.extend_from_slice(payload.as_bytes());
+                framed.extend_from_slice(b"\x1b[201~");
+                session.write_bytes(&framed)?;
+                thread::sleep(Duration::from_millis(
+                    BRACKETED_PASTE_MULTILINE_CR_DELAY_MS,
+                ));
+                session.write_bytes(b"\r")
             }
-            let mut payload = Vec::with_capacity(sanitized.len() + 16);
-            payload.extend_from_slice(b"\x1b[200~");
-            payload.extend_from_slice(sanitized.as_bytes());
-            payload.extend_from_slice(b"\x1b[201~");
-            session.write_bytes(&payload)?;
-            thread::sleep(Duration::from_millis(PROMPT_CR_DELAY_MS));
-            return session.write_bytes(b"\r");
+            PtyPromptDeliveryPlan::SpillFile => {
+                if req.disable_all_tools {
+                    // Pure-chat turns normally route to `HeadlessPrint` in `ClaudeRunner::run_turn`,
+                    // which passes arbitrary text over stdin. Keep this defensive fallback safe
+                    // when `Read` is unavailable: strip unsafe control chars (including ESC/NUL)
+                    // and send with typed directive + Bracketed Paste.
+                    let normalized = req.prompt.replace("\r\n", "\n").replace('\r', "\n");
+                    let mut sanitized: String = normalized
+                        .chars()
+                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                        .collect();
+                    if sanitized.trim_end().ends_with('\\') {
+                        sanitized.push(' ');
+                    }
+                    let needs_prefix = sanitized.contains('\n')
+                        || sanitized.trim_start().starts_with(['/', '!', '#']);
+                    if needs_prefix {
+                        session.write_bytes(PTY_PASTE_DIRECTIVE_PREFIX.as_bytes())?;
+                        thread::sleep(Duration::from_millis(BRACKETED_PASTE_PREFIX_PAUSE_MS));
+                    }
+                    let mut framed = Vec::with_capacity(sanitized.len() + 16);
+                    framed.extend_from_slice(b"\x1b[200~");
+                    framed.extend_from_slice(sanitized.as_bytes());
+                    framed.extend_from_slice(b"\x1b[201~");
+                    session.write_bytes(&framed)?;
+                    thread::sleep(Duration::from_millis(
+                        BRACKETED_PASTE_MULTILINE_CR_DELAY_MS,
+                    ));
+                    return session.write_bytes(b"\r");
+                }
+
+                // Case C: oversized (> 16 KiB) or contains raw ESC/NUL/unsafe control chars —
+                // fall back cleanly to Option A spill `.md` file + single-line `Read` instruction.
+                let dir = pty_prompts_dir(&cfg.parley_home);
+                std::fs::create_dir_all(&dir)?;
+                let spill_file = dir.join(format!(
+                    "{}_t{}_{}.md",
+                    session.session_id,
+                    req.turn_no.max(0),
+                    Uuid::new_v4().simple()
+                ));
+                atomic_write_file(&spill_file, req.prompt.as_bytes())?;
+                session.record_prompt_file(spill_file.clone());
+
+                let posix_path = to_posix_string(&normalize_path(&spill_file));
+                let instruction = format!(
+                    "Read the full instructions and conversation context from \"{posix_path}\" with the Read tool and respond directly to the request inside it."
+                );
+                session.send_line_with_cr(&instruction)
+            }
         }
-
-        // Spill long / multiline / slash-prefixed / control-char prompts atomically to disk.
-        let dir = pty_prompts_dir(&cfg.parley_home);
-        std::fs::create_dir_all(&dir)?;
-        let spill_file = dir.join(format!(
-            "{}_t{}_{}.md",
-            session.session_id,
-            req.turn_no.max(0),
-            Uuid::new_v4().simple()
-        ));
-        atomic_write_file(&spill_file, req.prompt.as_bytes())?;
-        session.record_prompt_file(spill_file.clone());
-
-        let posix_path = to_posix_string(&normalize_path(&spill_file));
-        let instruction = format!(
-            "Read the full instructions and conversation context from \"{posix_path}\" with the Read tool and respond directly to the request inside it."
-        );
-        session.send_line_with_cr(&instruction)
     }
 
     fn drain_jsonl_after_signal<F>(
@@ -4839,12 +5464,16 @@ fn rounded_duration(started: Instant) -> f64 {
 
 fn extract_synthetic_reset_fallback(text: &str) -> Option<String> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\bresets?\s+([^\r\n.;,}\)]+)").unwrap()
-    });
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bresets?\s+([^\r\n.;,}]+)").unwrap());
     re.captures(text)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().trim_matches('"').trim_matches('\''))
+        .map(|m| {
+            let mut s = m.as_str().trim().trim_matches('"').trim_matches('\'');
+            while s.ends_with(')') && s.matches(')').count() > s.matches('(').count() {
+                s = s[..s.len() - 1].trim_end();
+            }
+            s
+        })
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(80).collect())
 }

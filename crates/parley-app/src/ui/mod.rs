@@ -1934,7 +1934,9 @@ impl Workbench {
                 if let Some(rv) = self.room.as_mut() {
                     if let Some(ix) = rv.index_of(id) {
                         let m = &mut rv.msgs[ix];
-                        if !m.rec.steps.iter().any(|s| s.id == step.id) {
+                        if let Some(existing) = m.rec.steps.iter_mut().find(|s| s.id == step.id) {
+                            *existing = step;
+                        } else {
                             m.rec.steps.push(step);
                         }
                         if m.rec.status == RoomMessageStatus::Queued {

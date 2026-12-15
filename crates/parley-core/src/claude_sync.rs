@@ -1040,16 +1040,118 @@ pub fn resolve_claude_trust_file(parley_claude_home: &Path, isolate: bool) -> Op
     dirs::home_dir().map(|h| h.join(".claude.json"))
 }
 
+const TRUST_FILE_OCC_MAX_ATTEMPTS: usize = 5;
+const TRUST_FILE_OCC_RETRY_SLEEP: Duration = Duration::from_millis(30);
+const TRUST_FILE_HASH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrustFileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    content_hash: Option<[u8; 32]>,
+}
+
+struct TmpFileGuard(Option<PathBuf>);
+
+impl TmpFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn is_transient_sharing_err(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn stat_trust_file(path: &Path) -> Result<Option<(u64, Option<SystemTime>)>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Expected regular file at {}",
+                    path.display()
+                )));
+            }
+            Ok(Some((meta.len(), meta.modified().ok())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn trust_file_stamp_matches(path: &Path, expected: &TrustFileStamp) -> Result<bool> {
+    let cur = match stat_trust_file(path) {
+        Ok(s) => s,
+        Err(ParleyError::Io(e)) if is_transient_sharing_err(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match (expected.exists, cur) {
+        (false, None) => Ok(true),
+        (false, Some(_)) | (true, None) => Ok(false),
+        (true, Some((cur_len, cur_modified))) => {
+            if cur_len != expected.len || cur_modified != expected.modified {
+                return Ok(false);
+            }
+            if let Some(expected_hash) = expected.content_hash {
+                let bytes = match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            || is_transient_sharing_err(&e) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if bytes.len() as u64 != expected.len || sha256_bytes(&bytes) != expected_hash {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
 /// Atomically pre-trust `workspace_dir` inside the specified `.claude.json` file at `cfg_path`
 /// by setting `projects["<forward-slash-path>"].hasTrustDialogAccepted = true`.
 ///
 /// Safety guarantees:
 /// - Acquires both an in-process mutex and a cross-process lockfile (`<cfg_path>.parley.lock`)
 ///   with stale-TTL recovery and retry backoff.
+/// - Captures a pre-read snapshot of `(exists, len, modified, sha256)` and re-verifies it
+///   immediately before `rename` (optimistic concurrency control): if an external process (such as
+///   `claude.exe` updating `mcpServers` or `numStartups`) modified `cfg_path` during our
+///   read-merge-write window, removes `.tmp`, sleeps 30ms, and retries the full read-merge-write
+///   loop up to 5 attempts rather than clobbering external writes.
 /// - Refuses to overwrite an existing 0-byte / empty file (retries briefly in case another
 ///   writer is mid-update, then errors instead of wiping `~/.claude.json`).
-/// - Uses strict rename-only atomic writes (`atomic_write_rename_only`); NEVER truncates
-///   `~/.claude.json` in place with `std::fs::copy`.
+/// - Uses strict rename-only atomic writes; NEVER truncates `~/.claude.json` in place with
+///   `std::fs::copy`.
 /// - On Windows, matches existing `projects` entries case-insensitively and pre-trusts both
 ///   the canonicalized and lexical path keys when they differ (junctions / `subst`).
 ///
@@ -1058,6 +1160,21 @@ pub fn ensure_claude_folder_trusted_at_file(
     cfg_path: &Path,
     workspace_dir: &Path,
 ) -> Result<bool> {
+    ensure_claude_folder_trusted_at_file_with_pre_rename_hook(cfg_path, workspace_dir, |_| {})
+}
+
+/// Internal/test entry point for [`ensure_claude_folder_trusted_at_file`] that invokes
+/// `before_rename_check(attempt_index)` after staging `.tmp` and immediately before the
+/// pre-rename optimistic concurrency check.
+#[doc(hidden)]
+pub fn ensure_claude_folder_trusted_at_file_with_pre_rename_hook<F>(
+    cfg_path: &Path,
+    workspace_dir: &Path,
+    mut before_rename_check: F,
+) -> Result<bool>
+where
+    F: FnMut(usize),
+{
     let _guard = trust_file_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1077,92 +1194,226 @@ pub fn ensure_claude_folder_trusted_at_file(
 
     let keys = claude_trust_project_keys(workspace_dir);
 
-    let mut root_map: Map<String, Value> = if cfg_path.is_file() {
-        let mut clean_content = String::new();
-        for attempt in 0..5 {
-            let raw = std::fs::read_to_string(cfg_path)?;
-            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
-            if !clean.is_empty() {
-                clean_content = clean.to_string();
-                break;
+    for occ_attempt in 0..TRUST_FILE_OCC_MAX_ATTEMPTS {
+        let mut read_conflict = false;
+        let initial_stat = match stat_trust_file(cfg_path) {
+            Ok(s) => s,
+            Err(ParleyError::Io(e)) if is_transient_sharing_err(&e) => {
+                if occ_attempt + 1 < TRUST_FILE_OCC_MAX_ATTEMPTS {
+                    std::thread::sleep(TRUST_FILE_OCC_RETRY_SLEEP);
+                    continue;
+                }
+                return Err(ParleyError::Io(e));
             }
-            if attempt < 4 {
-                std::thread::sleep(Duration::from_millis(20));
+            Err(e) => return Err(e),
+        };
+
+        let (pre_stamp, mut root_map): (TrustFileStamp, Map<String, Value>) = if initial_stat
+            .is_some()
+        {
+            let mut clean_content = String::new();
+            let mut captured_stamp: Option<TrustFileStamp> = None;
+
+            for read_attempt in 0..5 {
+                let stat_now = match stat_trust_file(cfg_path) {
+                    Ok(s) => s,
+                    Err(ParleyError::Io(e)) if is_transient_sharing_err(&e) => {
+                        read_conflict = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let Some((pre_len, pre_modified)) = stat_now else {
+                    read_conflict = true;
+                    break;
+                };
+                let raw_bytes = match std::fs::read(cfg_path) {
+                    Ok(b) => b,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            || is_transient_sharing_err(&e) =>
+                    {
+                        read_conflict = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if raw_bytes.len() as u64 != pre_len {
+                    read_conflict = true;
+                    break;
+                }
+                let raw = std::str::from_utf8(&raw_bytes).map_err(|e| {
+                    ParleyError::InvalidInput(format!(
+                        "Refusing to overwrite invalid JSON in {}: {}",
+                        cfg_path.display(),
+                        e
+                    ))
+                })?;
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
+                if !clean.is_empty() {
+                    let content_hash = (raw_bytes.len() <= TRUST_FILE_HASH_MAX_BYTES)
+                        .then(|| sha256_bytes(&raw_bytes));
+                    captured_stamp = Some(TrustFileStamp {
+                        exists: true,
+                        len: pre_len,
+                        modified: pre_modified,
+                        content_hash,
+                    });
+                    clean_content = clean.to_string();
+                    break;
+                }
+                if read_attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            if read_conflict {
+                if occ_attempt + 1 < TRUST_FILE_OCC_MAX_ATTEMPTS {
+                    std::thread::sleep(TRUST_FILE_OCC_RETRY_SLEEP);
+                    continue;
+                }
+                return Err(ParleyError::Conflict(format!(
+                    "Skipped updating {} after {} attempts due to concurrent external modification",
+                    cfg_path.display(),
+                    TRUST_FILE_OCC_MAX_ATTEMPTS
+                )));
+            }
+
+            if clean_content.is_empty() {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Refusing to overwrite existing empty 0-byte file {}",
+                    cfg_path.display()
+                )));
+            }
+
+            let pre_stamp = captured_stamp.expect("captured stamp for non-empty file");
+            let val: Value = match serde_json::from_str(&clean_content) {
+                Ok(v) => v,
+                Err(e) => {
+                    if !trust_file_stamp_matches(cfg_path, &pre_stamp).unwrap_or(true)
+                        && occ_attempt + 1 < TRUST_FILE_OCC_MAX_ATTEMPTS
+                    {
+                        std::thread::sleep(TRUST_FILE_OCC_RETRY_SLEEP);
+                        continue;
+                    }
+                    return Err(ParleyError::InvalidInput(format!(
+                        "Refusing to overwrite invalid JSON in {}: {}",
+                        cfg_path.display(),
+                        e
+                    )));
+                }
+            };
+            let map = val.as_object().cloned().ok_or_else(|| {
+                ParleyError::InvalidInput(format!(
+                    "Expected JSON object at root of {}",
+                    cfg_path.display()
+                ))
+            })?;
+            (pre_stamp, map)
+        } else {
+            (
+                TrustFileStamp {
+                    exists: false,
+                    len: 0,
+                    modified: None,
+                    content_hash: None,
+                },
+                Map::new(),
+            )
+        };
+
+        let projects_val = root_map
+            .entry("projects".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !projects_val.is_object() {
+            *projects_val = Value::Object(Map::new());
+        }
+        let projects_map = projects_val.as_object_mut().expect("projects object");
+
+        let mut changed = false;
+        for target_key in &keys {
+            let existing_key: Option<String> = {
+                #[cfg(windows)]
+                {
+                    projects_map
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(target_key))
+                        .cloned()
+                }
+                #[cfg(not(windows))]
+                {
+                    projects_map
+                        .contains_key(target_key)
+                        .then(|| target_key.clone())
+                }
+            };
+            let effective_key = existing_key.unwrap_or_else(|| target_key.clone());
+            let proj_val = projects_map
+                .entry(effective_key)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !proj_val.is_object() {
+                *proj_val = Value::Object(Map::new());
+            }
+            let proj_map = proj_val.as_object_mut().expect("project entry object");
+            if proj_map
+                .get("hasTrustDialogAccepted")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                proj_map.insert("hasTrustDialogAccepted".to_string(), Value::Bool(true));
+                changed = true;
             }
         }
-        if clean_content.is_empty() {
-            return Err(ParleyError::InvalidInput(format!(
-                "Refusing to overwrite existing empty 0-byte file {}",
-                cfg_path.display()
+
+        if !changed {
+            return Ok(false);
+        }
+
+        let serialized = serde_json::to_string_pretty(&Value::Object(root_map))?;
+        let tmp_path = cfg_path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp_path, format!("{serialized}\n").as_bytes())?;
+        let mut tmp_guard = TmpFileGuard(Some(tmp_path.clone()));
+
+        before_rename_check(occ_attempt);
+
+        if !trust_file_stamp_matches(cfg_path, &pre_stamp)? {
+            drop(tmp_guard);
+            if occ_attempt + 1 < TRUST_FILE_OCC_MAX_ATTEMPTS {
+                std::thread::sleep(TRUST_FILE_OCC_RETRY_SLEEP);
+                continue;
+            }
+            return Err(ParleyError::Conflict(format!(
+                "Skipped updating {} after {} attempts due to concurrent external modification",
+                cfg_path.display(),
+                TRUST_FILE_OCC_MAX_ATTEMPTS
             )));
         }
-        let val: Value = serde_json::from_str(&clean_content).map_err(|e| {
-            ParleyError::InvalidInput(format!(
-                "Refusing to overwrite invalid JSON in {}: {}",
-                cfg_path.display(),
-                e
-            ))
-        })?;
-        val.as_object().cloned().ok_or_else(|| {
-            ParleyError::InvalidInput(format!(
-                "Expected JSON object at root of {}",
-                cfg_path.display()
-            ))
-        })?
-    } else {
-        Map::new()
-    };
 
-    let projects_val = root_map
-        .entry("projects".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !projects_val.is_object() {
-        *projects_val = Value::Object(Map::new());
-    }
-    let projects_map = projects_val.as_object_mut().expect("projects object");
-
-    let mut changed = false;
-    for target_key in keys {
-        let existing_key: Option<String> = {
-            #[cfg(windows)]
-            {
-                projects_map
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(&target_key))
-                    .cloned()
+        match std::fs::rename(&tmp_path, cfg_path) {
+            Ok(()) => {
+                tmp_guard.disarm();
+                return Ok(true);
             }
-            #[cfg(not(windows))]
-            {
-                projects_map
-                    .contains_key(&target_key)
-                    .then(|| target_key.clone())
+            Err(e) => {
+                drop(tmp_guard);
+                if occ_attempt + 1 < TRUST_FILE_OCC_MAX_ATTEMPTS {
+                    std::thread::sleep(TRUST_FILE_OCC_RETRY_SLEEP);
+                    continue;
+                }
+                return Err(ParleyError::Io(e));
             }
-        };
-        let effective_key = existing_key.unwrap_or(target_key);
-        let proj_val = projects_map
-            .entry(effective_key)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !proj_val.is_object() {
-            *proj_val = Value::Object(Map::new());
-        }
-        let proj_map = proj_val.as_object_mut().expect("project entry object");
-        if proj_map
-            .get("hasTrustDialogAccepted")
-            .and_then(Value::as_bool)
-            != Some(true)
-        {
-            proj_map.insert("hasTrustDialogAccepted".to_string(), Value::Bool(true));
-            changed = true;
         }
     }
 
-    if !changed {
-        return Ok(false);
-    }
-
-    let serialized = serde_json::to_string_pretty(&Value::Object(root_map))?;
-    atomic_write_rename_only(cfg_path, format!("{serialized}\n").as_bytes())?;
-    Ok(true)
+    Err(ParleyError::Conflict(format!(
+        "Skipped updating {} after {} attempts due to concurrent external modification",
+        cfg_path.display(),
+        TRUST_FILE_OCC_MAX_ATTEMPTS
+    )))
 }
 
 /// Atomically pre-trust `workspace_dir` inside the `.claude.json` file Claude Code actually reads

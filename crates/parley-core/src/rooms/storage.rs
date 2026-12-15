@@ -907,6 +907,31 @@ impl Storage {
         Ok(())
     }
 
+    pub fn update_room_step(
+        &self,
+        step_id: i64,
+        label: &str,
+        detail: &str,
+    ) -> Result<Option<RoomStepRecord>> {
+        let ts = utc_now_iso();
+        let conn = self.conn_lock();
+        let changed = conn.execute(
+            "UPDATE room_message_steps SET label = ?1, detail = ?2, ts = ?3 WHERE id = ?4",
+            params![label, detail, ts, step_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let rec = conn
+            .query_row(
+                "SELECT * FROM room_message_steps WHERE id = ?1",
+                params![step_id],
+                row_to_step,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
     pub fn get_room_message(&self, msg_id: i64) -> Result<Option<RoomMessageRecord>> {
         let conn = self.conn_lock();
         let Some(mut msg) = conn

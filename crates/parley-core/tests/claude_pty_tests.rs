@@ -25,10 +25,12 @@ use parley_core::runners::claude::{ClaudeHookMode, ClaudeRunner};
 use parley_core::runners::claude_pty::{
     cleanup_pty_session_artifacts, detect_blocking_pty_dialog, encode_claude_project_slug,
     find_session_jsonl_path, format_pty_python_hook_cmd, is_pty_prompt_ready,
-    latest_jsonl_compact_boundary, pty_mode_guard_js, pty_mode_guard_ps1, pty_mode_guard_py,
-    pty_mode_state_path, pty_prompts_dir, pty_settings_path, pty_stop_marker_path,
-    should_inline_pty_prompt, ClaudePtyPoolOptions, PTY_STOP_HOOK_JS, PTY_STOP_HOOK_PS1,
-    PTY_STOP_HOOK_PY,
+    latest_jsonl_compact_boundary, plan_pty_prompt_delivery, pty_mode_guard_js, pty_mode_guard_ps1,
+    pty_mode_guard_py, pty_mode_state_path, pty_prompts_dir, pty_settings_path,
+    pty_stop_marker_path, ClaudePtyPoolOptions, PtyPromptDeliveryPlan, MAX_LIVE_PTY_SESSIONS,
+    MAX_PTY_BRACKETED_PASTE_BYTES, MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES, PTY_GUARD_MATCHER,
+    PTY_PASTE_DIRECTIVE_PREFIX, PTY_STOP_HOOK_JS,
+    PTY_STOP_HOOK_PS1, PTY_STOP_HOOK_PY,
 };
 use parley_core::runners::{CompactContext, SessionErrorKind, TurnRequest, VendorRunner};
 use parley_core::usage::{
@@ -214,11 +216,16 @@ setTimeout(() => {
   process.stdout.write('❯ ');
 }, 80);
 
-let lineBuf = '';
+let typedBuf = '';
+let pastedBlocks = [];
+let inBracketedPaste = false;
+let currentPaste = '';
+let pendingEsc = '';
 let escTimer = null;
 let inFlightTimer = null;
 let inFlightMode = '';
 let turnCounter = 0;
+let modalActive = false;
 
 function clearInFlight() {
   if (inFlightTimer) {
@@ -246,12 +253,22 @@ function handleCancelKey(keyName) {
   // If inFlightMode === 'hang_forever', deliberately ignore both Esc and Ctrl+C!
 }
 
-function handleSubmittedLine(rawLine) {
-  const trimmed = rawLine.trim();
+function handleSubmittedInput(rawTyped, pastes) {
+  const typedTrimmed = rawTyped.trim();
+  const pastedJoined = pastes.join('');
+  const usedBracketedPaste = pastes.length > 0;
+  const rawCombined = usedBracketedPaste ? (rawTyped + pastedJoined) : rawTyped;
+  const trimmed = rawCombined.trim();
   if (!trimmed) return;
-  trace({ event: 'submitted', line: trimmed });
+  trace({
+    event: 'submitted',
+    line: trimmed.slice(0, 200),
+    typed_prefix: rawTyped,
+    used_bracketed_paste: usedBracketedPaste,
+    pasted_len: pastedJoined.length,
+  });
 
-  if (trimmed === '/exit') {
+  if (!usedBracketedPaste && typedTrimmed === '/exit') {
     trace({ event: 'graceful_exit' });
     process.stdout.write('\r\nBye!\r\n');
     const slowExitFile = path.join(process.cwd(), '.mock-slow-exit');
@@ -264,7 +281,7 @@ function handleSubmittedLine(rawLine) {
     return;
   }
 
-  if (trimmed === '/compact') {
+  if (!usedBracketedPaste && typedTrimmed === '/compact') {
     const boundaryOnly = fs.existsSync(path.join(process.cwd(), '.mock-compact-boundary-only'));
     setTimeout(() => {
       appendJsonl({
@@ -282,10 +299,25 @@ function handleSubmittedLine(rawLine) {
     return;
   }
 
+  // Simulate real claude.exe 2.1.347 TUI: raw leading `/` or `!` with NO typed prefix outside
+  // Bracketed Paste hijacks as slash command / local shell execution instead of an API user turn!
+  const firstSubmitted = rawTyped.length > 0 ? rawTyped.trimStart() : pastedJoined.trimStart();
+  if (rawTyped.length === 0 && (firstSubmitted.startsWith('/') || firstSubmitted.startsWith('!'))) {
+    trace({ event: 'hijacked_tui_command', payload: firstSubmitted.slice(0, 80) });
+    appendJsonl({
+      type: 'system',
+      subtype: 'informational',
+      sessionId,
+      content: `Unknown command or shell hijack: ${firstSubmitted.slice(0, 40)}`,
+    });
+    process.stdout.write('\r\nUnknown command\r\n❯ ');
+    return;
+  }
+
   // Detect Option A spill-file delivery and read the full prompt content from disk.
-  let effectivePrompt = trimmed;
+  let effectivePrompt = usedBracketedPaste ? pastedJoined : trimmed;
   let readFromSpill = false;
-  const spillMatch = trimmed.match(/from "([^"]+)" with the Read tool/i);
+  const spillMatch = !usedBracketedPaste && trimmed.match(/from "([^"]+)" with the Read tool/i);
   if (spillMatch) {
     const spillPath = spillMatch[1];
     if (fs.existsSync(spillPath)) {
@@ -357,6 +389,160 @@ function handleSubmittedLine(rawLine) {
     const stopSpinner = () => clearInterval(spinner);
     inFlightTimer._onCancel = stopSpinner;
     process.once('exit', stopSpinner);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:TURN_DURATION_VERY_LATE_STOP')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: modelFlag,
+        content: [{ type: 'text', text: 'turn-n-very-late-stop' }],
+        usage: { input_tokens: 15, cache_creation_input_tokens: 0, cache_read_input_tokens: 50, output_tokens: 10 },
+      },
+    });
+    appendJsonl({
+      type: 'system',
+      subtype: 'turn_duration',
+      sessionId,
+      durationMs: 80,
+    });
+    // Fire Turn N's Stop hook 2050ms later — past the 1.5s bounded Stop wait so it lands
+    // AFTER Turn N+1 has already written its echoed `user` prompt record to `.jsonl`!
+    setTimeout(() => {
+      invokeStopHook();
+    }, 2050);
+    process.stdout.write('\r\n❯ ');
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:ECHO_USER_THEN_DELAYED_ASSISTANT')) {
+    // Immediately echo the `user` prompt record into `.jsonl` (just like real Claude Code does).
+    appendJsonl({
+      type: 'user',
+      sessionId,
+      message: {
+        role: 'user',
+        content: effectivePrompt,
+      },
+    });
+    // Real assistant reply arrives AFTER Turn N's very late stale Stop (~750ms later).
+    setTimeout(() => {
+      appendJsonl({
+        type: 'assistant',
+        sessionId,
+        message: {
+          id: msgA,
+          model: modelFlag,
+          content: [{ type: 'text', text: `full-reply-after-user-and-stale-stop pid=${process.pid}` }],
+          usage: { input_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 60, output_tokens: 14 },
+        },
+      });
+      invokeStopHook();
+      process.stdout.write('\r\n❯ ');
+    }, 750);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:AFTER_TURN_SHOW_SURVEY')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: modelFlag,
+        content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, stage: 'before_survey' }) }],
+        usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 30, output_tokens: 8 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    setTimeout(() => {
+      modalActive = true;
+      process.stdout.write('\x1b[2J\x1b[HHow is Claude doing this session? (optional)\r\n1: Bad    2: Fine    3: Good    0: Dismiss\r\n');
+    }, 60);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:AFTER_TURN_SHOW_MENU')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: modelFlag,
+        content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, stage: 'before_menu' }) }],
+        usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 30, output_tokens: 8 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    setTimeout(() => {
+      modalActive = true;
+      process.stdout.write('\x1b[2J\x1b[HSelect an option:\r\n❯ 1. Keep changes\r\n  2. Discard changes\r\nEnter to confirm · Esc to cancel\r\n');
+    }, 60);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:AFTER_TURN_SHOW_AUTH_DIALOG')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: modelFlag,
+        content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, stage: 'before_auth' }) }],
+        usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 30, output_tokens: 8 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    setTimeout(() => {
+      modalActive = true;
+      process.stdout.write('\x1b[2J\x1b[HNot logged in · Please run /login\r\n');
+    }, 60);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:AFTER_TURN_SHOW_RATELIMIT_DIALOG')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: modelFlag,
+        content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, stage: 'before_rl' }) }],
+        usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 30, output_tokens: 8 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    setTimeout(() => {
+      modalActive = true;
+      process.stdout.write("\x1b[2J\x1b[HYou've hit your 5-hour limit · resets 4pm (UTC)\r\nWhat do you want to do?\r\n❯ 1. Stop and wait for limit to reset\r\n  2. Switch to extra usage\r\n");
+    }, 60);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:AFTER_TURN_BUSY_NOT_READY')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: modelFlag,
+        content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, stage: 'before_busy' }) }],
+        usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 30, output_tokens: 8 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    setTimeout(() => {
+      modalActive = true;
+      process.stdout.write('\x1b[2J\x1b[H⠋ Background indexing in progress...\r\n');
+    }, 60);
     return;
   }
 
@@ -573,6 +759,7 @@ function handleSubmittedLine(rawLine) {
   if (effectivePrompt.includes('SCENARIO:CHECK_HOOKS')) {
     const checks = {
       edit: invokePreToolUse('Edit', { file_path: 'src/lib.rs' }),
+      ask_user: invokePreToolUse('AskUserQuestion', { questions: [{ question: 'Proceed?' }] }),
       mcp_store: invokePreToolUse('mcp__memory__memory_store', { content: 'x' }),
       mcp_search: invokePreToolUse('mcp__memory__memory_search', { query: 'x' }),
       bash_rm: invokePreToolUse('Bash', { command: 'rm -rf .' }),
@@ -653,7 +840,7 @@ function handleSubmittedLine(rawLine) {
     return;
   }
 
-  // Default echo turn (includes PID, model, spill flag, and prompt snippet).
+  // Default echo turn (includes PID, model, delivery mode, and prompt snippet).
   const replyObj = {
     pid: process.pid,
     model: modelFlag,
@@ -661,6 +848,8 @@ function handleSubmittedLine(rawLine) {
     session_id: sessionId,
     is_resume: isResume,
     read_from_spill: readFromSpill,
+    used_bracketed_paste: usedBracketedPaste,
+    typed_prefix: rawTyped,
     prompt_len: effectivePrompt.length,
     prompt_preview: effectivePrompt.slice(0, 80),
   };
@@ -682,45 +871,84 @@ function handleSubmittedLine(rawLine) {
 
 process.stdin.on('data', (buf) => {
   const s = buf.toString('utf8');
-  // Strip VT query responses (e.g. ESC[1;1R CPR, ESC[0n, ESC[?62;c) before processing input.
-  if (/\x1b\[\d+;\d+R/.test(s)) {
-    trace({ event: 'vt_cpr_received' });
-  }
-  const cleaned = s.replace(/\x1b\[[0-9;?]*[Rn c]/g, '');
-  if (!cleaned) return;
-
-  for (let i = 0; i < cleaned.length; i++) {
-    const ch = cleaned[i];
-    if (escTimer) {
-      clearTimeout(escTimer);
-      escTimer = null;
+  if (modalActive) {
+    // Ignore VT CPR replies, but record ANY prompt/command bytes typed while a modal/unready screen is active!
+    const nonVt = s.replace(/\x1b\[[0-9;?]*[Rn c]/g, '');
+    if (nonVt.length > 0) {
+      trace({ event: 'modal_input_received', raw: nonVt.slice(0, 120) });
     }
+    return;
+  }
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (pendingEsc.length > 0) {
+      if (escTimer) {
+        clearTimeout(escTimer);
+        escTimer = null;
+      }
+      pendingEsc += ch;
+      if (pendingEsc.length === 2 && ch !== '[') {
+        pendingEsc = '';
+        continue;
+      }
+      if (pendingEsc.startsWith('\x1b[') && /[a-zA-Z~]/.test(ch)) {
+        const seq = pendingEsc;
+        pendingEsc = '';
+        if (seq === '\x1b[200~') {
+          inBracketedPaste = true;
+          currentPaste = '';
+        } else if (seq === '\x1b[201~') {
+          inBracketedPaste = false;
+          pastedBlocks.push(currentPaste);
+          currentPaste = '';
+        } else if (/^\x1b\[\d+;\d+R$/.test(seq)) {
+          trace({ event: 'vt_cpr_received' });
+        }
+        continue;
+      }
+      if (pendingEsc.length > 32) {
+        pendingEsc = '';
+      }
+      continue;
+    }
+
+    if (ch === '\x1b') {
+      pendingEsc = '\x1b';
+      if (!inBracketedPaste) {
+        escTimer = setTimeout(() => {
+          escTimer = null;
+          if (pendingEsc === '\x1b') {
+            pendingEsc = '';
+            handleCancelKey('esc');
+          }
+        }, 30);
+      }
+      continue;
+    }
+
+    if (inBracketedPaste) {
+      currentPaste += ch;
+      continue;
+    }
+
     if (ch === '\x03') {
-      lineBuf = '';
+      typedBuf = '';
+      pastedBlocks = [];
       handleCancelKey('ctrl_c');
       continue;
     }
-    if (ch === '\x1b') {
-      // Distinguish lone Esc from escape sequences.
-      if (i + 1 < cleaned.length && cleaned[i + 1] === '[') {
-        // Skip CSI sequence
-        i += 1;
-        while (i + 1 < cleaned.length && !/[a-zA-Z~]/.test(cleaned[i])) i += 1;
-        continue;
-      }
-      escTimer = setTimeout(() => {
-        escTimer = null;
-        handleCancelKey('esc');
-      }, 30);
-      continue;
-    }
+
     if (ch === '\r' || ch === '\n') {
-      const submitted = lineBuf;
-      lineBuf = '';
-      handleSubmittedLine(submitted);
+      const submittedTyped = typedBuf;
+      const submittedPastes = pastedBlocks;
+      typedBuf = '';
+      pastedBlocks = [];
+      handleSubmittedInput(submittedTyped, submittedPastes);
       continue;
     }
-    lineBuf += ch;
+
+    typedBuf += ch;
   }
 });
 "#;
@@ -800,11 +1028,42 @@ fn pty_fresh_resumed_lifecycle_inline_vs_spill_and_compliance_env() {
         },
     );
 
-    // 1. Fresh Turn 1 with short inline prompt (no spill file created).
-    assert!(should_inline_pty_prompt("hello short prompt"));
-    assert!(!should_inline_pty_prompt("/slash command"));
-    assert!(!should_inline_pty_prompt("line1\nline2"));
-    assert!(!should_inline_pty_prompt(&"x".repeat(600)));
+    // 1. Fresh Turn 1 with Case A single-line Bracketed Paste delivery (no spill file created).
+    assert_eq!(
+        plan_pty_prompt_delivery("hello short prompt").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine("hello short prompt".to_string())
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery("/slash command").unwrap(),
+        PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste {
+            prefix: PTY_PASTE_DIRECTIVE_PREFIX,
+            payload: "/slash command".to_string(),
+        }
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery("line1\nline2").unwrap(),
+        PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste {
+            prefix: PTY_PASTE_DIRECTIVE_PREFIX,
+            payload: "line1\nline2".to_string(),
+        }
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery(&"x".repeat(MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES)).unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine(
+            "x".repeat(MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES)
+        )
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery(&"x".repeat(MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES + 1)).unwrap(),
+        PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste {
+            prefix: PTY_PASTE_DIRECTIVE_PREFIX,
+            payload: "x".repeat(MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES + 1),
+        }
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery(&"x".repeat(MAX_PTY_BRACKETED_PASTE_BYTES + 1)).unwrap(),
+        PtyPromptDeliveryPlan::SpillFile
+    );
 
     let req1 = make_turn_req(
         &workspace,
@@ -820,6 +1079,8 @@ fn pty_fresh_resumed_lifecycle_inline_vs_spill_and_compliance_env() {
     let body1: Value = serde_json::from_str(&res1.raw_text).unwrap();
     let pid1 = body1["pid"].as_u64().unwrap();
     assert_eq!(body1["read_from_spill"], false);
+    assert_eq!(body1["used_bracketed_paste"], true);
+    assert_eq!(body1["typed_prefix"], "");
     assert_eq!(body1["is_resume"], false);
     assert_eq!(body1["prompt_preview"], "hello short inline");
 
@@ -870,23 +1131,26 @@ fn pty_fresh_resumed_lifecycle_inline_vs_spill_and_compliance_env() {
         snap.screen_lines
     );
 
-    // 2. Resumed Turn 2 with long multiline prompt -> MUST reuse SAME PID & deliver via spill file.
-    let long_prompt = format!("Line one\nLine two\n{}", "A".repeat(700));
-    let mut req2 = make_turn_req(&workspace, tmp.path().join("turn2.jsonl"), &sid, &long_prompt);
+    // 2. Resumed Turn 2 with normal multiline prompt (<= 16 KiB) -> MUST reuse SAME PID &
+    //    deliver directly via Case B (typed directive outside Bracketed Paste, zero spill file!).
+    let multiline_prompt = format!("Line one\nLine two\n{}", "A".repeat(700));
+    let mut req2 = make_turn_req(
+        &workspace,
+        tmp.path().join("turn2.jsonl"),
+        &sid,
+        &multiline_prompt,
+    );
     req2.turn_no = 2;
     let res2 = runner.run_turn(&req2).unwrap();
     assert!(res2.ok, "Turn 2 failed: {}", res2.error);
     let body2: Value = serde_json::from_str(&res2.raw_text).unwrap();
     assert_eq!(body2["pid"].as_u64().unwrap(), pid1, "Turn 2 must reuse warm live PTY");
-    assert_eq!(body2["read_from_spill"], true);
-    assert_eq!(body2["prompt_len"].as_u64().unwrap(), long_prompt.len() as u64);
+    assert_eq!(body2["read_from_spill"], false);
+    assert_eq!(body2["used_bracketed_paste"], true);
+    assert_eq!(body2["typed_prefix"], PTY_PASTE_DIRECTIVE_PREFIX);
+    assert_eq!(body2["prompt_len"].as_u64().unwrap(), multiline_prompt.len() as u64);
 
-    let spill_count_after_t2 = std::fs::read_dir(pty_prompts_dir(&cfg.parley_home))
-        .unwrap()
-        .count();
-    assert_eq!(spill_count_after_t2, 1);
-
-    // 3. Turn 3 with leading `/` prompt also spills safely, AND cleans up Turn 2's spill file!
+    // 3. Turn 3 with leading `/` prompt uses Case B (typed prefix outside paste, no slash hijack).
     let mut req3 = make_turn_req(
         &workspace,
         tmp.path().join("turn3.jsonl"),
@@ -898,12 +1162,43 @@ fn pty_fresh_resumed_lifecycle_inline_vs_spill_and_compliance_env() {
     assert!(res3.ok, "Turn 3 failed: {}", res3.error);
     let body3: Value = serde_json::from_str(&res3.raw_text).unwrap();
     assert_eq!(body3["pid"].as_u64().unwrap(), pid1);
-    assert_eq!(body3["read_from_spill"], true);
+    assert_eq!(body3["read_from_spill"], false);
+    assert_eq!(body3["used_bracketed_paste"], true);
+    assert_eq!(body3["typed_prefix"], PTY_PASTE_DIRECTIVE_PREFIX);
     assert_eq!(body3["prompt_preview"], "/review please inspect");
-    let spill_count_after_t3 = std::fs::read_dir(pty_prompts_dir(&cfg.parley_home))
+
+    // 4. Turn 4 (>16 KiB oversized) and Turn 5 (contains raw ESC) fall back to Case C spill `.md`
+    //    file, AND Turn 5 cleans up Turn 4's previous spill file!
+    let huge_prompt = format!("HUGE_HEADER\n{}", "B".repeat(MAX_PTY_BRACKETED_PASTE_BYTES + 256));
+    let mut req4 = make_turn_req(&workspace, tmp.path().join("turn4.jsonl"), &sid, &huge_prompt);
+    req4.turn_no = 4;
+    let res4 = runner.run_turn(&req4).unwrap();
+    assert!(res4.ok, "Turn 4 (>16KB spill) failed: {}", res4.error);
+    let body4: Value = serde_json::from_str(&res4.raw_text).unwrap();
+    assert_eq!(body4["pid"].as_u64().unwrap(), pid1);
+    assert_eq!(body4["read_from_spill"], true);
+    assert_eq!(body4["prompt_len"].as_u64().unwrap(), huge_prompt.len() as u64);
+    let spill_count_after_t4 = std::fs::read_dir(pty_prompts_dir(&cfg.parley_home))
         .unwrap()
         .count();
-    assert_eq!(spill_count_after_t3, 1, "Turn 2 spill file must be cleaned up on Turn 3");
+    assert_eq!(spill_count_after_t4, 1);
+
+    let mut req5 = make_turn_req(
+        &workspace,
+        tmp.path().join("turn5.jsonl"),
+        &sid,
+        "contains raw \x1b[31mANSI\x1b[0m escape",
+    );
+    req5.turn_no = 5;
+    let res5 = runner.run_turn(&req5).unwrap();
+    assert!(res5.ok, "Turn 5 (ESC spill) failed: {}", res5.error);
+    let body5: Value = serde_json::from_str(&res5.raw_text).unwrap();
+    assert_eq!(body5["pid"].as_u64().unwrap(), pid1);
+    assert_eq!(body5["read_from_spill"], true);
+    let spill_count_after_t5 = std::fs::read_dir(pty_prompts_dir(&cfg.parley_home))
+        .unwrap()
+        .count();
+    assert_eq!(spill_count_after_t5, 1, "Turn 4 spill file must be cleaned up on Turn 5");
 
     runner.shutdown();
     assert!(runner.active_pty_snapshots().is_empty());
@@ -1067,6 +1362,7 @@ fn pty_zero_restart_dynamic_mode_switching_and_readonly_reset() {
     let d1: Value = serde_json::from_str(&res1.raw_text).unwrap();
     let pid = d1["pid"].as_u64().unwrap();
     assert_eq!(d1["edit"]["decision"], "deny");
+    assert_eq!(d1["ask_user"]["decision"], "deny");
     assert_eq!(d1["mcp_store"]["decision"], "deny");
     assert_eq!(d1["mcp_search"]["decision"], "passthrough");
     assert_eq!(d1["bash_rm"]["decision"], "deny");
@@ -1074,6 +1370,7 @@ fn pty_zero_restart_dynamic_mode_switching_and_readonly_reset() {
     assert_eq!(d1["bash_push"]["decision"], "deny");
 
     // Turn 2: FullAccess write turn on SAME live process (ZERO restart!).
+    // AskUserQuestion MUST STILL BE DENIED even under FullAccess!
     shared_cfg.write().unwrap().claude_write_permission = ClaudeWritePermission::FullAccess;
     let mut req2 = make_turn_req(
         &workspace,
@@ -1087,6 +1384,11 @@ fn pty_zero_restart_dynamic_mode_switching_and_readonly_reset() {
     let d2: Value = serde_json::from_str(&res2.raw_text).unwrap();
     assert_eq!(d2["pid"].as_u64().unwrap(), pid, "Mode switch must NOT restart PTY");
     assert_eq!(d2["edit"]["decision"], "passthrough");
+    assert_eq!(d2["ask_user"]["decision"], "deny");
+    assert!(d2["ask_user"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("parley-choices"));
     assert_eq!(d2["mcp_store"]["decision"], "passthrough");
     assert_eq!(d2["bash_rm"]["decision"], "passthrough");
 
@@ -1111,11 +1413,12 @@ fn pty_zero_restart_dynamic_mode_switching_and_readonly_reset() {
     let d3: Value = serde_json::from_str(&res3.raw_text).unwrap();
     assert_eq!(d3["pid"].as_u64().unwrap(), pid);
     assert_eq!(d3["edit"]["decision"], "passthrough");
+    assert_eq!(d3["ask_user"]["decision"], "deny");
     assert_eq!(d3["bash_cargo"]["decision"], "allow");
     assert_eq!(d3["bash_rm"]["decision"], "deny");
     assert_eq!(d3["bash_push"]["decision"], "deny");
 
-    // Turn 4: EditsOnly on SAME PID -> Edit allowed, all shells denied.
+    // Turn 4: EditsOnly on SAME PID -> Edit allowed, all shells denied, AskUserQuestion denied.
     shared_cfg.write().unwrap().claude_write_permission = ClaudeWritePermission::EditsOnly;
     let mut req4 = make_turn_req(
         &workspace,
@@ -1129,6 +1432,7 @@ fn pty_zero_restart_dynamic_mode_switching_and_readonly_reset() {
     let d4: Value = serde_json::from_str(&res4.raw_text).unwrap();
     assert_eq!(d4["pid"].as_u64().unwrap(), pid);
     assert_eq!(d4["edit"]["decision"], "passthrough");
+    assert_eq!(d4["ask_user"]["decision"], "deny");
     assert_eq!(d4["bash_cargo"]["decision"], "deny");
 
     let mode_after_4: Value =
@@ -1156,20 +1460,20 @@ fn pty_in_session_compact_and_unpooled_skip() {
         },
     );
 
-    // 1. Unpooled session must NOT mix `claude -p -r`; returns compacted=false with clear reason.
-    let unpooled = runner.compact_session(
+    // 1. Missing session (not pooled AND no `.jsonl` transcript on disk) returns compacted=false cleanly.
+    let unpooled_missing = runner.compact_session(
         "11111111-2222-3333-4444-555555555555",
         &CompactContext {
             cwd: Some(workspace.clone()),
             ..Default::default()
         },
     );
-    assert!(unpooled.supported);
-    assert!(!unpooled.compacted);
+    assert!(unpooled_missing.supported);
+    assert!(!unpooled_missing.compacted);
     assert!(
-        unpooled.reason.to_ascii_lowercase().contains("not live"),
+        unpooled_missing.reason.to_ascii_lowercase().contains("no transcript"),
         "unexpected reason: {}",
-        unpooled.reason
+        unpooled_missing.reason
     );
 
     // 2. Live session runs `/compact` in-place inside the same PTY process!
@@ -1521,7 +1825,7 @@ fn pty_dynamic_mode_guard_and_stop_hook_cross_runtime_parity() {
             "deny"
         );
 
-        // 5. full_access mode: everything passes through.
+        // 5. full_access mode: Edit/Bash pass through, EXCEPT AskUserQuestion is ALWAYS denied!
         std::fs::write(&state_file, r#"{"mode":"full_access","extra_allowed_cmds":[]}"#).unwrap();
         assert!(run_cmd(
             with_state.clone(),
@@ -1535,6 +1839,31 @@ fn pty_dynamic_mode_guard_and_stop_hook_cross_runtime_parity() {
         )
         .trim()
         .is_empty());
+        for mode_name in ["full_access", "readonly", "edits_only", "safe_write"] {
+            std::fs::write(
+                &state_file,
+                json!({"mode": mode_name, "extra_allowed_cmds": []}).to_string(),
+            )
+            .unwrap();
+            let out_ask = run_cmd(
+                with_state.clone(),
+                r#"{"tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Choose one"}]}}"#,
+            );
+            let v_ask: Value = serde_json::from_str(&out_ask).unwrap_or_else(|e| {
+                panic!("expected JSON deny for AskUserQuestion in `{mode_name}` ({e}): {out_ask:?}")
+            });
+            assert_eq!(
+                v_ask["hookSpecificOutput"]["permissionDecision"], "deny",
+                "AskUserQuestion MUST be denied in `{mode_name}`"
+            );
+            let reason = v_ask["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                reason.contains("AskUserQuestion") && reason.contains("parley-choices"),
+                "unexpected AskUserQuestion deny reason in `{mode_name}`: {reason:?}"
+            );
+        }
 
         // 6. #53 Medium #10: valid non-object JSON payloads & non-object tool_input MUST fail
         //    CLOSED (exit 0 + permissionDecision="deny"), never crash with exit 1!
@@ -1757,15 +2086,31 @@ fn pty_phase4_audit_regressions_lock_stress_spill_edge_cases_compact_boundary_an
     let mock_cmd = write_mock_cli(tmp.path());
     let cfg = make_pty_config(tmp.path());
 
-    // 1. High #3: trailing `\` (and trailing whitespace after `\`) and leading `/`, `!`, `#`
-    //    must spill to Option A file instead of sending inline.
-    assert!(!should_inline_pty_prompt(r"[用户]: reply OK for path C:\temp\"));
-    assert!(!should_inline_pty_prompt(r"path C:\temp\   "));
-    assert!(!should_inline_pty_prompt("!git status"));
-    assert!(!should_inline_pty_prompt("  !ls"));
-    assert!(!should_inline_pty_prompt("#remember this rule"));
-    assert!(!should_inline_pty_prompt("/review"));
-    assert!(should_inline_pty_prompt(r"[用户]: path C:\temp\file.rs"));
+    // 1. Item #6 delivery planner: trailing `\` gets `' '` appended (no line continuation),
+    //    leading `/`, `!`, `#` use Case B typed directive outside Bracketed Paste (no hijack!).
+    assert_eq!(
+        plan_pty_prompt_delivery(r"[用户]: reply OK for path C:\temp\").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine(
+            r"[用户]: reply OK for path C:\temp\ ".to_string()
+        )
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery(r"path C:\temp\   ").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine(r"path C:\temp\    ".to_string())
+    );
+    for special in ["!git status", "  !ls", "#remember this rule", "/review"] {
+        assert_eq!(
+            plan_pty_prompt_delivery(special).unwrap(),
+            PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste {
+                prefix: PTY_PASTE_DIRECTIVE_PREFIX,
+                payload: special.to_string(),
+            }
+        );
+    }
+    assert_eq!(
+        plan_pty_prompt_delivery(r"[用户]: path C:\temp\file.rs").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine(r"[用户]: path C:\temp\file.rs".to_string())
+    );
 
     // 2. Low (a): ASCII `>` prompt readiness check (real Claude Code 2.1.x on Windows ConPTY)
     //    while rejecting numbered menu choices like `> 1. Yes, I accept`.
@@ -1813,8 +2158,9 @@ fn pty_phase4_audit_regressions_lock_stress_spill_edge_cases_compact_boundary_an
         },
     ));
 
-    // 5. Live ConPTY verification of trailing `\` and leading `!` / `#` spilling to Option A file,
-    //    plus `skipDangerousModePermissionPrompt: true` in Parley-managed PTY `--settings`.
+    // 5. Live ConPTY verification of trailing `\` (Case A with trailing space) and leading `!`/`#`
+    //    (Case B typed directive outside Bracketed Paste), plus `PTY_GUARD_MATCHER` and
+    //    `skipDangerousModePermissionPrompt: true` in Parley-managed PTY `--settings`.
     let res_bs = runner
         .run_turn(&make_turn_req(
             &workspace,
@@ -1836,9 +2182,14 @@ fn pty_phase4_audit_regressions_lock_stress_spill_edge_cases_compact_boundary_an
         pty_settings_val["disableAllHooks"], false,
         "Managed PTY settings with PreToolUse/Stop hooks must enforce disableAllHooks: false"
     );
+    assert_eq!(
+        pty_settings_val["hooks"]["PreToolUse"][0]["matcher"], PTY_GUARD_MATCHER,
+        "Managed PTY PreToolUse matcher must include AskUserQuestion"
+    );
     let body_bs: Value = serde_json::from_str(&res_bs.raw_text).unwrap();
-    assert_eq!(body_bs["read_from_spill"], true);
-    assert_eq!(body_bs["prompt_preview"], r"[用户]: reply OK for path C:\temp\");
+    assert_eq!(body_bs["read_from_spill"], false);
+    assert_eq!(body_bs["used_bracketed_paste"], true);
+    assert_eq!(body_bs["prompt_preview"], r"[用户]: reply OK for path C:\temp\ ");
 
     for special in ["!git status", "#save memory"] {
         let mut req = make_turn_req(&workspace, tmp.path().join("sp.jsonl"), &sid, special);
@@ -1846,7 +2197,10 @@ fn pty_phase4_audit_regressions_lock_stress_spill_edge_cases_compact_boundary_an
         let r = runner.run_turn(&req).unwrap();
         assert!(r.ok, "Special prefix `{special}` failed: {}", r.error);
         let b: Value = serde_json::from_str(&r.raw_text).unwrap();
-        assert_eq!(b["read_from_spill"], true, "Expected spill for `{special}`");
+        assert_eq!(b["read_from_spill"], false, "Expected Bracketed Paste for `{special}`");
+        assert_eq!(b["used_bracketed_paste"], true);
+        assert_eq!(b["typed_prefix"], PTY_PASTE_DIRECTIVE_PREFIX);
+        assert_eq!(b["prompt_preview"], special);
     }
 
     // 6. Medium #5: `/compact` finishes promptly on `compact_boundary` ALONE (no Stop hook, no turn_duration).
@@ -1922,14 +2276,27 @@ fn pty_audit_fix_regressions_turn_fence_lifo_retire_mentions_dialogs_spinner_syn
     let shared_cfg = Arc::new(RwLock::new(make_pty_config(tmp.path())));
 
     // -----------------------------------------------------------------------
-    // 1. #53 High #3: `@mention` & whitespace-only prompts must spill cleanly
+    // 1. Item #6: single-line `@mention` uses Case A Bracketed Paste (zero Read call!),
+    //    and empty / whitespace-only prompts are rejected cleanly!
     // -----------------------------------------------------------------------
-    assert!(!should_inline_pty_prompt("[用户]: 问下 @codex"));
-    assert!(!should_inline_pty_prompt("请看 @Cargo.toml"));
-    assert!(!should_inline_pty_prompt("@claude review"));
-    assert!(!should_inline_pty_prompt("   "));
-    assert!(!should_inline_pty_prompt(""));
-    assert!(should_inline_pty_prompt("[用户]: hello world"));
+    assert_eq!(
+        plan_pty_prompt_delivery("[用户]: 问下 @codex").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine("[用户]: 问下 @codex".to_string())
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery("请看 @Cargo.toml").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine("请看 @Cargo.toml".to_string())
+    );
+    assert_eq!(
+        plan_pty_prompt_delivery("@claude review").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine("@claude review".to_string())
+    );
+    assert!(plan_pty_prompt_delivery("   ").is_err());
+    assert!(plan_pty_prompt_delivery("").is_err());
+    assert_eq!(
+        plan_pty_prompt_delivery("[用户]: hello world").unwrap(),
+        PtyPromptDeliveryPlan::BracketedPasteSingleLine("[用户]: hello world".to_string())
+    );
 
     // -----------------------------------------------------------------------
     // 2. #53 High #4: `--resume` history false-positive resistance in
@@ -2115,7 +2482,7 @@ fn pty_audit_fix_regressions_turn_fence_lifo_retire_mentions_dialogs_spinner_syn
     assert!(t_n2.ok, "Turn N+2 failed: {}", t_n2.error);
     assert_eq!(t_n2.raw_text, "survived-stale-turn-duration");
 
-    // Live `@mention` prompt spills cleanly via Option A `.md` file!
+    // Live single-line `@mention` prompt delivers via Case A Bracketed Paste (zero spill, zero Read)!
     let t_mention = runner
         .run_turn(&make_turn_req(
             &workspace,
@@ -2126,7 +2493,9 @@ fn pty_audit_fix_regressions_turn_fence_lifo_retire_mentions_dialogs_spinner_syn
         .unwrap();
     assert!(t_mention.ok, "@mention turn failed: {}", t_mention.error);
     let mention_body: Value = serde_json::from_str(&t_mention.raw_text).unwrap();
-    assert_eq!(mention_body["read_from_spill"], true);
+    assert_eq!(mention_body["read_from_spill"], false);
+    assert_eq!(mention_body["used_bracketed_paste"], true);
+    assert_eq!(mention_body["typed_prefix"], "");
     assert!(mention_body["prompt_preview"].as_str().unwrap().contains("@codex"));
 
     // -----------------------------------------------------------------------
@@ -2646,6 +3015,506 @@ fn pty_audit_fix_regressions_turn_fence_lifo_retire_mentions_dialogs_spinner_syn
     assert!(!pty_mode_state_path(&parley_home, &same_sid).exists());
     assert!(!pty_stop_marker_path(&parley_home, &same_sid).exists());
     assert!(!pty_settings_path(&parley_home, &same_sid).exists());
+
+    runner.shutdown();
+}
+
+#[test]
+fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sysprompt_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("ws_r2");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mock_cmd = write_mock_cli(tmp.path());
+    let cfg = make_pty_config(tmp.path());
+
+    // -----------------------------------------------------------------------
+    // 1. Item #7 pool capacity bump: default cap is 4 (so 3 concurrent rooms don't evict)
+    // -----------------------------------------------------------------------
+    assert_eq!(MAX_LIVE_PTY_SESSIONS, 4);
+    assert_eq!(ClaudePtyPoolOptions::default().max_live_sessions, 4);
+
+    // -----------------------------------------------------------------------
+    // 2. Item #4 unit coverage: survey, generic modal menu, and rate-limit dialogs
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        detect_blocking_pty_dialog(&[
+            "How is Claude doing this session? (optional)".into(),
+            "1: Bad    2: Fine    3: Good    0: Dismiss".into(),
+        ])
+        .map(|(_, k)| k),
+        Some(SessionErrorKind::Other)
+    );
+    assert_eq!(
+        detect_blocking_pty_dialog(&[
+            "Select an option:".into(),
+            "❯ 1. Keep changes".into(),
+            "  2. Discard changes".into(),
+            "Enter to confirm · Esc to cancel".into(),
+        ])
+        .map(|(_, k)| k),
+        Some(SessionErrorKind::Other)
+    );
+    assert_eq!(
+        detect_blocking_pty_dialog(&[
+            "You've hit your 5-hour limit · resets 4pm (UTC)".into(),
+            "What do you want to do?".into(),
+            "❯ 1. Stop and wait for limit to reset".into(),
+            "  2. Switch to extra usage".into(),
+        ])
+        .map(|(_, k)| k),
+        Some(SessionErrorKind::RateLimited {
+            reset_hint: Some("4pm (UTC)".to_string())
+        })
+    );
+    // Busy output below an older `❯ ` without status bar must NOT report prompt ready.
+    assert!(!is_pty_prompt_ready(
+        &["❯ ".into(), "⠋ Background indexing in progress...".into()],
+        None
+    ));
+
+    let runner = ClaudeRunner::with_pty_options(
+        cfg.clone(),
+        ClaudePtyPoolOptions {
+            binary_override: Some(mock_cmd),
+            startup_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. System prompt matching on resume:
+    //    - Byte-identical frozen `system_prompt` reuses the exact same live PID (zero restart).
+    //    - A different `system_prompt` (or `None` -> `Some(...)`) MUST relaunch so the resumed
+    //      process rewrites `prompt_snapshot` with the right room protocol.
+    // -----------------------------------------------------------------------
+    let mut sp_req1 = make_turn_req(&workspace, tmp.path().join("sp1.jsonl"), "", "sysprompt v1");
+    sp_req1.system_prompt = Some("Parley L1 protocol v1".to_string());
+    let sp_res1 = runner.run_turn(&sp_req1).unwrap();
+    assert!(sp_res1.ok, "sysprompt turn 1 failed: {}", sp_res1.error);
+    let sp_sid = sp_res1.session_id.clone();
+    let sp_pid1 = serde_json::from_str::<Value>(&sp_res1.raw_text).unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+
+    let mut sp_req_same = make_turn_req(
+        &workspace,
+        tmp.path().join("sp_same.jsonl"),
+        &sp_sid,
+        "sysprompt v1 again",
+    );
+    sp_req_same.system_prompt = Some("Parley L1 protocol v1".to_string());
+    let sp_res_same = runner.run_turn(&sp_req_same).unwrap();
+    assert!(sp_res_same.ok, "sysprompt same turn failed: {}", sp_res_same.error);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sp_res_same.raw_text).unwrap()["pid"].as_u64(),
+        Some(sp_pid1),
+        "Resumed turn with identical frozen system_prompt must reuse warm PTY PID with zero restart"
+    );
+
+    let mut sp_req2 = make_turn_req(
+        &workspace,
+        tmp.path().join("sp2.jsonl"),
+        &sp_sid,
+        "sysprompt v2",
+    );
+    sp_req2.system_prompt = Some("Parley L1 protocol v2 - changed".to_string());
+    let sp_res2 = runner.run_turn(&sp_req2).unwrap();
+    assert!(sp_res2.ok, "sysprompt turn 2 failed: {}", sp_res2.error);
+    let sp_pid2 = serde_json::from_str::<Value>(&sp_res2.raw_text).unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(
+        sp_pid2, sp_pid1,
+        "Changing req.system_prompt on resumed session must relaunch with the new system prompt"
+    );
+
+    // Whitespace-only prompt is rejected cleanly without killing the warm PTY session!
+    let blank_req = make_turn_req(&workspace, tmp.path().join("blank.jsonl"), &sp_sid, "  \r\n\t ");
+    assert!(runner.run_turn(&blank_req).is_err());
+    assert!(
+        runner.pty_snapshot_for_session(&sp_sid).is_some(),
+        "Rejecting empty prompt must leave existing warm PTY alive"
+    );
+
+    // -----------------------------------------------------------------------
+    // 4. Unpooled `/compact` with `CompactContext.system_prompt` preserves the room protocol:
+    //    - Case 4a: unpooled `/compact` WITHOUT `system_prompt` (`None`) must NOT be reused by a
+    //      later room turn that has `system_prompt: Some(...)` (prevents silent protocol loss).
+    //    - Case 4b: unpooled `/compact` WITH `system_prompt: Some(...)` launches `--resume` with
+    //      `--append-system-prompt`, compacts natively (never `-p`), AND is reused by the next
+    //      room turn with the same frozen `system_prompt` at zero restart cost!
+    // -----------------------------------------------------------------------
+    runner.close_pty_session(&sp_sid);
+    assert!(
+        runner.pty_snapshot_for_session(&sp_sid).is_none(),
+        "Session must be evicted/unpooled before testing unpooled /compact"
+    );
+
+    // Case 4a: unpooled compact with system_prompt = None -> follow-up room turn MUST relaunch.
+    let unpooled_no_prompt = runner.compact_session(
+        &sp_sid,
+        &CompactContext {
+            cwd: Some(workspace.clone()),
+            model: "sonnet".to_string(),
+            effort: "medium".to_string(),
+            system_prompt: None,
+            cancel: None,
+        },
+    );
+    assert!(unpooled_no_prompt.compacted, "unpooled compact (None) failed: {}", unpooled_no_prompt.reason);
+    let traces_none = read_mock_traces(&cfg.claude_home(), &sp_sid);
+    let none_startup = traces_none
+        .iter()
+        .rev()
+        .find(|v| v["event"] == "startup" && v["isResume"] == true)
+        .expect("expected startup trace for unpooled compact (None)");
+    let none_pid = none_startup["pid"].as_u64().unwrap();
+    let after_none = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("after_unpooled_none.jsonl"),
+            &sp_sid,
+            "continue after promptless compact",
+        ))
+        .unwrap();
+    assert!(after_none.ok);
+    let after_none_pid = serde_json::from_str::<Value>(&after_none.raw_text).unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(
+        after_none_pid, none_pid,
+        "Room turn with system_prompt: Some(...) MUST NOT reuse a promptless (None) compact PTY"
+    );
+
+    // Case 4b: unpooled compact WITH frozen room system_prompt -> carries `--append-system-prompt`
+    // and IS reused by the follow-up room turn with the same frozen prompt!
+    runner.close_pty_session(&sp_sid);
+    let frozen_proto = "Parley frozen L1 protocol".to_string();
+    let unpooled_compact = runner.compact_session(
+        &sp_sid,
+        &CompactContext {
+            cwd: Some(workspace.clone()),
+            model: "sonnet".to_string(),
+            effort: "medium".to_string(),
+            system_prompt: Some(frozen_proto.clone()),
+            cancel: None,
+        },
+    );
+    assert!(unpooled_compact.supported);
+    assert!(
+        unpooled_compact.compacted,
+        "Unpooled interactive /compact failed: {}",
+        unpooled_compact.reason
+    );
+    assert_eq!(unpooled_compact.post_tokens, Some(1234));
+    assert!(
+        runner.pty_snapshot_for_session(&sp_sid).is_some(),
+        "Freshly compacted resumed session should remain warm in the pool"
+    );
+
+    // Verify startup trace used `--resume <sid>`, carried `--append-system-prompt`, and NEVER `-p`.
+    let compact_traces = read_mock_traces(&cfg.claude_home(), &sp_sid);
+    let resume_startup = compact_traces
+        .iter()
+        .rev()
+        .find(|v| v["event"] == "startup" && v["isResume"] == true)
+        .expect("expected interactive --resume startup trace for unpooled /compact");
+    let resume_argv: Vec<&str> = resume_startup["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!resume_argv.contains(&"-p"));
+    assert!(resume_argv.contains(&"--resume"));
+    assert!(
+        resume_argv.contains(&"--append-system-prompt")
+            || resume_argv.contains(&"--append-system-prompt-file"),
+        "Unpooled /compact with room system_prompt must pass --append-system-prompt(-file): {:?}",
+        resume_argv
+    );
+    let compact_pid = resume_startup["pid"].as_u64().unwrap();
+    assert_ne!(compact_pid, after_none_pid);
+
+    // Follow-up turn with matching `system_prompt: Some("Parley frozen L1 protocol")` reuses PID!
+    let after_compact = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("after_unpooled_compact.jsonl"),
+            &sp_sid,
+            "continue after unpooled compact",
+        ))
+        .unwrap();
+    assert!(after_compact.ok, "follow-up after unpooled compact failed: {}", after_compact.error);
+    assert_eq!(
+        serde_json::from_str::<Value>(&after_compact.raw_text).unwrap()["pid"].as_u64(),
+        Some(compact_pid),
+        "Follow-up turn with matching frozen room prompt must reuse freshly compacted warm PTY PID"
+    );
+
+    // -----------------------------------------------------------------------
+    // 5. Item #4: Mid-session unexpected survey / menu / unready prompt on reused warm PTY
+    //    MUST NOT receive ANY typed prompt bytes — Parley evicts and cleanly relaunches
+    //    `--resume <sid>` once! Mid-session auth/rate-limit dialogs fail cleanly without typing!
+    // -----------------------------------------------------------------------
+    for (scenario, label) in [
+        ("SCENARIO:AFTER_TURN_SHOW_SURVEY", "survey"),
+        ("SCENARIO:AFTER_TURN_SHOW_MENU", "menu"),
+        ("SCENARIO:AFTER_TURN_BUSY_NOT_READY", "unready"),
+    ] {
+        let seed = runner
+            .run_turn(&make_turn_req(
+                &workspace,
+                tmp.path().join(format!("mid_{label}_t1.jsonl")),
+                "",
+                scenario,
+            ))
+            .unwrap();
+        assert!(seed.ok, "{label} seed failed: {}", seed.error);
+        let mid_sid = seed.session_id.clone();
+        let dirty_pid = serde_json::from_str::<Value>(&seed.raw_text).unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+        // Let the mock CLI render the mid-session modal / unready screen while idle.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let recovered = runner
+            .run_turn(&make_turn_req(
+                &workspace,
+                tmp.path().join(format!("mid_{label}_t2.jsonl")),
+                &mid_sid,
+                "123456 clean prompt after mid-session dialog",
+            ))
+            .unwrap();
+        assert!(
+            recovered.ok,
+            "Turn 2 failed to recover from mid-session {label}: {}",
+            recovered.error
+        );
+        let rec_body: Value = serde_json::from_str(&recovered.raw_text).unwrap();
+        let clean_pid = rec_body["pid"].as_u64().unwrap();
+        assert_ne!(
+            clean_pid, dirty_pid,
+            "Dirty {label} PTY must be evicted and relaunched with a clean --resume PID"
+        );
+        assert_eq!(rec_body["is_resume"], true);
+        assert_eq!(
+            rec_body["prompt_preview"],
+            "123456 clean prompt after mid-session dialog"
+        );
+
+        let traces = read_mock_traces(&cfg.claude_home(), &mid_sid);
+        let modal_inputs: Vec<&Value> = traces
+            .iter()
+            .filter(|v| v["event"] == "modal_input_received")
+            .collect();
+        assert!(
+            modal_inputs.is_empty(),
+            "Parley MUST NEVER type into a mid-session {label} screen! got: {modal_inputs:?}"
+        );
+        runner.close_pty_session(&mid_sid);
+    }
+
+    // Mid-session AuthRequired dialog on reused warm PTY -> NEVER types, evicts, returns AuthRequired!
+    let auth_seed = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("mid_auth_t1.jsonl"),
+            "",
+            "SCENARIO:AFTER_TURN_SHOW_AUTH_DIALOG",
+        ))
+        .unwrap();
+    assert!(auth_seed.ok);
+    let auth_sid = auth_seed.session_id.clone();
+    std::thread::sleep(Duration::from_millis(200));
+    let auth_t2 = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("mid_auth_t2.jsonl"),
+            &auth_sid,
+            "should never be typed into auth dialog",
+        ))
+        .unwrap();
+    assert!(!auth_t2.ok);
+    assert_eq!(auth_t2.session_error_kind, Some(SessionErrorKind::AuthRequired));
+    assert!(auth_t2.session_id.is_empty());
+    assert!(
+        runner.pty_snapshot_for_session(&auth_sid).is_none(),
+        "Auth-blocked PTY must be evicted immediately"
+    );
+    let auth_traces = read_mock_traces(&cfg.claude_home(), &auth_sid);
+    assert!(
+        !auth_traces.iter().any(|v| v["event"] == "modal_input_received"),
+        "Parley must never type into a mid-session auth dialog"
+    );
+
+    // Mid-session RateLimited dialog on reused warm PTY -> NEVER types, evicts, returns RateLimited!
+    let rl_seed = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("mid_rl_t1.jsonl"),
+            "",
+            "SCENARIO:AFTER_TURN_SHOW_RATELIMIT_DIALOG",
+        ))
+        .unwrap();
+    assert!(rl_seed.ok);
+    let rl_sid = rl_seed.session_id.clone();
+    std::thread::sleep(Duration::from_millis(200));
+    let rl_t2 = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("mid_rl_t2.jsonl"),
+            &rl_sid,
+            "should never be typed into rate-limit dialog",
+        ))
+        .unwrap();
+    assert!(!rl_t2.ok);
+    assert_eq!(
+        rl_t2.session_error_kind,
+        Some(SessionErrorKind::RateLimited {
+            reset_hint: Some("4pm (UTC)".to_string())
+        })
+    );
+    assert!(runner.pty_snapshot_for_session(&rl_sid).is_none());
+    let rl_traces = read_mock_traces(&cfg.claude_home(), &rl_sid);
+    assert!(
+        !rl_traces.iter().any(|v| v["event"] == "modal_input_received"),
+        "Parley must never type into a mid-session rate-limit dialog"
+    );
+
+    // -----------------------------------------------------------------------
+    // 6. Item #5: Delayed Stop hook from Turn N landing AFTER Turn N+1 writes its
+    //    echoed `user` `.jsonl` line (and BEFORE Turn N+1's `assistant` line) MUST
+    //    be absorbed so Turn N+1 returns the full assistant reply!
+    // -----------------------------------------------------------------------
+    let fence_t1 = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("item5_t1.jsonl"),
+            "",
+            "SCENARIO:TURN_DURATION_VERY_LATE_STOP",
+        ))
+        .unwrap();
+    assert!(fence_t1.ok, "Item #5 Turn N failed: {}", fence_t1.error);
+    assert_eq!(fence_t1.raw_text, "turn-n-very-late-stop");
+    let item5_sid = fence_t1.session_id.clone();
+
+    // Immediately launch Turn N+1: mock CLI writes `type: "user"` immediately, Turn N's 2050ms
+    // stale Stop lands ~200-300ms into Turn N+1 (AFTER `user` was polled!), and Turn N+1's real
+    // `assistant` reply + Stop arrive at ~750ms!
+    let fence_t2 = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("item5_t2.jsonl"),
+            &item5_sid,
+            "SCENARIO:ECHO_USER_THEN_DELAYED_ASSISTANT",
+        ))
+        .unwrap();
+    assert!(fence_t2.ok, "Item #5 Turn N+1 failed: {}", fence_t2.error);
+    assert!(
+        fence_t2
+            .raw_text
+            .contains("full-reply-after-user-and-stale-stop"),
+        "Stale Stop after echoed `user` line must NOT prematurely close Turn N+1! got raw_text={:?}",
+        fence_t2.raw_text
+    );
+
+    // -----------------------------------------------------------------------
+    // 7. Item #6: Multiline prompt starting with `/foo\r\n!echo bad\r\n#note`
+    //    uses Case B (CRLF -> LF, typed prefix outside paste, 0 slash/shell hijack!)
+    // -----------------------------------------------------------------------
+    let combo_prompt = "/fake_slash_cmd\r\n!echo BANG_BAD\r\n#note_line\r\n@Cargo.toml\r\ntrailing\\";
+    let combo_res = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("item6_combo.jsonl"),
+            &item5_sid,
+            combo_prompt,
+        ))
+        .unwrap();
+    assert!(combo_res.ok, "Item #6 combo prompt failed: {}", combo_res.error);
+    let combo_body: Value = serde_json::from_str(&combo_res.raw_text).unwrap();
+    assert_eq!(combo_body["read_from_spill"], false);
+    assert_eq!(combo_body["used_bracketed_paste"], true);
+    assert_eq!(combo_body["typed_prefix"], PTY_PASTE_DIRECTIVE_PREFIX);
+    assert_eq!(
+        combo_body["prompt_preview"],
+        "/fake_slash_cmd\n!echo BANG_BAD\n#note_line\n@Cargo.toml\ntrailing\\ "
+    );
+    let combo_traces = read_mock_traces(&cfg.claude_home(), &item5_sid);
+    assert!(
+        !combo_traces
+            .iter()
+            .any(|v| v["event"] == "hijacked_tui_command"),
+        "Typed prefix outside Bracketed Paste must prevent slash/shell hijacking"
+    );
+
+    // -----------------------------------------------------------------------
+    // 8. Item #4 pre-delivery screen check on `compact_session` (reused warm PTY
+    //    with mid-session survey recovers cleanly via `--resume <sid>` without typing
+    //    `/compact` into survey; mid-session auth dialog fails cleanly without typing!)
+    // -----------------------------------------------------------------------
+    let c_survey_seed = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("mid_compact_survey_t1.jsonl"),
+            "",
+            "SCENARIO:AFTER_TURN_SHOW_SURVEY",
+        ))
+        .unwrap();
+    assert!(c_survey_seed.ok);
+    let c_survey_sid = c_survey_seed.session_id.clone();
+    std::thread::sleep(Duration::from_millis(200));
+    let c_survey_res = runner.compact_session(
+        &c_survey_sid,
+        &CompactContext {
+            cwd: Some(workspace.clone()),
+            model: "sonnet".to_string(),
+            effort: "medium".to_string(),
+            system_prompt: Some("Parley frozen L1 protocol".to_string()),
+            cancel: None,
+        },
+    );
+    assert!(
+        c_survey_res.compacted,
+        "compact_session should evict dirty survey PTY and succeed via clean --resume: {}",
+        c_survey_res.reason
+    );
+    assert!(
+        !read_mock_traces(&cfg.claude_home(), &c_survey_sid)
+            .iter()
+            .any(|v| v["event"] == "modal_input_received"),
+        "compact_session must NEVER type /compact into a mid-session survey"
+    );
+    runner.close_pty_session(&c_survey_sid);
+
+    let c_auth_seed = runner
+        .run_turn(&make_turn_req(
+            &workspace,
+            tmp.path().join("mid_compact_auth_t1.jsonl"),
+            "",
+            "SCENARIO:AFTER_TURN_SHOW_AUTH_DIALOG",
+        ))
+        .unwrap();
+    assert!(c_auth_seed.ok);
+    let c_auth_sid = c_auth_seed.session_id.clone();
+    std::thread::sleep(Duration::from_millis(200));
+    let c_auth_res = runner.compact_session(
+        &c_auth_sid,
+        &CompactContext {
+            cwd: Some(workspace.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(!c_auth_res.compacted);
+    assert!(c_auth_res.reason.to_ascii_lowercase().contains("authentication"));
+    assert!(runner.pty_snapshot_for_session(&c_auth_sid).is_none());
+    assert!(
+        !read_mock_traces(&cfg.claude_home(), &c_auth_sid)
+            .iter()
+            .any(|v| v["event"] == "modal_input_received"),
+        "compact_session must NEVER type /compact into an auth dialog"
+    );
 
     runner.shutdown();
 }

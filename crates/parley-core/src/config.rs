@@ -843,9 +843,9 @@ pub fn default_claude_execution_mode() -> ClaudeExecutionMode {
 }
 
 /// Maximum unattended auto-relay turns handed to Claude within a single relay chain
-/// (`0` = unlimited, clamped `0..=20`, default `3`).
+/// (`0` = unlimited, clamped `0..=20`, default `0`; the 90% five-hour quota brake still applies).
 pub fn default_claude_auto_relay_max_rounds() -> u32 {
-    3
+    0
 }
 
 pub fn default_events_max_rows() -> usize {
@@ -918,7 +918,7 @@ pub struct ParleyConfig {
     /// Execution mode for Claude Code (`interactive_pty` or `headless_print`).
     #[serde(default = "default_claude_execution_mode")]
     pub claude_execution_mode: ClaudeExecutionMode,
-    /// Maximum unattended auto-relay turns handed to Claude per chain (`0` = unlimited, clamped `0..=20`, default `3`).
+    /// Maximum unattended auto-relay turns handed to Claude per chain (`0` = unlimited, clamped `0..=20`, default `0`).
     #[serde(default = "default_claude_auto_relay_max_rounds")]
     pub claude_auto_relay_max_rounds: u32,
 }

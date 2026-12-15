@@ -1117,9 +1117,10 @@ async fn named_pipe_ipc_claude_execution_mode_and_auto_relay_cap_roundtrip() {
     let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
     let client = IpcClient::new(pipe);
 
-    // 1. Default values visible via `settings.get` (Phase 3B default is `interactive_pty`).
+    // 1. Default values visible via `settings.get` (Phase 3B default is `interactive_pty`;
+    //    auto-relay cap defaults to `0` = unlimited with 90% 5h quota braking).
     let initial = client.call("settings.get", Value::Null).await.unwrap();
-    assert_eq!(initial["claude_auto_relay_max_rounds"], 3);
+    assert_eq!(initial["claude_auto_relay_max_rounds"], 0);
     assert_eq!(initial["claude_execution_mode"], "interactive_pty");
 
     // 2. Switch execution mode to `headless_print` and set cap above max (99 -> clamped to 20).

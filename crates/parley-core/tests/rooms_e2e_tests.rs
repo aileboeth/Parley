@@ -13,6 +13,7 @@ use parley_core::git_ops::{get_dirty_files, run_git};
 use parley_core::models::{
     CleanupResult, GlobalSettingsUpdate, UnblockAction, Vendor, VendorDiagnostic,
 };
+use parley_core::rooms::orchestrator::MAX_CONCURRENT_CLAUDE_EXECUTIONS;
 use parley_core::rooms::{
     parse_mentions, resolve_auto_chat_targets, resolve_user_targets, CreateRoomRequest,
     DeleteMessageScope, DeleteRoomMessageRequest, ForkRoomRequest, ReadRoomFileRequest,
@@ -9772,23 +9773,33 @@ async fn a_late_lower_reading_from_the_same_window_does_not_release_the_brake() 
 // --- Phase 1B regressions: global Claude concurrency cap, auto-relay cap, L1 prompt freeze, InteractivePty idle skip ---
 
 #[tokio::test]
-async fn global_claude_concurrency_cap_serializes_across_rooms_and_cancellation_unblocks() {
+async fn global_claude_concurrency_cap_allows_three_queues_fourth_with_step_and_cancellation_unblocks() {
+    assert_eq!(MAX_CONCURRENT_CLAUDE_EXECUTIONS, 3);
     let tmp = TempDir::new().unwrap();
     let active_claude = Arc::new(AtomicUsize::new(0));
     let max_concurrent_claude = Arc::new(AtomicUsize::new(0));
-    let first_entered = Arc::new(AtomicBool::new(false));
-    let hold_first = Arc::new(AtomicBool::new(true));
+    let entered_slots = Arc::new(AtomicUsize::new(0));
+    let hold_slots: Vec<Arc<AtomicBool>> = (0..MAX_CONCURRENT_CLAUDE_EXECUTIONS)
+        .map(|_| Arc::new(AtomicBool::new(true)))
+        .collect();
+    let _release_guards: Vec<SetBoolOnDrop> = hold_slots
+        .iter()
+        .map(|flag| SetBoolOnDrop {
+            flag: flag.clone(),
+            value: false,
+        })
+        .collect();
 
     let ac = active_claude.clone();
     let mc = max_concurrent_claude.clone();
-    let fe = first_entered.clone();
-    let hf = hold_first.clone();
+    let es = entered_slots.clone();
+    let hs = hold_slots.clone();
     let claude_fn: ScriptFn = Arc::new(move |req, idx| {
         let now = ac.fetch_add(1, Ordering::SeqCst) + 1;
         mc.fetch_max(now, Ordering::SeqCst);
-        if idx == 0 {
-            fe.store(true, Ordering::SeqCst);
-            while hf.load(Ordering::SeqCst) {
+        if idx < MAX_CONCURRENT_CLAUDE_EXECUTIONS {
+            es.fetch_add(1, Ordering::SeqCst);
+            while hs[idx].load(Ordering::SeqCst) {
                 if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
                     break;
                 }
@@ -9801,17 +9812,21 @@ async fn global_claude_concurrency_cap_serializes_across_rooms_and_cancellation_
         Ok(ok_turn(Vendor::Claude, &format!("sid_cap_{idx}"), &format!("done {idx}")))
     });
 
-    let codex_ran_while_claude_busy = Arc::new(AtomicBool::new(false));
-    let cr = codex_ran_while_claude_busy.clone();
+    let codex_ran_while_claude_full = Arc::new(AtomicBool::new(false));
+    let cr = codex_ran_while_claude_full.clone();
     let ac_codex = active_claude.clone();
     let codex_fn: ScriptFn = Arc::new(move |_req, _idx| {
-        if ac_codex.load(Ordering::SeqCst) == 1 {
+        if ac_codex.load(Ordering::SeqCst) == MAX_CONCURRENT_CLAUDE_EXECUTIONS {
             cr.store(true, Ordering::SeqCst);
         }
         Ok(ok_turn(Vendor::Codex, "sid_codex_free", "codex immediate"))
     });
 
     let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, codex_fn, noop_fn());
+    assert_eq!(
+        h.engine.claude_exec_semaphore().available_permits(),
+        MAX_CONCURRENT_CLAUDE_EXECUTIONS
+    );
     let mk_room = |title: &str| {
         h.engine
             .create_room(CreateRoomRequest {
@@ -9823,106 +9838,227 @@ async fn global_claude_concurrency_cap_serializes_across_rooms_and_cancellation_
             .room
             .room_id
     };
-    let rid_a = mk_room("Room A");
-    let rid_b = mk_room("Room B");
-    let rid_c = mk_room("Room C");
+    let rid_1 = mk_room("Room 1");
+    let rid_2 = mk_room("Room 2");
+    let rid_3 = mk_room("Room 3");
+    let rid_4 = mk_room("Room 4");
+    let rid_5 = mk_room("Room 5");
 
-    // 1. Start Room A's Claude turn and wait until it holds the single global Claude permit.
-    h.engine
-        .send_room_message(SendRoomMessageRequest {
-            room_id: rid_a.clone(),
-            text: "@Claude hold permit".to_string(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    for _ in 0..200 {
-        if first_entered.load(Ordering::SeqCst) {
+    let mut live_rx = h.engine.events().subscribe();
+
+    // 1. Start 3 Claude turns across Rooms 1..3 and verify ALL 3 execute concurrently!
+    for (rid, label) in [(&rid_1, "slot 1"), (&rid_2, "slot 2"), (&rid_3, "slot 3")] {
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: format!("@Claude hold {label}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    for _ in 0..300 {
+        if entered_slots.load(Ordering::SeqCst) == MAX_CONCURRENT_CLAUDE_EXECUTIONS {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(first_entered.load(Ordering::SeqCst), "Room A should enter Claude runner");
+    assert_eq!(
+        entered_slots.load(Ordering::SeqCst),
+        MAX_CONCURRENT_CLAUDE_EXECUTIONS,
+        "all 3 rooms must enter Claude runner concurrently"
+    );
+    assert_eq!(active_claude.load(Ordering::SeqCst), MAX_CONCURRENT_CLAUDE_EXECUTIONS);
+    assert_eq!(max_concurrent_claude.load(Ordering::SeqCst), MAX_CONCURRENT_CLAUDE_EXECUTIONS);
 
-    // 2. While Room A holds Claude, Codex in Room B runs immediately without blocking.
-    send_and_wait(&h.engine, &rid_b, "@Codex check immediately").await;
+    // 2. While all 3 Claude slots are occupied, Codex in Room 4 runs immediately without blocking.
+    send_and_wait(&h.engine, &rid_4, "@Codex check immediately").await;
     assert!(
-        codex_ran_while_claude_busy.load(Ordering::SeqCst),
+        codex_ran_while_claude_full.load(Ordering::SeqCst),
         "Codex must not be serialized behind Claude's global semaphore"
     );
 
-    // 3. Queue Room B and Room C Claude turns behind Room A.
-    h.engine
+    // 3. Queue Room 4 (will run once 1 of the 3 finishes) and Room 5 (will be cancelled while queued).
+    let sent_4 = h
+        .engine
         .send_room_message(SendRoomMessageRequest {
-            room_id: rid_b.clone(),
-            text: "@Claude wait behind A".to_string(),
+            room_id: rid_4.clone(),
+            text: "@Claude wait behind 3".to_string(),
             ..Default::default()
         })
         .await
         .unwrap();
-    h.engine
+    let msg_id_4 = sent_4.triggered_messages[0].msg_id;
+    let sent_5 = h
+        .engine
         .send_room_message(SendRoomMessageRequest {
-            room_id: rid_c.clone(),
+            room_id: rid_5.clone(),
             text: "@Claude cancel while waiting".to_string(),
             ..Default::default()
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let msg_id_5 = sent_5.triggered_messages[0].msg_id;
+
+    // Wait for both queued rooms to emit their waiting `room.message.step` event BEFORE any slot frees.
+    let mut saw_wait_step_4 = false;
+    let mut saw_wait_step_5 = false;
+    let mut saw_unexpected_wait_step_on_active = false;
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_wait_step_4 || !saw_wait_step_5) && std::time::Instant::now() < wait_deadline {
+        match tokio::time::timeout(Duration::from_millis(50), live_rx.recv()).await {
+            Ok(Ok(ev)) if ev.event_type == "room.message.step" => {
+                let ev_rid = ev.payload.get("room_id").and_then(|v| v.as_str()).unwrap_or("");
+                let ev_mid = ev.payload.get("msg_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let step_kind = ev
+                    .payload
+                    .get("step")
+                    .and_then(|s| s.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let step_label = ev
+                    .payload
+                    .get("step")
+                    .and_then(|s| s.get("label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let step_detail = ev
+                    .payload
+                    .get("step")
+                    .and_then(|s| s.get("detail"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if step_kind == "info"
+                    && step_label.contains("3/3")
+                    && step_detail.contains("3/3")
+                {
+                    if ev_rid == rid_4 && ev_mid == msg_id_4 {
+                        saw_wait_step_4 = true;
+                    } else if ev_rid == rid_5 && ev_mid == msg_id_5 {
+                        saw_wait_step_5 = true;
+                    } else if ev_rid == rid_1 || ev_rid == rid_2 || ev_rid == rid_3 {
+                        saw_unexpected_wait_step_on_active = true;
+                    }
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    assert!(
+        saw_wait_step_4,
+        "4th Claude room must emit a room.message.step waiting event while 3/3 slots are busy"
+    );
+    assert!(
+        saw_wait_step_5,
+        "5th Claude room must emit a room.message.step waiting event while 3/3 slots are busy"
+    );
+    assert!(
+        !saw_unexpected_wait_step_on_active,
+        "rooms that acquired one of the 3 slots immediately must not emit a queuing step"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         active_claude.load(Ordering::SeqCst),
-        1,
-        "at most 1 Claude process may run concurrently across all rooms"
+        MAX_CONCURRENT_CLAUDE_EXECUTIONS,
+        "at most 3 Claude processes may run concurrently across all rooms"
     );
-    assert_eq!(max_concurrent_claude.load(Ordering::SeqCst), 1);
+    assert_eq!(max_concurrent_claude.load(Ordering::SeqCst), MAX_CONCURRENT_CLAUDE_EXECUTIONS);
 
-    // 4. Stop Room C while Room A is STILL holding the permit -> Room C must unblock promptly!
-    h.engine.stop_room(&rid_c).await.unwrap();
-    let c_settled = tokio::time::timeout(
+    // 4. Stop Room 5 while Rooms 1..3 are STILL holding all 3 permits -> Room 5 must unblock promptly!
+    h.engine.stop_room(&rid_5).await.unwrap();
+    let r5_settled = tokio::time::timeout(
         Duration::from_secs(3),
         h.engine.wait_for_room(RoomWaitRequest {
-            room_id: rid_c.clone(),
+            room_id: rid_5.clone(),
             timeout_sec: 3.0,
         }),
     )
     .await
-    .expect("cancelling waiting Room C must not hang behind Room A")
+    .expect("cancelling queued Room 5 must not hang behind Rooms 1..3")
     .unwrap();
-    assert!(c_settled.settled);
-    let c_detail = h.engine.get_room_detail(&rid_c, 10, None).unwrap();
-    let c_reply = c_detail
+    assert!(r5_settled.settled);
+    let r5_detail = h.engine.get_room_detail(&rid_5, 10, None).unwrap();
+    let r5_reply = r5_detail
         .messages
         .iter()
-        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .find(|m| m.msg_id == msg_id_5)
         .unwrap();
-    assert_eq!(c_reply.status, RoomMessageStatus::Cancelled);
+    assert_eq!(r5_reply.status, RoomMessageStatus::Cancelled);
+    assert!(
+        r5_reply
+            .steps
+            .iter()
+            .any(|s| s.kind == "info" && s.label.contains("排队已取消")),
+        "queued waiting step should update in place to cancelled on stop: {:?}",
+        r5_reply.steps
+    );
+    assert!(
+        !r5_reply
+            .steps
+            .iter()
+            .any(|s| s.label.contains("排队等待空闲")),
+        "cancelled queued message must no longer look stuck waiting in history: {:?}",
+        r5_reply.steps
+    );
 
-    // 5. Release Room A -> Room A finishes, then Room B runs cleanly with max concurrency == 1.
-    hold_first.store(false, Ordering::SeqCst);
+    // 5. Release ONLY 1 of the 3 running slots -> Room 4 acquires the freed slot and completes
+    //    even while the other 2 Claude slots are STILL running!
+    hold_slots[0].store(false, Ordering::SeqCst);
+    let r4_settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.engine.wait_for_room(RoomWaitRequest {
+            room_id: rid_4.clone(),
+            timeout_sec: 5.0,
+        }),
+    )
+    .await
+    .expect("Room 4 must proceed as soon as 1 of the 3 slots finishes")
+    .unwrap();
+    assert!(r4_settled.settled);
+    let r4_detail = h.engine.get_room_detail(&rid_4, 10, None).unwrap();
+    let r4_reply = r4_detail
+        .messages
+        .iter()
+        .find(|m| m.msg_id == msg_id_4)
+        .unwrap();
+    assert_eq!(r4_reply.status, RoomMessageStatus::Done);
     assert!(
-        h.engine
-            .wait_for_room(RoomWaitRequest {
-                room_id: rid_a.clone(),
-                timeout_sec: 10.0,
-            })
-            .await
-            .unwrap()
-            .settled
+        r4_reply
+            .steps
+            .iter()
+            .any(|s| s.kind == "info" && s.label.contains("已获得 Claude 槽位")),
+        "Room 4 waiting step must update in place once slot is acquired: {:?}",
+        r4_reply.steps
     );
     assert!(
-        h.engine
-            .wait_for_room(RoomWaitRequest {
-                room_id: rid_b.clone(),
-                timeout_sec: 10.0,
-            })
-            .await
-            .unwrap()
-            .settled
+        !r4_reply
+            .steps
+            .iter()
+            .any(|s| s.label.contains("排队等待空闲")),
+        "Completed Room 4 message must no longer look stuck waiting in history: {:?}",
+        r4_reply.steps
     );
+
+    // Release the remaining 2 slots -> Rooms 1..3 all settle cleanly with max concurrency == 3.
+    hold_slots[1].store(false, Ordering::SeqCst);
+    hold_slots[2].store(false, Ordering::SeqCst);
+    for rid in [&rid_1, &rid_2, &rid_3] {
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 10.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+    }
     assert_eq!(
         max_concurrent_claude.load(Ordering::SeqCst),
-        1,
-        "global Claude semaphore must strictly cap concurrency to 1"
+        MAX_CONCURRENT_CLAUDE_EXECUTIONS,
+        "global Claude semaphore must strictly cap concurrency to 3"
     );
     let claude_done_count = h
         .recorded
@@ -9931,23 +10067,28 @@ async fn global_claude_concurrency_cap_serializes_across_rooms_and_cancellation_
         .iter()
         .filter(|r| r.vendor == Vendor::Claude)
         .count();
-    assert_eq!(claude_done_count, 2, "Room A and Room B ran Claude; cancelled Room C never spawned");
+    assert_eq!(
+        claude_done_count, 4,
+        "Rooms 1..4 ran Claude; cancelled Room 5 never spawned"
+    );
 
-    // 6. Compaction in Room B also respects the exact same global Claude semaphore and cancels cleanly while waiting.
-    //    Re-arm `hold_first` via a fresh semaphore permit held directly on `claude_exec_semaphore()`,
-    //    start `compact_room_member` on Room B, confirm it cannot enter `compact_session`, then stop it.
-    let held_permit = h.engine.claude_exec_semaphore().try_acquire_owned().unwrap();
+    // 6. Compaction also respects the exact same 3-permit global Claude semaphore and cancels cleanly while waiting.
+    let held_permits = h
+        .engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned(MAX_CONCURRENT_CLAUDE_EXECUTIONS as u32)
+        .unwrap();
     let eng_cmp = h.engine.clone();
-    let rid_b_cmp = rid_b.clone();
+    let rid_4_cmp = rid_4.clone();
     let cmp_task = tokio::spawn(async move {
-        eng_cmp.compact_room_member(&rid_b_cmp, Vendor::Claude, false).await
+        eng_cmp.compact_room_member(&rid_4_cmp, Vendor::Claude, false).await
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         h.compact_cwds.lock().unwrap().is_empty(),
-        "Claude compaction must wait for the global Claude semaphore permit"
+        "Claude compaction must wait when all 3 global Claude semaphore permits are held"
     );
-    assert!(h.engine.stop_room_member(&rid_b, Vendor::Claude).await.unwrap() >= 1);
+    assert!(h.engine.stop_room_member(&rid_4, Vendor::Claude).await.unwrap() >= 1);
     let cmp_res = tokio::time::timeout(Duration::from_secs(3), cmp_task)
         .await
         .expect("cancelling compaction while waiting on global Claude permit must unblock promptly")
@@ -9955,17 +10096,17 @@ async fn global_claude_concurrency_cap_serializes_across_rooms_and_cancellation_
         .unwrap();
     assert_eq!(cmp_res.mode, "cancelled");
     assert!(h.compact_cwds.lock().unwrap().is_empty());
-    drop(held_permit);
+    drop(held_permits);
     h.engine.shutdown().await;
 }
 
 #[tokio::test]
-async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respects_zero() {
+async fn claude_auto_relay_defaults_to_unlimited_zero_and_enforces_explicit_cap() {
     // 1. Config defaults & clamping (0..=20) + round-trip via config.toml.
     let tmp = TempDir::new().unwrap();
     let default_cfg = ParleyConfig::new(tmp.path().join("cfg_home"));
     assert_eq!(default_cfg.claude_execution_mode, ClaudeExecutionMode::InteractivePty);
-    assert_eq!(default_cfg.claude_auto_relay_max_rounds, 3);
+    assert_eq!(default_cfg.claude_auto_relay_max_rounds, 0);
     let mut clamped_cfg = default_cfg.clone();
     clamped_cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
     clamped_cfg.claude_auto_relay_max_rounds = 99;
@@ -9974,7 +10115,60 @@ async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respe
     assert_eq!(reloaded.claude_execution_mode, ClaudeExecutionMode::HeadlessPrint);
     assert_eq!(reloaded.claude_auto_relay_max_rounds, 20);
 
-    // 2. Default cap = 3: Claude initial + 3 Claude auto-relay turns -> pauses with `claude_auto_relay_cap`.
+    // 2. Default config (`claude_auto_relay_max_rounds = 0`): unlimited auto-relay until AIs stop.
+    let unlim_claude = Arc::new(AtomicUsize::new(0));
+    let uc = unlim_claude.clone();
+    let claude_unlim: ScriptFn = Arc::new(move |_req, idx| {
+        let n = uc.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = if n < 6 {
+            format!("Claude unlim #{idx} 请 @Codex")
+        } else {
+            format!("Claude unlim #{idx} 结束")
+        };
+        Ok(ok_turn(Vendor::Claude, "sid_unlim_c", &text))
+    });
+    let codex_unlim: ScriptFn = Arc::new(move |_req, idx| {
+        Ok(ok_turn(Vendor::Codex, "sid_unlim_x", &format!("Codex unlim #{idx} 请 @Claude")))
+    });
+    let h0 = make_harness(
+        &tmp.path().join("home_default_unlim"),
+        |_| {},
+        &[],
+        claude_unlim,
+        codex_unlim,
+        noop_fn(),
+    );
+    let rid0 = h0
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Unlimited Relay Room".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let before0 = h0.engine.events().head_seq();
+    send_and_wait(&h0.engine, &rid0, "@Claude 开始默认无限测试").await;
+    assert_eq!(
+        unlim_claude.load(Ordering::SeqCst),
+        6,
+        "default claude_auto_relay_max_rounds=0 must allow >3 auto-relay turns until AIs stop"
+    );
+    let evs0 = h0.engine.events().replay_since(before0, Some(&rid0)).unwrap();
+    assert!(
+        !evs0.iter().any(|e| {
+            e.event_type == "room.auto_chat.state"
+                && e.payload.get("paused_reason").and_then(|v| v.as_str())
+                    == Some("claude_auto_relay_cap")
+        }),
+        "default unlimited mode must never emit claude_auto_relay_cap"
+    );
+    h0.engine.shutdown().await;
+
+    // 3. Explicit opt-in cap = 3: Claude initial + 3 Claude auto-relay turns -> pauses with `claude_auto_relay_cap`.
     let claude_calls = Arc::new(AtomicUsize::new(0));
     let codex_calls = Arc::new(AtomicUsize::new(0));
     let cc = claude_calls.clone();
@@ -9988,14 +10182,23 @@ async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respe
         Ok(ok_turn(Vendor::Codex, "sid_relay_x", &format!("Codex #{idx} 回给 @Claude")))
     });
 
-    let h = make_harness(&tmp.path().join("home_default"), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let h = make_harness(
+        &tmp.path().join("home_cap_3"),
+        |cfg| {
+            cfg.claude_auto_relay_max_rounds = 3;
+        },
+        &[],
+        claude_fn,
+        codex_fn,
+        noop_fn(),
+    );
     let rid = h
         .engine
         .create_room(CreateRoomRequest {
             title: "Relay Cap Room".to_string(),
             members: vec![Vendor::Claude, Vendor::Codex],
             auto_chat_enabled: true,
-            auto_chat_max_rounds: None, // room unlimited; global Claude cap = 3 still guards Claude
+            auto_chat_max_rounds: None, // room unlimited; explicit Claude cap = 3 still guards Claude
             ..Default::default()
         })
         .unwrap()
@@ -10008,7 +10211,7 @@ async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respe
     assert_eq!(
         claude_calls.load(Ordering::SeqCst),
         4,
-        "default cap 3 must allow 1 initial + 3 auto-relay Claude turns"
+        "explicit cap 3 must allow 1 initial + 3 auto-relay Claude turns"
     );
     assert_eq!(codex_calls.load(Ordering::SeqCst), 4);
 
@@ -10035,7 +10238,7 @@ async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respe
     assert_eq!(last_auto_state.payload["cap"], 3);
     assert_eq!(last_auto_state.payload["mode"], "readonly");
 
-    // 3. Manual continuation (`@Claude 继续`) resets the chain for another 3 Claude auto-relay turns.
+    // 4. Manual continuation (`@Claude 继续`) resets the chain for another 3 Claude auto-relay turns.
     let before_continue_seq = h.engine.events().head_seq();
     send_and_wait(&h.engine, &rid, "@Claude 继续").await;
     assert_eq!(
@@ -10057,61 +10260,6 @@ async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respe
     assert_eq!(last_cont_state.payload["rounds"], 3);
     assert_eq!(last_cont_state.payload["cap"], 3);
     h.engine.shutdown().await;
-
-    // 4. Setting `claude_auto_relay_max_rounds = 0` disables the Claude cap (unlimited until AIs stop).
-    let unlim_claude = Arc::new(AtomicUsize::new(0));
-    let uc = unlim_claude.clone();
-    let claude_unlim: ScriptFn = Arc::new(move |_req, idx| {
-        let n = uc.fetch_add(1, Ordering::SeqCst) + 1;
-        let text = if n < 6 {
-            format!("Claude unlim #{idx} 请 @Codex")
-        } else {
-            format!("Claude unlim #{idx} 结束")
-        };
-        Ok(ok_turn(Vendor::Claude, "sid_unlim_c", &text))
-    });
-    let codex_unlim: ScriptFn = Arc::new(move |_req, idx| {
-        Ok(ok_turn(Vendor::Codex, "sid_unlim_x", &format!("Codex unlim #{idx} 请 @Claude")))
-    });
-    let h0 = make_harness(
-        &tmp.path().join("home_unlim"),
-        |cfg| {
-            cfg.claude_auto_relay_max_rounds = 0;
-        },
-        &[],
-        claude_unlim,
-        codex_unlim,
-        noop_fn(),
-    );
-    let rid0 = h0
-        .engine
-        .create_room(CreateRoomRequest {
-            title: "Unlimited Relay Room".to_string(),
-            members: vec![Vendor::Claude, Vendor::Codex],
-            auto_chat_enabled: true,
-            auto_chat_max_rounds: None,
-            ..Default::default()
-        })
-        .unwrap()
-        .room
-        .room_id;
-    let before0 = h0.engine.events().head_seq();
-    send_and_wait(&h0.engine, &rid0, "@Claude 开始无限测试").await;
-    assert_eq!(
-        unlim_claude.load(Ordering::SeqCst),
-        6,
-        "claude_auto_relay_max_rounds=0 must allow >3 auto-relay turns until AIs stop"
-    );
-    let evs0 = h0.engine.events().replay_since(before0, Some(&rid0)).unwrap();
-    assert!(
-        !evs0.iter().any(|e| {
-            e.event_type == "room.auto_chat.state"
-                && e.payload.get("paused_reason").and_then(|v| v.as_str())
-                    == Some("claude_auto_relay_cap")
-        }),
-        "unlimited mode must never emit claude_auto_relay_cap"
-    );
-    h0.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -10581,7 +10729,7 @@ async fn direct_mode_non_claude_sibling_and_snapshot_not_blocked_while_claude_wa
         .room
         .room_id;
 
-    // 1. Room B holds the single global Claude execution permit.
+    // 1. Room B + 2 sibling permits saturate all 3 global Claude execution permits.
     h.engine
         .send_room_message(SendRoomMessageRequest {
             room_id: rid_b.clone(),
@@ -10597,6 +10745,11 @@ async fn direct_mode_non_claude_sibling_and_snapshot_not_blocked_while_claude_wa
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(room_b_entered.load(Ordering::SeqCst));
+    let other_claude_permits = h
+        .engine
+        .claude_exec_semaphore()
+        .try_acquire_many_owned((MAX_CONCURRENT_CLAUDE_EXECUTIONS - 1) as u32)
+        .unwrap();
 
     // 2. Room A queues a Direct Write Claude turn behind Room B.
     let write_sent = h
@@ -10674,8 +10827,9 @@ async fn direct_mode_non_claude_sibling_and_snapshot_not_blocked_while_claude_wa
     let ext_file = repo_dir.join("external_while_claude_queued.txt");
     std::fs::write(&ext_file, "user wrote this while Claude waited\n").unwrap();
 
-    // 4. Release Room B -> all queued Claude turns complete cleanly.
+    // 4. Release Room B and sibling permits -> all queued Claude turns complete cleanly.
     hold_room_b.store(false, Ordering::SeqCst);
+    drop(other_claude_permits);
     for rid in [&rid_b, &rid_a, &rid_c] {
         assert!(
             h.engine
@@ -10750,7 +10904,7 @@ async fn idle_sweep_returns_busy_without_stalling_and_rechecks_cold_cache_and_qu
     let held = h1
         .engine
         .claude_exec_semaphore()
-        .try_acquire_owned()
+        .try_acquire_many_owned(MAX_CONCURRENT_CLAUDE_EXECUTIONS as u32)
         .unwrap();
     let sweep_started = std::time::Instant::now();
     let res_busy = tokio::time::timeout(
@@ -10758,7 +10912,7 @@ async fn idle_sweep_returns_busy_without_stalling_and_rechecks_cold_cache_and_qu
         h1.engine.compact_idle_claude_sessions(),
     )
     .await
-    .expect("idle sweep must not block when Claude semaphore is held");
+    .expect("idle sweep must not block when all Claude semaphore slots are held");
     assert!(res_busy.is_empty());
     assert!(sweep_started.elapsed() < Duration::from_millis(500));
     assert!(h1.compact_cwds.lock().unwrap().is_empty());
@@ -10773,14 +10927,22 @@ async fn idle_sweep_returns_busy_without_stalling_and_rechecks_cold_cache_and_qu
         )
         .unwrap();
 
+    // Release all 3 slots, then hold 1 of 3 slots -> idle compaction still succeeds cleanly
+    // because 2 of 3 permits remain available.
     drop(held);
+    let one_busy = h1
+        .engine
+        .claude_exec_semaphore()
+        .try_acquire_owned()
+        .unwrap();
     let res_free = h1.engine.compact_idle_claude_sessions().await;
     assert_eq!(
         res_free,
         vec![rid1.clone()],
-        "busy attempt must have been forgotten so next sweep compacts cleanly"
+        "busy attempt must have been forgotten so next sweep compacts cleanly when a slot is free"
     );
     assert_eq!(h1.compact_cwds.lock().unwrap().len(), 1);
+    drop(one_busy);
     h1.engine.shutdown().await;
 
     // Part 2: Two idle rooms; while Room 1 compacts, quota crosses 90% -> Room 2 MUST be skipped.
@@ -11255,11 +11417,21 @@ async fn native_jsonl_compact_boundary_prevents_false_cold_rollover_at_61_min() 
 
 #[tokio::test]
 async fn stale_braked_and_claude_relay_capped_cleared_when_claude_runs_later_in_same_relay() {
+    use parley_core::usage::{
+        write_claude_quota_cache, ClaudeQuotaCache, ClaudeQuotaWindowCache,
+    };
+
     let tmp = TempDir::new().unwrap();
+    let home_a = tmp.path().join("home_braked");
+    let home_a_agy = home_a.clone();
 
     // Part A: Quota brake hits while Codex queues `@Claude @Antigravity`; 5h window resets while
     // Antigravity runs and tags `@Claude`; Claude runs and completes -> final event MUST be
     // `reason: "completed"` with NO phantom `paused_reason: "claude_quota"`.
+    // Deterministic (zero wall-clock race): Claude sets `resets_at = now + 3600` so the brake is
+    // guaranteed active when Codex finishes, then Antigravity writes a fresh rolled-over 5h window
+    // (`resets_at = now + 7200`, `used_percentage = 5.0`) to the statusLine cache so the next
+    // `sync_claude_quota_from_cache()` deterministically clears the brake.
     let claude_calls_a = Arc::new(AtomicUsize::new(0));
     let cca = claude_calls_a.clone();
     let claude_fn_a: ScriptFn = Arc::new(move |_req, idx| {
@@ -11273,7 +11445,7 @@ async fn stale_braked_and_claude_relay_capped_cleared_when_claude_runs_later_in_
                 quota: Some(QuotaObservation {
                     five_hour_start: 0.90,
                     five_hour_end: 0.93,
-                    resets_at: now + 1,
+                    resets_at: now + 3600,
                     observed_at: now,
                 }),
                 ..ok_turn(Vendor::Claude, "sid_br_c", "初始回复，请 @Codex 看一下")
@@ -11289,14 +11461,33 @@ async fn stale_braked_and_claude_relay_capped_cleared_when_claude_runs_later_in_
             "需要 @Claude 和 @Antigravity 接力",
         ))
     });
-    let agy_fn_a: ScriptFn = Arc::new(|_req, _| {
-        // Wait past the 1s resets_at boundary so the 5h quota window resets mid-relay.
-        std::thread::sleep(Duration::from_millis(1300));
+    let agy_fn_a: ScriptFn = Arc::new(move |_req, _| {
+        // Deterministically simulate the 5h window rolling over mid-relay while Antigravity runs.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        write_claude_quota_cache(
+            &home_a_agy,
+            &ClaudeQuotaCache {
+                updated_at: "2026-12-15T09:00:00Z".to_string(),
+                observed_at: now,
+                source: "statusline".to_string(),
+                plan: "Pro".to_string(),
+                five_hour: Some(ClaudeQuotaWindowCache {
+                    used_percentage: 5.0,
+                    resets_at: now + 7200,
+                    observed_at: now,
+                }),
+                seven_day: None,
+            },
+        )
+        .unwrap();
         Ok(ok_turn(Vendor::Agy, "sid_br_a", "我这边好了，请 @Claude 最终确认"))
     });
 
     let ha = make_harness(
-        &tmp.path().join("home_braked"),
+        &home_a,
         |_| {},
         &[],
         claude_fn_a,

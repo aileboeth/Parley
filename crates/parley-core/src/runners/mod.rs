@@ -95,6 +95,9 @@ pub struct CompactContext {
     pub cwd: Option<PathBuf>,
     pub model: String,
     pub effort: String,
+    /// Optional frozen room system prompt so an unpooled interactive `--resume` launched for
+    /// `/compact` retains the room protocol if later turns reuse that warm PTY process.
+    pub system_prompt: Option<String>,
     /// Set to stop the compaction (Stop in the UI, room deletion, shutdown).
     pub cancel: Option<Arc<AtomicBool>>,
 }

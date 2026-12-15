@@ -8,11 +8,11 @@ use tempfile::TempDir;
 
 use parley_core::claude_sync::{
     claude_trust_project_key, ensure_claude_folder_trusted, inspect_claude_user_settings,
-    is_claude_home_initialized, sync_claude_env_block, write_claude_runtime_settings,
-    ClaudeUserSettingsMeta,
+    is_claude_home_initialized, resolve_claude_trust_file, sync_claude_env_block,
+    write_claude_runtime_settings, ClaudeUserSettingsMeta,
 };
 use parley_core::codex_sync::{extract_codex_config_relative_files, prepare_codex_shadow_home};
-use parley_core::config::ParleyConfig;
+use parley_core::config::{ClaudeExecutionMode, ParleyConfig};
 use parley_core::model_catalog::{
     fold_agy_model_variants, parse_agy_models_json, parse_agy_models_tsv,
     parse_claude_local_catalog_json, parse_claude_sdk_initialize_response,
@@ -29,7 +29,8 @@ use parley_core::runners::agy::{
 };
 use parley_core::runners::claude::{
     apply_claude_extra_allowed_cmds_env, classify_claude_error, discover_claude_binary_in,
-    load_claude_project_instructions, parse_claude_auth_status_json, sanitize_claude_env,
+    load_claude_project_instructions, parse_claude_auth_status_json,
+    prepare_headless_print_folder_trust, sanitize_claude_env,
     select_headless_cache_quota_backfill, should_use_strict_mcp_config, ClaudeRunner,
     CLAUDE_HOST_ENV_VARS, MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES,
 };
@@ -2525,4 +2526,82 @@ fn claude_headless_quota_backfill_non_resurrection_and_disable_all_hooks_setting
         flag_val(&rw_safe_argv, "--setting-sources").as_deref(),
         Some("")
     );
+}
+
+#[test]
+fn claude_headless_print_default_mode_does_not_touch_user_claude_json() {
+    let tmp = TempDir::new().unwrap();
+    // Use a nonexistent workspace path so `run_turn` exits cleanly before spawning any CLI,
+    // while still exercising the pre-turn folder-trust path end-to-end.
+    let nonexistent_ws = tmp.path().join("never-created-headless-workspace");
+    let ws_key = claude_trust_project_key(&nonexistent_ws);
+
+    let mut sys_cfg = ParleyConfig::new(tmp.path().join("parley-sys"));
+    sys_cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+    sys_cfg.isolate_claude_home = false;
+    sys_cfg.ensure_dirs().unwrap();
+
+    let user_trust_file = resolve_claude_trust_file(&sys_cfg.claude_home(), false);
+    let before_bytes = user_trust_file
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok());
+    let before_mtime = user_trust_file
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+
+    // 1. Direct helper: `isolate_claude_home = false` must be a strict no-op (never writes `~/.claude.json`).
+    assert_eq!(
+        prepare_headless_print_folder_trust(&sys_cfg.claude_home(), false, &nonexistent_ws)
+            .unwrap(),
+        false
+    );
+
+    // 2. End-to-end `ClaudeRunner::run_turn` in `HeadlessPrint` default mode must NOT touch `~/.claude.json`.
+    let sys_runner = ClaudeRunner::new(sys_cfg.clone());
+    let mut sys_req = sample_turn_request(Vendor::Claude, &nonexistent_ws);
+    sys_req.log_path = PathBuf::new();
+    let _ = sys_runner.run_turn(&sys_req);
+
+    let after_bytes = user_trust_file
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok());
+    let after_mtime = user_trust_file
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    assert_eq!(
+        before_bytes, after_bytes,
+        "HeadlessPrint with isolate_claude_home=false must NEVER modify ~/.claude.json"
+    );
+    assert_eq!(
+        before_mtime, after_mtime,
+        "HeadlessPrint with isolate_claude_home=false must NOT even touch ~/.claude.json mtime"
+    );
+    if let Some(raw) = after_bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
+        assert!(
+            !raw.contains(&ws_key),
+            "~/.claude.json must not contain temporary headless workspace key {ws_key}"
+        );
+    }
+
+    // 3. Isolated `HeadlessPrint` (`isolate_claude_home = true`) STILL pre-trusts its own
+    //    isolated `<parley_home>/claude-home/.claude.json`.
+    let mut iso_cfg = ParleyConfig::new(tmp.path().join("parley-iso"));
+    iso_cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+    iso_cfg.isolate_claude_home = true;
+    iso_cfg.ensure_dirs().unwrap();
+    let iso_claude_json = iso_cfg.claude_home().join(".claude.json");
+    assert!(!iso_claude_json.exists());
+    let iso_runner = ClaudeRunner::new(iso_cfg.clone());
+    let mut iso_req = sample_turn_request(Vendor::Claude, &nonexistent_ws);
+    iso_req.log_path = PathBuf::new();
+    let _ = iso_runner.run_turn(&iso_req);
+    assert!(
+        iso_claude_json.is_file(),
+        "Isolated HeadlessPrint must still pre-trust <parley_home>/claude-home/.claude.json"
+    );
+    let iso_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&iso_claude_json).unwrap()).unwrap();
+    assert_eq!(iso_val["projects"][&ws_key]["hasTrustDialogAccepted"], true);
 }
