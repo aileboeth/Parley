@@ -1523,8 +1523,6 @@ impl Workbench {
         )
     }
 
-    /// Calm amber hairline banner directly below the room header, shown ONLY when the main
-    /// repository has a paused git operation or one or more isolated slots need recovery.
     /// Shown when auto-relay stopped handing turns to Claude because its five-hour quota passed
     /// the brake (90%). "继续" sends `@Claude 继续`, which runs Claude with everything it missed.
     fn render_quota_pause_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1617,6 +1615,8 @@ impl Workbench {
         )
     }
 
+    /// Calm amber hairline banner directly below the room header, shown ONLY when the main
+    /// repository has a paused git operation or one or more isolated slots need recovery.
     fn render_workspace_health_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rv = self.room.as_ref()?;
         let health = self

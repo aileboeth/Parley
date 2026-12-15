@@ -62,8 +62,8 @@ struct ScriptedRunner {
     handler: ScriptFn,
     cleaned_ids: Arc<Mutex<Vec<String>>>,
     compactable: bool,
-    /// Every `compact_session` call: (session id, folder passed in the compact context).
-    compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>)>>>,
+    /// Every `compact_session` call: (session id, folder, model passed in the compact context).
+    compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>, String)>>>,
 }
 
 /// Context size the mock reports after a successful native compaction.
@@ -151,7 +151,7 @@ impl VendorRunner for ScriptedRunner {
         self.compact_cwds
             .lock()
             .unwrap()
-            .push((session_id.to_string(), ctx.cwd.clone()));
+            .push((session_id.to_string(), ctx.cwd.clone(), ctx.model.clone()));
         CompactResult {
             supported: self.compactable,
             compacted: self.compactable,
@@ -231,7 +231,7 @@ struct Harness {
     recorded: Arc<Mutex<Vec<RecordedTurn>>>,
     cleanups: Arc<AtomicUsize>,
     cleaned_ids: Arc<Mutex<Vec<String>>>,
-    compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>)>>>,
+    compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>, String)>>>,
 }
 
 fn make_harness(
@@ -9100,5 +9100,114 @@ async fn retrying_a_rate_limited_large_claude_turn_starts_a_fresh_session() {
     assert!(recs[2].session_id.is_empty(), "retry after a rate limit starts a fresh session");
     drop(recs);
     assert!(h.cleaned_ids.lock().unwrap().iter().any(|s| s == "sid_claude_big"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_compaction_failure_keeps_the_session_and_is_tried_once_per_idle_period() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built", 300_000)));
+    // Claude runner that cannot compact (stands in for a failed `/compact`).
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    age_member(&h.engine, &rid, Vendor::Claude, 52, None);
+
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    let m = claude_member(&h.engine, &rid);
+    assert_eq!(
+        m.native_session_id, "sid_claude_big",
+        "a failed background compaction must not throw the session away"
+    );
+    assert!(h.cleaned_ids.lock().unwrap().is_empty());
+    // The next sweeps in the same idle period do not call Claude again.
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    assert_eq!(h.compact_cwds.lock().unwrap().len(), 1);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_compact_of_a_cold_large_claude_session_rolls_over_instead_of_reading_it_uncached() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built", 300_000)));
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+
+    // Warm (20 min): `/compact` compacts natively and the divider says the session goes on.
+    age_member(&h.engine, &rid, Vendor::Claude, 20, None);
+    let warm = h.engine.compact_room_context(&rid, Some(Vendor::Claude)).await.unwrap();
+    assert_eq!(warm.results[0].mode, "native_compact");
+    assert!(!warm.divider_message.content_md.contains("交接"));
+    assert_eq!(h.compact_cwds.lock().unwrap().len(), 1);
+
+    // Cold (90 min, large again): roll over without asking Claude to re-read the context.
+    age_member(&h.engine, &rid, Vendor::Claude, 90, Some(300_000));
+    let cold = h.engine.compact_room_context(&rid, Some(Vendor::Claude)).await.unwrap();
+    assert_eq!(cold.results[0].mode, "rollover");
+    assert!(cold.divider_message.content_md.contains("下轮带摘要交接继续"));
+    assert_eq!(h.compact_cwds.lock().unwrap().len(), 1, "no compaction call on a cold cache");
+    assert!(claude_member(&h.engine, &rid).native_session_id.is_empty());
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn compaction_runs_on_the_same_model_as_the_members_turns() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built", 300_000)));
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.default_vendor_models.insert(
+                "claude".to_string(),
+                std::collections::BTreeMap::from([(
+                    "model".to_string(),
+                    "claude-sonnet-5-5".to_string(),
+                )]),
+            );
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    age_member(&h.engine, &rid, Vendor::Claude, 52, None);
+    assert_eq!(h.engine.compact_idle_claude_sessions().await, vec![rid.clone()]);
+    let calls = h.compact_cwds.lock().unwrap();
+    assert_eq!(
+        calls[0].2, "claude-sonnet-5-5",
+        "the prompt cache is per model, so compaction must use the turns' resolved model"
+    );
+    drop(calls);
     h.engine.shutdown().await;
 }

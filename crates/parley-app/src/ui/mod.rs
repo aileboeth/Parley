@@ -2029,7 +2029,8 @@ impl Workbench {
                         max_rounds: p.get("max_rounds").and_then(Value::as_u64).unwrap_or(0) as u8,
                         next_vendor: p.get("next_vendor").and_then(Value::as_str).and_then(|s| s.parse().ok()),
                     };
-                    self.quota_paused.remove(&room_id);
+                    // `quota_paused` stays: other members may relay on after Claude was skipped,
+                    // and the skipped Claude turn still needs the user's "继续".
                     self.auto.insert(room_id, st);
                 } else {
                     if p.get("paused_reason").and_then(Value::as_str) == Some("claude_quota") {
@@ -2043,6 +2044,7 @@ impl Workbench {
             "room.member.updated" => {
                 let Some(member) = p.get("member").cloned().and_then(|m| serde_json::from_value::<RoomMemberRecord>(m).ok()) else { return };
                 let compacted = p.get("compacted").and_then(Value::as_str);
+                let idle_compact = p.get("idle").and_then(Value::as_bool).unwrap_or(false);
                 let v = member.vendor;
                 if here {
                     if let Some(rv) = self.room.as_mut() {
@@ -2054,6 +2056,8 @@ impl Workbench {
                     self.refresh_workspace_health(cx);
                     if let Some(mode) = compacted {
                         let msg = match (self.lang, mode) {
+                            (Lang::Zh, "native") if idle_compact => format!("{} 闲置快 1 小时，已在缓存过期前自动压缩会话（和原生 Claude Code 一样）。", format::member_name(v)),
+                            (Lang::En, "native") if idle_compact => format!("{} sat idle for almost an hour; compacted its session before the cache expired (as native Claude Code does).", format::member_name(v)),
                             (Lang::Zh, "native") => format!("已原地压缩 {} 会话。", format::member_name(v)),
                             (Lang::Zh, _) => format!("已为 {} 开启新会话，下轮自动带摘要接力。", format::member_name(v)),
                             (Lang::En, "native") => format!("Compacted {} session in place.", format::member_name(v)),

@@ -361,7 +361,12 @@ pub(crate) struct EngineInner {
     pub(crate) state_notify: Notify,
     /// Latest Claude five-hour quota reading from any turn (the quota is account-wide).
     pub(crate) claude_quota: Mutex<Option<crate::runners::QuotaObservation>>,
+    /// Idle periods (`session@last_active_at`) the idle-compaction sweep already tried.
+    pub(crate) idle_compact_attempts: Mutex<std::collections::HashSet<String>>,
 }
+
+/// `bg_tasks` key of the endless idle-compaction sweep (aborted, not awaited, on shutdown).
+pub(crate) const IDLE_COMPACTOR_TASK: &str = "room_idle_compactor";
 
 /// Primary in-process handle to the native Parley backend engine.
 #[derive(Clone)]
@@ -441,6 +446,7 @@ impl ParleyEngine {
                 update_cache: Mutex::new(None),
                 state_notify: Notify::new(),
                 claude_quota: Mutex::new(None),
+                idle_compact_attempts: Mutex::new(std::collections::HashSet::new()),
             }),
         };
         engine.startup()?;
@@ -475,6 +481,11 @@ impl ParleyEngine {
         }
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.inner.bg_tasks.lock().expect("bg_tasks lock");
+            // The idle-compaction sweep never finishes on its own; awaiting it would hold exit
+            // until the deadline below.
+            if let Some(sweep) = map.remove(IDLE_COMPACTOR_TASK) {
+                sweep.abort();
+            }
             map.drain().map(|(_, h)| h).collect()
         };
         // Let cancelled turns kill their process trees and record `cancelled` (runners poll

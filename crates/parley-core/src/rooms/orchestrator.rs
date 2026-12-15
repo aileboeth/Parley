@@ -3722,17 +3722,24 @@ impl ParleyEngine {
         }
         let member_lock = self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
         let _member_guard = member_lock.lock().await;
-        self.compact_room_member_locked(room_id, vendor, force_rollover)
+        self.compact_room_member_locked(room_id, vendor, force_rollover, false)
             .await
     }
 
     /// [`Self::compact_room_member`] body; the caller holds the `room:{id}:{vendor}` lock.
+    /// `idle_sweep`: called by the background idle sweep. It then never falls back to a rollover
+    /// when native compaction fails (the next turn's cold check decides, and a session the user
+    /// comes back to within the hour stays warm), and the event is tagged as automatic.
     async fn compact_room_member_locked(
         &self,
         room_id: &str,
         vendor: Vendor,
         force_rollover: bool,
+        idle_sweep: bool,
     ) -> Result<CompactMemberResult> {
+        let Some(room) = self.inner.storage.get_room(room_id)? else {
+            return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        };
         let Some(member) = self.inner.storage.get_room_member(room_id, vendor)? else {
             return Err(ParleyError::NotFound(format!(
                 "Member `{vendor}` missing in room `{room_id}`"
@@ -3752,13 +3759,23 @@ impl ParleyEngine {
             });
         }
 
-        if !force_rollover {
+        // Compacting a large Claude session whose prompt cache already expired would re-read the
+        // whole context uncached; a fresh session with a room handoff costs nothing.
+        let cold = claude_resume_would_be_cold(&member, chrono::Utc::now());
+        if !force_rollover && !cold {
             let runner = self.inner.runners[&vendor].clone();
             let sid_c = sid.clone();
+            // Same model / effort as the member's turns: the prompt cache is per model.
+            let repo_cfg = if room.repo_path.is_empty() {
+                RepoConfig::default()
+            } else {
+                RepoConfig::load_for_run(&self.config_snapshot(), Path::new(&room.repo_path)).0
+            };
+            let (model, effort) = self.room_model_and_effort(&member, &repo_cfg);
             let ctx = CompactContext {
                 cwd: (!member.session_cwd.is_empty()).then(|| PathBuf::from(&member.session_cwd)),
-                model: member.model.clone(),
-                effort: member.effort.clone(),
+                model,
+                effort,
             };
             let res = tokio::task::spawn_blocking(move || runner.compact_session(&sid_c, &ctx))
                 .await
@@ -3776,7 +3793,12 @@ impl ParleyEngine {
                 )?;
                 self.inner.events.emit(
                     "room.member.updated",
-                    json!({ "room_id": room_id, "member": updated, "compacted": "native" }),
+                    json!({
+                        "room_id": room_id,
+                        "member": updated,
+                        "compacted": "native",
+                        "idle": idle_sweep,
+                    }),
                     room_id,
                 );
                 return Ok(CompactMemberResult {
@@ -3788,6 +3810,27 @@ impl ParleyEngine {
                     message: format!("Compacted {} native session in place.", vendor.display_name()),
                 });
             }
+            if idle_sweep {
+                return Ok(CompactMemberResult {
+                    room_id: room_id.to_string(),
+                    vendor,
+                    mode: "native_failed".to_string(),
+                    previous_session_id: Some(sid),
+                    cleared_context_tokens: 0,
+                    message: res.reason,
+                });
+            }
+        }
+        if idle_sweep {
+            // Never reached by the sweep's own filter (cold sessions are outside its window).
+            return Ok(CompactMemberResult {
+                room_id: room_id.to_string(),
+                vendor,
+                mode: "noop".to_string(),
+                previous_session_id: Some(sid),
+                cleared_context_tokens: 0,
+                message: "Left for the next turn to roll over.".to_string(),
+            });
         }
 
         let _ = self
@@ -3835,7 +3878,7 @@ impl ParleyEngine {
             .bg_tasks
             .lock()
             .expect("bg_tasks lock")
-            .insert("room_idle_compactor".to_string(), handle)
+            .insert(crate::engine::IDLE_COMPACTOR_TASK.to_string(), handle)
         {
             old.abort();
         }
@@ -3865,15 +3908,31 @@ impl ParleyEngine {
                 let Ok(_guard) = lock.try_lock() else {
                     continue;
                 };
-                let still_idle = matches!(
-                    self.inner.storage.get_room_member(&room.room_id, m.vendor),
-                    Ok(Some(ref fresh)) if claude_needs_idle_compact(fresh, chrono::Utc::now())
+                let Ok(Some(fresh)) = self.inner.storage.get_room_member(&room.room_id, m.vendor)
+                else {
+                    continue;
+                };
+                if !claude_needs_idle_compact(&fresh, chrono::Utc::now()) {
+                    continue;
+                }
+                // One attempt per idle period: a failed compaction is not retried every minute
+                // (each try is a real Claude request); the period changes once the session is used.
+                let attempt_key = format!(
+                    "{}@{}",
+                    fresh.native_session_id,
+                    fresh.last_active_at.as_deref().unwrap_or(fresh.updated_at.as_str())
                 );
-                if !still_idle {
+                if !self
+                    .inner
+                    .idle_compact_attempts
+                    .lock()
+                    .expect("idle_compact_attempts lock")
+                    .insert(attempt_key)
+                {
                     continue;
                 }
                 if let Ok(res) = self
-                    .compact_room_member_locked(&room.room_id, m.vendor, false)
+                    .compact_room_member_locked(&room.room_id, m.vendor, false, true)
                     .await
                 {
                     if res.mode == "native_compact" {
@@ -4464,18 +4523,21 @@ impl ParleyEngine {
         } else {
             String::new()
         };
+        // Native compaction keeps the session (no handoff); only rollovers continue via a summary.
+        let tail = if results.iter().any(|r| r.mode == "rollover") {
+            "下轮带摘要交接继续"
+        } else {
+            "原会话接着用"
+        };
         let summary = match (vendor, cleared_label.is_empty()) {
             (Some(v), false) => format!(
-                "已压缩 {} 上下文（释放 {}）— 下轮带摘要交接继续",
+                "已压缩 {} 上下文（释放 {}）— {tail}",
                 v.display_name(),
                 cleared_label
             ),
-            (Some(v), true) => format!("已压缩 {} 上下文 — 下轮带摘要交接继续", v.display_name()),
-            (None, false) => format!(
-                "已压缩全部成员上下文（共释放 {}）— 下轮带摘要交接继续",
-                cleared_label
-            ),
-            (None, true) => "已压缩全部成员上下文 — 下轮带摘要交接继续".to_string(),
+            (Some(v), true) => format!("已压缩 {} 上下文 — {tail}", v.display_name()),
+            (None, false) => format!("已压缩全部成员上下文（共释放 {}）— {tail}", cleared_label),
+            (None, true) => format!("已压缩全部成员上下文 — {tail}"),
         };
         let divider = self.inner.storage.insert_room_message(&NewRoomMessage {
             room_id: room_id.to_string(),
