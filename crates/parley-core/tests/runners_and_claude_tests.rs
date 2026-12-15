@@ -521,13 +521,16 @@ fn claude_strict_mcp_gating_pre_trust_and_prompt_cache_stable_readonly_hook() {
         flag_val(&ro_argv, "--append-system-prompt").as_deref(),
         Some("Concise L1 protocol")
     );
-    // Default System Default mode passes `--setting-sources ""` and managed `--settings` on both
-    // RO and RW turns (with ReadOnly PreToolUse on RO turns and FullAccess on RW turns by default)
-    // so user hooks never fire.
+    // Default System Default mode inherits the user's own Claude Code setup: `--setting-sources user`
+    // (MCP servers, skills, plugins, ~/.claude/CLAUDE.md, like a native launch) but never the repo's
+    // `project` / `local` sources, plus managed `--settings` on both RO and RW turns. Opting out of
+    // inheritance goes back to `--setting-sources ""`.
     assert!(!cfg.isolate_claude_home);
     assert_eq!(cfg.claude_write_permission, ClaudeWritePermission::FullAccess);
-    assert_eq!(flag_val(&ro_argv, "--setting-sources").as_deref(), Some(""));
-    assert_eq!(flag_val(&rw_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&ro_argv, "--setting-sources").as_deref(), Some("user"));
+    assert_eq!(flag_val(&rw_argv, "--setting-sources").as_deref(), Some("user"));
+    assert_eq!(flag_val(&strict_ro_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&strict_rw_argv, "--setting-sources").as_deref(), Some(""));
     assert!(flag_val(&ro_argv, "--settings").is_some());
     assert!(flag_val(&rw_argv, "--settings").is_some());
     let rw_settings_val: serde_json::Value = serde_json::from_str(
@@ -1521,9 +1524,33 @@ fn claude_project_instructions_loader_order_cap_binary_and_symlink_rejection() {
             Some(&user_claude),
         )
         .unwrap();
+    // Default (inherit the user's setup): `--setting-sources user` makes Claude Code load
+    // ~/.claude/CLAUDE.md itself (verified on 2.1.346), so Parley must not send it a second time;
+    // repo-level files are not covered by that source and stay injected.
     let sys_sp = flag_val(&sys_argv, "--append-system-prompt").unwrap();
-    assert!(sys_sp.contains("USER GLOBAL RULE"));
+    assert_eq!(flag_val(&sys_argv, "--setting-sources").as_deref(), Some("user"));
+    assert!(
+        !sys_sp.contains("USER GLOBAL RULE"),
+        "~/.claude/CLAUDE.md is loaded natively by the user source; injecting it would duplicate it"
+    );
     assert!(sys_sp.contains("REPO ROOT RULE"));
+
+    // Not inheriting (`--setting-sources ""`): Claude Code loads nothing, so Parley injects both.
+    let mut no_inherit_cfg = cfg.clone();
+    no_inherit_cfg.claude_inherit_user_mcp_and_skills = false;
+    let no_inherit_argv = ClaudeRunner::new(no_inherit_cfg)
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    assert_eq!(flag_val(&no_inherit_argv, "--setting-sources").as_deref(), Some(""));
+    let no_inherit_sp = flag_val(&no_inherit_argv, "--append-system-prompt").unwrap();
+    assert!(no_inherit_sp.contains("USER GLOBAL RULE"));
+    assert!(no_inherit_sp.contains("REPO ROOT RULE"));
 
     let mut iso_cfg = cfg.clone();
     iso_cfg.isolate_claude_home = true;
@@ -1597,7 +1624,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let mut ro_req = sample_turn_request(Vendor::Claude, tmp.path());
     ro_req.readonly = true;
 
-    // 1. SafeWrite (opt-in): acceptEdits + Read/WebSearch allowedTools + PreToolUse WriteSafeAllow + --setting-sources "".
+    // 1. SafeWrite (opt-in): acceptEdits + Read/WebSearch allowedTools + PreToolUse WriteSafeAllow + --setting-sources user.
     let mut cfg_safe = ParleyConfig::new(tmp.path().join("ph-safe"));
     cfg_safe.claude_load_project_instructions = false;
     assert_eq!(cfg_safe.claude_write_permission, ClaudeWritePermission::FullAccess);
@@ -1606,7 +1633,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let safe_argv = safe_runner
         .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
         .unwrap();
-    assert_eq!(flag_val(&safe_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&safe_argv, "--setting-sources").as_deref(), Some("user"));
     assert_eq!(flag_val(&safe_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
     assert_eq!(
         flag_val(&safe_argv, "--allowedTools").as_deref(),
@@ -1623,7 +1650,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     assert_eq!(ws_pre["matcher"], "Bash|PowerShell");
     let ws_guard_cmd = ws_pre["hooks"][0]["command"].as_str().unwrap().to_string();
 
-    // 2. EditsOnly: acceptEdits + empty hooks + --setting-sources "".
+    // 2. EditsOnly: acceptEdits + empty hooks + --setting-sources user.
     let mut cfg_edits = ParleyConfig::new(tmp.path().join("ph-edits"));
     cfg_edits.claude_load_project_instructions = false;
     cfg_edits.claude_write_permission = ClaudeWritePermission::EditsOnly;
@@ -1631,7 +1658,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let edits_argv = edits_runner
         .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
         .unwrap();
-    assert_eq!(flag_val(&edits_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&edits_argv, "--setting-sources").as_deref(), Some("user"));
     assert_eq!(flag_val(&edits_argv, "--permission-mode").as_deref(), Some("acceptEdits"));
     assert_eq!(flag_val(&edits_argv, "--disallowedTools").as_deref(), Some("Bash(git push:*)"));
     assert_eq!(flag_val(&edits_argv, "--permission-prompts").as_deref(), Some("none"));
@@ -1643,7 +1670,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     assert_eq!(edits_settings["hooks"], json!({}));
 
     // 3. FullAccess (default): --dangerously-skip-permissions (no acceptEdits, no PreToolUse, allows user-requested git push),
-    //    while READ-ONLY turns STILL keep acceptEdits + ReadOnly hook + --setting-sources ""!
+    //    while READ-ONLY turns STILL keep acceptEdits + ReadOnly hook + --setting-sources user!
     let mut cfg_full = ParleyConfig::new(tmp.path().join("ph-full"));
     cfg_full.claude_load_project_instructions = false;
     cfg_full.claude_write_permission = ClaudeWritePermission::FullAccess;
@@ -1651,7 +1678,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let full_rw_argv = full_runner
         .build_argv_for_binary("claude.exe".to_string(), &rw_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
         .unwrap();
-    assert_eq!(flag_val(&full_rw_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&full_rw_argv, "--setting-sources").as_deref(), Some("user"));
     assert!(full_rw_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
     assert!(flag_val(&full_rw_argv, "--disallowedTools").is_none());
     assert!(flag_val(&full_rw_argv, "--permission-mode").is_none());
@@ -1664,7 +1691,7 @@ fn claude_write_permission_modes_and_write_safe_guard_allow_deny() {
     let full_ro_argv = full_runner
         .build_argv_for_binary("claude.exe".to_string(), &ro_req, "11111111-2222-3333-4444-555555555555", &missing_managed)
         .unwrap();
-    assert_eq!(flag_val(&full_ro_argv, "--setting-sources").as_deref(), Some(""));
+    assert_eq!(flag_val(&full_ro_argv, "--setting-sources").as_deref(), Some("user"));
     assert!(full_ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
     assert!(flag_val(&full_ro_argv, "--permission-mode").is_none());
     let full_ro_settings: serde_json::Value = serde_json::from_str(

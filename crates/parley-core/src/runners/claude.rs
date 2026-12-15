@@ -1556,7 +1556,10 @@ impl ClaudeRunner {
             .filter(|s| !s.is_empty());
         let project_instructions = if cfg.claude_load_project_instructions && !req.disable_all_tools
         {
-            let effective_user_dir = if !cfg.isolate_claude_home {
+            // With `--setting-sources user` Claude Code loads `~/.claude/CLAUDE.md` itself; injecting
+            // it again would send it twice. Repo-level files are not loaded by that source, so
+            // Parley keeps injecting those.
+            let effective_user_dir = if !cfg.isolate_claude_home && !inherit_native_mcp_skills {
                 user_claude_dir
             } else {
                 None
@@ -1617,12 +1620,18 @@ impl ClaudeRunner {
             }
         };
 
-        // ALWAYS pass `--setting-sources ""` in BOTH System Default and Isolated modes so
-        // untrusted repositories can never execute `.claude/settings.json` / `.claude/settings.local.json`
-        // hooks (even when `ensure_claude_folder_trusted` is enabled). Safe runtime settings
-        // (`env`, provider config, and Parley's PreToolUse guards) arrive solely via `--settings`.
+        // Never load the `project` / `local` sources, so untrusted repositories can never execute
+        // `.claude/settings.json` / `.claude/settings.local.json` hooks. When the user chose to
+        // inherit their own Claude Code setup, load the `user` source: that is what brings their
+        // MCP servers, skills, plugins and `~/.claude/CLAUDE.md`, exactly as a native launch does
+        // (`""` dropped all of them even with the inherit option on). Isolated homes and tool-less
+        // turns keep `""`. Parley's runtime settings and guards still arrive via `--settings`.
         argv.push("--setting-sources".to_string());
-        argv.push(String::new());
+        argv.push(if inherit_native_mcp_skills {
+            "user".to_string()
+        } else {
+            String::new()
+        });
         let runtime_settings = if isolate {
             self.ensure_isolated_runtime_settings(hook_mode)?
         } else {
