@@ -1099,7 +1099,8 @@ fn agy_stream_json_env_cleanup_and_error_classification() {
     assert!(ro_argv.windows(2).any(|w| w == ["--output-format", "stream-json"]));
     assert!(ro_argv.windows(2).any(|w| w == ["--mode", "plan"]));
     assert!(!ro_argv.iter().any(|a| a.starts_with("-p=")));
-    assert!(!ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+    // Read-only = plan mode (no edits) + no approval prompts (reads outside the cwd work headless).
+    assert!(ro_argv.iter().any(|a| a == "--dangerously-skip-permissions"));
 
     let mut rw_req = sample_turn_request(Vendor::Agy, tmp.path());
     rw_req.readonly = false;

@@ -366,11 +366,14 @@ impl AgyRunner {
         }
 
         if req.readonly {
+            // Plan mode keeps a read-only turn from editing; skipping the prompts lets it read
+            // files anywhere (outside the cwd too) - nobody can click "allow" in a headless run,
+            // and a denied read ended the turn with an empty reply. Probed 12-15: plan mode +
+            // skip-permissions reads an outside file and still creates nothing in the cwd.
             argv.push("--mode".to_string());
             argv.push("plan".to_string());
-        } else {
-            argv.push("--dangerously-skip-permissions".to_string());
         }
+        argv.push("--dangerously-skip-permissions".to_string());
 
         if !req.model.is_empty() {
             argv.push("--model".to_string());
@@ -417,11 +420,14 @@ impl AgyRunner {
         }
 
         if req.readonly {
+            // Plan mode keeps a read-only turn from editing; skipping the prompts lets it read
+            // files anywhere (outside the cwd too) - nobody can click "allow" in a headless run,
+            // and a denied read ended the turn with an empty reply. Probed 12-15: plan mode +
+            // skip-permissions reads an outside file and still creates nothing in the cwd.
             argv.push("--mode".to_string());
             argv.push("plan".to_string());
-        } else {
-            argv.push("--dangerously-skip-permissions".to_string());
         }
+        argv.push("--dangerously-skip-permissions".to_string());
 
         if !req.model.is_empty() {
             argv.push("--model".to_string());
