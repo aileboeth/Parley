@@ -698,6 +698,7 @@ impl Workbench {
 
     fn render_vendor_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
+        let claude_mode = Self::engine(cx).config_snapshot().claude_execution_mode;
         let doctor = self.doctor.ready();
         let usage = self.usage.ready();
         let active_agy_model = self
@@ -753,83 +754,8 @@ impl Workbench {
                     let detail = (!lines.is_empty()).then(|| lines.join("\n"));
                     (pill, detail)
                 }
-                Vendor::Claude => {
-                    let q = &u.claude;
-                    if q.available && !q.windows.is_empty() {
-                        let min_pct = q
-                            .windows
-                            .iter()
-                            .map(|w| w.remaining_pct)
-                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        let pill = min_pct.map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
-                        let parts: Vec<String> = q
-                            .windows
-                            .iter()
-                            .map(|w| {
-                                let lbl = match w.label.as_str() {
-                                    "5h" => l.t("5小时", "5h"),
-                                    "weekly" => l.t("每周", "weekly"),
-                                    other => other,
-                                };
-                                format!("{lbl} {:.0}%", w.remaining_pct)
-                            })
-                            .collect();
-                        let prefix = if q.plan.is_empty() {
-                            l.t("额度", "Quota").to_string()
-                        } else {
-                            format!("{}（{}）", l.t("额度", "Quota"), q.plan)
-                        };
-                        (pill, Some(format!("{prefix}：{}", parts.join(" · "))))
-                    } else if q.status == "no_proxy" {
-                        (None, Some(l.t("未检测到本地代理端口（不直连查询额度）", "No local proxy found (never probes directly)").to_string()))
-                    } else if q.status == "rate_limited" {
-                        (None, Some(l.t("额度查询触发限频，稍后自动重试", "Quota check rate-limited; backing off").to_string()))
-                    } else {
-                        (None, None)
-                    }
-                }
-                Vendor::Codex => {
-                    let q = &u.codex;
-                    if q.available && !q.windows.is_empty() {
-                        let min_pct = q
-                            .windows
-                            .iter()
-                            .map(|w| w.remaining_pct)
-                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        let pill = min_pct.map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
-                        let parts: Vec<String> = q
-                            .windows
-                            .iter()
-                            .map(|w| {
-                                let lbl = match w.label.as_str() {
-                                    "5h" => l.t("5小时", "5h"),
-                                    "weekly" => l.t("每周", "weekly"),
-                                    other => other,
-                                };
-                                format!("{lbl} {:.0}%", w.remaining_pct)
-                            })
-                            .collect();
-                        (pill, Some(format!("{}：{}", l.t("额度", "Quota"), parts.join(" · "))))
-                    } else if q.status == "custom_provider" {
-                        (
-                            Some(l.t("自定义 API", "Custom API").to_string()),
-                            Some(match l {
-                                Lang::Zh => format!(
-                                    "使用自定义服务商（{}），按 API 计费，无 ChatGPT 订阅额度",
-                                    if q.plan.is_empty() { "API" } else { q.plan.as_str() }
-                                ),
-                                Lang::En => format!(
-                                    "Using custom provider ({}); no ChatGPT subscription quota",
-                                    if q.plan.is_empty() { "API" } else { q.plan.as_str() }
-                                ),
-                            }),
-                        )
-                    } else if q.status == "no_proxy" {
-                        (None, Some(l.t("未检测到本地代理端口（不直连查询额度）", "No local proxy found (never probes directly)").to_string()))
-                    } else {
-                        (None, None)
-                    }
-                }
+                Vendor::Claude => format_rail_vendor_quota(Vendor::Claude, &u.claude, claude_mode, l),
+                Vendor::Codex => format_rail_vendor_quota(Vendor::Codex, &u.codex, claude_mode, l),
             }
         };
         let mut list = div().flex().flex_col().pt(px(6.)).pb(px(4.)).border_t_1().border_color(c(theme::p().BORDER));
@@ -931,6 +857,83 @@ impl Workbench {
     }
 }
 
+fn format_rail_vendor_quota(
+    v: Vendor,
+    q: &parley_core::VendorQuotaSnapshot,
+    claude_mode: parley_core::config::ClaudeExecutionMode,
+    l: Lang,
+) -> (Option<String>, Option<String>) {
+    if q.available && !q.windows.is_empty() {
+        let min_pct = q
+            .windows
+            .iter()
+            .map(|w| w.remaining_pct)
+            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pill = min_pct.map(|p| format!("{} {p:.0}%", l.t("额度", "quota")));
+        let parts: Vec<String> = q
+            .windows
+            .iter()
+            .map(|w| {
+                let lbl = match w.label.as_str() {
+                    "5h" => l.t("5小时", "5h"),
+                    "weekly" => l.t("每周", "weekly"),
+                    other => other,
+                };
+                format!("{lbl} {:.0}%", w.remaining_pct)
+            })
+            .collect();
+        let prefix = if v == Vendor::Claude && !q.plan.is_empty() {
+            format!("{}（{}）", l.t("额度", "Quota"), q.plan)
+        } else {
+            l.t("额度", "Quota").to_string()
+        };
+        return (pill, Some(format!("{prefix}：{}", parts.join(" · "))));
+    }
+
+    match (v, q.status.as_str()) {
+        (Vendor::Claude, "pending") => (
+            None,
+            Some(
+                match claude_mode {
+                    parley_core::config::ClaudeExecutionMode::InteractivePty => l.t(
+                        "额度：待首轮对话后通过官方 statusLine 更新",
+                        "Quota: updates after first Claude turn via official statusLine",
+                    ),
+                    parley_core::config::ClaudeExecutionMode::HeadlessPrint => l.t(
+                        "额度：待首轮对话后从本轮回报更新",
+                        "Quota: updates after first Claude turn from turn telemetry",
+                    ),
+                }
+                .to_string(),
+            ),
+        ),
+        (Vendor::Codex, "custom_provider") => (
+            Some(l.t("自定义 API", "Custom API").to_string()),
+            Some(match l {
+                Lang::Zh => format!(
+                    "使用自定义服务商（{}），按 API 计费，无 ChatGPT 订阅额度",
+                    if q.plan.is_empty() { "API" } else { q.plan.as_str() }
+                ),
+                Lang::En => format!(
+                    "Using custom provider ({}); no ChatGPT subscription quota",
+                    if q.plan.is_empty() { "API" } else { q.plan.as_str() }
+                ),
+            }),
+        ),
+        (Vendor::Codex, "pending") => (
+            None,
+            Some(
+                l.t(
+                    "额度：待首轮对话后从本地会话日志更新",
+                    "Quota: updates after first Codex turn from local session logs",
+                )
+                .to_string(),
+            ),
+        ),
+        _ => (None, None),
+    }
+}
+
 fn footer_btn(id: &'static str, icon_name: &'static str, label: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -947,4 +950,101 @@ fn footer_btn(id: &'static str, icon_name: &'static str, label: &'static str, on
         .hover(|s| s.bg(c(theme::p().HOVER)))
         .child(icon(icon_name, 14., if on { theme::p().TEXT } else { theme::p().ICON }))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parley_core::{QuotaWindow, VendorQuotaSnapshot};
+
+    #[test]
+    fn rail_vendor_quota_handles_pending_ok_and_custom_provider() {
+        let pending = VendorQuotaSnapshot {
+            available: false,
+            status: "pending".into(),
+            plan: String::new(),
+            fetched_at: String::new(),
+            windows: Vec::new(),
+            source: "Claude local telemetry".into(),
+            error: String::new(),
+        };
+        let (pill, tip) = format_rail_vendor_quota(
+            Vendor::Claude,
+            &pending,
+            parley_core::config::ClaudeExecutionMode::InteractivePty,
+            Lang::Zh,
+        );
+        assert!(pill.is_none(), "pending must not render an alarm pill in sidebar");
+        assert!(tip.as_deref().unwrap_or("").contains("statusLine"));
+
+        let (pill_en, tip_en) = format_rail_vendor_quota(
+            Vendor::Claude,
+            &pending,
+            parley_core::config::ClaudeExecutionMode::InteractivePty,
+            Lang::En,
+        );
+        assert!(pill_en.is_none());
+        assert!(tip_en.as_deref().unwrap_or("").contains("statusLine"));
+
+        let (hp_pill_zh, hp_tip_zh) = format_rail_vendor_quota(
+            Vendor::Claude,
+            &pending,
+            parley_core::config::ClaudeExecutionMode::HeadlessPrint,
+            Lang::Zh,
+        );
+        assert!(hp_pill_zh.is_none());
+        assert!(!hp_tip_zh.as_deref().unwrap_or("").contains("statusLine"));
+        assert!(hp_tip_zh.as_deref().unwrap_or("").contains("本轮回报"));
+
+        let (hp_pill_en, hp_tip_en) = format_rail_vendor_quota(
+            Vendor::Claude,
+            &pending,
+            parley_core::config::ClaudeExecutionMode::HeadlessPrint,
+            Lang::En,
+        );
+        assert!(hp_pill_en.is_none());
+        assert!(!hp_tip_en.as_deref().unwrap_or("").contains("statusLine"));
+        assert!(hp_tip_en.as_deref().unwrap_or("").contains("turn telemetry"));
+
+        let (codex_pill, codex_tip) = format_rail_vendor_quota(
+            Vendor::Codex,
+            &pending,
+            parley_core::config::ClaudeExecutionMode::InteractivePty,
+            Lang::En,
+        );
+        assert!(codex_pill.is_none());
+        assert!(codex_tip.as_deref().unwrap_or("").contains("local session"));
+
+        let ok = VendorQuotaSnapshot {
+            available: true,
+            status: "ok".into(),
+            plan: "Max".into(),
+            fetched_at: String::new(),
+            windows: vec![
+                QuotaWindow {
+                    label: "5h".into(),
+                    remaining_pct: 64.0,
+                    resets_at: String::new(),
+                    group: String::new(),
+                },
+                QuotaWindow {
+                    label: "weekly".into(),
+                    remaining_pct: 88.0,
+                    resets_at: String::new(),
+                    group: String::new(),
+                },
+            ],
+            source: "statusLine".into(),
+            error: String::new(),
+        };
+        let (ok_pill, ok_tip) = format_rail_vendor_quota(
+            Vendor::Claude,
+            &ok,
+            parley_core::config::ClaudeExecutionMode::InteractivePty,
+            Lang::En,
+        );
+        assert_eq!(ok_pill.as_deref(), Some("quota 64%"));
+        assert!(ok_tip.as_deref().unwrap_or("").contains("5h 64%"));
+        assert!(ok_tip.as_deref().unwrap_or("").contains("weekly 88%"));
+    }
 }

@@ -885,6 +885,9 @@ impl Workbench {
     }
 
     pub(crate) fn archive_room_by_id(&mut self, id: String, archived: bool, cx: &mut Context<Self>) {
+        if archived {
+            self.auto_relay_cap_paused.remove(&id);
+        }
         self.run_blocking(
             cx,
             move |eng| {
@@ -928,6 +931,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let l = self.lang;
+        if vendor.is_none() || vendor == Some(Vendor::Claude) {
+            self.auto_relay_cap_paused.remove(&id);
+        }
         let id_done = id.clone();
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.reset_room_sessions(&id, vendor).await }, move |wb, res, cx| match res {
@@ -959,6 +965,9 @@ impl Workbench {
         vendor: Vendor,
         cx: &mut Context<Self>,
     ) {
+        if vendor == Vendor::Claude {
+            self.auto_relay_cap_paused.remove(&id);
+        }
         let id_done = id.clone();
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.compact_room_member(&id, vendor, false).await }, move |wb, res, cx| match res {
@@ -1035,6 +1044,7 @@ impl Workbench {
     }
 
     pub(crate) fn delete_room_by_id(&mut self, id: String, cx: &mut Context<Self>) {
+        self.auto_relay_cap_paused.remove(&id);
         let engine = Self::engine(cx);
         if let Some(f) = self.form_mut().filter(|f| f.editing.as_deref() == Some(id.as_str())) {
             f.saving = true;
@@ -1774,8 +1784,8 @@ impl Workbench {
                     "auto-chat",
                     auto,
                     l.t(
-                        "AI 在回复里 @ 别人时，让对方接着说（不限轮次，随时可停）",
-                        "When an AI @mentions another, let it answer (unlimited rounds, stoppable anytime)",
+                        "AI 在回复里 @ 别人时，让对方接着说（受 Claude 护栏保护，随时可停）",
+                        "When an AI @mentions another, let it answer (with Claude relay guardrails, stoppable anytime)",
                     ),
                 )
                 .on_click(cx.listener(|wb, _, _, cx| {

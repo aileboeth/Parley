@@ -490,7 +490,10 @@ impl Workbench {
                                 div()
                                     .text_size(px(theme::p().TEXT_XS))
                                     .text_color(c(theme::p().FAINT))
-                                    .child(l.t("AI 互相 @ 时自动接力，不限轮次", "AIs hand off on @mention, unlimited rounds")),
+                                    .child(l.t(
+                                        "AI 互相 @ 时自动接力（受 Claude 护栏保护）",
+                                        "AIs hand off on @mention (with Claude guardrails)",
+                                    )),
                             ),
                     )
                     .child(switch(auto_on, !archived)),

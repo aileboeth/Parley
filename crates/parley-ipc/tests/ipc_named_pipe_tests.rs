@@ -1107,3 +1107,56 @@ async fn named_pipe_ipc_wave1b_models_pagination_message_delete_stop_and_file_an
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_claude_execution_mode_and_auto_relay_cap_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // 1. Default values visible via `settings.get` (Phase 3B default is `interactive_pty`).
+    let initial = client.call("settings.get", Value::Null).await.unwrap();
+    assert_eq!(initial["claude_auto_relay_max_rounds"], 3);
+    assert_eq!(initial["claude_execution_mode"], "interactive_pty");
+
+    // 2. Switch execution mode to `headless_print` and set cap above max (99 -> clamped to 20).
+    let updated = client
+        .call(
+            "settings.update",
+            json!({
+                "claude_execution_mode": "headless_print",
+                "claude_auto_relay_max_rounds": 99
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["claude_execution_mode"], "headless_print");
+    assert_eq!(updated["claude_auto_relay_max_rounds"], 20);
+
+    // 3. Switch back to `interactive_pty` and `0` (unlimited) and verify `config.toml` persistence.
+    let updated2 = client
+        .call(
+            "settings.update",
+            json!({
+                "claude_execution_mode": "interactive_pty",
+                "claude_auto_relay_max_rounds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated2["claude_execution_mode"], "interactive_pty");
+    assert_eq!(updated2["claude_auto_relay_max_rounds"], 0);
+
+    let reloaded = ParleyConfig::new(parley_home);
+    assert_eq!(
+        reloaded.claude_execution_mode,
+        parley_core::config::ClaudeExecutionMode::InteractivePty
+    );
+    assert_eq!(reloaded.claude_auto_relay_max_rounds, 0);
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

@@ -27,6 +27,7 @@ use super::room_modal::{
     supported_efforts_for_model,
 };
 use super::settings::{default_login_cmd, SettingsTab};
+use super::terminal;
 use super::theme::{self, c};
 use super::{ChatMsg, Completion, Load, RenameTarget, RoomView, Workbench};
 
@@ -170,6 +171,8 @@ impl Workbench {
                 chat_col = chat_col.child(banner);
             }
             if let Some(banner) = self.render_quota_pause_banner(cx) {
+                chat_col = chat_col.child(banner);
+            } else if let Some(banner) = self.render_auto_relay_cap_banner(cx) {
                 chat_col = chat_col.child(banner);
             }
             chat_col = chat_col
@@ -716,8 +719,8 @@ impl Workbench {
                 .text_size(px(12.5))
                 .text_color(c(theme::p().TEXT_2))
                 .tooltip(tip(l.t(
-                    "开启后，AI 在回复里 @ 另一位时，对方会接着回答（不限轮次，随时可点停止）。",
-                    "When on, an AI that @mentions another hands over to it (unlimited rounds, stoppable anytime).",
+                    "开启后，AI 在回复里 @ 另一位时，对方会接着回答（受 Claude 护栏保护，随时可点停止）。",
+                    "When on, an AI that @mentions another hands over to it (protected by Claude relay guardrails, stoppable anytime).",
                 )))
                 .on_click(cx.listener(move |wb, _, _, cx| {
                     wb.patch_room(
@@ -1219,6 +1222,15 @@ impl Workbench {
         if m.last_turn_context_tokens > 0 || m.turn_count > 0 || has_session {
             let rid_c = room_id.clone();
             let rid_r = room_id.clone();
+            let claude_pty_sid = (v == Vendor::Claude
+                && has_session
+                && cfg_snap.claude_execution_mode
+                    == parley_core::config::ClaudeExecutionMode::InteractivePty
+                && self
+                    .terminals
+                    .read(cx)
+                    .has_readonly_preview(&terminal::claude_pty_preview_key(&m.native_session_id)))
+                .then(|| m.native_session_id.clone());
             card = card.child(
                 div()
                     .pt(px(8.))
@@ -1314,6 +1326,7 @@ impl Workbench {
                         d.child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
@@ -1333,7 +1346,21 @@ impl Workbench {
                                         }))
                                         .child(icon("refresh", 12., theme::p().ICON))
                                         .child(l.t("重置会话", "Reset session")),
-                                ),
+                                )
+                                .when_some(claude_pty_sid, |row, sid| {
+                                    row.child(
+                                        small_btn("mpop-pty-preview", false)
+                                            .tooltip(tip(l.t(
+                                                "在底部终端抽屉以只读方式查看当前 Claude ConPTY 实时屏幕",
+                                                "Inspect this Claude ConPTY screen read-only in the terminal drawer",
+                                            )))
+                                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                                wb.open_claude_pty_preview(Some(sid.clone()), window, cx);
+                                            }))
+                                            .child(icon("eye", 12., theme::p().ICON))
+                                            .child(l.t("实时终端", "Live PTY")),
+                                    )
+                                }),
                         )
                     }),
             );
@@ -1587,8 +1614,9 @@ impl Workbench {
                 small_btn("quota-pause-dismiss", false)
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         wb.quota_paused.remove(&rid_close);
+                        wb.auto_relay_cap_paused.remove(&rid_close);
                         // Also in the engine, or a window rebuilt from the tray brings it back.
-                        Self::engine(cx).clear_quota_pause(&rid_close);
+                        Self::engine(cx).dismiss_quota_pause(&rid_close);
                         cx.notify();
                     }))
                     .child(l.t("知道了", "Dismiss")),
@@ -1600,15 +1628,13 @@ impl Workbench {
                         let Some(pause) = wb.quota_paused.remove(&rid_go) else {
                             return;
                         };
-                        // Viewing an older slice (search jump): go back to the latest messages.
-                        let mut reload_latest = false;
+                        wb.auto_relay_cap_paused.remove(&rid_go);
+                        Self::engine(cx).dismiss_quota_pause(&rid_go);
+                        // Viewing an older slice (search jump): `dispatch` reloads latest in its
+                        // `Ok` callback once `send_room_message` has committed to SQLite.
                         if let Some(rv) = wb.room.as_mut() {
-                            if rv.room.room_id == rid_go {
-                                if rv.has_newer {
-                                    reload_latest = true;
-                                } else {
-                                    rv.list.set_follow_mode(FollowMode::Tail);
-                                }
+                            if rv.room.room_id == rid_go && !rv.has_newer {
+                                rv.list.set_follow_mode(FollowMode::Tail);
                             }
                         }
                         // Continue in the mode of the relay that was skipped (a write relay started
@@ -1624,9 +1650,6 @@ impl Workbench {
                             collab_mode: None,
                         };
                         wb.dispatch(req, None, cx);
-                        if reload_latest {
-                            wb.load_room(rid_go.clone(), false, cx);
-                        }
                         cx.notify();
                     }))
                     .child(l.t("继续", "Continue")),
@@ -1634,6 +1657,95 @@ impl Workbench {
         Some(
             div()
                 .id("quota-pause-banner")
+                .flex_none()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .py(px(8.))
+                .bg(c(theme::p().AMBER_TINT))
+                .border_b_1()
+                .border_color(c(theme::p().AMBER_LINE))
+                .child(row)
+                .into_any_element(),
+        )
+    }
+
+    /// Shown when auto-relay stopped handing turns to Claude because its unattended per-chain
+    /// auto-relay guardrail (`claude_auto_relay_max_rounds`) was reached. "继续" sends
+    /// `@Claude 继续` preserving the skipped turn's readonly/write mode.
+    fn render_auto_relay_cap_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rv = self.room.as_ref()?;
+        let room_id = rv.room.room_id.clone();
+        let pause = self.auto_relay_cap_paused.get(&room_id)?.clone();
+        let claude_enabled = rv.member(Vendor::Claude).is_some_and(|m| m.enabled);
+        if rv.room.archived || !claude_enabled {
+            return None;
+        }
+        let l = self.lang;
+        let text = format_auto_relay_cap_banner_text(pause.rounds, pause.cap, l);
+        let rid_go = room_id.clone();
+        let rid_close = room_id;
+        let row = div()
+            .w_full()
+            .max_w(px(COL))
+            .min_w(px(0.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(brand(Vendor::Claude, 15.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().AMBER_INK))
+                    .child(text),
+            )
+            .child(
+                small_btn("auto-relay-cap-dismiss", false)
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.auto_relay_cap_paused.remove(&rid_close);
+                        Self::engine(cx).dismiss_auto_relay_cap_pause(&rid_close);
+                        cx.notify();
+                    }))
+                    .child(l.t("知道了", "Dismiss")),
+            )
+            .child(
+                small_solid("auto-relay-cap-continue", false)
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        // Taking the entry out first also swallows a second click in the same frame.
+                        let Some(pause) = wb.auto_relay_cap_paused.remove(&rid_go) else {
+                            return;
+                        };
+                        Self::engine(cx).dismiss_auto_relay_cap_pause(&rid_go);
+                        // Viewing an older slice (search jump): `dispatch` reloads latest in its
+                        // `Ok` callback once `send_room_message` has committed to SQLite.
+                        if let Some(rv) = wb.room.as_mut() {
+                            if rv.room.room_id == rid_go && !rv.has_newer {
+                                rv.list.set_follow_mode(FollowMode::Tail);
+                            }
+                        }
+                        let req = SendRoomMessageRequest {
+                            room_id: rid_go.clone(),
+                            text: wb.lang.t("@Claude 继续", "@Claude continue").to_string(),
+                            targets: vec![Vendor::Claude],
+                            allow_write: pause.write,
+                            reply_to_msg_id: None,
+                            files: Vec::new(),
+                            timeout_sec: None,
+                            collab_mode: None,
+                        };
+                        wb.dispatch(req, None, cx);
+                        cx.notify();
+                    }))
+                    .child(l.t("继续", "Continue")),
+            );
+        Some(
+            div()
+                .id("auto-relay-cap-banner")
                 .flex_none()
                 .w_full()
                 .min_w(px(0.))
@@ -1833,6 +1945,9 @@ impl Workbench {
             m.enabled = !enabled;
         }
         let id = rv.room.room_id.clone();
+        if v == Vendor::Claude && enabled {
+            self.auto_relay_cap_paused.remove(&id);
+        }
         let id_check = id.clone();
         self.run_blocking(
             cx,
@@ -3762,6 +3877,27 @@ impl Workbench {
             );
         }
 
+        let ro_count = self.terminals.read(cx).readonly_preview_count();
+        if ro_count > 0 {
+            let pty_label = if ro_count > 1 {
+                format!("Claude PTY ({ro_count})")
+            } else {
+                "Claude PTY".to_string()
+            };
+            bar = bar.child(
+                small_btn("term-claude-pty", false)
+                    .tooltip(tip(l.t(
+                        "查看当前运行中的 Claude 交互式终端屏幕（只读）",
+                        "Inspect live Claude interactive ConPTY screen (read-only)",
+                    )))
+                    .on_click(cx.listener(|wb, _, window, cx| {
+                        wb.open_claude_pty_preview(None, window, cx);
+                    }))
+                    .child(brand(Vendor::Claude, 13.))
+                    .child(pty_label),
+            );
+        }
+
         bar = bar
             .child(div().flex_1())
             .child(
@@ -4066,6 +4202,17 @@ fn quota_reset_clock(resets_at: u64) -> Option<String> {
     Some(dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
 }
 
+fn format_auto_relay_cap_banner_text(rounds: u32, cap: u32, l: Lang) -> String {
+    match l {
+        Lang::Zh => format!(
+            "Claude 自动互聊已达 {rounds}/{cap} 轮护栏，已暂停。点「继续」或自行发消息即可继续。"
+        ),
+        Lang::En => format!(
+            "Claude auto-relay paused at the {rounds}/{cap} round guardrail. Click Continue or send a message to go on."
+        ),
+    }
+}
+
 /// Claude context size at which the context pill / bar turn amber at the latest: every tool call
 /// re-reads the whole context, so cost climbs long before the 1M window fills.
 const CLAUDE_CONTEXT_WARN_TOKENS: u64 = 200_000;
@@ -4263,5 +4410,18 @@ mod tests {
             slot_busy_key("room-a", Vendor::Codex)
         );
         assert_ne!(abort_op_busy_key("room-a"), abort_op_busy_key("room-b"));
+    }
+
+    #[test]
+    fn auto_relay_cap_banner_text_is_bilingual_and_includes_counts() {
+        let zh = format_auto_relay_cap_banner_text(3, 3, Lang::Zh);
+        assert!(zh.contains("3/3"));
+        assert!(zh.contains("护栏"));
+        assert!(zh.contains("暂停"));
+
+        let en = format_auto_relay_cap_banner_text(3, 3, Lang::En);
+        assert!(en.contains("3/3"));
+        assert!(en.contains("guardrail"));
+        assert!(en.contains("Continue"));
     }
 }

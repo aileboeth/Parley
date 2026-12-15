@@ -1,38 +1,52 @@
-//! Quota readers for Antigravity (`agy usage` TSV), Claude Code (proxy-only Anthropic OAuth usage
-//! with strict 10-minute floor), and Codex (proxy-only ChatGPT usage + offline session logs +
-//! custom-provider detection), plus local Parley SQLite token telemetry.
+//! Quota readers for Antigravity (`agy usage` TSV), Claude Code (zero-network local
+//! `<parley_home>/data/claude-quota-cache.json` populated by official `statusLine` and turn
+//! telemetry), and Codex (offline local session logs + custom-provider detection), plus local
+//! Parley SQLite token telemetry.
+//!
+//! Never reads third-party OAuth credentials (`.credentials.json`, `~/.codex/auth.json`) and
+//! never issues outbound HTTP requests to Anthropic or ChatGPT usage endpoints.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::ENGINE_VERSION;
+use crate::claude_sync::atomic_write_file;
+use crate::config::default_parley_home;
 use crate::error::Result;
 use crate::models::{
     AgyQuotaRow, AgyUsageSnapshot, QuotaWindow, UsageSnapshot, VendorQuotaSnapshot,
 };
 use crate::runners::agy::{find_agy_binary, sanitize_agy_env};
+use crate::runners::QuotaObservation;
 use crate::storage::{utc_now_iso, Storage};
 use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
 
-/// Strict minimum interval between live Anthropic OAuth usage probes (10 min, prevents 429s
-/// especially when companion quota tools such as MicaBar also run on the same machine).
-const CLAUDE_MIN_INTERVAL: Duration = Duration::from_secs(600);
-/// Minimum interval between live ChatGPT Codex usage probes (5 min).
-const CODEX_MIN_INTERVAL: Duration = Duration::from_secs(300);
-/// Known local mixed/HTTP proxy ports probed only when neither env vars nor Windows System Proxy
-/// specify a proxy (e.g. TUN-mode proxy clients).
-const KNOWN_LOCAL_PROXY_PORTS: &[u16] = &[7890, 7897, 10808, 10809, 2080, 12334];
+/// Short local-file read throttle for offline Codex session-log scanning when `!force_refresh`.
+const CODEX_LOCAL_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Tolerance in seconds for `resets_at` jitter (e.g., ISO rounding vs epoch integers or clock
+/// skew) within the same quota window across JS/PY/PS1 `statusLine` scripts, `usage.rs`, and
+/// `engine.rs`.
+pub(crate) const CLAUDE_QUOTA_RESET_JITTER_SECS: u64 = 120;
 
 fn pct_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)%").unwrap())
+}
+
+pub(crate) fn claude_quota_cache_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Quota pool inside Antigravity (`agy usage` separates Gemini models from Claude/GPT models).
@@ -137,362 +151,7 @@ pub fn parse_agy_usage_tsv(raw_text: &str) -> Vec<AgyQuotaRow> {
 }
 
 // ---------------------------------------------------------------------------
-// Local proxy discovery (strictly proxy-only for Anthropic / ChatGPT)
-// ---------------------------------------------------------------------------
-
-/// Extract an `host:port` HTTP proxy server from environment or Windows `ProxyServer` strings.
-/// Supports `"http://127.0.0.1:7890/"`, `"127.0.0.1:7890"`, and Windows per-scheme strings such as
-/// `"http=127.0.0.1:7890;https=127.0.0.1:7897"`.
-pub fn parse_http_proxy_server(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Handle Windows Internet Settings multi-scheme format: "http=host:port;https=host:port"
-    let candidate = if trimmed.contains('=') && !trimmed.contains("://") {
-        let mut https_val: Option<&str> = None;
-        let mut http_val: Option<&str> = None;
-        for part in trimmed.split(';') {
-            let p = part.trim();
-            if let Some((scheme, val)) = p.split_once('=') {
-                let s = scheme.trim().to_ascii_lowercase();
-                let v = val.trim();
-                if v.is_empty() {
-                    continue;
-                }
-                if s == "https" {
-                    https_val = Some(v);
-                } else if s == "http" {
-                    http_val = Some(v);
-                }
-            }
-        }
-        https_val.or(http_val)?
-    } else {
-        trimmed
-    };
-
-    let lower = candidate.to_ascii_lowercase();
-    if lower.starts_with("socks") {
-        // WinHTTP does not speak SOCKS directly.
-        return None;
-    }
-    let no_scheme = candidate
-        .strip_prefix("http://")
-        .or_else(|| candidate.strip_prefix("HTTP://"))
-        .or_else(|| candidate.strip_prefix("https://"))
-        .or_else(|| candidate.strip_prefix("HTTPS://"))
-        .unwrap_or(candidate);
-    let authority = no_scheme.split('/').next().unwrap_or(no_scheme).trim();
-    // Strip optional user:pass@ prefix if present (local proxies typically have none).
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority)
-        .trim();
-    if host_port.is_empty() || !host_port.contains(':') {
-        return None;
-    }
-    Some(host_port.to_string())
-}
-
-#[cfg(windows)]
-fn read_windows_system_http_proxy() -> Option<String> {
-    use std::ffi::c_void;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    };
-
-    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
-        .encode_utf16()
-        .collect();
-    let enable_name: Vec<u16> = "ProxyEnable\0".encode_utf16().collect();
-    let server_name: Vec<u16> = "ProxyServer\0".encode_utf16().collect();
-
-    let mut enabled: u32 = 0;
-    let mut enabled_len: u32 = std::mem::size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(enable_name.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut enabled as *mut u32 as *mut c_void),
-            Some(&mut enabled_len),
-        )
-    };
-    if status.is_err() || enabled == 0 {
-        return None;
-    }
-
-    let mut buf = [0u16; 512];
-    let mut buf_bytes: u32 = (buf.len() * 2) as u32;
-    let status2 = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(server_name.as_ptr()),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut buf_bytes),
-        )
-    };
-    if status2.is_err() || buf_bytes < 2 {
-        return None;
-    }
-    let len_u16 = (buf_bytes as usize / 2).min(buf.len());
-    let s = String::from_utf16_lossy(&buf[..len_u16]);
-    let s = s.trim_end_matches('\0');
-    parse_http_proxy_server(s)
-}
-
-#[cfg(not(windows))]
-fn read_windows_system_http_proxy() -> Option<String> {
-    None
-}
-
-fn probe_known_local_proxy_port() -> Option<String> {
-    for &port in KNOWN_LOCAL_PROXY_PORTS {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(35)).is_ok() {
-            return Some(format!("127.0.0.1:{port}"));
-        }
-    }
-    None
-}
-
-/// Resolve an explicit local HTTP proxy (`host:port`) for external vendor quota endpoints.
-/// Returns `None` if no proxy is detected — callers MUST NOT fall back to direct connections.
-fn resolve_local_http_proxy() -> Option<String> {
-    for key in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            if let Some(hp) = parse_http_proxy_server(&val) {
-                return Some(hp);
-            }
-        }
-    }
-    if let Some(hp) = read_windows_system_http_proxy() {
-        return Some(hp);
-    }
-    probe_known_local_proxy_port()
-}
-
-struct HttpQuotaResponse {
-    status: u32,
-    retry_after_sec: Option<u64>,
-    body: String,
-}
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(windows)]
-fn winhttp_proxied_https_get(
-    proxy_host_port: &str,
-    host: &str,
-    path: &str,
-    extra_headers: &[(&str, &str)],
-) -> std::result::Result<HttpQuotaResponse, String> {
-    use std::ffi::c_void;
-    use std::mem::size_of;
-    use windows::core::PCWSTR;
-    use windows::Win32::Networking::WinHttp::{
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-        WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER,
-        WINHTTP_QUERY_STATUS_CODE,
-    };
-
-    struct Handle(*mut c_void);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    let ua_wide = to_wide(&format!("Parley/{ENGINE_VERSION}"));
-    let proxy_wide = to_wide(proxy_host_port);
-    let bypass_wide = to_wide("<local>");
-    let h_session = unsafe {
-        WinHttpOpen(
-            PCWSTR(ua_wide.as_ptr()),
-            WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-            PCWSTR(proxy_wide.as_ptr()),
-            PCWSTR(bypass_wide.as_ptr()),
-            0,
-        )
-    };
-    if h_session.is_null() {
-        return Err(format!("WinHttpOpen failed: {}", std::io::Error::last_os_error()));
-    }
-    let h_session = Handle(h_session);
-
-    unsafe {
-        let _ = WinHttpSetTimeouts(h_session.0, 6_000, 8_000, 10_000, 12_000);
-        let tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-        let _ = WinHttpSetOption(
-            Some(h_session.0 as *const c_void),
-            WINHTTP_OPTION_SECURE_PROTOCOLS,
-            Some(&tls_flags.to_ne_bytes()),
-        );
-    }
-
-    let host_wide = to_wide(host);
-    let h_connect = unsafe { WinHttpConnect(h_session.0, PCWSTR(host_wide.as_ptr()), 443, 0) };
-    if h_connect.is_null() {
-        return Err(format!(
-            "WinHttpConnect failed for {host}: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let h_connect = Handle(h_connect);
-
-    let verb_wide = to_wide("GET");
-    let path_wide = to_wide(path);
-    let h_request = unsafe {
-        WinHttpOpenRequest(
-            h_connect.0,
-            PCWSTR(verb_wide.as_ptr()),
-            PCWSTR(path_wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    if h_request.is_null() {
-        return Err(format!(
-            "WinHttpOpenRequest failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let h_request = Handle(h_request);
-
-    // Never follow redirects when sending Authorization headers.
-    unsafe {
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        let _ = WinHttpSetOption(
-            Some(h_request.0 as *const c_void),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&policy.to_ne_bytes()),
-        );
-    }
-
-    let mut header_block = String::from("Accept: application/json\r\n");
-    for (k, v) in extra_headers {
-        header_block.push_str(k);
-        header_block.push_str(": ");
-        header_block.push_str(v);
-        header_block.push_str("\r\n");
-    }
-    let headers_u16: Vec<u16> = header_block.encode_utf16().collect();
-
-    unsafe {
-        WinHttpSendRequest(h_request.0, Some(&headers_u16), None, 0, 0, 0)
-            .map_err(|e| format!("proxy request failed: {e}"))?;
-        WinHttpReceiveResponse(h_request.0, std::ptr::null_mut())
-            .map_err(|e| format!("proxy response failed: {e}"))?;
-    }
-
-    let mut status: u32 = 0;
-    let mut status_len = size_of::<u32>() as u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            h_request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut c_void),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-        .map_err(|e| format!("reading status failed: {e}"))?;
-    }
-
-    let mut retry_after_sec: Option<u64> = None;
-    if status == 429 {
-        let mut ra_buf = [0u16; 64];
-        let mut ra_len = (ra_buf.len() * 2) as u32;
-        if unsafe {
-            WinHttpQueryHeaders(
-                h_request.0,
-                WINHTTP_QUERY_RETRY_AFTER,
-                PCWSTR::null(),
-                Some(ra_buf.as_mut_ptr() as *mut c_void),
-                &mut ra_len,
-                std::ptr::null_mut(),
-            )
-            .is_ok()
-        } {
-            let n = (ra_len as usize / 2).min(ra_buf.len());
-            let txt = String::from_utf16_lossy(&ra_buf[..n]);
-            if let Ok(sec) = txt.trim_end_matches('\0').trim().parse::<u64>() {
-                retry_after_sec = Some(sec.min(3600));
-            }
-        }
-    }
-
-    let mut body = Vec::new();
-    let mut chunk = [0u8; 4096];
-    const MAX_BODY: usize = 256 * 1024;
-    loop {
-        let mut read: u32 = 0;
-        let ok = unsafe {
-            WinHttpReadData(
-                h_request.0,
-                chunk.as_mut_ptr() as *mut c_void,
-                chunk.len() as u32,
-                &mut read,
-            )
-        };
-        if ok.is_err() || read == 0 {
-            break;
-        }
-        let take = (read as usize).min(MAX_BODY.saturating_sub(body.len()));
-        body.extend_from_slice(&chunk[..take]);
-        if body.len() >= MAX_BODY {
-            break;
-        }
-    }
-
-    Ok(HttpQuotaResponse {
-        status,
-        retry_after_sec,
-        body: String::from_utf8_lossy(&body).to_string(),
-    })
-}
-
-#[cfg(not(windows))]
-fn winhttp_proxied_https_get(
-    _proxy_host_port: &str,
-    _host: &str,
-    _path: &str,
-    _extra_headers: &[(&str, &str)],
-) -> std::result::Result<HttpQuotaResponse, String> {
-    Err("WinHTTP quota probe is only available on Windows".to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Claude Code & Codex quota parsers
+// Timestamp & formatting helpers
 // ---------------------------------------------------------------------------
 
 fn strip_bom(s: &str) -> &str {
@@ -504,6 +163,31 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalize_epoch_secs(ts: u64) -> u64 {
+    if ts > 1_000_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
+fn iso_to_epoch_secs(iso: &str) -> Option<u64> {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.timestamp()).ok())
 }
 
 fn value_epoch_ms(v: &Value) -> Option<u64> {
@@ -559,35 +243,670 @@ fn epoch_ms_to_iso(ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Parse Anthropic `/api/oauth/usage` JSON into remaining quota windows.
-pub fn parse_claude_usage_json(body: &str) -> std::result::Result<Vec<QuotaWindow>, String> {
-    let u: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    let mut windows = Vec::new();
-    for (key, label) in [
-        ("five_hour", "5h"),
-        ("seven_day", "weekly"),
-        ("seven_day_opus", "weekly · Opus"),
-        ("seven_day_sonnet", "weekly · Sonnet"),
-    ] {
-        if let Some(w) = u.get(key).filter(|w| w.is_object()) {
-            if let Some(used) = w.get("utilization").and_then(Value::as_f64) {
-                let remaining_pct = (100.0 - used).clamp(0.0, 100.0);
-                let resets_at = w
-                    .get("resets_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                windows.push(QuotaWindow {
-                    label: label.to_string(),
-                    remaining_pct,
-                    resets_at,
-                    group: String::new(),
-                });
+fn epoch_secs_to_iso(secs: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Local, zero-network Claude Code quota cache
+// ---------------------------------------------------------------------------
+
+/// One quota window stored in `<parley_home>/data/claude-quota-cache.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeQuotaWindowCache {
+    /// Percentage used in `0.0..=100.0`.
+    pub used_percentage: f64,
+    /// Unix timestamp in seconds when this window resets (`0` = unknown).
+    #[serde(default)]
+    pub resets_at: u64,
+    /// Unix timestamp in seconds when this specific window last increased or rolled over
+    /// (`0` falls back to top-level `ClaudeQuotaCache::observed_at` for legacy cache files).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub observed_at: u64,
+}
+
+impl ClaudeQuotaWindowCache {
+    /// Effective observation timestamp for this window, falling back to top-level `observed_at`
+    /// when reading legacy cache files that predate per-window timestamps.
+    pub fn effective_observed_at(&self, fallback_observed_at: u64) -> u64 {
+        if self.observed_at > 0 {
+            normalize_epoch_secs(self.observed_at)
+        } else {
+            normalize_epoch_secs(fallback_observed_at)
+        }
+    }
+}
+
+/// Persisted local Claude quota telemetry populated by official Claude Code `statusLine`
+/// updates and in-process turn telemetry (`rate_limit_event`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeQuotaCache {
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub observed_at: u64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<ClaudeQuotaWindowCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day: Option<ClaudeQuotaWindowCache>,
+}
+
+/// Canonical legacy/default path to Parley's local Claude quota cache
+/// (`<parley_home>/data/claude-quota-cache.json`).
+pub fn claude_quota_cache_path(parley_home: &Path) -> PathBuf {
+    parley_home.join("data").join("claude-quota-cache.json")
+}
+
+/// Mode-scoped path to Parley's local Claude quota cache so retiring old-home PTY `statusLine`
+/// processes can never pollute the new home's quota cache after an `isolate_claude_home` switch:
+/// - `isolate_claude_home == true`: `<parley_home>/data/claude-quota-cache-isolated.json`
+/// - `isolate_claude_home == false`: `<parley_home>/data/claude-quota-cache-system.json`
+pub fn claude_quota_cache_path_for_mode(parley_home: &Path, isolate_claude_home: bool) -> PathBuf {
+    let file_name = if isolate_claude_home {
+        "claude-quota-cache-isolated.json"
+    } else {
+        "claude-quota-cache-system.json"
+    };
+    parley_home.join("data").join(file_name)
+}
+
+fn remove_claude_quota_cache_for_mode_unlocked(parley_home: &Path, isolate_claude_home: bool) {
+    let _ = std::fs::remove_file(claude_quota_cache_path_for_mode(
+        parley_home,
+        isolate_claude_home,
+    ));
+    if !isolate_claude_home {
+        let _ = std::fs::remove_file(claude_quota_cache_path(parley_home));
+    }
+}
+
+/// Remove the mode-scoped Claude quota cache file under `claude_quota_cache_lock()`.
+/// When `isolate_claude_home == false`, also removes any legacy `claude-quota-cache.json`.
+pub fn delete_claude_quota_cache_for_mode(parley_home: &Path, isolate_claude_home: bool) {
+    let _guard = claude_quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    remove_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home);
+}
+
+/// Remove `<parley_home>/data/claude-quota-cache-system.json` (and legacy
+/// `claude-quota-cache.json`) under `claude_quota_cache_lock()`.
+pub fn delete_claude_quota_cache(parley_home: &Path) {
+    delete_claude_quota_cache_for_mode(parley_home, false);
+}
+
+/// Conditionally remove the mode-scoped Claude quota cache file while holding
+/// `claude_quota_cache_lock()` so callers can gate deletion against an epoch check.
+pub(crate) fn delete_claude_quota_cache_for_mode_if(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    pred: impl FnOnce() -> bool,
+) {
+    let _guard = claude_quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pred() {
+        remove_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home);
+    }
+}
+
+fn normalize_window_cache(w: ClaudeQuotaWindowCache) -> Option<ClaudeQuotaWindowCache> {
+    if !w.used_percentage.is_finite() {
+        return None;
+    }
+    Some(ClaudeQuotaWindowCache {
+        used_percentage: w.used_percentage.clamp(0.0, 100.0),
+        resets_at: normalize_epoch_secs(w.resets_at),
+        observed_at: normalize_epoch_secs(w.observed_at),
+    })
+}
+
+fn read_claude_quota_cache_at_path_unlocked(path: &Path) -> Option<ClaudeQuotaCache> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let clean = strip_bom(&raw).trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut parsed: ClaudeQuotaCache = serde_json::from_str(clean).ok()?;
+    parsed.observed_at = normalize_epoch_secs(parsed.observed_at);
+    parsed.five_hour = parsed.five_hour.and_then(normalize_window_cache);
+    parsed.seven_day = parsed.seven_day.and_then(normalize_window_cache);
+    Some(parsed)
+}
+
+fn read_claude_quota_cache_for_mode_unlocked(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+) -> Option<ClaudeQuotaCache> {
+    let scoped = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
+    if let Some(parsed) = read_claude_quota_cache_at_path_unlocked(&scoped) {
+        return Some(parsed);
+    }
+    // Backward compatibility: when reading System Default mode (`isolate == false`) and
+    // `-system.json` does not exist yet, fall back to legacy `claude-quota-cache.json`.
+    if !isolate_claude_home && !scoped.exists() {
+        return read_claude_quota_cache_at_path_unlocked(&claude_quota_cache_path(parley_home));
+    }
+    None
+}
+
+/// Read the mode-scoped Claude quota cache if present and valid (falling back to legacy
+/// `data/claude-quota-cache.json` when `isolate_claude_home == false` and `-system.json`
+/// does not exist yet).
+pub fn read_claude_quota_cache_for_mode(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+) -> Option<ClaudeQuotaCache> {
+    let _guard = claude_quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    read_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home)
+}
+
+/// Read the system-mode Claude quota cache (or legacy `claude-quota-cache.json`) if present.
+pub fn read_claude_quota_cache(parley_home: &Path) -> Option<ClaudeQuotaCache> {
+    read_claude_quota_cache_for_mode(parley_home, false)
+}
+
+pub(crate) fn merge_quota_window(
+    existing: Option<ClaudeQuotaWindowCache>,
+    incoming: Option<ClaudeQuotaWindowCache>,
+    existing_observed_at: u64,
+    incoming_observed_at: u64,
+    now_secs: u64,
+    fallback_window_secs: u64,
+) -> (Option<ClaudeQuotaWindowCache>, bool) {
+    let incoming = incoming.and_then(normalize_window_cache).map(|mut w| {
+        w.observed_at = w.effective_observed_at(incoming_observed_at);
+        w
+    });
+    let existing = existing.and_then(normalize_window_cache).map(|mut w| {
+        w.observed_at = w.effective_observed_at(existing_observed_at);
+        w
+    });
+
+    match (existing, incoming) {
+        (None, None) => (None, false),
+        (Some(old), None) => (Some(old), false),
+        (None, Some(new)) => (Some(new), true),
+        (Some(old), Some(new)) => {
+            if new.resets_at > 0 && old.resets_at > 0 {
+                if new.resets_at.saturating_add(CLAUDE_QUOTA_RESET_JITTER_SECS) < old.resets_at {
+                    // Older window (beyond ±120s jitter): keep the newer window reading.
+                    (Some(old), false)
+                } else if new.resets_at
+                    > old.resets_at.saturating_add(CLAUDE_QUOTA_RESET_JITTER_SECS)
+                    || old.resets_at <= now_secs
+                {
+                    // Newer window rolled over (beyond +120s jitter or old already expired).
+                    (Some(new), true)
+                } else {
+                    // Same window within ±120s jitter: take max(used_percentage) and max(resets_at).
+                    // Only advance per-window observed_at when used_percentage actually increases.
+                    let increased = new.used_percentage > old.used_percentage;
+                    let merged_reset = old.resets_at.max(new.resets_at);
+                    if increased {
+                        (
+                            Some(ClaudeQuotaWindowCache {
+                                used_percentage: new.used_percentage,
+                                resets_at: merged_reset,
+                                observed_at: old.observed_at.max(new.observed_at),
+                            }),
+                            true,
+                        )
+                    } else if merged_reset > old.resets_at {
+                        (
+                            Some(ClaudeQuotaWindowCache {
+                                used_percentage: old.used_percentage,
+                                resets_at: merged_reset,
+                                observed_at: old.observed_at,
+                            }),
+                            true,
+                        )
+                    } else {
+                        (Some(old), false)
+                    }
+                }
+            } else if new.resets_at == 0 && old.resets_at > 0 {
+                if old.resets_at > now_secs {
+                    // Existing window is still active; preserve its reset timestamp and monotonic max.
+                    // Never advance observed_at on equal or lower readings.
+                    if new.used_percentage > old.used_percentage {
+                        (
+                            Some(ClaudeQuotaWindowCache {
+                                used_percentage: new.used_percentage,
+                                resets_at: old.resets_at,
+                                observed_at: old.observed_at.max(new.observed_at),
+                            }),
+                            true,
+                        )
+                    } else {
+                        (Some(old), false)
+                    }
+                } else {
+                    // Existing window already expired.
+                    (Some(new), true)
+                }
+            } else if new.resets_at > 0 && old.resets_at == 0 {
+                (Some(new), true)
+            } else {
+                // Neither reading has a known reset timestamp; check expiry using THIS window's
+                // own observed_at (never extended by updates to the other window or equal ticks).
+                let ref_now = new.observed_at.max(now_secs);
+                if old.observed_at > 0
+                    && ref_now >= old.observed_at.saturating_add(fallback_window_secs)
+                {
+                    (Some(new), true)
+                } else if new.used_percentage > old.used_percentage {
+                    (
+                        Some(ClaudeQuotaWindowCache {
+                            used_percentage: new.used_percentage,
+                            resets_at: 0,
+                            observed_at: old.observed_at.max(new.observed_at),
+                        }),
+                        true,
+                    )
+                } else {
+                    (Some(old), false)
+                }
             }
         }
     }
-    Ok(windows)
 }
+
+fn write_claude_quota_cache_for_mode_unlocked(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    cache: &ClaudeQuotaCache,
+) -> Result<()> {
+    let existing = read_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home);
+    let now_secs = now_epoch_secs();
+    let incoming_obs = if cache.observed_at > 0 {
+        normalize_epoch_secs(cache.observed_at)
+    } else {
+        iso_to_epoch_secs(&cache.updated_at).unwrap_or(now_secs)
+    };
+    let existing_obs = existing
+        .as_ref()
+        .map(|e| {
+            if e.observed_at > 0 {
+                e.observed_at
+            } else {
+                iso_to_epoch_secs(&e.updated_at).unwrap_or(0)
+            }
+        })
+        .unwrap_or(0);
+
+    let (five_hour, fh_accepted) = merge_quota_window(
+        existing.as_ref().and_then(|e| e.five_hour),
+        cache.five_hour,
+        existing_obs,
+        incoming_obs,
+        now_secs,
+        5 * 3600,
+    );
+    let (seven_day, sd_accepted) = merge_quota_window(
+        existing.as_ref().and_then(|e| e.seven_day),
+        cache.seven_day,
+        existing_obs,
+        incoming_obs,
+        now_secs,
+        7 * 24 * 3600,
+    );
+
+    let incoming_plan = cache.plan.trim();
+    let existing_plan = existing.as_ref().map(|e| e.plan.as_str()).unwrap_or("");
+    let plan_changed = !incoming_plan.is_empty() && incoming_plan != existing_plan;
+
+    let path = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
+    let any_accepted = fh_accepted || sd_accepted || existing.is_none();
+    if existing.is_some() && !fh_accepted && !sd_accepted && !plan_changed && path.is_file() {
+        return Ok(());
+    }
+    let ex_ref = existing.as_ref();
+
+    let updated_at = if any_accepted {
+        if !cache.updated_at.trim().is_empty() {
+            cache.updated_at.trim().to_string()
+        } else {
+            utc_now_iso()
+        }
+    } else {
+        ex_ref
+            .map(|e| e.updated_at.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(utc_now_iso)
+    };
+
+    let source = if any_accepted && !cache.source.trim().is_empty() {
+        cache.source.trim().to_string()
+    } else {
+        ex_ref
+            .map(|e| e.source.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cache.source.trim().to_string())
+    };
+
+    let plan = if !incoming_plan.is_empty() {
+        incoming_plan.to_string()
+    } else {
+        ex_ref.map(|e| e.plan.clone()).unwrap_or_default()
+    };
+
+    let merged_top_obs = [
+        existing_obs,
+        five_hour.map(|w| w.observed_at).unwrap_or(0),
+        seven_day.map(|w| w.observed_at).unwrap_or(0),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
+    let merged = ClaudeQuotaCache {
+        updated_at,
+        observed_at: merged_top_obs,
+        source,
+        plan,
+        five_hour,
+        seven_day,
+    };
+
+    let serialized = serde_json::to_string_pretty(&merged)?;
+    atomic_write_file(&path, format!("{serialized}\n").as_bytes())
+}
+
+/// Atomically merge and persist `cache` into the mode-scoped Claude quota cache file
+/// (`data/claude-quota-cache-isolated.json` or `data/claude-quota-cache-system.json`).
+///
+/// - Preserves monotonic/newer readings within the same quota window (±120s jitter tolerance;
+///   never regresses to an older window or lower same-window usage).
+/// - Tracks per-window `observed_at` independently and only advances it when that window
+///   actually increases or rolls over.
+/// - Retains the other window (`five_hour` or `seven_day`) when only one window is updated.
+pub fn write_claude_quota_cache_for_mode(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    cache: &ClaudeQuotaCache,
+) -> Result<()> {
+    let _guard = claude_quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    write_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home, cache)
+}
+
+/// Backward-compatible wrapper forwarding to [`write_claude_quota_cache_for_mode`] with
+/// `isolate_claude_home = false`.
+pub fn write_claude_quota_cache(parley_home: &Path, cache: &ClaudeQuotaCache) -> Result<()> {
+    write_claude_quota_cache_for_mode(parley_home, false, cache)
+}
+
+fn build_observation_cache(obs: QuotaObservation, source: &str) -> Option<ClaudeQuotaCache> {
+    if !obs.five_hour_end.is_finite() {
+        return None;
+    }
+    let used_percentage = if obs.five_hour_end <= 1.0 {
+        (obs.five_hour_end * 100.0).clamp(0.0, 100.0)
+    } else {
+        obs.five_hour_end.clamp(0.0, 100.0)
+    };
+    let observed_at = if obs.observed_at > 0 {
+        normalize_epoch_secs(obs.observed_at)
+    } else {
+        now_epoch_secs()
+    };
+    Some(ClaudeQuotaCache {
+        updated_at: utc_now_iso(),
+        observed_at,
+        source: source.to_string(),
+        plan: String::new(),
+        five_hour: Some(ClaudeQuotaWindowCache {
+            used_percentage,
+            resets_at: normalize_epoch_secs(obs.resets_at),
+            observed_at,
+        }),
+        seven_day: None,
+    })
+}
+
+/// Persist a five-hour [`QuotaObservation`] into the mode-scoped Claude quota cache file
+/// without clobbering any cached `seven_day` window or newer/higher same-window reading.
+pub fn record_claude_quota_observation_for_mode(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    obs: QuotaObservation,
+    source: &str,
+) {
+    let Some(cache) = build_observation_cache(obs, source) else {
+        return;
+    };
+    let _ = write_claude_quota_cache_for_mode(parley_home, isolate_claude_home, &cache);
+}
+
+/// Backward-compatible wrapper forwarding to [`record_claude_quota_observation_for_mode`] with
+/// `isolate_claude_home = false`.
+pub fn record_claude_quota_observation(parley_home: &Path, obs: QuotaObservation, source: &str) {
+    record_claude_quota_observation_for_mode(parley_home, false, obs, source);
+}
+
+/// Conditionally persist a five-hour [`QuotaObservation`] into the mode-scoped cache while
+/// holding `claude_quota_cache_lock()` so callers can guard against writing stale-epoch telemetry.
+pub(crate) fn record_claude_quota_observation_for_mode_if(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    obs: QuotaObservation,
+    source: &str,
+    pred: impl FnOnce() -> bool,
+) {
+    let Some(cache) = build_observation_cache(obs, source) else {
+        return;
+    };
+    let _guard = claude_quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pred() {
+        let _ = write_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home, &cache);
+    }
+}
+
+/// Convert the current (non-expired) five-hour window in the mode-scoped Claude quota cache
+/// into a [`QuotaObservation`] suitable for `ParleyEngine::note_claude_reading` and the 90% brake.
+pub fn quota_observation_from_claude_cache_for_mode(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+) -> Option<QuotaObservation> {
+    let cache = read_claude_quota_cache_for_mode(parley_home, isolate_claude_home)?;
+    let fh = cache.five_hour?;
+    let util = (fh.used_percentage / 100.0).clamp(0.0, 1.0);
+    let top_observed_at = if cache.observed_at > 0 {
+        cache.observed_at
+    } else {
+        iso_to_epoch_secs(&cache.updated_at).unwrap_or(0)
+    };
+    let observed_at = fh.effective_observed_at(top_observed_at);
+    let obs = QuotaObservation {
+        five_hour_start: util,
+        five_hour_end: util,
+        resets_at: fh.resets_at,
+        observed_at,
+    };
+    if obs.still_current(now_epoch_secs()) {
+        Some(obs)
+    } else {
+        None
+    }
+}
+
+/// Backward-compatible wrapper forwarding to [`quota_observation_from_claude_cache_for_mode`]
+/// with `isolate_claude_home = false`.
+pub fn quota_observation_from_claude_cache(parley_home: &Path) -> Option<QuotaObservation> {
+    quota_observation_from_claude_cache_for_mode(parley_home, false)
+}
+
+fn claude_window_is_current(
+    w: ClaudeQuotaWindowCache,
+    fallback_observed_at: u64,
+    now_secs: u64,
+    fallback_window_secs: u64,
+) -> bool {
+    if w.resets_at > 0 {
+        now_secs < w.resets_at
+    } else {
+        let obs_at = w.effective_observed_at(fallback_observed_at);
+        obs_at > 0 && now_secs < obs_at.saturating_add(fallback_window_secs)
+    }
+}
+
+/// Build a zero-network Claude [`VendorQuotaSnapshot`] strictly from the mode-scoped local
+/// Claude quota cache and any in-memory engine observation.
+pub fn fetch_claude_usage_from_home_for_mode(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    in_memory: Option<QuotaObservation>,
+) -> VendorQuotaSnapshot {
+    fetch_claude_usage_from_home_at(parley_home, isolate_claude_home, in_memory, now_epoch_secs())
+}
+
+/// Backward-compatible wrapper forwarding to [`fetch_claude_usage_from_home_for_mode`] with
+/// `isolate_claude_home = false`.
+pub fn fetch_claude_usage_from_home(
+    parley_home: &Path,
+    in_memory: Option<QuotaObservation>,
+) -> VendorQuotaSnapshot {
+    fetch_claude_usage_from_home_for_mode(parley_home, false, in_memory)
+}
+
+fn fetch_claude_usage_from_home_at(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    in_memory: Option<QuotaObservation>,
+    now_secs: u64,
+) -> VendorQuotaSnapshot {
+    let cached = read_claude_quota_cache_for_mode(parley_home, isolate_claude_home);
+    let cached_obs_at = cached
+        .as_ref()
+        .map(|c| {
+            if c.observed_at > 0 {
+                c.observed_at
+            } else {
+                iso_to_epoch_secs(&c.updated_at).unwrap_or(0)
+            }
+        })
+        .unwrap_or(0);
+
+    let mem_window = in_memory.and_then(|obs| {
+        if !obs.five_hour_end.is_finite() {
+            return None;
+        }
+        let used = if obs.five_hour_end <= 1.0 {
+            (obs.five_hour_end * 100.0).clamp(0.0, 100.0)
+        } else {
+            obs.five_hour_end.clamp(0.0, 100.0)
+        };
+        let obs_at = if obs.observed_at > 0 {
+            normalize_epoch_secs(obs.observed_at)
+        } else {
+            now_secs
+        };
+        let win = ClaudeQuotaWindowCache {
+            used_percentage: used,
+            resets_at: normalize_epoch_secs(obs.resets_at),
+            observed_at: obs_at,
+        };
+        claude_window_is_current(win, obs_at, now_secs, 5 * 3600).then_some((win, obs_at))
+    });
+
+    let cached_five = cached
+        .as_ref()
+        .and_then(|c| c.five_hour)
+        .filter(|w| claude_window_is_current(*w, cached_obs_at, now_secs, 5 * 3600));
+    let cached_seven = cached
+        .as_ref()
+        .and_then(|c| c.seven_day)
+        .filter(|w| claude_window_is_current(*w, cached_obs_at, now_secs, 7 * 24 * 3600));
+
+    let effective_five = match (cached_five, mem_window) {
+        (Some(c), Some((m, m_obs))) => {
+            merge_quota_window(Some(c), Some(m), cached_obs_at, m_obs, now_secs, 5 * 3600).0
+        }
+        (Some(c), None) => Some(c),
+        (None, Some((m, _))) => Some(m),
+        (None, None) => None,
+    };
+
+    let mut windows = Vec::new();
+    if let Some(fh) = effective_five {
+        windows.push(QuotaWindow {
+            label: "5h".to_string(),
+            remaining_pct: (100.0 - fh.used_percentage).clamp(0.0, 100.0),
+            resets_at: if fh.resets_at > 0 {
+                epoch_secs_to_iso(fh.resets_at)
+            } else {
+                String::new()
+            },
+            group: String::new(),
+        });
+    }
+    if let Some(sd) = cached_seven {
+        windows.push(QuotaWindow {
+            label: "weekly".to_string(),
+            remaining_pct: (100.0 - sd.used_percentage).clamp(0.0, 100.0),
+            resets_at: if sd.resets_at > 0 {
+                epoch_secs_to_iso(sd.resets_at)
+            } else {
+                String::new()
+            },
+            group: String::new(),
+        });
+    }
+
+    let plan = cached
+        .as_ref()
+        .map(|c| c.plan.clone())
+        .unwrap_or_default();
+
+    if !windows.is_empty() {
+        let fetched_at = cached
+            .as_ref()
+            .map(|c| c.updated_at.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(utc_now_iso);
+        let source = cached
+            .as_ref()
+            .map(|c| c.source.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Claude local telemetry".to_string());
+        VendorQuotaSnapshot {
+            available: true,
+            status: "ok".to_string(),
+            plan,
+            fetched_at,
+            windows,
+            source,
+            error: String::new(),
+        }
+    } else {
+        VendorQuotaSnapshot {
+            available: false,
+            status: "pending".to_string(),
+            plan,
+            fetched_at: utc_now_iso(),
+            windows: Vec::new(),
+            source: "Claude local telemetry".to_string(),
+            error: "Quota populates after the first Claude turn via official statusLine/turn telemetry."
+                .to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline Codex session-log quota parser
+// ---------------------------------------------------------------------------
 
 fn parse_codex_window_obj(w: &Value, now_ms: u64) -> Option<QuotaWindow> {
     let used = w.get("used_percent").and_then(Value::as_f64)?;
@@ -617,25 +936,6 @@ fn parse_codex_window_obj(w: &Value, now_ms: u64) -> Option<QuotaWindow> {
         resets_at: resets_ms.map(epoch_ms_to_iso).unwrap_or_default(),
         group: String::new(),
     })
-}
-
-/// Parse ChatGPT `/backend-api/wham/usage` JSON into `(plan, windows)`.
-pub fn parse_codex_usage_json(
-    body: &str,
-    now_ms: u64,
-) -> std::result::Result<(String, Vec<QuotaWindow>), String> {
-    let u: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    let rl = u.get("rate_limit").unwrap_or(&Value::Null);
-    let windows: Vec<QuotaWindow> = ["primary_window", "secondary_window"]
-        .iter()
-        .filter_map(|k| rl.get(*k).and_then(|w| parse_codex_window_obj(w, now_ms)))
-        .collect();
-    let plan = u
-        .get("plan_type")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Ok((plan, windows))
 }
 
 fn find_json_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
@@ -742,14 +1042,41 @@ pub fn detect_codex_custom_provider(codex_home: &Path) -> Option<String> {
     }
 }
 
-fn default_claude_dir() -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+/// Build an offline Codex [`VendorQuotaSnapshot`] strictly from `<codex_dir>/sessions/*.jsonl`
+/// and `<codex_dir>/config.toml` (never reads `auth.json` and never makes HTTP calls).
+pub fn fetch_codex_usage_from_dir(codex_dir: &Path, now_ms: u64) -> VendorQuotaSnapshot {
+    let custom_provider = detect_codex_custom_provider(codex_dir);
+    if let Some(windows) = read_codex_sessions_rate_limits(codex_dir, now_ms) {
+        return VendorQuotaSnapshot {
+            available: true,
+            status: "ok".to_string(),
+            plan: custom_provider.unwrap_or_default(),
+            fetched_at: utc_now_iso(),
+            windows,
+            source: "Codex session log".to_string(),
+            error: String::new(),
+        };
     }
-    dirs::home_dir().map(|h| h.join(".claude"))
+    if let Some(prov) = custom_provider {
+        return VendorQuotaSnapshot {
+            available: false,
+            status: "custom_provider".to_string(),
+            plan: prov.clone(),
+            fetched_at: utc_now_iso(),
+            windows: Vec::new(),
+            source: format!("custom_provider ({prov})"),
+            error: String::new(),
+        };
+    }
+    VendorQuotaSnapshot {
+        available: false,
+        status: "pending".to_string(),
+        plan: String::new(),
+        fetched_at: utc_now_iso(),
+        windows: Vec::new(),
+        source: "Codex session log".to_string(),
+        error: "Quota populates after a Codex turn via local session telemetry.".to_string(),
+    }
 }
 
 fn default_codex_dir() -> Option<PathBuf> {
@@ -767,34 +1094,71 @@ struct CachedAgy {
     fetched: Instant,
 }
 
-struct CachedVendorQuota {
+struct CachedCodexLocal {
     snapshot: VendorQuotaSnapshot,
     fetched: Instant,
-    /// Earliest instant the next live HTTP call may be sent (enforces 10m floor & 429 backoff).
-    next_allowed_probe: Instant,
 }
 
 /// Cached quota & local token usage monitor for Antigravity, Claude Code, and Codex.
 pub struct UsageMonitor {
     storage: Arc<Storage>,
+    parley_home: PathBuf,
     cache_ttl: Duration,
     agy_cache: Mutex<Option<CachedAgy>>,
-    claude_cache: Mutex<Option<CachedVendorQuota>>,
-    codex_cache: Mutex<Option<CachedVendorQuota>>,
+    agy_fetch_lock: Mutex<()>,
+    codex_cache: Mutex<Option<CachedCodexLocal>>,
 }
 
 impl UsageMonitor {
     pub fn new(storage: Arc<Storage>, cache_ttl_sec: u64) -> Self {
+        Self::with_parley_home(storage, default_parley_home(), cache_ttl_sec)
+    }
+
+    pub fn with_parley_home(
+        storage: Arc<Storage>,
+        parley_home: PathBuf,
+        cache_ttl_sec: u64,
+    ) -> Self {
         Self {
             storage,
+            parley_home,
             cache_ttl: Duration::from_secs(cache_ttl_sec),
             agy_cache: Mutex::new(None),
-            claude_cache: Mutex::new(None),
+            agy_fetch_lock: Mutex::new(()),
             codex_cache: Mutex::new(None),
         }
     }
 
+    /// Return the most recently cached Antigravity snapshot without spawning `agy usage`.
+    pub fn cached_agy_snapshot(&self) -> AgyUsageSnapshot {
+        let guard = self.agy_cache.lock().expect("agy usage cache lock");
+        if let Some(cached) = guard.as_ref() {
+            return cached.snapshot.clone();
+        }
+        AgyUsageSnapshot {
+            available: false,
+            fetched_at: String::new(),
+            quotas: Vec::new(),
+            raw: String::new(),
+            error: String::new(),
+        }
+    }
+
     pub fn fetch_agy_usage(&self, force_refresh: bool, timeout_sec: f64) -> AgyUsageSnapshot {
+        if !force_refresh {
+            let guard = self.agy_cache.lock().expect("agy usage cache lock");
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched.elapsed() < self.cache_ttl {
+                    return cached.snapshot.clone();
+                }
+            }
+        }
+
+        // Deduplicate concurrent `agy usage` subprocess spawns when cache is cold or expired.
+        let _fetch_guard = self
+            .agy_fetch_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !force_refresh {
             let guard = self.agy_cache.lock().expect("agy usage cache lock");
             if let Some(cached) = guard.as_ref() {
@@ -889,404 +1253,84 @@ impl UsageMonitor {
         snap
     }
 
-    pub fn fetch_claude_usage(&self, force_refresh: bool) -> VendorQuotaSnapshot {
-        let now = Instant::now();
-        {
-            let guard = self.claude_cache.lock().expect("claude usage cache lock");
-            if let Some(cached) = guard.as_ref() {
-                // Strictly honor the 10-minute floor & 429 backoff even on force_refresh.
-                if now < cached.next_allowed_probe {
-                    return cached.snapshot.clone();
-                }
-                if !force_refresh && cached.fetched.elapsed() < CLAUDE_MIN_INTERVAL {
-                    return cached.snapshot.clone();
-                }
-            }
-        }
-
-        let Some(dir) = default_claude_dir() else {
-            return VendorQuotaSnapshot {
-                status: "unavailable".to_string(),
-                fetched_at: utc_now_iso(),
-                ..Default::default()
-            };
-        };
-        let cred_path = dir.join(".credentials.json");
-        let Ok(raw_cred) = std::fs::read_to_string(&cred_path) else {
-            return VendorQuotaSnapshot {
-                status: "signed_out".to_string(),
-                fetched_at: utc_now_iso(),
-                error: "No Claude Code subscription credentials found".to_string(),
-                ..Default::default()
-            };
-        };
-        let Ok(cred_json) = serde_json::from_str::<Value>(strip_bom(&raw_cred)) else {
-            return VendorQuotaSnapshot {
-                status: "error".to_string(),
-                fetched_at: utc_now_iso(),
-                error: "Could not parse Claude credentials".to_string(),
-                ..Default::default()
-            };
-        };
-        let Some(oauth) = cred_json.get("claudeAiOauth") else {
-            return VendorQuotaSnapshot {
-                status: "signed_out".to_string(),
-                fetched_at: utc_now_iso(),
-                error: "Claude Code is not signed in with a subscription account".to_string(),
-                ..Default::default()
-            };
-        };
-        let Some(token) = oauth
-            .get("accessToken")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return VendorQuotaSnapshot {
-                status: "signed_out".to_string(),
-                fetched_at: utc_now_iso(),
-                error: "Claude Code OAuth token missing".to_string(),
-                ..Default::default()
-            };
-        };
-        if oauth
-            .get("expiresAt")
-            .and_then(value_epoch_ms)
-            .map(|exp| exp < now_epoch_ms())
-            .unwrap_or(false)
-        {
-            return VendorQuotaSnapshot {
-                status: "signed_out".to_string(),
-                fetched_at: utc_now_iso(),
-                error: "Claude Code token expired; run a turn in Claude Code to renew".to_string(),
-                ..Default::default()
-            };
-        }
-        let plan = oauth
-            .get("subscriptionType")
-            .and_then(Value::as_str)
-            .map(|s| {
-                let mut ch = s.chars();
-                ch.next()
-                    .map(|f| f.to_uppercase().collect::<String>() + ch.as_str())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-
-        // Strictly proxy-only: never probe Anthropic directly.
-        let Some(proxy) = resolve_local_http_proxy() else {
-            return VendorQuotaSnapshot {
-                status: "no_proxy".to_string(),
-                plan,
-                fetched_at: utc_now_iso(),
-                error: "No local HTTP proxy detected (quota check never connects directly)"
-                    .to_string(),
-                ..Default::default()
-            };
-        };
-
-        let auth_val = format!("Bearer {token}");
-        let headers = [
-            ("Authorization", auth_val.as_str()),
-            ("anthropic-beta", "oauth-2025-04-20"),
-            ("anthropic-version", "2023-06-01"),
-        ];
-        let (snap, next_allowed) = match winhttp_proxied_https_get(
-            &proxy,
-            "api.anthropic.com",
-            "/api/oauth/usage",
-            &headers,
-        ) {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                match parse_claude_usage_json(&resp.body) {
-                    Ok(windows) if !windows.is_empty() => (
-                        VendorQuotaSnapshot {
-                            available: true,
-                            status: "ok".to_string(),
-                            plan,
-                            fetched_at: utc_now_iso(),
-                            windows,
-                            source: format!("Anthropic usage via {proxy}"),
-                            error: String::new(),
-                        },
-                        Instant::now() + CLAUDE_MIN_INTERVAL,
-                    ),
-                    Ok(_) => (
-                        VendorQuotaSnapshot {
-                            status: "error".to_string(),
-                            plan,
-                            fetched_at: utc_now_iso(),
-                            error: "Anthropic usage returned no quota windows".to_string(),
-                            ..Default::default()
-                        },
-                        Instant::now() + CLAUDE_MIN_INTERVAL,
-                    ),
-                    Err(e) => (
-                        VendorQuotaSnapshot {
-                            status: "error".to_string(),
-                            plan,
-                            fetched_at: utc_now_iso(),
-                            error: e,
-                            ..Default::default()
-                        },
-                        Instant::now() + CLAUDE_MIN_INTERVAL,
-                    ),
-                }
-            }
-            Ok(resp) if resp.status == 429 => {
-                let wait = resp.retry_after_sec.unwrap_or(600).max(600);
-                let prev_good = self
-                    .claude_cache
-                    .lock()
-                    .expect("claude usage cache lock")
-                    .as_ref()
-                    .filter(|c| c.snapshot.available)
-                    .map(|c| c.snapshot.clone());
-                let snap = prev_good.unwrap_or_else(|| VendorQuotaSnapshot {
-                    status: "rate_limited".to_string(),
-                    plan,
-                    fetched_at: utc_now_iso(),
-                    error: format!("Anthropic usage rate-limited (429); backing off {wait}s"),
-                    ..Default::default()
-                });
-                (snap, Instant::now() + Duration::from_secs(wait))
-            }
-            Ok(resp) if resp.status == 401 || resp.status == 403 => (
-                VendorQuotaSnapshot {
-                    status: "signed_out".to_string(),
-                    plan,
-                    fetched_at: utc_now_iso(),
-                    error: format!("Claude Code auth expired (HTTP {})", resp.status),
-                    ..Default::default()
-                },
-                Instant::now() + CLAUDE_MIN_INTERVAL,
-            ),
-            Ok(resp) => (
-                VendorQuotaSnapshot {
-                    status: "error".to_string(),
-                    plan,
-                    fetched_at: utc_now_iso(),
-                    error: format!("HTTP {}", resp.status),
-                    ..Default::default()
-                },
-                Instant::now() + CLAUDE_MIN_INTERVAL,
-            ),
-            Err(e) => (
-                VendorQuotaSnapshot {
-                    status: "error".to_string(),
-                    plan,
-                    fetched_at: utc_now_iso(),
-                    error: e,
-                    ..Default::default()
-                },
-                Instant::now() + Duration::from_secs(60),
-            ),
-        };
-
-        let mut guard = self.claude_cache.lock().expect("claude usage cache lock");
-        *guard = Some(CachedVendorQuota {
-            snapshot: snap.clone(),
-            fetched: Instant::now(),
-            next_allowed_probe: next_allowed,
-        });
-        snap
+    /// Zero-network Claude quota reader strictly backed by the local Claude quota cache.
+    pub fn fetch_claude_usage(&self, _force_refresh: bool) -> VendorQuotaSnapshot {
+        self.fetch_claude_usage_with_observation(None)
     }
 
+    /// Zero-network Claude quota reader backed by the system-mode local Claude quota cache
+    /// merged with any in-memory engine observation.
+    pub fn fetch_claude_usage_with_observation(
+        &self,
+        in_memory: Option<QuotaObservation>,
+    ) -> VendorQuotaSnapshot {
+        self.fetch_claude_usage_with_observation_for_mode(false, in_memory)
+    }
+
+    /// Zero-network Claude quota reader backed by the mode-scoped local Claude quota cache
+    /// merged with any in-memory engine observation.
+    pub fn fetch_claude_usage_with_observation_for_mode(
+        &self,
+        isolate_claude_home: bool,
+        in_memory: Option<QuotaObservation>,
+    ) -> VendorQuotaSnapshot {
+        fetch_claude_usage_from_home_for_mode(&self.parley_home, isolate_claude_home, in_memory)
+    }
+
+    /// Zero-network Codex quota reader strictly backed by local Codex session JSONLs and
+    /// `config.toml` custom-provider detection.
     pub fn fetch_codex_usage(&self, force_refresh: bool) -> VendorQuotaSnapshot {
-        let now = Instant::now();
-        {
+        if !force_refresh {
             let guard = self.codex_cache.lock().expect("codex usage cache lock");
             if let Some(cached) = guard.as_ref() {
-                if now < cached.next_allowed_probe {
-                    return cached.snapshot.clone();
-                }
-                if !force_refresh && cached.fetched.elapsed() < CODEX_MIN_INTERVAL {
+                if cached.fetched.elapsed() < CODEX_LOCAL_CACHE_TTL {
                     return cached.snapshot.clone();
                 }
             }
         }
 
-        let Some(codex_dir) = default_codex_dir() else {
-            return VendorQuotaSnapshot {
+        let snap = match default_codex_dir() {
+            Some(codex_dir) => fetch_codex_usage_from_dir(&codex_dir, now_epoch_ms()),
+            None => VendorQuotaSnapshot {
                 status: "unavailable".to_string(),
                 fetched_at: utc_now_iso(),
                 ..Default::default()
-            };
-        };
-
-        let custom_provider = detect_codex_custom_provider(&codex_dir);
-        let auth_json = std::fs::read_to_string(codex_dir.join("auth.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(strip_bom(&t)).ok());
-        let tokens = auth_json.as_ref().and_then(|a| a.get("tokens")).filter(|t| {
-            t.get("access_token")
-                .and_then(Value::as_str)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        });
-
-        let now_ms = now_epoch_ms();
-        let (snap, next_allowed) = if custom_provider.is_some() && tokens.is_none() {
-            // Custom API/relay provider without ChatGPT subscription login.
-            let prov = custom_provider.unwrap_or_default();
-            if let Some(windows) = read_codex_sessions_rate_limits(&codex_dir, now_ms) {
-                (
-                    VendorQuotaSnapshot {
-                        available: true,
-                        status: "ok".to_string(),
-                        plan: prov,
-                        fetched_at: utc_now_iso(),
-                        windows,
-                        source: "Codex session log".to_string(),
-                        error: String::new(),
-                    },
-                    Instant::now() + Duration::from_secs(60),
-                )
-            } else {
-                (
-                    VendorQuotaSnapshot {
-                        available: false,
-                        status: "custom_provider".to_string(),
-                        plan: prov.clone(),
-                        fetched_at: utc_now_iso(),
-                        windows: Vec::new(),
-                        source: format!("custom_provider ({prov})"),
-                        error: String::new(),
-                    },
-                    Instant::now() + Duration::from_secs(60),
-                )
-            }
-        } else if let Some(t) = tokens {
-            let token = t
-                .get("access_token")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let account_id = t.get("account_id").and_then(Value::as_str);
-            match resolve_local_http_proxy() {
-                Some(proxy) => {
-                    let auth_val = format!("Bearer {token}");
-                    let mut headers: Vec<(&str, &str)> = vec![("Authorization", auth_val.as_str())];
-                    if let Some(acc) = account_id {
-                        headers.push(("ChatGPT-Account-Id", acc));
-                    }
-                    match winhttp_proxied_https_get(
-                        &proxy,
-                        "chatgpt.com",
-                        "/backend-api/wham/usage",
-                        &headers,
-                    ) {
-                        Ok(resp) if (200..300).contains(&resp.status) => {
-                            match parse_codex_usage_json(&resp.body, now_ms) {
-                                Ok((plan, windows)) if !windows.is_empty() => (
-                                    VendorQuotaSnapshot {
-                                        available: true,
-                                        status: "ok".to_string(),
-                                        plan,
-                                        fetched_at: utc_now_iso(),
-                                        windows,
-                                        source: format!("ChatGPT usage via {proxy}"),
-                                        error: String::new(),
-                                    },
-                                    Instant::now() + CODEX_MIN_INTERVAL,
-                                ),
-                                _ => fallback_codex_sessions(
-                                    &codex_dir,
-                                    now_ms,
-                                    custom_provider,
-                                    "ChatGPT usage returned no windows",
-                                ),
-                            }
-                        }
-                        Ok(resp) if resp.status == 429 => {
-                            let wait = resp.retry_after_sec.unwrap_or(300).max(300);
-                            (
-                                VendorQuotaSnapshot {
-                                    status: "rate_limited".to_string(),
-                                    fetched_at: utc_now_iso(),
-                                    error: format!("Codex usage rate-limited (429); backing off {wait}s"),
-                                    ..Default::default()
-                                },
-                                Instant::now() + Duration::from_secs(wait),
-                            )
-                        }
-                        Ok(resp) if resp.status == 401 || resp.status == 403 => (
-                            VendorQuotaSnapshot {
-                                status: "signed_out".to_string(),
-                                fetched_at: utc_now_iso(),
-                                error: format!("Codex auth expired (HTTP {})", resp.status),
-                                ..Default::default()
-                            },
-                            Instant::now() + CODEX_MIN_INTERVAL,
-                        ),
-                        Ok(resp) => fallback_codex_sessions(
-                            &codex_dir,
-                            now_ms,
-                            custom_provider,
-                            &format!("HTTP {}", resp.status),
-                        ),
-                        Err(e) => fallback_codex_sessions(&codex_dir, now_ms, custom_provider, &e),
-                    }
-                }
-                None => fallback_codex_sessions(
-                    &codex_dir,
-                    now_ms,
-                    custom_provider,
-                    "No local HTTP proxy detected",
-                ),
-            }
-        } else if let Some(windows) = read_codex_sessions_rate_limits(&codex_dir, now_ms) {
-            (
-                VendorQuotaSnapshot {
-                    available: true,
-                    status: "ok".to_string(),
-                    plan: custom_provider.unwrap_or_default(),
-                    fetched_at: utc_now_iso(),
-                    windows,
-                    source: "Codex session log".to_string(),
-                    error: String::new(),
-                },
-                Instant::now() + Duration::from_secs(60),
-            )
-        } else if let Some(prov) = custom_provider {
-            (
-                VendorQuotaSnapshot {
-                    available: false,
-                    status: "custom_provider".to_string(),
-                    plan: prov.clone(),
-                    fetched_at: utc_now_iso(),
-                    windows: Vec::new(),
-                    source: format!("custom_provider ({prov})"),
-                    error: String::new(),
-                },
-                Instant::now() + Duration::from_secs(60),
-            )
-        } else {
-            (
-                VendorQuotaSnapshot {
-                    available: false,
-                    status: "signed_out".to_string(),
-                    fetched_at: utc_now_iso(),
-                    error: "No ChatGPT subscription credentials found in ~/.codex/auth.json"
-                        .to_string(),
-                    ..Default::default()
-                },
-                Instant::now() + Duration::from_secs(60),
-            )
+            },
         };
 
         let mut guard = self.codex_cache.lock().expect("codex usage cache lock");
-        *guard = Some(CachedVendorQuota {
+        *guard = Some(CachedCodexLocal {
             snapshot: snap.clone(),
             fetched: Instant::now(),
-            next_allowed_probe: next_allowed,
         });
         snap
     }
 
     pub fn snapshot(&self, force_refresh: bool, repo_path: Option<&str>) -> Result<UsageSnapshot> {
+        self.snapshot_with_claude_observation(force_refresh, repo_path, None)
+    }
+
+    pub fn snapshot_with_claude_observation(
+        &self,
+        force_refresh: bool,
+        repo_path: Option<&str>,
+        claude_obs: Option<QuotaObservation>,
+    ) -> Result<UsageSnapshot> {
+        self.snapshot_with_claude_observation_for_mode(force_refresh, repo_path, claude_obs, false)
+    }
+
+    pub fn snapshot_with_claude_observation_for_mode(
+        &self,
+        force_refresh: bool,
+        repo_path: Option<&str>,
+        claude_obs: Option<QuotaObservation>,
+        isolate_claude_home: bool,
+    ) -> Result<UsageSnapshot> {
         let (agy, claude, codex) = std::thread::scope(|s| {
             let h_agy = s.spawn(|| self.fetch_agy_usage(force_refresh, 30.0));
-            let h_claude = s.spawn(|| self.fetch_claude_usage(force_refresh));
+            let h_claude = s.spawn(|| {
+                self.fetch_claude_usage_with_observation_for_mode(isolate_claude_home, claude_obs)
+            });
             let h_codex = s.spawn(|| self.fetch_codex_usage(force_refresh));
             let agy = h_agy.join().unwrap_or_else(|_| AgyUsageSnapshot {
                 available: false,
@@ -1305,60 +1349,49 @@ impl UsageMonitor {
             claude,
             codex,
             local_stats: self.storage.vendor_stats(repo_path)?,
-            note: "Antigravity uses official `agy usage`; Claude Code & Codex quotas probe via local proxy only with strict rate-limit floors (never direct, never refreshing tokens).".to_string(),
+            note: "Antigravity uses official `agy usage`; Claude Code reads local statusLine/turn telemetry cache and Codex reads local session logs (zero OAuth token reading, zero third-party HTTP quota polling).".to_string(),
         })
     }
-}
 
-fn fallback_codex_sessions(
-    codex_dir: &Path,
-    now_ms: u64,
-    custom_provider: Option<String>,
-    err: &str,
-) -> (VendorQuotaSnapshot, Instant) {
-    if let Some(windows) = read_codex_sessions_rate_limits(codex_dir, now_ms) {
-        return (
-            VendorQuotaSnapshot {
-                available: true,
-                status: "ok".to_string(),
-                plan: custom_provider.unwrap_or_default(),
-                fetched_at: utc_now_iso(),
-                windows,
-                source: "Codex session log".to_string(),
-                error: String::new(),
-            },
-            Instant::now() + Duration::from_secs(60),
-        );
+    /// Fast local-only usage refresh: immediately refreshes Claude (local quota cache +
+    /// in-memory observation) and Codex (local session logs, bypassing the 5s local TTL when
+    /// `bypass_codex_ttl == true`) while reusing any cached Antigravity snapshot without
+    /// spawning a 30s `agy usage` subprocess.
+    pub fn local_snapshot_with_claude_observation(
+        &self,
+        repo_path: Option<&str>,
+        claude_obs: Option<QuotaObservation>,
+        bypass_codex_ttl: bool,
+    ) -> Result<UsageSnapshot> {
+        self.local_snapshot_with_claude_observation_for_mode(
+            repo_path,
+            claude_obs,
+            bypass_codex_ttl,
+            false,
+        )
     }
-    if let Some(prov) = custom_provider {
-        return (
-            VendorQuotaSnapshot {
-                available: false,
-                status: "custom_provider".to_string(),
-                plan: prov.clone(),
-                fetched_at: utc_now_iso(),
-                windows: Vec::new(),
-                source: format!("custom_provider ({prov})"),
-                error: String::new(),
-            },
-            Instant::now() + Duration::from_secs(60),
-        );
+
+    /// Mode-scoped variant of [`Self::local_snapshot_with_claude_observation`].
+    pub fn local_snapshot_with_claude_observation_for_mode(
+        &self,
+        repo_path: Option<&str>,
+        claude_obs: Option<QuotaObservation>,
+        bypass_codex_ttl: bool,
+        isolate_claude_home: bool,
+    ) -> Result<UsageSnapshot> {
+        let agy = self.cached_agy_snapshot();
+        let claude =
+            self.fetch_claude_usage_with_observation_for_mode(isolate_claude_home, claude_obs);
+        let codex = self.fetch_codex_usage(bypass_codex_ttl);
+
+        Ok(UsageSnapshot {
+            agy,
+            claude,
+            codex,
+            local_stats: self.storage.vendor_stats(repo_path)?,
+            note: "Antigravity uses official `agy usage`; Claude Code reads local statusLine/turn telemetry cache and Codex reads local session logs (zero OAuth token reading, zero third-party HTTP quota polling).".to_string(),
+        })
     }
-    let status = if err.contains("No local HTTP proxy") {
-        "no_proxy"
-    } else {
-        "error"
-    };
-    (
-        VendorQuotaSnapshot {
-            available: false,
-            status: status.to_string(),
-            fetched_at: utc_now_iso(),
-            error: err.to_string(),
-            ..Default::default()
-        },
-        Instant::now() + Duration::from_secs(60),
-    )
 }
 
 #[cfg(test)]
@@ -1384,51 +1417,5 @@ Claude and GPT models\tFive Hour Limit Remaining\t100%\t
         assert_eq!(agy_pool_remaining_pct(&rows, AgyQuotaPool::ClaudeAndGpt), Some(65.0));
         assert_eq!(agy_remaining_pct_for_model(&rows, "gemini-4-neon"), Some(91.0));
         assert_eq!(agy_remaining_pct_for_model(&rows, "claude-sonnet"), Some(65.0));
-    }
-
-    #[test]
-    fn parse_http_proxy_server_handles_all_common_formats() {
-        assert_eq!(
-            parse_http_proxy_server("http://127.0.0.1:7890/"),
-            Some("127.0.0.1:7890".to_string())
-        );
-        assert_eq!(
-            parse_http_proxy_server("127.0.0.1:7890"),
-            Some("127.0.0.1:7890".to_string())
-        );
-        assert_eq!(
-            parse_http_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897"),
-            Some("127.0.0.1:7897".to_string())
-        );
-        assert_eq!(parse_http_proxy_server("socks5://127.0.0.1:10808"), None);
-    }
-
-    #[test]
-    fn parse_claude_and_codex_usage_payloads() {
-        let claude_json = r#"{
-            "five_hour": {"utilization": 22.5, "resets_at": "2026-12-14T12:00:00Z"},
-            "seven_day": {"utilization": 40.0, "resets_at": "2026-12-20T00:00:00Z"}
-        }"#;
-        let cw = parse_claude_usage_json(claude_json).unwrap();
-        assert_eq!(cw.len(), 2);
-        assert_eq!(cw[0].label, "5h");
-        assert!((cw[0].remaining_pct - 77.5).abs() < 1e-6);
-        assert_eq!(cw[1].label, "weekly");
-        assert!((cw[1].remaining_pct - 60.0).abs() < 1e-6);
-
-        let codex_json = r#"{
-            "plan_type": "plus",
-            "rate_limit": {
-                "primary_window": {"used_percent": 15.0, "limit_window_seconds": 18000, "reset_after_seconds": 3600},
-                "secondary_window": {"used_percent": 35.0, "limit_window_seconds": 604800, "reset_after_seconds": 86400}
-            }
-        }"#;
-        let (plan, xw) = parse_codex_usage_json(codex_json, 1_797_000_000_000).unwrap();
-        assert_eq!(plan, "plus");
-        assert_eq!(xw.len(), 2);
-        assert_eq!(xw[0].label, "5h");
-        assert!((xw[0].remaining_pct - 85.0).abs() < 1e-6);
-        assert_eq!(xw[1].label, "weekly");
-        assert!((xw[1].remaining_pct - 65.0).abs() < 1e-6);
     }
 }

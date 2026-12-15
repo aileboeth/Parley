@@ -5,9 +5,10 @@
 
 use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use parley_core::{
-    detect_install_kind, open_external_url, CatalogSource, ClaudeWritePermission,
-    GlobalSettingsUpdate, InstallKind, RoomGcReport, RoomGcRequest, StagedUpdate,
-    UpdateCheckResult, UpdateDownloadProgress, Vendor, ENGINE_VERSION, RELEASES_URL, REPO_URL,
+    config::ClaudeExecutionMode, detect_install_kind, open_external_url, CatalogSource,
+    ClaudeWritePermission, GlobalSettingsUpdate, InstallKind, RoomGcReport, RoomGcRequest,
+    StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor, VendorQuotaSnapshot,
+    ENGINE_VERSION, RELEASES_URL, REPO_URL,
 };
 
 use super::components::{
@@ -925,6 +926,7 @@ impl Workbench {
 
     fn render_settings_agents(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let l = self.lang;
+        let claude_mode = Self::engine(cx).config_snapshot().claude_execution_mode;
         let refreshing_models = self.is_refreshing_models();
 
         let mut vendors = div()
@@ -983,7 +985,7 @@ impl Workbench {
                     } else if v == Vendor::Claude && d.available {
                         facts.push(l.t("复用本机 Claude 登录", "system default login").into());
                     }
-                    let quota_line: Option<String> = self.usage.ready().and_then(|u| match v {
+                    let quota_line: Option<(String, u32)> = self.usage.ready().and_then(|u| match v {
                         Vendor::Agy if u.agy.available => {
                             let fmt_pool = |pool: parley_core::usage::AgyQuotaPool, title: &str| -> Option<String> {
                                 let rows = parley_core::usage::agy_pool_rows(&u.agy.quotas, pool);
@@ -1011,54 +1013,12 @@ impl Workbench {
                             if let Some(c) = fmt_pool(parley_core::usage::AgyQuotaPool::ClaudeAndGpt, "Claude/GPT") {
                                 segs.push(c);
                             }
-                            (!segs.is_empty()).then(|| segs.join("  |  "))
+                            (!segs.is_empty()).then(|| (segs.join("  |  "), theme::p().GREEN_INK))
                         }
-                        Vendor::Claude => {
-                            let q = &u.claude;
-                            if q.available && !q.windows.is_empty() {
-                                let parts: Vec<String> = q
-                                    .windows
-                                    .iter()
-                                    .map(|w| {
-                                        let lbl = match w.label.as_str() {
-                                            "5h" => l.t("5小时", "5h"),
-                                            "weekly" => l.t("每周", "weekly"),
-                                            other => other,
-                                        };
-                                        format!("{lbl} {:.0}%", w.remaining_pct)
-                                    })
-                                    .collect();
-                                Some(format!("{}：{}", l.t("剩余额度", "Quota"), parts.join(" · ")))
-                            } else if q.status == "no_proxy" {
-                                Some(l.t("额度：未检测到本地代理端口（不直连查询）", "Quota: no local proxy detected").to_string())
-                            } else if q.status == "rate_limited" {
-                                Some(l.t("额度：查询限频退避中", "Quota: backing off after 429").to_string())
-                            } else {
-                                None
-                            }
-                        }
-                        Vendor::Codex => {
-                            let q = &u.codex;
-                            if q.available && !q.windows.is_empty() {
-                                let parts: Vec<String> = q
-                                    .windows
-                                    .iter()
-                                    .map(|w| {
-                                        let lbl = match w.label.as_str() {
-                                            "5h" => l.t("5小时", "5h"),
-                                            "weekly" => l.t("每周", "weekly"),
-                                            other => other,
-                                        };
-                                        format!("{lbl} {:.0}%", w.remaining_pct)
-                                    })
-                                    .collect();
-                                Some(format!("{}：{}", l.t("剩余额度", "Quota"), parts.join(" · ")))
-                            } else if q.status == "custom_provider" {
-                                Some(l.t("额度：自定义 API 服务商（无订阅额度）", "Quota: custom API provider (no subscription quota)").to_string())
-                            } else {
-                                None
-                            }
-                        }
+                        Vendor::Claude => format_settings_vendor_quota_line(Vendor::Claude, &u.claude, claude_mode, l)
+                            .map(|(txt, is_live)| (txt, if is_live { theme::p().GREEN_INK } else { theme::p().MUTED })),
+                        Vendor::Codex => format_settings_vendor_quota_line(Vendor::Codex, &u.codex, claude_mode, l)
+                            .map(|(txt, is_live)| (txt, if is_live { theme::p().GREEN_INK } else { theme::p().MUTED })),
                         _ => None,
                     });
                     let (glyph_name, state) = if !d.available {
@@ -1108,7 +1068,7 @@ impl Workbench {
                                     )
                                     .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).truncate().child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
                                     .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
-                                    .when_some(quota_line, |el, ql| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().GREEN_INK)).child(ql)))
+                                    .when_some(quota_line, |el, (ql, color)| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(color)).child(ql)))
                                     .when(needs_login, |el| {
                                         el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(login_hint))
                                     })
@@ -1164,7 +1124,10 @@ impl Workbench {
             .gap(px(20.))
             .child(section(
                 l.t("三家代理与模型检测", "Vendors & model discovery"),
-                Some(l.t("对话始终在各家官方客户端内运行；额度查询严格仅经本地代理端口并带限频保护，绝不直连或刷新凭据。", "Chats run in each official CLI; quota checks strictly use the local proxy with rate-limit backoff and never refresh tokens.")),
+                Some(l.t(
+                    "对话始终在各家官方客户端内运行；Claude 额度通过官方 statusLine 与本轮回报在本地更新，Codex 读取本地会话日志，Antigravity 使用 agy usage，绝不读取第三方凭据或向额度接口发起额外请求。",
+                    "Chats run in each official CLI; Claude quota updates locally via official statusLine & turn telemetry, Codex reads local session logs, and Antigravity uses agy usage — zero third-party credential reads or extra quota HTTP requests.",
+                )),
                 div().flex().flex_col().gap(px(12.)).child(vendors).child(actions),
             ))
     }
@@ -1213,6 +1176,8 @@ impl Workbench {
 
         let claude_perm = settings.claude_write_permission;
         let claude_instructions = settings.claude_load_project_instructions;
+        let claude_exec_mode = settings.claude_execution_mode;
+        let claude_relay_cap = settings.claude_auto_relay_max_rounds;
         let set_claude_perm = |perm: ClaudeWritePermission| {
             move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 if perm == claude_perm {
@@ -1221,6 +1186,36 @@ impl Workbench {
                 wb.update_global_settings(
                     GlobalSettingsUpdate {
                         claude_write_permission: Some(perm),
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
+            }
+        };
+        let set_claude_exec_mode = |mode: ClaudeExecutionMode| {
+            move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if mode == claude_exec_mode {
+                    return;
+                }
+                wb.update_global_settings(
+                    GlobalSettingsUpdate {
+                        claude_execution_mode: Some(mode),
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
+            }
+        };
+        let set_claude_relay_cap = |rounds: u32| {
+            move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if rounds == claude_relay_cap {
+                    return;
+                }
+                wb.update_global_settings(
+                    GlobalSettingsUpdate {
+                        claude_auto_relay_max_rounds: Some(rounds),
                         ..Default::default()
                     },
                     false,
@@ -1237,35 +1232,179 @@ impl Workbench {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w(px(0.))
+                    .flex_col()
+                    .gap(px(6.))
                     .child(
-                        segmented()
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(l.t("Claude 执行模式", "Claude execution mode")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
                             .child(
-                                segment(
-                                    "claude-perm-full",
-                                    l.t("全权限（推荐）", "Full access (recommended)"),
-                                    claude_perm == ClaudeWritePermission::FullAccess,
-                                )
-                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
+                                segmented()
+                                    .child(
+                                        segment(
+                                            "claude-exec-pty",
+                                            l.t(
+                                                "交互式终端 ConPTY（推荐 · 原生 5h 额度）",
+                                                "Interactive ConPTY (Recommended · Native 5h quota)",
+                                            ),
+                                            claude_exec_mode == ClaudeExecutionMode::InteractivePty,
+                                        )
+                                        .on_click(cx.listener(set_claude_exec_mode(
+                                            ClaudeExecutionMode::InteractivePty,
+                                        ))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-exec-headless",
+                                            l.t("无头模式 -p（回退）", "Headless -p (Fallback)"),
+                                            claude_exec_mode == ClaudeExecutionMode::HeadlessPrint,
+                                        )
+                                        .on_click(cx.listener(set_claude_exec_mode(
+                                            ClaudeExecutionMode::HeadlessPrint,
+                                        ))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(claude_execution_mode_desc(claude_exec_mode, l)),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(140.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(l.t("Claude 自动互聊护栏上限", "Claude auto-relay cap")),
                             )
                             .child(
-                                segment(
-                                    "claude-perm-safe",
-                                    l.t("安全写入", "Safe write"),
-                                    claude_perm == ClaudeWritePermission::SafeWrite,
-                                )
-                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::SafeWrite))),
+                                segmented()
+                                    .child(
+                                        segment("claude-relay-1", "1", claude_relay_cap == 1)
+                                            .on_click(cx.listener(set_claude_relay_cap(1))),
+                                    )
+                                    .child(
+                                        segment("claude-relay-2", "2", claude_relay_cap == 2)
+                                            .on_click(cx.listener(set_claude_relay_cap(2))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-relay-3",
+                                            l.t("3（推荐）", "3 (rec)"),
+                                            claude_relay_cap == 3,
+                                        )
+                                        .on_click(cx.listener(set_claude_relay_cap(3))),
+                                    )
+                                    .child(
+                                        segment("claude-relay-5", "5", claude_relay_cap == 5)
+                                            .on_click(cx.listener(set_claude_relay_cap(5))),
+                                    )
+                                    .child(
+                                        segment("claude-relay-10", "10", claude_relay_cap == 10)
+                                            .on_click(cx.listener(set_claude_relay_cap(10))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-relay-0",
+                                            l.t("不限", "Unlimited"),
+                                            claude_relay_cap == 0,
+                                        )
+                                        .on_click(cx.listener(set_claude_relay_cap(0))),
+                                    ),
                             )
-                            .child(
-                                segment(
-                                    "claude-perm-edits",
-                                    l.t("仅改文件", "Edits only"),
-                                    claude_perm == ClaudeWritePermission::EditsOnly,
+                            .when_some(custom_claude_auto_relay_hint(claude_relay_cap, l), |d, hint| {
+                                d.child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme::p().TEXT_XS))
+                                        .text_color(c(theme::p().MUTED))
+                                        .child(hint),
                                 )
-                                .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::EditsOnly))),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t(
+                                "达到上限后会暂停 Claude 自动互聊并弹出「继续」按钮，防止无人值守跑飞；同时 90% 的 5 小时额度刹车始终生效。",
+                                "Reaching this cap pauses Claude auto-relay with a one-click Continue button while keeping the 90% five-hour quota brake active.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(l.t("写轮次命令权限", "Write-turn command permissions")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(
+                                segmented()
+                                    .child(
+                                        segment(
+                                            "claude-perm-full",
+                                            l.t("全权限（推荐）", "Full access (recommended)"),
+                                            claude_perm == ClaudeWritePermission::FullAccess,
+                                        )
+                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-perm-safe",
+                                            l.t("安全写入", "Safe write"),
+                                            claude_perm == ClaudeWritePermission::SafeWrite,
+                                        )
+                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::SafeWrite))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-perm-edits",
+                                            l.t("仅改文件", "Edits only"),
+                                            claude_perm == ClaudeWritePermission::EditsOnly,
+                                        )
+                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::EditsOnly))),
+                                    ),
                             ),
                     ),
             )
@@ -1523,10 +1662,10 @@ impl Workbench {
                 direct_row,
             ))
             .child(section(
-                l.t("Claude Code 权限与项目指令", "Claude Code permissions & instructions"),
+                l.t("Claude Code 执行模式、权限与护栏", "Claude Code mode, permissions & guardrails"),
                 Some(l.t(
-                    "控制写轮次里 Claude Code 的命令放行等级，以及是否向提示词注入项目规范文件。",
-                    "Control Claude Code command permissions during write turns and whether project instruction files are injected.",
+                    "选择 Claude 的本地运行方式、自动互聊轮次护栏、写轮次命令放行等级，以及项目规范与压缩策略。",
+                    "Configure Claude's local execution mode, auto-relay guardrail cap, write-turn permissions, project instructions, and compaction.",
                 )),
                 claude_row,
             ))
@@ -1918,6 +2057,89 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
 
 const IDLE_TIMEOUT_PRESETS: [u64; 4] = [180, 300, 600, 0];
 const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
+const CLAUDE_AUTO_RELAY_PRESETS: [u32; 6] = [1, 2, 3, 5, 10, 0];
+
+fn format_settings_vendor_quota_line(
+    v: Vendor,
+    q: &VendorQuotaSnapshot,
+    claude_mode: ClaudeExecutionMode,
+    l: Lang,
+) -> Option<(String, bool)> {
+    if q.available && !q.windows.is_empty() {
+        let parts: Vec<String> = q
+            .windows
+            .iter()
+            .map(|w| {
+                let lbl = match w.label.as_str() {
+                    "5h" => l.t("5小时", "5h"),
+                    "weekly" => l.t("每周", "weekly"),
+                    other => other,
+                };
+                format!("{lbl} {:.0}%", w.remaining_pct)
+            })
+            .collect();
+        return Some((
+            format!("{}：{}", l.t("剩余额度", "Quota"), parts.join(" · ")),
+            true,
+        ));
+    }
+    match (v, q.status.as_str()) {
+        (Vendor::Claude, "pending") => Some((
+            match claude_mode {
+                ClaudeExecutionMode::InteractivePty => l.t(
+                    "额度：待首轮对话后通过官方 statusLine 更新",
+                    "Quota: updates after first Claude turn via official statusLine",
+                ),
+                ClaudeExecutionMode::HeadlessPrint => l.t(
+                    "额度：待首轮对话后从本轮回报更新",
+                    "Quota: updates after first Claude turn from turn telemetry",
+                ),
+            }
+            .to_string(),
+            false,
+        )),
+        (Vendor::Codex, "custom_provider") => Some((
+            l.t(
+                "额度：自定义 API 服务商（无订阅额度）",
+                "Quota: custom API provider (no subscription quota)",
+            )
+            .to_string(),
+            false,
+        )),
+        (Vendor::Codex, "pending") => Some((
+            l.t(
+                "额度：待首轮对话后从本地会话日志更新",
+                "Quota: updates after first Codex turn from local session logs",
+            )
+            .to_string(),
+            false,
+        )),
+        _ => None,
+    }
+}
+
+fn claude_execution_mode_desc(mode: ClaudeExecutionMode, l: Lang) -> &'static str {
+    match mode {
+        ClaudeExecutionMode::InteractivePty => l.t(
+            "在本地 ConPTY 终端内运行未修改的原生交互式 claude.exe，原生支持 5 小时额度 statusLine 与自动压缩（推荐）。",
+            "Runs unmodified interactive claude.exe locally inside ConPTY for native 5h quota statusLine and native auto-compact (recommended).",
+        ),
+        ClaudeExecutionMode::HeadlessPrint => l.t(
+            "使用无头 `claude -p` 逐轮执行，作为 ConPTY 异常时的兼容回退路径。",
+            "Runs per-turn headless `claude -p` invocations as a compatibility fallback when ConPTY is unavailable.",
+        ),
+    }
+}
+
+fn custom_claude_auto_relay_hint(rounds: u32, l: Lang) -> Option<String> {
+    if CLAUDE_AUTO_RELAY_PRESETS.contains(&rounds) {
+        return None;
+    }
+    Some(match l {
+        Lang::Zh => format!("当前自定义：{rounds} 轮（来自 config.toml）"),
+        Lang::En => format!("Custom: {rounds} rounds (from config.toml)"),
+    })
+}
 
 fn claude_write_permission_desc(perm: ClaudeWritePermission, l: Lang) -> &'static str {
     match perm {
@@ -2023,5 +2245,90 @@ mod tests {
         assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::Zh).contains("非沙箱"));
         assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::En).contains("not a sandbox"));
         assert!(IDLE_TIMEOUT_PRESETS.contains(&600));
+    }
+
+    #[test]
+    fn settings_vendor_quota_handles_pending_as_muted_informational() {
+        let pending = VendorQuotaSnapshot {
+            available: false,
+            status: "pending".into(),
+            plan: String::new(),
+            fetched_at: String::new(),
+            windows: Vec::new(),
+            source: "Claude local telemetry".into(),
+            error: String::new(),
+        };
+        let (zh, live_zh) = format_settings_vendor_quota_line(
+            Vendor::Claude,
+            &pending,
+            ClaudeExecutionMode::InteractivePty,
+            Lang::Zh,
+        )
+        .unwrap();
+        assert!(!live_zh, "pending status should use muted tone, not live green or danger");
+        assert!(zh.contains("statusLine"));
+
+        let (en, live_en) = format_settings_vendor_quota_line(
+            Vendor::Claude,
+            &pending,
+            ClaudeExecutionMode::InteractivePty,
+            Lang::En,
+        )
+        .unwrap();
+        assert!(!live_en);
+        assert!(en.contains("statusLine"));
+
+        let (hp_zh, hp_live_zh) = format_settings_vendor_quota_line(
+            Vendor::Claude,
+            &pending,
+            ClaudeExecutionMode::HeadlessPrint,
+            Lang::Zh,
+        )
+        .unwrap();
+        assert!(!hp_live_zh);
+        assert!(!hp_zh.contains("statusLine"));
+        assert!(hp_zh.contains("本轮回报"));
+
+        let (hp_en, hp_live_en) = format_settings_vendor_quota_line(
+            Vendor::Claude,
+            &pending,
+            ClaudeExecutionMode::HeadlessPrint,
+            Lang::En,
+        )
+        .unwrap();
+        assert!(!hp_live_en);
+        assert!(!hp_en.contains("statusLine"));
+        assert!(hp_en.contains("turn telemetry"));
+
+        let (codex_en, codex_live) = format_settings_vendor_quota_line(
+            Vendor::Codex,
+            &pending,
+            ClaudeExecutionMode::InteractivePty,
+            Lang::En,
+        )
+        .unwrap();
+        assert!(!codex_live);
+        assert!(codex_en.contains("local session"));
+    }
+
+    #[test]
+    fn claude_execution_mode_and_auto_relay_helpers_cover_all_cases() {
+        for mode in [ClaudeExecutionMode::InteractivePty, ClaudeExecutionMode::HeadlessPrint] {
+            assert!(!claude_execution_mode_desc(mode, Lang::Zh).is_empty());
+            assert!(!claude_execution_mode_desc(mode, Lang::En).is_empty());
+        }
+        assert!(claude_execution_mode_desc(ClaudeExecutionMode::InteractivePty, Lang::Zh).contains("ConPTY"));
+        for r in CLAUDE_AUTO_RELAY_PRESETS {
+            assert_eq!(custom_claude_auto_relay_hint(r, Lang::Zh), None);
+            assert_eq!(custom_claude_auto_relay_hint(r, Lang::En), None);
+        }
+        assert_eq!(
+            custom_claude_auto_relay_hint(7, Lang::Zh).as_deref(),
+            Some("当前自定义：7 轮（来自 config.toml）")
+        );
+        assert_eq!(
+            custom_claude_auto_relay_hint(7, Lang::En).as_deref(),
+            Some("Custom: 7 rounds (from config.toml)")
+        );
     }
 }

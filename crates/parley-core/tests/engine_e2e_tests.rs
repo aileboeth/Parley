@@ -1471,3 +1471,295 @@ async fn p0_legacy_delegate_passes_extra_cmds_default_zero_timeout_and_distingui
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn delegate_acquires_claude_semaphore_before_slot_lock_and_headless_api_key_clears_cache() {
+    use std::sync::Mutex;
+
+    use parley_core::config::ClaudeExecutionMode;
+    use parley_core::models::GlobalSettingsUpdate;
+    use parley_core::runners::QuotaObservation;
+    use parley_core::usage::{
+        claude_quota_cache_path, write_claude_quota_cache, ClaudeQuotaCache,
+        ClaudeQuotaWindowCache,
+    };
+
+    struct QuotaScriptRunner {
+        next_quota: Arc<Mutex<Option<QuotaObservation>>>,
+        delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl VendorRunner for QuotaScriptRunner {
+        fn vendor(&self) -> Vendor {
+            Vendor::Claude
+        }
+        fn detect(&self) -> VendorDiagnostic {
+            VendorDiagnostic {
+                vendor: Vendor::Claude,
+                available: true,
+                binary: "mock-claude.exe".to_string(),
+                hint: String::new(),
+                claude_home: None,
+                auth_initialized: Some(true),
+                login_command: None,
+                uses_user_config_toml: None,
+                configured_model: None,
+                model_provider: None,
+                model_reasoning_effort: None,
+                isolated_from_ide: Some(true),
+                auth_method: None,
+                plan_tier: None,
+            }
+        }
+        fn run_turn(&self, req: &TurnRequest) -> parley_core::Result<TurnResult> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let d = self.delay_ms.load(Ordering::SeqCst);
+            if d > 0 {
+                std::thread::sleep(Duration::from_millis(d));
+            }
+            if let Some(parent) = req.log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&req.log_path, "{}\n");
+            let quota = *self.next_quota.lock().unwrap();
+            Ok(TurnResult {
+                ok: true,
+                exit_code: 0,
+                session_id: "sid_claude_q".to_string(),
+                raw_text: "done".to_string(),
+                structured: Some(json!({
+                    "status": "done",
+                    "summary": "ok",
+                    "changed_files": [],
+                    "questions": [],
+                    "notes": ""
+                })),
+                quota,
+                duration_sec: 0.05,
+                ..Default::default()
+            })
+        }
+        fn cleanup_session(&self, sid: &str, _wt: Option<&Path>) -> CleanupResult {
+            CleanupResult {
+                cleaned: true,
+                reason: String::new(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let parley_home = tmp.path().join("parley-home");
+    let mut cfg = ParleyConfig::new(parley_home.clone());
+    cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+
+    let next_quota = Arc::new(Mutex::new(None));
+    let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    runners.insert(
+        Vendor::Claude,
+        Arc::new(QuotaScriptRunner {
+            next_quota: next_quota.clone(),
+            delay_ms: delay_ms.clone(),
+            started: started.clone(),
+        }),
+    );
+    let engine = ParleyEngine::with_runners(cfg, runners).unwrap();
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let resets_at = now_secs + 3600;
+
+    // 1. Seed a 95% subscription quota reading (both disk cache and in-memory).
+    write_claude_quota_cache(
+        &parley_home,
+        &ClaudeQuotaCache {
+            updated_at: "2026-12-15T12:00:00Z".to_string(),
+            observed_at: now_secs,
+            source: "statusline".to_string(),
+            plan: "Pro".to_string(),
+            five_hour: Some(ClaudeQuotaWindowCache {
+                used_percentage: 95.0,
+                resets_at,
+                observed_at: now_secs,
+            }),
+            seven_day: None,
+        },
+    )
+    .unwrap();
+    let seeded = engine.sync_claude_quota_from_cache().unwrap();
+    assert!((seeded.five_hour_end - 0.95).abs() < 1e-6);
+
+    // 2. A lower reading with resets_at == 0 MUST NOT overwrite 0.95 or wipe resets_at.
+    *next_quota.lock().unwrap() = Some(QuotaObservation {
+        five_hour_start: 0.40,
+        five_hour_end: 0.40,
+        resets_at: 0,
+        observed_at: now_secs + 5,
+    });
+    let j_zero = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Claude],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "check resets_at==0 monotonicity".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+    let _ = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: j_zero.job_ids,
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    let after_zero = engine.sync_claude_quota_from_cache().unwrap();
+    assert!(
+        (after_zero.five_hour_end - 0.95).abs() < 1e-6 && after_zero.resets_at == resets_at,
+        "resets_at==0 lower reading must preserve 0.95 and resets_at, got {after_zero:?}"
+    );
+
+    // 3. In HeadlessPrint mode, a successful API-key turn (`quota: None`) deletes the persisted
+    //    claude-quota-cache.json so an immediate sync_claude_quota_from_cache() stays None!
+    *next_quota.lock().unwrap() = None;
+    let j_api = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Claude],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "api key clear".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+    let _ = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: j_api.job_ids,
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !claude_quota_cache_path(&parley_home).exists(),
+        "HeadlessPrint successful API-key turn must delete claude-quota-cache.json"
+    );
+    assert!(
+        engine.sync_claude_quota_from_cache().is_none(),
+        "sync_claude_quota_from_cache must NOT resurrect deleted subscription cache"
+    );
+
+    // 4. Stale-epoch turn finishing after `isolate_claude_home` switch must NOT resurrect quota!
+    *next_quota.lock().unwrap() = Some(QuotaObservation {
+        five_hour_start: 0.94,
+        five_hour_end: 0.94,
+        resets_at,
+        observed_at: now_secs + 10,
+    });
+    delay_ms.store(250, Ordering::SeqCst);
+    let before_runs = started.load(Ordering::SeqCst);
+    let j_stale = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Claude],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "in-flight across home switch".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+    // Wait until runner.run_turn has started (old epoch captured), then switch Claude home.
+    let wait_start = std::time::Instant::now() + Duration::from_secs(3);
+    while started.load(Ordering::SeqCst) == before_runs && std::time::Instant::now() < wait_start {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    engine
+        .update_settings(GlobalSettingsUpdate {
+            isolate_claude_home: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: j_stale.job_ids,
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !claude_quota_cache_path(&parley_home).exists(),
+        "stale-epoch turn finishing after home switch must NOT write claude-quota-cache.json"
+    );
+    assert!(
+        engine.sync_claude_quota_from_cache().is_none(),
+        "stale-epoch turn finishing after home switch must NOT populate in-memory claude_quota"
+    );
+
+    // 5. run_delegate_task acquires claude_exec_semaphore BEFORE slot_lock (no repo starvation):
+    //    holding the global Claude semaphore must NOT block acquiring repo's slot lock, and
+    //    cancelling the queued delegate job must cancel cleanly without entering run_turn.
+    delay_ms.store(0, Ordering::SeqCst);
+    let runs_before_del = started.load(Ordering::SeqCst);
+    let held_sem = engine.claude_exec_semaphore().try_acquire_owned().unwrap();
+    let del = engine
+        .submit_delegate(DelegateRequest {
+            vendor: Vendor::Claude,
+            repo_path: repo.to_string_lossy().to_string(),
+            task: "wait behind global semaphore".to_string(),
+            user_verbatim: String::new(),
+            job_id: None,
+            base_branch: None,
+            allowed_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        runs_before_del,
+        "delegate must wait on claude_exec_semaphore"
+    );
+    // Cancel while queued on semaphore -> transitions cleanly to Cancelled without holding slot_lock.
+    let _ = engine.cancel_job(&del.job_id).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut is_cancelled = false;
+    while std::time::Instant::now() < deadline {
+        let d = engine.get_job_detail(&del.job_id, 5).unwrap();
+        if d.job.status == JobStatus::Cancelled {
+            is_cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(is_cancelled, "queued Claude delegate must cancel cleanly");
+    assert_eq!(started.load(Ordering::SeqCst), runs_before_del);
+    drop(held_sem);
+
+    engine.shutdown().await;
+}

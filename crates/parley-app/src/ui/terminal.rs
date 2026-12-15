@@ -2,6 +2,7 @@
 //! snapshots on a cell grid and sends keystrokes back. Printable text arrives through the
 //! platform input handler (so Chinese IMEs work); keys with control meaning are encoded here.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -10,14 +11,16 @@ use gpui::{
     CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    ShapedLine, SharedString, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    ScrollHandle, ShapedLine, SharedString, Subscription, Task, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window,
 };
 use parley_core::{
-    ParleyConfig, TermColor, TerminalEvent, TerminalScreenSnapshot, TerminalSpawnRequest, Vendor,
+    runners::claude_pty::ClaudePtySnapshot, ParleyConfig, TermColor, TerminalEvent,
+    TerminalScreenSnapshot, TerminalSpawnRequest, Vendor,
 };
 
-use super::components::{button, button_icon, icon, tip, BtnKind};
+use super::components::{brand, button, button_icon, icon, tip, BtnKind};
+use super::format;
 use super::i18n::Lang;
 use super::theme::{self, c};
 use crate::host::ParleyHost;
@@ -643,6 +646,135 @@ struct TerminalTab {
     _sub: Subscription,
 }
 
+/// Read-only snapshot of an active managed agent ConPTY screen (e.g. Claude interactive ConPTY)
+/// surfaced as a non-interactive tab inside the terminal drawer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlyPtyPreview {
+    pub key: String,
+    pub label: SharedString,
+    pub subtitle: SharedString,
+    pub alive: bool,
+    pub screen_lines: Vec<String>,
+    pub updated_at: SharedString,
+}
+
+pub fn claude_pty_preview_key(session_id: &str) -> String {
+    format!("claude-pty:{}", session_id.trim())
+}
+
+/// Map live `ClaudePtySnapshot` items from `ParleyEngine::active_claude_pty_snapshots()` into
+/// read-only preview tabs, placing the currently open room's Claude session first.
+pub fn read_only_previews_from_claude_snapshots(
+    mut snapshots: Vec<ClaudePtySnapshot>,
+    active_room_session_id: Option<&str>,
+    l: Lang,
+) -> Vec<ReadOnlyPtyPreview> {
+    let active_sid = active_room_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    snapshots.sort_by(|a, b| {
+        let a_here = active_sid == Some(a.session_id.as_str());
+        let b_here = active_sid == Some(b.session_id.as_str());
+        b_here
+            .cmp(&a_here)
+            .then_with(|| b.alive.cmp(&a.alive))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    let mut non_current_folder_counts: HashMap<String, usize> = HashMap::new();
+    for snap in &snapshots {
+        if active_sid != Some(snap.session_id.as_str()) {
+            let folder = format::repo_name(&snap.cwd);
+            if !folder.is_empty() {
+                *non_current_folder_counts.entry(folder).or_insert(0) += 1;
+            }
+        }
+    }
+    snapshots
+        .into_iter()
+        .map(|snap| {
+            let is_here = active_sid == Some(snap.session_id.as_str());
+            let short_sid: String = snap.session_id.chars().take(8).collect();
+            let folder = format::repo_name(&snap.cwd);
+            let label = if is_here {
+                l.t("Claude PTY · 当前群", "Claude PTY · Room").to_string()
+            } else if !folder.is_empty() {
+                if non_current_folder_counts.get(&folder).copied().unwrap_or(0) > 1
+                    && !short_sid.is_empty()
+                {
+                    format!("Claude PTY · {folder} · {short_sid}")
+                } else {
+                    format!("Claude PTY · {folder}")
+                }
+            } else if !short_sid.is_empty() {
+                format!("Claude PTY · {short_sid}")
+            } else {
+                "Claude PTY".to_string()
+            };
+            let mut sub_parts = Vec::new();
+            if !snap.model.trim().is_empty() {
+                sub_parts.push(snap.model.trim().to_string());
+            }
+            if !snap.cwd.trim().is_empty() {
+                sub_parts.push(snap.cwd.trim().to_string());
+            }
+            if !short_sid.is_empty() {
+                sub_parts.push(short_sid);
+            }
+            let updated_at = {
+                let formatted = format::when(&snap.updated_at);
+                if formatted.is_empty() {
+                    snap.updated_at
+                } else {
+                    formatted
+                }
+            };
+            ReadOnlyPtyPreview {
+                key: claude_pty_preview_key(&snap.session_id),
+                label: label.into(),
+                subtitle: sub_parts.join(" · ").into(),
+                alive: snap.alive,
+                screen_lines: snap.screen_lines,
+                updated_at: updated_at.into(),
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActiveTerminalTab {
+    Interactive(usize),
+    ReadOnly(String),
+}
+
+fn reconcile_active_terminal_tab(
+    current: &ActiveTerminalTab,
+    interactive_len: usize,
+    readonly_keys: &[String],
+) -> ActiveTerminalTab {
+    match current {
+        ActiveTerminalTab::Interactive(ix) => {
+            if *ix < interactive_len {
+                ActiveTerminalTab::Interactive(*ix)
+            } else if interactive_len > 0 {
+                ActiveTerminalTab::Interactive(interactive_len - 1)
+            } else if let Some(first_ro) = readonly_keys.first() {
+                ActiveTerminalTab::ReadOnly(first_ro.clone())
+            } else {
+                ActiveTerminalTab::Interactive(0)
+            }
+        }
+        ActiveTerminalTab::ReadOnly(key) => {
+            if readonly_keys.iter().any(|k| k == key) {
+                ActiveTerminalTab::ReadOnly(key.clone())
+            } else if let Some(first_ro) = readonly_keys.first() {
+                ActiveTerminalTab::ReadOnly(first_ro.clone())
+            } else {
+                ActiveTerminalTab::Interactive(interactive_len.saturating_sub(1))
+            }
+        }
+    }
+}
+
 fn default_shell_cwd(cfg: &ParleyConfig) -> PathBuf {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -659,7 +791,9 @@ pub struct TerminalPanel {
     lang: Lang,
     focus_handle: FocusHandle,
     tabs: Vec<TerminalTab>,
-    active: usize,
+    readonly_previews: Vec<ReadOnlyPtyPreview>,
+    readonly_scroll: ScrollHandle,
+    active_tab: ActiveTerminalTab,
     error: Option<SharedString>,
     _events: Task<()>,
 }
@@ -701,19 +835,70 @@ impl TerminalPanel {
             lang,
             focus_handle: cx.focus_handle(),
             tabs: Vec::new(),
-            active: 0,
+            readonly_previews: Vec::new(),
+            readonly_scroll: ScrollHandle::new(),
+            active_tab: ActiveTerminalTab::Interactive(0),
             error: None,
             _events: events,
         }
     }
 
-    /// Give keyboard focus to the visible tab, or the panel container if no tab is open yet.
+    /// Give keyboard focus to the visible interactive tab, or the panel container when showing a
+    /// read-only preview or empty state.
     pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            window.focus(&tab.view.focus_handle(cx), cx);
-        } else {
-            window.focus(&self.focus_handle, cx);
+        if let ActiveTerminalTab::Interactive(ix) = self.active_tab {
+            if let Some(tab) = self.tabs.get(ix) {
+                window.focus(&tab.view.focus_handle(cx), cx);
+                return;
+            }
         }
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Update the list of read-only managed PTY previews (e.g. live Claude ConPTY sessions)
+    /// without interrupting interactive shells. Returns `true` when the preview list changed.
+    pub fn sync_readonly_previews(
+        &mut self,
+        previews: Vec<ReadOnlyPtyPreview>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.readonly_previews == previews {
+            return false;
+        }
+        self.readonly_previews = previews;
+        let keys: Vec<String> = self.readonly_previews.iter().map(|p| p.key.clone()).collect();
+        self.active_tab = reconcile_active_terminal_tab(&self.active_tab, self.tabs.len(), &keys);
+        cx.notify();
+        true
+    }
+
+    pub fn has_readonly_preview(&self, key: &str) -> bool {
+        self.readonly_previews.iter().any(|p| p.key == key)
+    }
+
+    /// Select a read-only preview tab by `key` if present.
+    pub fn open_readonly_preview(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.readonly_previews.iter().any(|p| p.key == key) {
+            self.active_tab = ActiveTerminalTab::ReadOnly(key.to_string());
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select the first available read-only preview tab (already sorted with the active room first).
+    pub fn open_first_readonly_preview(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(first) = self.readonly_previews.first().map(|p| p.key.clone()) else {
+            return false;
+        };
+        self.active_tab = ActiveTerminalTab::ReadOnly(first);
+        cx.notify();
+        true
+    }
+
+    pub fn readonly_preview_count(&self) -> usize {
+        self.readonly_previews.len()
     }
 
     pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
@@ -760,7 +945,7 @@ impl TerminalPanel {
                 });
                 window.focus(&view.focus_handle(cx), cx);
                 self.tabs.push(TerminalTab { view, _sub: sub });
-                self.active = self.tabs.len() - 1;
+                self.active_tab = ActiveTerminalTab::Interactive(self.tabs.len() - 1);
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string().into()),
@@ -775,8 +960,14 @@ impl TerminalPanel {
         let tab = self.tabs.remove(ix);
         let id = tab.view.read(cx).session_id.clone();
         let _ = cx.global::<ParleyHost>().terminals().kill(&id);
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
+        let ro_keys: Vec<String> = self.readonly_previews.iter().map(|p| p.key.clone()).collect();
+        if let ActiveTerminalTab::Interactive(cur) = self.active_tab {
+            let adjusted = if cur > ix { cur - 1 } else { cur };
+            self.active_tab = reconcile_active_terminal_tab(
+                &ActiveTerminalTab::Interactive(adjusted),
+                self.tabs.len(),
+                &ro_keys,
+            );
         }
         cx.notify();
     }
@@ -789,9 +980,11 @@ impl TerminalPanel {
     }
 
     fn on_screen(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            if tab.view.read(cx).session_id == session_id {
-                tab.view.update(cx, |_, cx| cx.notify());
+        if let ActiveTerminalTab::Interactive(ix) = self.active_tab {
+            if let Some(tab) = self.tabs.get(ix) {
+                if tab.view.read(cx).session_id == session_id {
+                    tab.view.update(cx, |_, cx| cx.notify());
+                }
             }
         }
     }
@@ -837,7 +1030,7 @@ impl Render for TerminalPanel {
             .border_color(c(theme::p().BORDER));
         for (ix, tab) in self.tabs.iter().enumerate() {
             let v = tab.view.read(cx);
-            let on = ix == self.active;
+            let on = self.active_tab == ActiveTerminalTab::Interactive(ix);
             let exited = v.exited.is_some();
             tabs = tabs.child(
                 div()
@@ -850,7 +1043,7 @@ impl Render for TerminalPanel {
                     .when(on, |d| d.border_b_2().border_color(c(theme::p().INK)).text_color(c(theme::p().TEXT)).font_weight(FontWeight::MEDIUM))
                     .when(!on, |d| d.text_color(c(theme::p().MUTED)).hover(|s| s.text_color(c(theme::p().TEXT))))
                     .on_click(cx.listener(move |p, _, window, cx| {
-                        p.active = ix;
+                        p.active_tab = ActiveTerminalTab::Interactive(ix);
                         if let Some(t) = p.tabs.get(ix) {
                             window.focus(&t.view.focus_handle(cx), cx);
                         }
@@ -875,6 +1068,42 @@ impl Render for TerminalPanel {
                     ),
             );
         }
+        for (rix, ro) in self.readonly_previews.iter().enumerate() {
+            let on = matches!(&self.active_tab, ActiveTerminalTab::ReadOnly(k) if k == &ro.key);
+            let ro_key = ro.key.clone();
+            tabs = tabs.child(
+                div()
+                    .id(("term-ro-tab", rix))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pb(px(8.))
+                    .cursor_pointer()
+                    .when(on, |d| d.border_b_2().border_color(c(theme::p().INK)).text_color(c(theme::p().TEXT)).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.text_color(c(theme::p().MUTED)).hover(|s| s.text_color(c(theme::p().TEXT))))
+                    .on_click(cx.listener(move |p, _, window, cx| {
+                        p.active_tab = ActiveTerminalTab::ReadOnly(ro_key.clone());
+                        window.focus(&p.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .when(ro.key.starts_with("claude-pty:"), |d| d.child(brand(Vendor::Claude, 13.)))
+                    .when(!ro.key.starts_with("claude-pty:"), |d| {
+                        d.child(icon("eye", 13., if on { theme::p().TEXT } else { theme::p().ICON }))
+                    })
+                    .child(ro.label.clone())
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(c(theme::p().SEGMENT_BG))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .font_weight(FontWeight::NORMAL)
+                            .child(l.t("只读", "read-only")),
+                    ),
+            );
+        }
         tabs = tabs.child(
             div()
                 .id("term-new-shell-tab")
@@ -895,10 +1124,11 @@ impl Render for TerminalPanel {
                 .child(l.t("新建终端", "New shell")),
         );
 
-        let body = match self.tabs.get(self.active).map(|t| t.view.clone()) {
-            Some(view) => {
+        let body = match &self.active_tab {
+            ActiveTerminalTab::Interactive(ix) if *ix < self.tabs.len() => {
+                let view = self.tabs[*ix].view.clone();
                 let exited = view.read(cx).exited;
-                let active = self.active;
+                let active = *ix;
                 div()
                     .relative()
                     .flex_1()
@@ -937,7 +1167,103 @@ impl Render for TerminalPanel {
                     })
                     .into_any_element()
             }
-            None => div()
+            ActiveTerminalTab::ReadOnly(key)
+                if self.readonly_previews.iter().any(|p| &p.key == key) =>
+            {
+                let preview = self
+                    .readonly_previews
+                    .iter()
+                    .find(|p| &p.key == key)
+                    .expect("preview exists")
+                    .clone();
+                let copy_text = preview.screen_lines.join("\r\n");
+                let mut lines_col = div()
+                    .flex()
+                    .flex_col()
+                    .min_w_full()
+                    .p(px(10.))
+                    .font_family(theme::p().FONT_MONO)
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(c(theme::p().TEXT));
+                if preview.screen_lines.is_empty() {
+                    lines_col = lines_col.child(
+                        div()
+                            .font_family(theme::p().FONT_UI)
+                            .text_color(c(theme::p().MUTED))
+                            .child(l.t("暂无屏幕输出。", "No screen output yet.")),
+                    );
+                } else {
+                    for line in &preview.screen_lines {
+                        lines_col = lines_col.child(
+                            div()
+                                .whitespace_nowrap()
+                                .child(if line.is_empty() { " ".to_string() } else { line.clone() }),
+                        );
+                    }
+                }
+                let scroll = self.readonly_scroll.clone();
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .mt(px(12.))
+                    .rounded(px(theme::p().R_CARD))
+                    .border_1()
+                    .border_color(c(theme::p().BORDER))
+                    .bg(c(theme::p().BG))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_b_1()
+                            .border_color(c(theme::p().BORDER_SOFT))
+                            .bg(c(theme::p().SUBTLE))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .font_family(theme::p().FONT_MONO)
+                                    .child(preview.subtitle),
+                            )
+                            .child(div().flex_none().child(if preview.alive {
+                                l.t("运行中 · 只读预览", "Live · read-only")
+                            } else {
+                                l.t("已停止 · 只读预览", "Stopped · read-only")
+                            }))
+                            .when(!preview.updated_at.is_empty(), |d| {
+                                d.child(div().flex_none().font_family(theme::p().FONT_MONO).child(preview.updated_at))
+                            })
+                            .child(
+                                button_icon("term-ro-copy", "copy", l.t("复制屏幕", "Copy screen"), BtnKind::Secondary)
+                                    .h(px(22.))
+                                    .text_size(px(theme::p().TEXT_XS))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("term-ro-scroll")
+                            .track_scroll(&scroll)
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_scroll()
+                            .child(lines_col),
+                    )
+                    .into_any_element()
+            }
+            _ => div()
                 .flex_1()
                 .flex()
                 .flex_col()
@@ -963,6 +1289,7 @@ impl Render for TerminalPanel {
                 .into_any_element(),
         };
 
+        let has_any_tab = !self.tabs.is_empty() || !self.readonly_previews.is_empty();
         div()
             .key_context("TerminalPanel")
             .track_focus(&self.focus_handle)
@@ -970,8 +1297,133 @@ impl Render for TerminalPanel {
             .flex()
             .flex_col()
             .size_full()
-            .when(!self.tabs.is_empty(), |d| d.child(tabs))
+            .when(has_any_tab, |d| d.child(tabs))
             .when_some(self.error.clone(), |d, e| d.child(div().py(px(6.)).text_color(c(theme::p().RED_TEXT)).child(e)))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_active_terminal_tab_handles_interactive_and_readonly_transitions() {
+        let ro_keys = vec!["claude-1".to_string(), "claude-2".to_string()];
+
+        // Keep valid interactive selection.
+        assert_eq!(
+            reconcile_active_terminal_tab(&ActiveTerminalTab::Interactive(1), 2, &ro_keys),
+            ActiveTerminalTab::Interactive(1)
+        );
+
+        // When last interactive tab closes and read-only previews exist, fall back to first preview.
+        assert_eq!(
+            reconcile_active_terminal_tab(&ActiveTerminalTab::Interactive(0), 0, &ro_keys),
+            ActiveTerminalTab::ReadOnly("claude-1".to_string())
+        );
+
+        // Keep active read-only preview across refreshes.
+        assert_eq!(
+            reconcile_active_terminal_tab(
+                &ActiveTerminalTab::ReadOnly("claude-2".to_string()),
+                1,
+                &ro_keys
+            ),
+            ActiveTerminalTab::ReadOnly("claude-2".to_string())
+        );
+
+        // When active read-only preview disappears, fall back cleanly to remaining preview or interactive tab.
+        assert_eq!(
+            reconcile_active_terminal_tab(
+                &ActiveTerminalTab::ReadOnly("claude-gone".to_string()),
+                2,
+                &[]
+            ),
+            ActiveTerminalTab::Interactive(1)
+        );
+    }
+
+    #[test]
+    fn claude_pty_snapshots_map_prioritizes_active_room_session() {
+        let snaps = vec![
+            ClaudePtySnapshot {
+                session_id: "aaaa1111-0000".into(),
+                cwd: r"D:\repos\other".into(),
+                model: "sonnet".into(),
+                alive: true,
+                screen_lines: vec!["other line".into()],
+                updated_at: "2026-12-15T07:30:00Z".into(),
+            },
+            ClaudePtySnapshot {
+                session_id: "bbbb2222-9999".into(),
+                cwd: r"D:\repos\parley".into(),
+                model: "opus".into(),
+                alive: true,
+                screen_lines: vec!["room line".into()],
+                updated_at: "2026-12-15T07:31:00Z".into(),
+            },
+        ];
+
+        let previews = read_only_previews_from_claude_snapshots(
+            snaps,
+            Some("bbbb2222-9999"),
+            Lang::Zh,
+        );
+        assert_eq!(previews.len(), 2);
+        assert_eq!(previews[0].key, claude_pty_preview_key("bbbb2222-9999"));
+        assert_eq!(previews[0].label.as_ref(), "Claude PTY · 当前群");
+        assert!(previews[0].subtitle.contains("opus"));
+        assert!(previews[0].subtitle.contains("parley"));
+        assert_eq!(previews[1].label.as_ref(), "Claude PTY · other");
+    }
+
+    #[test]
+    fn claude_pty_snapshots_disambiguate_duplicate_non_current_repo_labels() {
+        let snaps = vec![
+            ClaudePtySnapshot {
+                session_id: "aaaa1111-0000".into(),
+                cwd: r"D:\repos\shared".into(),
+                model: "sonnet".into(),
+                alive: true,
+                screen_lines: vec![],
+                updated_at: "2026-12-15T07:30:00Z".into(),
+            },
+            ClaudePtySnapshot {
+                session_id: "bbbb2222-9999".into(),
+                cwd: r"D:\repos\shared".into(),
+                model: "opus".into(),
+                alive: true,
+                screen_lines: vec![],
+                updated_at: "2026-12-15T07:31:00Z".into(),
+            },
+            ClaudePtySnapshot {
+                session_id: "cccc3333-8888".into(),
+                cwd: r"D:\repos\unique".into(),
+                model: "sonnet".into(),
+                alive: true,
+                screen_lines: vec![],
+                updated_at: "2026-12-15T07:32:00Z".into(),
+            },
+            ClaudePtySnapshot {
+                session_id: "dddd4444-7777".into(),
+                cwd: r"D:\repos\shared".into(),
+                model: "opus".into(),
+                alive: true,
+                screen_lines: vec![],
+                updated_at: "2026-12-15T07:33:00Z".into(),
+            },
+        ];
+
+        let previews = read_only_previews_from_claude_snapshots(
+            snaps,
+            Some("dddd4444-7777"),
+            Lang::En,
+        );
+        assert_eq!(previews.len(), 4);
+        assert_eq!(previews[0].label.as_ref(), "Claude PTY · Room");
+        assert_eq!(previews[1].label.as_ref(), "Claude PTY · shared · aaaa1111");
+        assert_eq!(previews[2].label.as_ref(), "Claude PTY · shared · bbbb2222");
+        assert_eq!(previews[3].label.as_ref(), "Claude PTY · unique");
     }
 }

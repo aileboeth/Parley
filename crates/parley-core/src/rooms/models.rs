@@ -338,6 +338,10 @@ pub struct RoomMemberRecord {
     pub last_state_fingerprint: String,
     #[serde(default)]
     pub last_active_at: Option<String>,
+    /// Frozen L1 system prompt captured when `native_session_id` was created, reused verbatim
+    /// across resumed turns so `--append-system-prompt` never drifts mid-session.
+    #[serde(default)]
+    pub frozen_system_prompt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

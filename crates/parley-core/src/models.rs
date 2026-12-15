@@ -301,6 +301,10 @@ pub struct SettingsSnapshot {
     pub claude_autocompact_tokens: u64,
     #[serde(default = "default_true")]
     pub claude_inherit_user_mcp_and_skills: bool,
+    #[serde(default = "crate::config::default_claude_execution_mode")]
+    pub claude_execution_mode: crate::config::ClaudeExecutionMode,
+    #[serde(default = "crate::config::default_claude_auto_relay_max_rounds")]
+    pub claude_auto_relay_max_rounds: u32,
 }
 
 fn default_agy_window() -> u64 {
@@ -364,6 +368,10 @@ pub struct GlobalSettingsUpdate {
     pub claude_autocompact_tokens: Option<u64>,
     #[serde(default)]
     pub claude_inherit_user_mcp_and_skills: Option<bool>,
+    #[serde(default)]
+    pub claude_execution_mode: Option<crate::config::ClaudeExecutionMode>,
+    #[serde(default)]
+    pub claude_auto_relay_max_rounds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -924,7 +932,7 @@ pub struct QuotaWindow {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VendorQuotaSnapshot {
     pub available: bool,
-    /// `"ok"` | `"custom_provider"` | `"no_proxy"` | `"rate_limited"` | `"signed_out"` | `"unavailable"` | `"error"`
+    /// `"ok"` | `"pending"` | `"custom_provider"` | `"unavailable"` | `"error"`
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -937,6 +945,15 @@ pub struct VendorQuotaSnapshot {
     pub source: String,
     #[serde(default)]
     pub error: String,
+}
+
+/// Room paused because Claude reached the configured auto-relay round cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRelayCapPauseState {
+    pub room_id: String,
+    pub rounds: u32,
+    pub cap: u32,
+    pub write: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

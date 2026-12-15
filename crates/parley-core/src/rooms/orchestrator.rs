@@ -3,24 +3,27 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedSemaphorePermit,
+    RwLock as AsyncRwLock, Semaphore,
+};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::config::{
     normalize_path, repo_config_trust, repo_slug, strip_verbatim_prefix, to_posix_string,
-    ParleyConfig, RepoConfig,
+    ClaudeExecutionMode, ParleyConfig, RepoConfig,
 };
 use crate::diff_parser::parse_unified_diff;
 use crate::engine::{
     build_write_extra_allowed_cmds, format_turn_timeout_error_for_engine,
-    resolve_effective_req_timeout_sec, ParleyEngine,
+    resolve_effective_req_timeout_sec, EngineInner, ParleyEngine,
 };
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_room_stream_line, RoomStreamChunk};
@@ -35,8 +38,8 @@ use crate::git_ops::{
     worktree_fingerprint, WorktreeManager,
 };
 use crate::models::{
-    BrokenSlotInfo, CleanupResult, JobKind, MergePreview, MergeResult, PausedGitOp,
-    RoomWorkspaceHealth, SlotRecoveryResult, StructuredDiff, UnblockAction, Vendor,
+    AutoRelayCapPauseState, BrokenSlotInfo, CleanupResult, JobKind, MergePreview, MergeResult,
+    PausedGitOp, RoomWorkspaceHealth, SlotRecoveryResult, StructuredDiff, UnblockAction, Vendor,
 };
 use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason};
 use crate::rooms::models::{
@@ -1156,8 +1159,95 @@ fn clear_member_session_local(member: &mut RoomMemberRecord) {
     member.native_session_id.clear();
     member.session_cwd.clear();
     member.last_state_fingerprint.clear();
+    member.frozen_system_prompt.clear();
     member.last_turn_context_tokens = 0;
     member.turn_count = 0;
+}
+
+type ClaudeSemaphoreEntry = (Weak<EngineInner>, Arc<Semaphore>);
+
+fn engine_claude_semaphores() -> &'static Mutex<HashMap<usize, ClaudeSemaphoreEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, ClaudeSemaphoreEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop-safe countdown barrier that synchronizes pre-turn workspace snapshots across parallel
+/// read-only siblings sharing one repository/folder, so no sibling's AI process can mutate the
+/// workspace while another sibling is still capturing its pre-turn baseline.
+struct BatchSnapshotGate {
+    remaining: AtomicUsize,
+    notify: Notify,
+}
+
+impl BatchSnapshotGate {
+    fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicUsize::new(count),
+            notify: Notify::new(),
+        })
+    }
+}
+
+struct BatchSnapshotParticipant {
+    gate: Arc<BatchSnapshotGate>,
+    arrived: bool,
+}
+
+impl BatchSnapshotParticipant {
+    fn new(gate: Arc<BatchSnapshotGate>) -> Self {
+        Self {
+            gate,
+            arrived: false,
+        }
+    }
+
+    fn mark_arrived(&mut self) {
+        if !self.arrived {
+            self.arrived = true;
+            if self.gate.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.gate.notify.notify_waiters();
+            }
+        }
+    }
+
+    async fn arrive_and_wait(mut self, cancel: &AtomicBool, max_wait: Duration) {
+        self.mark_arrived();
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.gate.remaining.load(Ordering::SeqCst) == 0 || cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let notified = self.gate.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.gate.remaining.load(Ordering::SeqCst) == 0 || cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let step = (deadline - now).min(Duration::from_millis(25));
+            let _ = tokio::time::timeout(step, notified).await;
+        }
+    }
+}
+
+impl Drop for BatchSnapshotParticipant {
+    fn drop(&mut self) {
+        self.mark_arrived();
+    }
+}
+
+/// Optional locks / barrier pre-acquired by `run_room_orchestration` in strict canonical order
+/// (`member_lock` -> `claude_exec_sem` -> `direct_repo_rwlock(read)`) for a parallel Read-Only
+/// batch on a shared folder so a write-preferring `RwLock` writer cannot wedge between siblings.
+#[derive(Default)]
+struct PreAcquiredTurnResources {
+    member_guard: Option<OwnedMutexGuard<()>>,
+    claude_permit: Option<OwnedSemaphorePermit>,
+    direct_read_guard: Option<Arc<OwnedRwLockReadGuard<()>>>,
+    snapshot_gate: Option<BatchSnapshotParticipant>,
 }
 
 /// Human-readable explanation for typed native-session failures surfaced on the message card.
@@ -2769,6 +2859,64 @@ impl ParleyEngine {
             .clone()
     }
 
+    /// Global per-engine Claude execution semaphore (1 permit) shared across all rooms,
+    /// turns, and compactions so at most 1 Claude subprocess runs on the account at once.
+    pub fn claude_exec_semaphore(&self) -> Arc<Semaphore> {
+        let ptr = Arc::as_ptr(&self.inner) as usize;
+        let mut map = engine_claude_semaphores()
+            .lock()
+            .expect("claude_exec_semaphore lock");
+        if let Some((weak, sem)) = map.get(&ptr) {
+            if weak.strong_count() > 0 {
+                return sem.clone();
+            }
+        }
+        map.retain(|_, (w, _)| w.strong_count() > 0);
+        let sem = Arc::new(Semaphore::new(1));
+        map.insert(ptr, (Arc::downgrade(&self.inner), sem.clone()));
+        sem
+    }
+
+    /// Acquire the global Claude execution permit with cooperative cancellation support so
+    /// Stop / room deletion / shutdown never hang behind another room's in-flight turn.
+    ///
+    /// Strict cycle-free global lock order:
+    /// `member_lock` -> `claude_exec_sem` -> `slot_lock` -> `direct_repo_rwlock`.
+    /// Always acquired BEFORE `slot_lock` / `direct_repo_rwlock` (and before pre-turn snapshots),
+    /// held across any 1-shot in-turn retry, moved into `spawn_blocking` while `claude.exe` runs,
+    /// and dropped immediately after the runner loop exits.
+    async fn acquire_claude_permit(&self, cancel: &AtomicBool) -> Result<OwnedSemaphorePermit> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ParleyError::Cancelled("Cancelled".to_string()));
+        }
+        let sem = self.claude_exec_semaphore();
+        if let Ok(permit) = sem.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let acquire_fut = sem.acquire_owned();
+        tokio::pin!(acquire_fut);
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut acquire_fut => {
+                    let permit = res.map_err(|_| {
+                        ParleyError::Runner("Claude execution semaphore closed".to_string())
+                    })?;
+                    if cancel.load(Ordering::SeqCst) {
+                        drop(permit);
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                    return Ok(permit);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
     fn decorate_room(&self, mut room: RoomRecord) -> RoomRecord {
         let map = self
             .inner
@@ -3082,6 +3230,9 @@ impl ParleyEngine {
             }
         }
 
+        if req.auto_chat_enabled == Some(false) {
+            self.clear_auto_relay_cap_pause(room_id);
+        }
         if archiving {
             // Archive: stop active runs and immediately release all native CLI sessions while
             // keeping Parley's own transcript; unarchive + send rebuilds context via handoff.
@@ -3162,6 +3313,10 @@ impl ParleyEngine {
                 ..Default::default()
             },
         )?;
+        if vendor == Vendor::Claude && req.enabled == Some(false) {
+            self.clear_auto_relay_cap_pause(room_id);
+            self.clear_quota_pause(room_id);
+        }
         self.inner.events.emit(
             "room.member.updated",
             json!({ "room_id": room_id, "member": updated }),
@@ -3233,6 +3388,7 @@ impl ParleyEngine {
     fn archive_room_sessions(&self, room_id: &str) -> Result<()> {
         let _ = self.stop_room_now(room_id);
         self.clear_quota_pause(room_id);
+        self.clear_auto_relay_cap_pause(room_id);
         let ctrl = self.room_control(room_id);
         // Any turn still in flight now belongs to a stale epoch and will not re-persist sessions.
         ctrl.bump_all_session_epochs();
@@ -3285,6 +3441,9 @@ impl ParleyEngine {
     ) -> Result<RoomResetResult> {
         if self.inner.storage.get_room(room_id)?.is_none() {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
+        }
+        if vendor_filter.is_none() || vendor_filter == Some(Vendor::Claude) {
+            self.clear_auto_relay_cap_pause(room_id);
         }
         let ctrl = self.room_control(room_id);
         if let Some(target_vendor) = vendor_filter {
@@ -3340,6 +3499,7 @@ impl ParleyEngine {
         }
         let mut del_guard = DeletingFlagGuard::new(ctrl.clone());
         self.clear_quota_pause(room_id);
+        self.clear_auto_relay_cap_pause(room_id);
 
         let reset = self.reset_room_sessions(room_id, None).await?;
         let tasks = ctrl.drain_tasks();
@@ -3467,6 +3627,7 @@ impl ParleyEngine {
         }
         // Deleting / rewinding messages also takes back the relay that the pause was holding.
         self.clear_quota_pause(&room_id);
+        self.clear_auto_relay_cap_pause(&room_id);
 
         // Fast fail if any member in this room is actively running, then acquire per-member locks
         // in canonical `Vendor::ALL` order via `try_lock_owned` so no concurrent turn can start or
@@ -3769,6 +3930,7 @@ impl ParleyEngine {
                 "Room `{room_id}` is archived or gone; nothing to compact"
             )));
         }
+        self.clear_auto_relay_cap_pause(room_id);
         self.compact_room_member_locked(room_id, vendor, force_rollover, false)
             .await
     }
@@ -3800,6 +3962,7 @@ impl ParleyEngine {
                     .map(|m| m.last_turn_context_tokens);
                 // Claude's account-wide reading means nothing for another vendor's compaction.
                 let quota = if vendor == Vendor::Claude {
+                    let _ = self.sync_claude_quota_from_cache();
                     *self.inner.claude_quota.lock().expect("claude_quota lock")
                 } else {
                     None
@@ -3824,6 +3987,67 @@ impl ParleyEngine {
         res
     }
 
+    /// Inspect Claude's session `.jsonl` for a native `compact_boundary` newer than SQLite's
+    /// `member.last_active_at` (e.g. InteractivePty's native 54-min auto-compaction). When found,
+    /// refreshes `member.last_active_at` and `member.last_turn_context_tokens` in memory and SQLite
+    /// so warm natively-compacted sessions are never mistakenly destroyed as cold at T >= 60 min.
+    fn sync_claude_member_native_compact_boundary(
+        &self,
+        room_id: &str,
+        cfg: &ParleyConfig,
+        cwd: &Path,
+        member: &mut RoomMemberRecord,
+    ) {
+        if member.vendor != Vendor::Claude || member.native_session_id.is_empty() {
+            return;
+        }
+        let Some(active_claude_dir) = crate::claude_sync::resolve_active_claude_dir(
+            &cfg.claude_home(),
+            cfg.isolate_claude_home,
+        ) else {
+            return;
+        };
+        let Some((boundary_ts, post_tokens)) =
+            crate::runners::claude_pty::latest_jsonl_compact_boundary(
+                &active_claude_dir,
+                cwd,
+                &member.native_session_id,
+            )
+        else {
+            return;
+        };
+        if boundary_ts == 0 {
+            return;
+        }
+        let last_ts = member
+            .last_active_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(member.updated_at.as_str());
+        let member_last_unix = crate::engine::parse_iso_utc(last_ts.trim())
+            .map(|t| t.timestamp().max(0) as u64)
+            .unwrap_or(0);
+        if boundary_ts <= member_last_unix {
+            return;
+        }
+        let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(boundary_ts as i64, 0)
+        else {
+            return;
+        };
+        let iso = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        member.last_active_at = Some(iso.clone());
+        member.last_turn_context_tokens = post_tokens;
+        let _ = self.inner.storage.update_room_member(
+            room_id,
+            Vendor::Claude,
+            &RoomMemberUpdateFields {
+                last_turn_context_tokens: Some(post_tokens),
+                last_active_at: Some(iso),
+                ..Default::default()
+            },
+        );
+    }
+
     async fn compact_room_member_locked_inner(
         &self,
         room_id: &str,
@@ -3834,7 +4058,7 @@ impl ParleyEngine {
         let Some(room) = self.inner.storage.get_room(room_id)? else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
-        let Some(member) = self.inner.storage.get_room_member(room_id, vendor)? else {
+        let Some(mut member) = self.inner.storage.get_room_member(room_id, vendor)? else {
             return Err(ParleyError::NotFound(format!(
                 "Member `{vendor}` missing in room `{room_id}`"
             )));
@@ -3853,139 +4077,366 @@ impl ParleyEngine {
             });
         }
 
+        let cfg = self.config_snapshot();
+        if vendor == Vendor::Claude
+            && !member.session_cwd.is_empty()
+            && claude_resume_would_be_cold(&member, chrono::Utc::now())
+        {
+            let session_cwd = PathBuf::from(&member.session_cwd);
+            self.sync_claude_member_native_compact_boundary(
+                room_id,
+                &cfg,
+                &session_cwd,
+                &mut member,
+            );
+        }
+
         // Compacting a large Claude session whose prompt cache already expired would re-read the
         // whole context uncached; a fresh session with a room handoff costs nothing.
         let cold = claude_resume_would_be_cold(&member, chrono::Utc::now());
         if !force_rollover && !cold {
-            let runner = self.inner.runners[&vendor].clone();
-            let sid_c = sid.clone();
-            // Same model / effort as the member's turns: the prompt cache is per model.
-            let repo_cfg = if room.repo_path.is_empty() {
-                RepoConfig::default()
-            } else {
-                RepoConfig::load_for_run(&self.config_snapshot(), Path::new(&room.repo_path)).0
-            };
-            let (model, effort) = self.room_model_and_effort(&member, &repo_cfg);
-            // A session living in a shared isolated worktree slot: hold the slot like a turn
-            // does, so a sibling room's checkout / reset / slot removal never races this process.
-            let in_slot = !member.session_cwd.is_empty()
-                && !room.repo_path.is_empty()
-                && normalize_path(Path::new(&member.session_cwd))
-                    .starts_with(normalize_path(&self.config_snapshot().worktrees_dir()));
-            let _slot_guard = if in_slot {
-                let slot_lock = self.slot_resource_lock(&PathBuf::from(&room.repo_path), vendor);
-                if idle_sweep {
-                    match slot_lock.try_lock_owned() {
-                        Ok(g) => Some(g),
-                        Err(_) => {
+            'native_compact: {
+                let runner = self.inner.runners[&vendor].clone();
+                let sid_c = sid.clone();
+                // Same model / effort as the member's turns: the prompt cache is per model.
+                let repo_cfg = if room.repo_path.is_empty() {
+                    RepoConfig::default()
+                } else {
+                    RepoConfig::load_for_run(&cfg, Path::new(&room.repo_path)).0
+                };
+                let (model, effort) = self.room_model_and_effort(&member, &repo_cfg);
+                // A session living in a shared isolated worktree slot: hold the slot like a turn
+                // does, so a sibling room's checkout / reset / slot removal never races this process.
+                let in_slot = !member.session_cwd.is_empty()
+                    && !room.repo_path.is_empty()
+                    && normalize_path(Path::new(&member.session_cwd))
+                        .starts_with(normalize_path(&cfg.worktrees_dir()));
+                let ctrl = self.room_control(room_id);
+                let epoch = ctrl.session_epoch(vendor);
+
+                // Strict cycle-free global lock order:
+                // `member_lock` (held by caller) -> `claude_exec_sem` -> `slot_lock`.
+                let (run, claude_permit, _slot_guard) = if idle_sweep {
+                    // Non-blocking acquisition for background idle sweeps so user turns, rewind,
+                    // delete, update_room, and git ops are never starved behind another room.
+                    let claude_permit = if vendor == Vendor::Claude {
+                        match self.claude_exec_semaphore().try_acquire_owned() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                return Ok(CompactMemberResult {
+                                    room_id: room_id.to_string(),
+                                    vendor,
+                                    mode: "busy".to_string(),
+                                    previous_session_id: Some(sid),
+                                    cleared_context_tokens: 0,
+                                    message: "Another Claude request is in flight; skipped."
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let slot_guard = if in_slot {
+                        let slot_lock =
+                            self.slot_resource_lock(&PathBuf::from(&room.repo_path), vendor);
+                        match slot_lock.try_lock_owned() {
+                            Ok(g) => Some(g),
+                            Err(_) => {
+                                return Ok(CompactMemberResult {
+                                    room_id: room_id.to_string(),
+                                    vendor,
+                                    mode: "busy".to_string(),
+                                    previous_session_id: Some(sid),
+                                    cleared_context_tokens: 0,
+                                    message: "The worktree slot is busy; skipped.".to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    // Re-check mode, quota brake, and warm idle window AFTER acquiring permit +
+                    // slot lock (before registering CompactionRun or spawning compaction).
+                    if vendor == Vendor::Claude {
+                        let fresh_cfg = self.config_snapshot();
+                        if fresh_cfg.claude_execution_mode == ClaudeExecutionMode::InteractivePty {
                             return Ok(CompactMemberResult {
                                 room_id: room_id.to_string(),
                                 vendor,
-                                mode: "busy".to_string(),
-                                previous_session_id: Some(sid),
+                                mode: "noop".to_string(),
+                                previous_session_id: None,
                                 cleared_context_tokens: 0,
-                                message: "The worktree slot is busy; skipped.".to_string(),
+                                message: "InteractivePty mode manages idle compaction natively; skipped."
+                                    .to_string(),
+                            });
+                        }
+                        let _ = self.sync_claude_quota_from_cache();
+                        let quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                        if claude_quota_brake_engaged(
+                            quota,
+                            crate::runners::claude::unix_now_secs(),
+                        ) {
+                            return Ok(CompactMemberResult {
+                                room_id: room_id.to_string(),
+                                vendor,
+                                mode: "noop".to_string(),
+                                previous_session_id: None,
+                                cleared_context_tokens: 0,
+                                message: "Claude quota brake engaged; skipped idle compaction."
+                                    .to_string(),
+                            });
+                        }
+                        let Some(mut fresh_member) =
+                            self.inner.storage.get_room_member(room_id, vendor)?
+                        else {
+                            return Ok(CompactMemberResult {
+                                room_id: room_id.to_string(),
+                                vendor,
+                                mode: "noop".to_string(),
+                                previous_session_id: None,
+                                cleared_context_tokens: 0,
+                                message: "Member removed; skipped idle compaction.".to_string(),
+                            });
+                        };
+                        if !fresh_member.session_cwd.is_empty()
+                            && claude_resume_would_be_cold(&fresh_member, chrono::Utc::now())
+                        {
+                            let session_cwd = PathBuf::from(&fresh_member.session_cwd);
+                            self.sync_claude_member_native_compact_boundary(
+                                room_id,
+                                &fresh_cfg,
+                                &session_cwd,
+                                &mut fresh_member,
+                            );
+                        }
+                        if fresh_member.native_session_id != sid
+                            || !claude_needs_idle_compact(&fresh_member, chrono::Utc::now())
+                        {
+                            return Ok(CompactMemberResult {
+                                room_id: room_id.to_string(),
+                                vendor,
+                                mode: "noop".to_string(),
+                                previous_session_id: None,
+                                cleared_context_tokens: 0,
+                                message:
+                                    "Session no longer eligible for warm idle compaction; skipped."
+                                        .to_string(),
                             });
                         }
                     }
+                    let run = CompactionRun::register(ctrl.clone(), vendor);
+                    (run, claude_permit, slot_guard)
                 } else {
-                    Some(slot_lock.lock_owned().await)
-                }
-            } else {
-                None
-            };
-            // Registered like a running reply: Stop / Stop all, room deletion and shutdown can
-            // cancel it, and delete / rewind see the member as busy instead of failing obscurely.
-            let ctrl = self.room_control(room_id);
-            let epoch = ctrl.session_epoch(vendor);
-            let run = CompactionRun::register(ctrl.clone(), vendor);
-            let ctx = CompactContext {
-                cwd: (!member.session_cwd.is_empty()).then(|| PathBuf::from(&member.session_cwd)),
-                model,
-                effort,
-                cancel: Some(run.flag.clone()),
-            };
-            let cancel_flag = run.flag.clone();
-            let res = tokio::task::spawn_blocking(move || runner.compact_session(&sid_c, &ctx))
+                    // Manual `/compact`: register `CompactionRun` first so Stop / room delete /
+                    // shutdown can cancel while waiting on the Claude semaphore or worktree slot.
+                    let run = CompactionRun::register(ctrl.clone(), vendor);
+                    let cancel_flag = run.flag.clone();
+                    let claude_permit = if vendor == Vendor::Claude {
+                        match self.acquire_claude_permit(&cancel_flag).await {
+                            Ok(p) => Some(p),
+                            Err(ParleyError::Cancelled(_)) => {
+                                drop(run);
+                                return Ok(CompactMemberResult {
+                                    room_id: room_id.to_string(),
+                                    vendor,
+                                    mode: "cancelled".to_string(),
+                                    previous_session_id: Some(sid),
+                                    cleared_context_tokens: 0,
+                                    message: "Compaction cancelled.".to_string(),
+                                });
+                            }
+                            Err(e) => {
+                                drop(run);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let slot_guard = if in_slot {
+                        let slot_lock =
+                            self.slot_resource_lock(&PathBuf::from(&room.repo_path), vendor);
+                        let slot_fut = slot_lock.lock_owned();
+                        tokio::pin!(slot_fut);
+                        let acquired = loop {
+                            tokio::select! {
+                                biased;
+                                g = &mut slot_fut => break Some(g),
+                                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        match acquired {
+                            Some(g) => Some(g),
+                            None => {
+                                drop(claude_permit);
+                                drop(run);
+                                return Ok(CompactMemberResult {
+                                    room_id: room_id.to_string(),
+                                    vendor,
+                                    mode: "cancelled".to_string(),
+                                    previous_session_id: Some(sid),
+                                    cleared_context_tokens: 0,
+                                    message: "Compaction cancelled.".to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        drop(claude_permit);
+                        drop(slot_guard);
+                        drop(run);
+                        return Ok(CompactMemberResult {
+                            room_id: room_id.to_string(),
+                            vendor,
+                            mode: "cancelled".to_string(),
+                            previous_session_id: Some(sid),
+                            cleared_context_tokens: 0,
+                            message: "Compaction cancelled.".to_string(),
+                        });
+                    }
+                    // If the session aged into a cold cache while waiting for the semaphore/slot,
+                    // fall through to the free rollover instead of paying for an uncached compact.
+                    if vendor == Vendor::Claude {
+                        if let Some(mut fresh_member) =
+                            self.inner.storage.get_room_member(room_id, vendor)?
+                        {
+                            if fresh_member.native_session_id == sid {
+                                if !fresh_member.session_cwd.is_empty()
+                                    && claude_resume_would_be_cold(
+                                        &fresh_member,
+                                        chrono::Utc::now(),
+                                    )
+                                {
+                                    let session_cwd = PathBuf::from(&fresh_member.session_cwd);
+                                    self.sync_claude_member_native_compact_boundary(
+                                        room_id,
+                                        &self.config_snapshot(),
+                                        &session_cwd,
+                                        &mut fresh_member,
+                                    );
+                                }
+                                if claude_resume_would_be_cold(&fresh_member, chrono::Utc::now()) {
+                                    drop(claude_permit);
+                                    drop(slot_guard);
+                                    drop(run);
+                                    break 'native_compact;
+                                }
+                            }
+                        }
+                    }
+                    (run, claude_permit, slot_guard)
+                };
+
+                let ctx = CompactContext {
+                    cwd: (!member.session_cwd.is_empty())
+                        .then(|| PathBuf::from(&member.session_cwd)),
+                    model,
+                    effort,
+                    cancel: Some(run.flag.clone()),
+                };
+                let cancel_flag = run.flag.clone();
+                let claude_epoch = self.claude_config_epoch();
+                // Move `claude_permit` into `spawn_blocking` so an aborted async task cannot
+                // release the global Claude permit before `claude.exe` actually exits.
+                let res = tokio::task::spawn_blocking(move || {
+                    let _permit_guard = claude_permit;
+                    runner.compact_session(&sid_c, &ctx)
+                })
                 .await
                 .map_err(|e| ParleyError::Runner(format!("compact join error: {e}")))?;
-            // Read before `drop(run)`, which raises the flag itself (to stop a still-running
-            // process when the awaiting task is aborted).
-            let user_cancelled = cancel_flag.load(Ordering::SeqCst);
-            drop(run);
-            if user_cancelled {
-                // Stopped by the user (or shutdown): leave the session exactly as it was.
-                return Ok(CompactMemberResult {
-                    room_id: room_id.to_string(),
-                    vendor,
-                    mode: "cancelled".to_string(),
-                    previous_session_id: Some(sid),
-                    cleared_context_tokens: 0,
-                    message: "Compaction cancelled.".to_string(),
-                });
-            }
-            if vendor == Vendor::Claude {
-                // Same bookkeeping as turns: monotonic per window, clears pauses, tells windows.
-                self.note_claude_reading(res.quota, res.compacted);
-            }
-            // The room may have been archived / deleted, or the session reset, while compacting:
-            // never write the result back onto a member that moved on.
-            let still_current = ctrl.session_epoch(vendor) == epoch
-                && !ctrl.is_deleting()
-                && matches!(self.inner.storage.get_room(room_id)?, Some(ref r) if !r.archived)
-                && matches!(
-                    self.inner.storage.get_room_member(room_id, vendor)?,
-                    Some(ref m) if m.native_session_id == sid
-                );
-            if !still_current {
-                return Ok(CompactMemberResult {
-                    room_id: room_id.to_string(),
-                    vendor,
-                    mode: "noop".to_string(),
-                    previous_session_id: Some(sid),
-                    cleared_context_tokens: 0,
-                    message: "The session changed while compacting; result discarded.".to_string(),
-                });
-            }
-            if res.supported && res.compacted {
-                let updated = self.inner.storage.update_room_member(
-                    room_id,
-                    vendor,
-                    &RoomMemberUpdateFields {
-                        last_turn_context_tokens: Some(res.post_tokens.unwrap_or(0)),
-                        // The compacted session was just used, so its new cache is warm.
-                        last_active_at: Some(utc_now_iso()),
-                        ..Default::default()
-                    },
-                )?;
-                self.inner.events.emit(
-                    "room.member.updated",
-                    json!({
-                        "room_id": room_id,
-                        "member": updated,
-                        "compacted": "native",
-                        "idle": idle_sweep,
-                    }),
-                    room_id,
-                );
-                return Ok(CompactMemberResult {
-                    room_id: room_id.to_string(),
-                    vendor,
-                    mode: "native_compact".to_string(),
-                    previous_session_id: Some(sid),
-                    cleared_context_tokens: prev_ctx.saturating_sub(res.post_tokens.unwrap_or(0)),
-                    message: format!("Compacted {} native session in place.", vendor.display_name()),
-                });
-            }
-            if idle_sweep {
-                return Ok(CompactMemberResult {
-                    room_id: room_id.to_string(),
-                    vendor,
-                    mode: "native_failed".to_string(),
-                    previous_session_id: Some(sid),
-                    cleared_context_tokens: 0,
-                    message: res.reason,
-                });
+                // Read before `drop(run)`, which raises the flag itself (to stop a still-running
+                // process when the awaiting task is aborted).
+                let user_cancelled = cancel_flag.load(Ordering::SeqCst);
+                drop(run);
+                if user_cancelled {
+                    // Stopped by the user (or shutdown): leave the session exactly as it was.
+                    return Ok(CompactMemberResult {
+                        room_id: room_id.to_string(),
+                        vendor,
+                        mode: "cancelled".to_string(),
+                        previous_session_id: Some(sid),
+                        cleared_context_tokens: 0,
+                        message: "Compaction cancelled.".to_string(),
+                    });
+                }
+                if vendor == Vendor::Claude {
+                    // Same bookkeeping as turns: monotonic per window, clears pauses, tells windows.
+                    self.note_claude_reading_for_epoch(res.quota, res.compacted, claude_epoch);
+                    if self.claude_config_epoch() == claude_epoch {
+                        let _ = self.sync_claude_quota_from_cache();
+                    }
+                }
+                // The room may have been archived / deleted, or the session reset, while compacting:
+                // never write the result back onto a member that moved on.
+                let still_current = ctrl.session_epoch(vendor) == epoch
+                    && !ctrl.is_deleting()
+                    && matches!(self.inner.storage.get_room(room_id)?, Some(ref r) if !r.archived)
+                    && matches!(
+                        self.inner.storage.get_room_member(room_id, vendor)?,
+                        Some(ref m) if m.native_session_id == sid
+                    );
+                if !still_current {
+                    return Ok(CompactMemberResult {
+                        room_id: room_id.to_string(),
+                        vendor,
+                        mode: "noop".to_string(),
+                        previous_session_id: Some(sid),
+                        cleared_context_tokens: 0,
+                        message: "The session changed while compacting; result discarded."
+                            .to_string(),
+                    });
+                }
+                if res.supported && res.compacted {
+                    let updated = self.inner.storage.update_room_member(
+                        room_id,
+                        vendor,
+                        &RoomMemberUpdateFields {
+                            last_turn_context_tokens: Some(res.post_tokens.unwrap_or(0)),
+                            // The compacted session was just used, so its new cache is warm.
+                            last_active_at: Some(utc_now_iso()),
+                            ..Default::default()
+                        },
+                    )?;
+                    self.inner.events.emit(
+                        "room.member.updated",
+                        json!({
+                            "room_id": room_id,
+                            "member": updated,
+                            "compacted": "native",
+                            "idle": idle_sweep,
+                        }),
+                        room_id,
+                    );
+                    return Ok(CompactMemberResult {
+                        room_id: room_id.to_string(),
+                        vendor,
+                        mode: "native_compact".to_string(),
+                        previous_session_id: Some(sid),
+                        cleared_context_tokens: prev_ctx
+                            .saturating_sub(res.post_tokens.unwrap_or(0)),
+                        message: format!(
+                            "Compacted {} native session in place.",
+                            vendor.display_name()
+                        ),
+                    });
+                }
+                if idle_sweep {
+                    return Ok(CompactMemberResult {
+                        room_id: room_id.to_string(),
+                        vendor,
+                        mode: "native_failed".to_string(),
+                        previous_session_id: Some(sid),
+                        cleared_context_tokens: 0,
+                        message: res.reason,
+                    });
+                }
             }
         }
         if idle_sweep {
@@ -4056,8 +4507,14 @@ impl ParleyEngine {
     /// one slow compaction cannot push the others past the cache lifetime. Returns the room ids
     /// it compacted (sorted).
     pub async fn compact_idle_claude_sessions(&self) -> Vec<String> {
+        // In InteractivePty mode, native Claude Code runs its own 54-minute idle auto-compaction;
+        // never spawn a headless `claude -p -r` compaction against an interactive session.
+        if self.config_snapshot().claude_execution_mode == ClaudeExecutionMode::InteractivePty {
+            return Vec::new();
+        }
         // At >= 90% of the five-hour quota (the auto-relay brake), don't spend more of it on
         // background compactions: an expired session rolls over to a fresh one for free.
+        let _ = self.sync_claude_quota_from_cache();
         let quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
         if claude_quota_brake_engaged(quota, crate::runners::claude::unix_now_secs()) {
             return Vec::new();
@@ -4065,9 +4522,12 @@ impl ParleyEngine {
         let Ok(rooms) = self.inner.storage.list_rooms(false, None) else {
             return Vec::new();
         };
-        let compacted_rooms: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut done_signals = Vec::new();
-        for room in rooms {
+        let mut compacted = Vec::new();
+        // Compact eligible idle sessions one at a time (each using non-blocking try_lock /
+        // try_acquire_owned) so multiple idle rooms never pile up holding `member_lock` /
+        // `slot_lock` / `CompactionRun` behind the single global Claude semaphore, and each
+        // subsequent room re-checks the 90% quota brake and cache lifetime before running.
+        'sweep: for room in rooms {
             if self.room_control(&room.room_id).is_deleting() {
                 continue;
             }
@@ -4078,27 +4538,32 @@ impl ParleyEngine {
                 .into_iter()
                 .filter(|m| claude_needs_idle_compact(m, chrono::Utc::now()))
             {
+                if self.config_snapshot().claude_execution_mode
+                    == ClaudeExecutionMode::InteractivePty
+                {
+                    break 'sweep;
+                }
+                let _ = self.sync_claude_quota_from_cache();
+                let quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                if claude_quota_brake_engaged(quota, crate::runners::claude::unix_now_secs()) {
+                    break 'sweep;
+                }
                 let eng = self.clone();
                 let room_id = room.room_id.clone();
                 let vendor = m.vendor;
-                let out = compacted_rooms.clone();
-                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
                 let handle = tokio::spawn(async move {
-                    if eng.idle_compact_member(&room_id, vendor).await {
-                        out.lock().expect("compacted rooms lock").push(room_id);
-                    }
-                    let _ = done_tx.send(());
+                    let ok = eng.idle_compact_member(&room_id, vendor).await;
+                    let _ = done_tx.send(ok);
                 });
                 // Tracked as a room task: shutdown / room deletion wait for it briefly and then
                 // abort it, which (via CompactionRun's drop) also kills a running claude.exe.
                 self.room_control(&room.room_id).push_task(handle);
-                done_signals.push(done_rx);
+                if matches!(done_rx.await, Ok(true)) {
+                    compacted.push(room.room_id.clone());
+                }
             }
         }
-        for rx in done_signals {
-            let _ = rx.await;
-        }
-        let mut compacted = compacted_rooms.lock().expect("compacted rooms lock").clone();
         compacted.sort();
         compacted
     }
@@ -4336,8 +4801,9 @@ impl ParleyEngine {
                 "Room is archived; unarchive it before sending messages.".to_string(),
             ));
         }
-        // Any message the user sends (window, CLI or IPC) answers a quota pause in this room.
+        // Any message the user sends (window, CLI or IPC) answers a quota or auto-relay pause.
         self.clear_quota_pause(&room_id);
+        self.clear_auto_relay_cap_pause(&room_id);
 
         let members = self.inner.storage.list_room_members(&room_id)?;
         let enabled_members: Vec<Vendor> = members
@@ -4618,6 +5084,7 @@ impl ParleyEngine {
             )));
         }
         self.clear_quota_pause(&room_id);
+        self.clear_auto_relay_cap_pause(&room_id);
         // Destructive, so only now that the retry is certain to run.
         if compact_before_retry || rate_limited_large_claude {
             let _ = self.compact_room_member(&room_id, vendor, true).await?;
@@ -4684,6 +5151,7 @@ impl ParleyEngine {
     ) -> Result<RoomClearResult> {
         let reset = self.reset_room_sessions(room_id, vendor).await?;
         self.clear_quota_pause(room_id);
+        self.clear_auto_relay_cap_pause(room_id);
         let summary = match vendor {
             Some(v) => format!("已清空 {} 上下文 — 新会话开始", v.display_name()),
             None => "已清空全部成员上下文 — 新会话开始".to_string(),
@@ -4727,6 +5195,7 @@ impl ParleyEngine {
         if self.inner.storage.get_room(room_id)?.is_none() {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         }
+        self.clear_auto_relay_cap_pause(room_id);
         let targets: Vec<Vendor> = match vendor {
             Some(v) => vec![v],
             None => self
@@ -5095,6 +5564,7 @@ impl ParleyEngine {
                         0,
                         &focus_files,
                         timeout_sec,
+                        PreAcquiredTurnResources::default(),
                     )
                     .await
                 {
@@ -5105,12 +5575,137 @@ impl ParleyEngine {
                 }
             }
         } else {
+            // For shared-folder Read-Only batches, acquire a single shared `Arc<OwnedRwLockReadGuard<()>>`
+            // ONCE in strict canonical lock order (`member_lock` -> `claude_exec_sem` -> `direct_repo_rwlock(read)`)
+            // before spawning the parallel siblings, so a write-preferring `RwLock` writer cannot wedge
+            // between Sibling 1 and Sibling 2 and stall `BatchSnapshotGate` for 5 seconds.
+            let mut pre_resources: HashMap<Vendor, PreAcquiredTurnResources> = HashMap::new();
+            let shared_ro_folder: Option<PathBuf> =
+                if initial_pairs.len() > 1 && mode == RoomTurnMode::Readonly {
+                    self.inner
+                        .storage
+                        .get_room(&room_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| {
+                            let is_default_ws = r.repo_path.is_empty();
+                            let rp = PathBuf::from(&r.repo_path);
+                            let (ws_is_git, ws_has_head) = if is_default_ws {
+                                (false, false)
+                            } else {
+                                let is_git = is_git_repo(&rp);
+                                let has_head = is_git && resolve_commit(&rp, "HEAD").is_some();
+                                (is_git, has_head)
+                            };
+                            let is_plain_folder = is_default_ws || !ws_is_git;
+                            let effective_isolated_git = !is_plain_folder
+                                && ws_has_head
+                                && r.edit_mode == RoomEditMode::Isolated;
+                            if effective_isolated_git {
+                                None
+                            } else if is_default_ws {
+                                Some(
+                                    self.config_snapshot()
+                                        .rooms_dir()
+                                        .join(&room_id)
+                                        .join("workspace"),
+                                )
+                            } else {
+                                Some(rp)
+                            }
+                        })
+                } else {
+                    None
+                };
+
+            if let Some(folder_path) = shared_ro_folder {
+                // 1. Non-blocking per-member locks in canonical `Vendor::ALL` order.
+                let mut eligible_members: HashMap<Vendor, (OwnedMutexGuard<()>, Arc<AtomicBool>)> =
+                    HashMap::new();
+                for v in Vendor::ALL {
+                    let Some(&(_, mid)) = initial_pairs.iter().find(|(iv, _)| *iv == v) else {
+                        continue;
+                    };
+                    let cancel_flag = ctrl.get_or_register_cancel(mid, v);
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let lock = self.resource_lock(&format!("room:{room_id}:{}", v.as_str()));
+                    if let Ok(guard) = lock.try_lock_owned() {
+                        eligible_members.insert(v, (guard, cancel_flag));
+                    }
+                }
+                // 2. If Claude is eligible, try acquiring the global Claude permit without blocking.
+                //    If another room holds Claude, exclude Claude from the batch barrier/read lock
+                //    immediately so non-Claude siblings never stall 5s waiting behind another room.
+                let mut pre_claude_permit: Option<OwnedSemaphorePermit> = None;
+                if eligible_members.contains_key(&Vendor::Claude) {
+                    match self.claude_exec_semaphore().try_acquire_owned() {
+                        Ok(permit) => {
+                            pre_claude_permit = Some(permit);
+                        }
+                        Err(_) => {
+                            eligible_members.remove(&Vendor::Claude);
+                        }
+                    }
+                }
+                // 3. Only if >= 2 siblings remain eligible, acquire ONE shared read lock + gate.
+                if eligible_members.len() >= 2 {
+                    let direct_rw = self.direct_repo_rwlock(&folder_path);
+                    let read_fut = direct_rw.read_owned();
+                    tokio::pin!(read_fut);
+                    let shared_read: Option<Arc<OwnedRwLockReadGuard<()>>> = loop {
+                        tokio::select! {
+                            biased;
+                            guard = &mut read_fut => break Some(Arc::new(guard)),
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                                if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                    || eligible_members
+                                        .values()
+                                        .any(|(_, flag)| flag.load(Ordering::SeqCst))
+                                {
+                                    break None;
+                                }
+                            }
+                        }
+                    };
+                    if let Some(shared_read) = shared_read {
+                        let gate = BatchSnapshotGate::new(eligible_members.len());
+                        for (vendor, (member_guard, _)) in eligible_members {
+                            pre_resources.insert(
+                                vendor,
+                                PreAcquiredTurnResources {
+                                    member_guard: Some(member_guard),
+                                    claude_permit: if vendor == Vendor::Claude {
+                                        pre_claude_permit.take()
+                                    } else {
+                                        None
+                                    },
+                                    direct_read_guard: Some(Arc::clone(&shared_read)),
+                                    snapshot_gate: Some(BatchSnapshotParticipant::new(
+                                        gate.clone(),
+                                    )),
+                                },
+                            );
+                        }
+                        drop(shared_read);
+                    } else {
+                        drop(pre_claude_permit);
+                        drop(eligible_members);
+                    }
+                } else {
+                    drop(pre_claude_permit);
+                    drop(eligible_members);
+                }
+            }
+
             let mut handles = Vec::new();
             for (vendor, msg_id) in initial_pairs {
                 let eng = self.clone();
                 let rid = room_id.clone();
                 let ctrl_c = ctrl.clone();
                 let files_c = focus_files.clone();
+                let pre = pre_resources.remove(&vendor).unwrap_or_default();
                 handles.push(tokio::spawn(async move {
                     eng.execute_single_room_turn(
                         &rid,
@@ -5124,10 +5719,12 @@ impl ParleyEngine {
                         0,
                         &files_c,
                         timeout_sec,
+                        pre,
                     )
                     .await
                 }));
             }
+            drop(pre_resources);
             for h in handles {
                 if let Ok(Some(done_msg)) = h.await {
                     completed_initial.push(done_msg);
@@ -5183,7 +5780,9 @@ impl ParleyEngine {
         }
 
         let mut round: u8 = 0;
+        let mut claude_auto_rounds: u32 = 0;
         let mut braked: Option<QuotaObservation> = None;
+        let mut claude_relay_capped: Option<(u32, u32)> = None;
         while let Some((next_vendor, reply_to_id, ceiling_id)) = queue.pop_front() {
             if ctrl.generation.load(Ordering::SeqCst) != my_generation {
                 break;
@@ -5209,6 +5808,7 @@ impl ParleyEngine {
                 continue;
             }
             if next_vendor == Vendor::Claude {
+                let _ = self.sync_claude_quota_from_cache();
                 let q = *self.inner.claude_quota.lock().expect("claude_quota lock");
                 let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -5217,6 +5817,8 @@ impl ParleyEngine {
                 if claude_quota_brake_engaged(q, now_unix) {
                     let q = q.unwrap_or_default();
                     braked = Some(q);
+                    claude_relay_capped = None;
+                    self.clear_auto_relay_cap_pause(&room_id);
                     self.set_quota_pause(
                         &room_id,
                         crate::engine::QuotaPause {
@@ -5254,9 +5856,43 @@ impl ParleyEngine {
                     // Only Claude's quota is at stake: other members queued in this relay go on.
                     continue;
                 }
+                let claude_cap = self.config_snapshot().claude_auto_relay_max_rounds;
+                if claude_cap > 0 && claude_auto_rounds >= claude_cap {
+                    braked = None;
+                    claude_relay_capped = Some((claude_auto_rounds, claude_cap));
+                    self.set_auto_relay_cap_pause(AutoRelayCapPauseState {
+                        room_id: room_id.clone(),
+                        rounds: claude_auto_rounds,
+                        cap: claude_cap,
+                        write: mode == RoomTurnMode::Write,
+                    });
+                    self.inner.events.emit(
+                        "room.auto_chat.state",
+                        json!({
+                            "room_id": room_id,
+                            "active": false,
+                            "paused_reason": "claude_auto_relay_cap",
+                            "rounds": claude_auto_rounds,
+                            "cap": claude_cap,
+                            "skipped_vendor": "claude",
+                            "reply_to_msg_id": reply_to_id,
+                            "mode": mode,
+                        }),
+                        &room_id,
+                    );
+                    // Only Claude's per-chain auto-relay cap is hit: other queued peers may continue.
+                    continue;
+                }
             }
 
             round = round.saturating_add(1);
+            if next_vendor == Vendor::Claude {
+                braked = None;
+                claude_relay_capped = None;
+                self.clear_auto_relay_cap_pause(&room_id);
+                self.clear_quota_pause(&room_id);
+                claude_auto_rounds = claude_auto_rounds.saturating_add(1);
+            }
             ctrl.auto_chat_round.store(round, Ordering::SeqCst);
             self.inner.events.emit(
                 "room.auto_chat.state",
@@ -5303,6 +5939,7 @@ impl ParleyEngine {
                     round,
                     &[],
                     timeout_sec,
+                    PreAcquiredTurnResources::default(),
                 )
                 .await
             else {
@@ -5330,9 +5967,14 @@ impl ParleyEngine {
 
         if round > 0 && ctrl.generation.load(Ordering::SeqCst) == my_generation {
             ctrl.auto_chat_round.store(0, Ordering::SeqCst);
-            // A relay that skipped Claude for its quota ended paused, not completed.
-            let ev = match braked {
-                Some(q) => json!({
+            // A relay that skipped Claude (quota brake or auto-relay cap) ended paused, not
+            // completed — unless the user dismissed the pause (or quota reset) while a sibling ran.
+            let active_braked =
+                braked.filter(|_| self.quota_pauses().contains_key(&room_id));
+            let active_capped = claude_relay_capped
+                .filter(|_| self.auto_relay_cap_pauses().contains_key(&room_id));
+            let ev = if let Some(q) = active_braked {
+                json!({
                     "room_id": room_id,
                     "active": false,
                     "round": round,
@@ -5341,13 +5983,25 @@ impl ParleyEngine {
                     "five_hour": q.five_hour_end,
                     "resets_at": q.resets_at,
                     "mode": mode,
-                }),
-                None => json!({
+                })
+            } else if let Some((rounds, cap)) = active_capped {
+                json!({
+                    "room_id": room_id,
+                    "active": false,
+                    "round": round,
+                    "reason": "claude_auto_relay_cap",
+                    "paused_reason": "claude_auto_relay_cap",
+                    "rounds": rounds,
+                    "cap": cap,
+                    "mode": mode,
+                })
+            } else {
+                json!({
                     "room_id": room_id,
                     "active": false,
                     "round": round,
                     "reason": "completed",
-                }),
+                })
             };
             self.inner.events.emit("room.auto_chat.state", ev, &room_id);
         }
@@ -5370,6 +6024,7 @@ impl ParleyEngine {
         auto_round: u8,
         focus_files: &[String],
         timeout_sec: Option<u64>,
+        pre: PreAcquiredTurnResources,
     ) -> Option<RoomMessageRecord> {
         let cancel_flag = ctrl.get_or_register_cancel(msg_id, vendor);
 
@@ -5386,6 +6041,7 @@ impl ParleyEngine {
                 focus_files,
                 timeout_sec,
                 cancel_flag.clone(),
+                pre,
             )
             .await;
 
@@ -5435,10 +6091,18 @@ impl ParleyEngine {
         focus_files: &[String],
         timeout_sec: Option<u64>,
         cancel_flag: Arc<AtomicBool>,
+        mut pre: PreAcquiredTurnResources,
     ) -> Result<RoomMessageRecord> {
-        // Lock ordering: always acquire per-(room, vendor) lock BEFORE any worktree/repo lock.
-        let member_lock = self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
-        let _member_guard = member_lock.lock().await;
+        // Strict cycle-free global lock order:
+        // `member_lock` -> `claude_exec_sem` -> `slot_lock` -> `direct_repo_rwlock`.
+        let _member_guard = match pre.member_guard.take() {
+            Some(g) => g,
+            None => {
+                let member_lock =
+                    self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
+                member_lock.lock_owned().await
+            }
+        };
         let ctrl = self.room_control(room_id);
         let start_epoch = ctrl.session_epoch(vendor);
 
@@ -5476,6 +6140,11 @@ impl ParleyEngine {
         let is_plain_folder = is_default_ws || !ws_is_git;
         let effective_isolated_git =
             !is_plain_folder && ws_has_head && room.edit_mode == RoomEditMode::Isolated;
+        if effective_isolated_git {
+            // Isolated worktree slots never share a cwd across parallel siblings.
+            pre.snapshot_gate = None;
+            pre.direct_read_guard = None;
+        }
         let effective_folder_path = if is_default_ws {
             cfg.rooms_dir().join(room_id).join("workspace")
         } else {
@@ -5487,6 +6156,31 @@ impl ParleyEngine {
             member.branch_name.clone()
         } else {
             String::new()
+        };
+
+        // Acquire the global Claude execution permit BEFORE `slot_lock` / `direct_repo_rwlock` and
+        // BEFORE capturing pre-turn workspace snapshots so a Claude turn queued behind another room
+        // never starves non-Claude siblings / git ops on this repo and never snapshots stale state.
+        let mut claude_permit: Option<OwnedSemaphorePermit> = if vendor == Vendor::Claude {
+            if let Some(p) = pre.claude_permit.take() {
+                Some(p)
+            } else {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                }
+                match self.claude_exec_semaphore().try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        // Drop any active batch participant / shared read guard before waiting on
+                        // another room's Claude turn so siblings never stall 5s on the barrier.
+                        pre.snapshot_gate = None;
+                        pre.direct_read_guard = None;
+                        Some(self.acquire_claude_permit(&cancel_flag).await?)
+                    }
+                }
+            }
+        } else {
+            None
         };
 
         // Acquire the fine-grained workspace/repository lock according to room mode BEFORE
@@ -5504,14 +6198,24 @@ impl ParleyEngine {
         };
         let shared_parallel_edit =
             parallel_shared_write && !effective_isolated_git && mode == RoomTurnMode::Write;
-        let _direct_read_guard = match (&direct_rw, mode) {
-            (Some(rw), RoomTurnMode::Readonly) => Some(rw.clone().read_owned().await),
+        let _direct_read_guard: Option<Arc<OwnedRwLockReadGuard<()>>> = match (&direct_rw, mode) {
+            (Some(rw), RoomTurnMode::Readonly) => {
+                if let Some(shared) = pre.direct_read_guard.take() {
+                    Some(shared)
+                } else {
+                    Some(Arc::new(rw.clone().read_owned().await))
+                }
+            }
             (Some(rw), RoomTurnMode::Write) if shared_parallel_edit => {
                 // Parallel development on a shared folder: allow multiple AI writers concurrently
                 // while still blocking exclusive ops (revert / rewind / git abort).
-                Some(rw.clone().read_owned().await)
+                pre.direct_read_guard = None;
+                Some(Arc::new(rw.clone().read_owned().await))
             }
-            _ => None,
+            _ => {
+                pre.direct_read_guard = None;
+                None
+            }
         };
         let _direct_write_guard = match (&direct_rw, mode) {
             (Some(rw), RoomTurnMode::Write) if !shared_parallel_edit => {
@@ -5631,7 +6335,7 @@ impl ParleyEngine {
                         sample.join("、"),
                     ));
                     isolated_dirty_note = Some(format!(
-                        "[Parley note: this write turn runs on branch `{branch_name}`, cut from the committed `{base}`. The user's main working tree has {} uncommitted change(s) ({}{more}) that are NOT present here. If the task depends on them, say so instead of guessing their content.]",
+                        "[Workspace note: this write turn runs on branch `{branch_name}`, cut from the committed `{base}`. The user's main working tree has {} uncommitted change(s) ({}{more}) that are NOT present here. If the task depends on them, say so instead of guessing their content.]",
                         main_dirty.len(),
                         sample.join(", "),
                     ));
@@ -5755,6 +6459,12 @@ impl ParleyEngine {
         let mut keep_direct_snap = false;
 
         let outcome: Result<RoomMessageRecord> = async {
+            if let Some(gate) = pre.snapshot_gate.take() {
+                gate.arrive_and_wait(&cancel_flag, Duration::from_secs(5)).await;
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                }
+            }
             // --- Native session lifecycle: cold reset, Agy auto-rollover, pending compaction handoffs ---
             let spill_dir = cfg.spills_dir().join(room_id);
             let step_counter = Arc::new(AtomicU64::new(0));
@@ -5808,6 +6518,20 @@ impl ParleyEngine {
                 self.inner.storage.clear_room_member_session(room_id, vendor)?;
                 clear_member_session_local(&mut member);
                 handoff_reason = Some(HandoffReason::ColdResetModeSwitch);
+            }
+
+            if vendor == Vendor::Claude && !member.native_session_id.is_empty() {
+                let threshold = cfg.claude_autocompact_tokens;
+                if claude_resume_would_be_cold(&member, chrono::Utc::now())
+                    || (threshold > 0 && member.last_turn_context_tokens >= threshold)
+                {
+                    self.sync_claude_member_native_compact_boundary(
+                        room_id,
+                        &cfg,
+                        &target_cwd,
+                        &mut member,
+                    );
+                }
             }
 
             if !member.native_session_id.is_empty() {
@@ -6098,12 +6822,17 @@ impl ParleyEngine {
 
             let custom_prompt =
                 Some(room.custom_system_prompt.as_str()).filter(|s| !s.trim().is_empty());
+            let claude_epoch = self.claude_config_epoch();
 
             // Run the turn; on a resumed turn whose native session vanished (deleted externally,
             // archived) or overflowed, clear ONLY this member and retry ONCE in a fresh session
             // seeded with a budgeted recovery handoff.
             let mut retried = false;
-            let (t_res, next_fingerprint): (TurnResult, RoomStateFingerprint) = loop {
+            let (t_res, next_fingerprint, effective_system_prompt): (
+                TurnResult,
+                RoomStateFingerprint,
+                String,
+            ) = loop {
                 let is_resume = !member.native_session_id.is_empty();
                 // Unified invariant: a fresh native session joining a room that already has history
                 // always receives a budgeted recovery handoff (covers recovery, rollover, compaction,
@@ -6156,6 +6885,14 @@ impl ParleyEngine {
                     spill_dir: Some(spill_dir.as_path()),
                     focus_files,
                 });
+                // Freeze L1 system prompt per native session so `--append-system-prompt` stays
+                // byte-identical across resumed turns even if room metadata/members change mid-session.
+                let effective_system_prompt =
+                    if is_resume && !member.frozen_system_prompt.is_empty() {
+                        member.frozen_system_prompt.clone()
+                    } else {
+                        built.system_protocol
+                    };
 
                 let t_req = TurnRequest {
                     job_id: format!("{room_id}_m{msg_id}"),
@@ -6189,14 +6926,23 @@ impl ParleyEngine {
                     // exactly like a native Claude Code / Antigravity session. Read-only turns
                     // are held by the read-only guard (and the pure-chat baseline cleanup).
                     disable_all_tools: false,
-                    system_prompt: Some(built.system_protocol),
+                    system_prompt: Some(effective_system_prompt.clone()),
                     ephemeral_session: false,
                     cancel: Some(cancel_flag.clone()),
                     on_stdout_line: Some(on_line.clone()),
                 };
 
                 let runner = self.inner.runners[&vendor].clone();
-                let run_outcome = tokio::task::spawn_blocking(move || runner.run_turn(&t_req)).await;
+                // Move the global Claude permit into `spawn_blocking` so an aborted async task
+                // cannot release the permit before `claude.exe` exits, and return it to the loop
+                // so any 1-shot in-turn retry keeps the permit without re-acquiring under workspace locks.
+                let permit_for_blocking = claude_permit.take();
+                let run_outcome = tokio::task::spawn_blocking(move || {
+                    let _permit_guard = permit_for_blocking;
+                    let res = runner.run_turn(&t_req);
+                    (res, _permit_guard)
+                })
+                .await;
 
                 // Always flush any trailing coalesced thinking step, even when the runner errors.
                 if let Some(active) = active_thinking.lock().expect("active_thinking lock").take() {
@@ -6207,8 +6953,10 @@ impl ParleyEngine {
                         .update_room_step_detail(active.step_id, &preview);
                 }
 
-                let res = run_outcome
-                    .map_err(|e| ParleyError::Runner(format!("room runner join error: {e}")))??;
+                let (run_res, returned_permit) = run_outcome
+                    .map_err(|e| ParleyError::Runner(format!("room runner join error: {e}")))?;
+                claude_permit = returned_permit;
+                let res = run_res?;
 
                 let can_retry = is_resume
                     && !retried
@@ -6305,8 +7053,11 @@ impl ParleyEngine {
                         _ => {}
                     }
                 }
-                break (res, built.next_state_fingerprint);
+                break (res, built.next_state_fingerprint, effective_system_prompt);
             };
+            // Release global Claude permit immediately after the runner loop finishes,
+            // before post-turn git diff/commit/safety/revert operations run.
+            let _ = claude_permit.take();
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let interrupted = cancelled || t_res.timed_out;
@@ -8379,7 +9130,10 @@ impl ParleyEngine {
             };
             // A successful Claude turn without any quota event (API key / provider login) clears
             // an older subscription reading, so it cannot keep the relay braked.
-            self.note_claude_quota(vendor, &t_res);
+            self.note_claude_quota_for_epoch(vendor, &t_res, claude_epoch);
+            if vendor == Vendor::Claude && self.claude_config_epoch() == claude_epoch {
+                let _ = self.sync_claude_quota_from_cache();
+            }
             crate::usage_log::append_usage_event(
                 &cfg,
                 "room_turn",
@@ -8475,6 +9229,16 @@ impl ParleyEngine {
                         || t_res.last_turn_context_tokens.is_some_and(|c| c > 0)
                         || t_res.api_calls.is_some_and(|n| n > 0))
                     .then(utc_now_iso),
+                    frozen_system_prompt: if session_reset || session_after.is_empty() {
+                        Some(String::new())
+                    } else if member.native_session_id.is_empty()
+                        || member.frozen_system_prompt.is_empty()
+                        || session_after != member.native_session_id
+                    {
+                        Some(effective_system_prompt)
+                    } else {
+                        None
+                    },
                     ..Default::default()
                 },
             )?;
@@ -9259,7 +10023,7 @@ impl ParleyEngine {
                 format!("the branch is back at {}", &branch_tip[..branch_tip.len().min(10)])
             };
             let note = format!(
-                "[Parley] The user discarded {}'s code change from message #{msg_id} on `{}`{}; {where_now}. Those edits no longer exist.",
+                "[Workspace] The user discarded {}'s code change from message #{msg_id} on `{}`{}; {where_now}. Those edits no longer exist.",
                 vendor.display_name(),
                 att.branch_name,
                 if discarded.len() > 1 { " together with the later turns stacked on it" } else { "" },
@@ -9994,5 +10758,73 @@ mod direct_commit_helper_tests {
         assert!(blobs.get(oid_b).is_some_and(|s| s.contains("odd\"file.txt")));
         assert!(!blobs.contains_key(oid_sub), "gitlink 160000 must not be queued for cat-file");
         assert!(!blobs.contains_key(zero), "deleted zero OID must not be queued for cat-file");
+    }
+
+    #[tokio::test]
+    async fn batch_snapshot_gate_shared_read_guard_avoids_writer_stall() {
+        let rw = Arc::new(AsyncRwLock::new(()));
+        let shared_read = Arc::new(rw.clone().read_owned().await);
+        let gate = BatchSnapshotGate::new(2);
+        let p1 = BatchSnapshotParticipant::new(gate.clone());
+        let p2 = BatchSnapshotParticipant::new(gate.clone());
+
+        let s1_arrived = Arc::new(Notify::new());
+        let writer_queued = Arc::new(Notify::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let started = Instant::now();
+        let r1 = Arc::clone(&shared_read);
+        let s1_a = s1_arrived.clone();
+        let c1 = cancel.clone();
+        let h1 = tokio::spawn(async move {
+            let _guard = r1;
+            s1_a.notify_one();
+            p1.arrive_and_wait(&c1, Duration::from_secs(5)).await;
+        });
+
+        // Wait until Sibling 1 enters the gate, then queue a write-preferring RwLock writer
+        // BEFORE Sibling 2 arrives. Because Sibling 2 already holds a clone of `shared_read`,
+        // the writer cannot wedge between Sibling 1 and Sibling 2.
+        s1_arrived.notified().await;
+        let rw_w = rw.clone();
+        let wq = writer_queued.clone();
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let wd = writer_done.clone();
+        let hw = tokio::spawn(async move {
+            wq.notify_one();
+            let _w = rw_w.write_owned().await;
+            wd.store(true, Ordering::SeqCst);
+        });
+        writer_queued.notified().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !writer_done.load(Ordering::SeqCst),
+            "writer must wait while shared read guard is active"
+        );
+
+        let r2 = Arc::clone(&shared_read);
+        let c2 = cancel.clone();
+        let h2 = tokio::spawn(async move {
+            let _guard = r2;
+            p2.arrive_and_wait(&c2, Duration::from_secs(5)).await;
+        });
+        drop(shared_read);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            h1.await.unwrap();
+            h2.await.unwrap();
+        })
+        .await
+        .expect("BatchSnapshotGate with shared read guard must not stall 5s behind writer");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected instant wakeup, elapsed {:?}",
+            started.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(1), hw)
+            .await
+            .expect("writer must proceed once both siblings release shared read guard")
+            .unwrap();
+        assert!(writer_done.load(Ordering::SeqCst));
     }
 }

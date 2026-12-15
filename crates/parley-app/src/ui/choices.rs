@@ -436,7 +436,7 @@ impl Workbench {
             self.composer.update(cx, |t, cx| t.set_text("", cx));
         }
         let req = SendRoomMessageRequest {
-            room_id: room_id.clone(),
+            room_id,
             text: final_text,
             targets: Vec::new(),
             allow_write: collab_mode.allows_write(),
@@ -446,9 +446,6 @@ impl Workbench {
             collab_mode: Some(collab_mode),
         };
         self.dispatch(req, None, cx);
-        if jumped_old {
-            self.load_room(room_id, false, cx);
-        }
         cx.notify();
     }
 

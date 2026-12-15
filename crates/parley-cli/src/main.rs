@@ -16,12 +16,12 @@ use serde_json::{json, Value};
 use parley_core::{
     default_parley_home, normalize_path, updater, CompactMemberResult, ConsultRequest,
     CreateRoomRequest, DelegateRequest, DeleteMessageScope, DeleteRoomMessageRequest,
-    ForkRoomRequest, JobFilter, JobKind, JobRecord, MergeRequest, ModelCatalogSnapshot,
-    ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest, ReviewRequest, RoomDetail,
-    RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord, RoomMergeRequest,
-    RoomRecord, RoomSearchRequest, RoomSearchResult, RoomWaitRequest, RoomWorkspaceHealth,
-    SendRoomMessageRequest, SlotRecoveryResult, UnblockAction, UpdateRoomMemberRequest,
-    UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
+    ForkRoomRequest, GlobalSettingsUpdate, JobFilter, JobKind, JobRecord, MergeRequest,
+    ModelCatalogSnapshot, ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest,
+    ReviewRequest, RoomDetail, RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest,
+    RoomMemberRecord, RoomMergeRequest, RoomRecord, RoomSearchRequest, RoomSearchResult,
+    RoomWaitRequest, RoomWorkspaceHealth, SendRoomMessageRequest, SlotRecoveryResult,
+    UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -56,10 +56,26 @@ enum Commands {
     /// Inspect Claude Code, Codex CLI, Antigravity binaries, auth, and proxy config
     Doctor,
 
-    /// Show Antigravity quota and Parley local token/cache telemetry
+    /// Show local Claude/Codex/Antigravity quota and Parley token/cache telemetry
     Usage {
         #[arg(long)]
         refresh: bool,
+    },
+
+    /// Inspect or update global Parley settings (e.g. Claude execution mode & auto-relay cap)
+    Settings {
+        /// Set Claude execution mode (`interactive_pty` or `headless_print`)
+        #[arg(long)]
+        claude_execution_mode: Option<String>,
+        /// Set Claude unattended auto-relay cap per chain (`0` = unlimited, `1..=20`)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=20))]
+        claude_auto_relay_max_rounds: Option<u32>,
+        /// Set Claude auto-compact window in tokens (`0` = native auto; non-zero values are clamped to `100_000..=1_000_000`)
+        #[arg(long)]
+        claude_autocompact_tokens: Option<u64>,
+        /// Set whether Claude inherits user MCP servers, skills & plugins
+        #[arg(long)]
+        claude_inherit_user_mcp_and_skills: Option<bool>,
     },
 
     /// List or refresh detected models & reasoning-effort capabilities across Claude, Codex, and Antigravity
@@ -651,6 +667,17 @@ fn dispatch_standalone<'a>(
             let res = engine
                 .usage(refresh, None)
                 .map_err(map_err)
+                .and_then(|v| serde_json::to_value(v).map_err(json_err));
+            Box::pin(std::future::ready(res))
+        }
+        "settings.get" => {
+            let res = serde_json::to_value(engine.settings()).map_err(json_err);
+            Box::pin(std::future::ready(res))
+        }
+        "settings.update" => {
+            let res = serde_json::from_value::<GlobalSettingsUpdate>(params)
+                .map_err(json_err)
+                .and_then(|req| engine.update_settings(req).map_err(map_err))
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
         }
@@ -1561,6 +1588,40 @@ fn run<'a>(
         }
         Commands::Usage { refresh } => {
             let res = backend.call("usage", json!({ "refresh": refresh })).await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            Ok(0)
+        }
+        Commands::Settings {
+            claude_execution_mode,
+            claude_auto_relay_max_rounds,
+            claude_autocompact_tokens,
+            claude_inherit_user_mcp_and_skills,
+        } => {
+            let mut patch = serde_json::Map::new();
+            if let Some(raw_mode) = claude_execution_mode {
+                let parsed = parse_claude_execution_mode_arg(&raw_mode)?;
+                patch.insert(
+                    "claude_execution_mode".to_string(),
+                    serde_json::to_value(parsed).map_err(|e| e.to_string())?,
+                );
+            }
+            if let Some(rounds) = claude_auto_relay_max_rounds {
+                patch.insert("claude_auto_relay_max_rounds".to_string(), json!(rounds));
+            }
+            if let Some(toks) = claude_autocompact_tokens {
+                patch.insert("claude_autocompact_tokens".to_string(), json!(toks));
+            }
+            if let Some(inherit) = claude_inherit_user_mcp_and_skills {
+                patch.insert(
+                    "claude_inherit_user_mcp_and_skills".to_string(),
+                    json!(inherit),
+                );
+            }
+            let res = if patch.is_empty() {
+                backend.call("settings.get", Value::Null).await?
+            } else {
+                backend.call("settings.update", Value::Object(patch)).await?
+            };
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
@@ -2963,6 +3024,22 @@ async fn run_update_cli(
     Ok(0)
 }
 
+fn parse_claude_execution_mode_arg(
+    raw: &str,
+) -> Result<parley_core::config::ClaudeExecutionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "interactive_pty" | "interactive-pty" | "interactive" | "pty" => {
+            Ok(parley_core::config::ClaudeExecutionMode::InteractivePty)
+        }
+        "headless_print" | "headless-print" | "headless" | "print" => {
+            Ok(parley_core::config::ClaudeExecutionMode::HeadlessPrint)
+        }
+        other => Err(format!(
+            "Invalid --claude-execution-mode `{other}` (expected: interactive_pty or headless_print)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3582,5 +3659,50 @@ mod tests {
                 }
             } if room_id == "rm_1234"
         ));
+    }
+
+    #[test]
+    fn parse_settings_command_and_claude_execution_mode() {
+        let get = parse(&["parley", "settings"]).unwrap();
+        assert!(matches!(
+            get.command,
+            Commands::Settings {
+                claude_execution_mode: None,
+                claude_auto_relay_max_rounds: None,
+                claude_autocompact_tokens: None,
+                claude_inherit_user_mcp_and_skills: None,
+            }
+        ));
+
+        let upd = parse(&[
+            "parley",
+            "settings",
+            "--claude-execution-mode",
+            "interactive_pty",
+            "--claude-auto-relay-max-rounds",
+            "5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            upd.command,
+            Commands::Settings {
+                claude_execution_mode: Some(ref m),
+                claude_auto_relay_max_rounds: Some(5),
+                ..
+            } if m == "interactive_pty"
+        ));
+
+        assert!(parse(&["parley", "settings", "--claude-auto-relay-max-rounds", "0"]).is_ok());
+        assert!(parse(&["parley", "settings", "--claude-auto-relay-max-rounds", "21"]).is_err());
+
+        assert_eq!(
+            parse_claude_execution_mode_arg("interactive_pty").unwrap(),
+            parley_core::config::ClaudeExecutionMode::InteractivePty
+        );
+        assert_eq!(
+            parse_claude_execution_mode_arg("headless_print").unwrap(),
+            parley_core::config::ClaudeExecutionMode::HeadlessPrint
+        );
+        assert!(parse_claude_execution_mode_arg("bogus").is_err());
     }
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 use tempfile::TempDir;
 
-use parley_core::config::ParleyConfig;
+use parley_core::config::{ClaudeExecutionMode, ParleyConfig};
 use parley_core::engine::ParleyEngine;
 use parley_core::git_ops::{get_dirty_files, run_git};
 use parley_core::models::{
@@ -68,6 +68,8 @@ struct ScriptedRunner {
     compact_gate: Arc<AtomicBool>,
     /// Context size a successful compaction reports.
     compact_post: Arc<AtomicU64>,
+    /// Optional quota reading reported by `compact_session`.
+    compact_quota: Arc<Mutex<Option<QuotaObservation>>>,
 }
 
 /// Context size the mock reports after a successful native compaction.
@@ -91,6 +93,7 @@ impl ScriptedRunner {
             compact_cwds: Arc::new(Mutex::new(Vec::new())),
             compact_gate: Arc::new(AtomicBool::new(false)),
             compact_post: Arc::new(AtomicU64::new(MOCK_POST_COMPACT_TOKENS)),
+            compact_quota: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -184,7 +187,7 @@ impl VendorRunner for ScriptedRunner {
                 "mock unsupported".to_string()
             },
             post_tokens: self.compactable.then(|| self.compact_post.load(Ordering::SeqCst)),
-            quota: None,
+            quota: *self.compact_quota.lock().unwrap(),
         }
     }
 }
@@ -254,6 +257,7 @@ struct Harness {
     compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>, String)>>>,
     compact_gate: Arc<AtomicBool>,
     compact_post: Arc<AtomicU64>,
+    compact_quota: Arc<Mutex<Option<QuotaObservation>>>,
 }
 
 fn make_harness(
@@ -270,6 +274,7 @@ fn make_harness(
     let compact_cwds = Arc::new(Mutex::new(Vec::new()));
     let compact_gate = Arc::new(AtomicBool::new(false));
     let compact_post = Arc::new(AtomicU64::new(MOCK_POST_COMPACT_TOKENS));
+    let compact_quota = Arc::new(Mutex::new(None));
     let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
     for (vendor, handler) in [
         (Vendor::Claude, claude_fn),
@@ -282,6 +287,7 @@ fn make_harness(
         r.compact_cwds = compact_cwds.clone();
         r.compact_gate = compact_gate.clone();
         r.compact_post = compact_post.clone();
+        r.compact_quota = compact_quota.clone();
         runners.insert(vendor, Arc::new(r));
     }
     let mut cfg = ParleyConfig::new(home.to_path_buf());
@@ -295,6 +301,7 @@ fn make_harness(
         compact_cwds,
         compact_gate,
         compact_post,
+        compact_quota,
     }
 }
 
@@ -2347,9 +2354,9 @@ async fn custom_system_prompt_l2_state_delta_and_vendor_stats_include_rooms() {
         assert!(sp0.contains("Reply in the user's language."));
         assert!(!recs[0].prompt.contains("Always answer in haiku."), "L1 never duplicated in user prompt");
         assert_eq!(recs[1].session_id, "sid_csp");
-        assert!(!recs[1].prompt.contains("[Parley state update:"), "unchanged state => no L2 delta");
-        assert!(recs[2].prompt.contains("[Parley state update:"));
-        assert!(recs[2].prompt.contains("Auto-chat enabled"));
+        assert!(!recs[1].prompt.contains("[Workspace state update:"), "unchanged state => no L2 delta");
+        assert!(recs[2].prompt.contains("[Workspace state update:"));
+        assert!(recs[2].prompt.contains("Peer handoffs enabled"));
     }
     let m = member_of(&h.engine, &rid, Vendor::Claude);
     assert_eq!(m.turn_count, 3);
@@ -6054,11 +6061,11 @@ async fn direct_readonly_side_branch_dedup_and_non_amend_rewind_detection() {
     });
     let codex_fn: ScriptFn = Arc::new(move |_req, _idx| {
         // Wait until Claude finished creating `ro_sneaky` so both siblings observe it concurrently.
-        for _ in 0..100 {
+        for _ in 0..400 {
             if side_done_codex.load(Ordering::SeqCst) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(25));
         }
         std::thread::sleep(Duration::from_millis(50));
         Ok(ok_turn(Vendor::Codex, "sid_ver_codex", "done"))
@@ -8921,7 +8928,16 @@ async fn idle_claude_session_is_compacted_natively_before_its_cache_expires() {
     let tmp = TempDir::new().unwrap();
     let claude_fn: ScriptFn =
         Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built the mod", 300_000)));
-    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
     let rid = h
         .engine
         .create_room(CreateRoomRequest {
@@ -9140,7 +9156,16 @@ async fn idle_compaction_failure_keeps_the_session_and_is_tried_once_per_idle_pe
     let claude_fn: ScriptFn =
         Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built", 300_000)));
     // Claude runner that cannot compact (stands in for a failed `/compact`).
-    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
     let rid = h
         .engine
         .create_room(CreateRoomRequest {
@@ -9214,6 +9239,7 @@ async fn compaction_runs_on_the_same_model_as_the_members_turns() {
     let h = make_harness(
         tmp.path(),
         |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
             cfg.default_vendor_models.insert(
                 "claude".to_string(),
                 std::collections::BTreeMap::from([(
@@ -9331,7 +9357,16 @@ async fn an_instant_failure_does_not_reset_the_idle_clock() {
             _ => failed_turn_keeping("sid_claude_big", SessionErrorKind::Other, "connection refused", None),
         })
     });
-    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
     let rid = h
         .engine
         .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
@@ -9520,7 +9555,16 @@ async fn idle_compaction_is_skipped_once_the_quota_brake_is_on() {
             ..quota_turn("sid_claude_big", "built", 0.95)
         })
     });
-    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
     let rid = h
         .engine
         .create_room(CreateRoomRequest { members: vec![Vendor::Claude], ..Default::default() })
@@ -9723,4 +9767,2032 @@ async fn a_late_lower_reading_from_the_same_window_does_not_release_the_brake() 
         .unwrap();
     assert!(h.engine.quota_pauses().is_empty());
     h.engine.shutdown().await;
+}
+
+// --- Phase 1B regressions: global Claude concurrency cap, auto-relay cap, L1 prompt freeze, InteractivePty idle skip ---
+
+#[tokio::test]
+async fn global_claude_concurrency_cap_serializes_across_rooms_and_cancellation_unblocks() {
+    let tmp = TempDir::new().unwrap();
+    let active_claude = Arc::new(AtomicUsize::new(0));
+    let max_concurrent_claude = Arc::new(AtomicUsize::new(0));
+    let first_entered = Arc::new(AtomicBool::new(false));
+    let hold_first = Arc::new(AtomicBool::new(true));
+
+    let ac = active_claude.clone();
+    let mc = max_concurrent_claude.clone();
+    let fe = first_entered.clone();
+    let hf = hold_first.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        let now = ac.fetch_add(1, Ordering::SeqCst) + 1;
+        mc.fetch_max(now, Ordering::SeqCst);
+        if idx == 0 {
+            fe.store(true, Ordering::SeqCst);
+            while hf.load(Ordering::SeqCst) {
+                if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        ac.fetch_sub(1, Ordering::SeqCst);
+        Ok(ok_turn(Vendor::Claude, &format!("sid_cap_{idx}"), &format!("done {idx}")))
+    });
+
+    let codex_ran_while_claude_busy = Arc::new(AtomicBool::new(false));
+    let cr = codex_ran_while_claude_busy.clone();
+    let ac_codex = active_claude.clone();
+    let codex_fn: ScriptFn = Arc::new(move |_req, _idx| {
+        if ac_codex.load(Ordering::SeqCst) == 1 {
+            cr.store(true, Ordering::SeqCst);
+        }
+        Ok(ok_turn(Vendor::Codex, "sid_codex_free", "codex immediate"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, codex_fn, noop_fn());
+    let mk_room = |title: &str| {
+        h.engine
+            .create_room(CreateRoomRequest {
+                title: title.to_string(),
+                members: vec![Vendor::Claude, Vendor::Codex],
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id
+    };
+    let rid_a = mk_room("Room A");
+    let rid_b = mk_room("Room B");
+    let rid_c = mk_room("Room C");
+
+    // 1. Start Room A's Claude turn and wait until it holds the single global Claude permit.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_a.clone(),
+            text: "@Claude hold permit".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if first_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(first_entered.load(Ordering::SeqCst), "Room A should enter Claude runner");
+
+    // 2. While Room A holds Claude, Codex in Room B runs immediately without blocking.
+    send_and_wait(&h.engine, &rid_b, "@Codex check immediately").await;
+    assert!(
+        codex_ran_while_claude_busy.load(Ordering::SeqCst),
+        "Codex must not be serialized behind Claude's global semaphore"
+    );
+
+    // 3. Queue Room B and Room C Claude turns behind Room A.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_b.clone(),
+            text: "@Claude wait behind A".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_c.clone(),
+            text: "@Claude cancel while waiting".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        active_claude.load(Ordering::SeqCst),
+        1,
+        "at most 1 Claude process may run concurrently across all rooms"
+    );
+    assert_eq!(max_concurrent_claude.load(Ordering::SeqCst), 1);
+
+    // 4. Stop Room C while Room A is STILL holding the permit -> Room C must unblock promptly!
+    h.engine.stop_room(&rid_c).await.unwrap();
+    let c_settled = tokio::time::timeout(
+        Duration::from_secs(3),
+        h.engine.wait_for_room(RoomWaitRequest {
+            room_id: rid_c.clone(),
+            timeout_sec: 3.0,
+        }),
+    )
+    .await
+    .expect("cancelling waiting Room C must not hang behind Room A")
+    .unwrap();
+    assert!(c_settled.settled);
+    let c_detail = h.engine.get_room_detail(&rid_c, 10, None).unwrap();
+    let c_reply = c_detail
+        .messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap();
+    assert_eq!(c_reply.status, RoomMessageStatus::Cancelled);
+
+    // 5. Release Room A -> Room A finishes, then Room B runs cleanly with max concurrency == 1.
+    hold_first.store(false, Ordering::SeqCst);
+    assert!(
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid_a.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap()
+            .settled
+    );
+    assert!(
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid_b.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap()
+            .settled
+    );
+    assert_eq!(
+        max_concurrent_claude.load(Ordering::SeqCst),
+        1,
+        "global Claude semaphore must strictly cap concurrency to 1"
+    );
+    let claude_done_count = h
+        .recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.vendor == Vendor::Claude)
+        .count();
+    assert_eq!(claude_done_count, 2, "Room A and Room B ran Claude; cancelled Room C never spawned");
+
+    // 6. Compaction in Room B also respects the exact same global Claude semaphore and cancels cleanly while waiting.
+    //    Re-arm `hold_first` via a fresh semaphore permit held directly on `claude_exec_semaphore()`,
+    //    start `compact_room_member` on Room B, confirm it cannot enter `compact_session`, then stop it.
+    let held_permit = h.engine.claude_exec_semaphore().try_acquire_owned().unwrap();
+    let eng_cmp = h.engine.clone();
+    let rid_b_cmp = rid_b.clone();
+    let cmp_task = tokio::spawn(async move {
+        eng_cmp.compact_room_member(&rid_b_cmp, Vendor::Claude, false).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        h.compact_cwds.lock().unwrap().is_empty(),
+        "Claude compaction must wait for the global Claude semaphore permit"
+    );
+    assert!(h.engine.stop_room_member(&rid_b, Vendor::Claude).await.unwrap() >= 1);
+    let cmp_res = tokio::time::timeout(Duration::from_secs(3), cmp_task)
+        .await
+        .expect("cancelling compaction while waiting on global Claude permit must unblock promptly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cmp_res.mode, "cancelled");
+    assert!(h.compact_cwds.lock().unwrap().is_empty());
+    drop(held_permit);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_auto_relay_cap_pauses_at_default_three_allows_continue_and_respects_zero() {
+    // 1. Config defaults & clamping (0..=20) + round-trip via config.toml.
+    let tmp = TempDir::new().unwrap();
+    let default_cfg = ParleyConfig::new(tmp.path().join("cfg_home"));
+    assert_eq!(default_cfg.claude_execution_mode, ClaudeExecutionMode::InteractivePty);
+    assert_eq!(default_cfg.claude_auto_relay_max_rounds, 3);
+    let mut clamped_cfg = default_cfg.clone();
+    clamped_cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+    clamped_cfg.claude_auto_relay_max_rounds = 99;
+    clamped_cfg.save_global_overrides().unwrap();
+    let reloaded = ParleyConfig::new(tmp.path().join("cfg_home"));
+    assert_eq!(reloaded.claude_execution_mode, ClaudeExecutionMode::HeadlessPrint);
+    assert_eq!(reloaded.claude_auto_relay_max_rounds, 20);
+
+    // 2. Default cap = 3: Claude initial + 3 Claude auto-relay turns -> pauses with `claude_auto_relay_cap`.
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let cc = claude_calls.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, idx| {
+        cc.fetch_add(1, Ordering::SeqCst);
+        Ok(ok_turn(Vendor::Claude, "sid_relay_c", &format!("Claude #{idx} 请 @Codex 继续")))
+    });
+    let xc = codex_calls.clone();
+    let codex_fn: ScriptFn = Arc::new(move |_req, idx| {
+        xc.fetch_add(1, Ordering::SeqCst);
+        Ok(ok_turn(Vendor::Codex, "sid_relay_x", &format!("Codex #{idx} 回给 @Claude")))
+    });
+
+    let h = make_harness(&tmp.path().join("home_default"), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Relay Cap Room".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None, // room unlimited; global Claude cap = 3 still guards Claude
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let before_seq = h.engine.events().head_seq();
+    send_and_wait(&h.engine, &rid, "@Claude 开始互聊").await;
+    // 1 initial human-triggered Claude turn + 3 auto-relay Claude turns = 4 total Claude turns.
+    assert_eq!(
+        claude_calls.load(Ordering::SeqCst),
+        4,
+        "default cap 3 must allow 1 initial + 3 auto-relay Claude turns"
+    );
+    assert_eq!(codex_calls.load(Ordering::SeqCst), 4);
+
+    let evs = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+    let cap_evs: Vec<_> = evs
+        .iter()
+        .filter(|e| {
+            e.event_type == "room.auto_chat.state"
+                && e.payload.get("paused_reason").and_then(|v| v.as_str())
+                    == Some("claude_auto_relay_cap")
+        })
+        .collect();
+    assert!(
+        !cap_evs.is_empty(),
+        "must emit room.auto_chat.state with paused_reason=claude_auto_relay_cap; got: {evs:?}"
+    );
+    let last_auto_state = evs
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "room.auto_chat.state")
+        .unwrap();
+    assert_eq!(last_auto_state.payload["paused_reason"], "claude_auto_relay_cap");
+    assert_eq!(last_auto_state.payload["rounds"], 3);
+    assert_eq!(last_auto_state.payload["cap"], 3);
+    assert_eq!(last_auto_state.payload["mode"], "readonly");
+
+    // 3. Manual continuation (`@Claude 继续`) resets the chain for another 3 Claude auto-relay turns.
+    let before_continue_seq = h.engine.events().head_seq();
+    send_and_wait(&h.engine, &rid, "@Claude 继续").await;
+    assert_eq!(
+        claude_calls.load(Ordering::SeqCst),
+        8,
+        "manual continuation must grant 1 human + 3 more auto-relay Claude turns"
+    );
+    let cont_evs = h
+        .engine
+        .events()
+        .replay_since(before_continue_seq, Some(&rid))
+        .unwrap();
+    let last_cont_state = cont_evs
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "room.auto_chat.state")
+        .unwrap();
+    assert_eq!(last_cont_state.payload["paused_reason"], "claude_auto_relay_cap");
+    assert_eq!(last_cont_state.payload["rounds"], 3);
+    assert_eq!(last_cont_state.payload["cap"], 3);
+    h.engine.shutdown().await;
+
+    // 4. Setting `claude_auto_relay_max_rounds = 0` disables the Claude cap (unlimited until AIs stop).
+    let unlim_claude = Arc::new(AtomicUsize::new(0));
+    let uc = unlim_claude.clone();
+    let claude_unlim: ScriptFn = Arc::new(move |_req, idx| {
+        let n = uc.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = if n < 6 {
+            format!("Claude unlim #{idx} 请 @Codex")
+        } else {
+            format!("Claude unlim #{idx} 结束")
+        };
+        Ok(ok_turn(Vendor::Claude, "sid_unlim_c", &text))
+    });
+    let codex_unlim: ScriptFn = Arc::new(move |_req, idx| {
+        Ok(ok_turn(Vendor::Codex, "sid_unlim_x", &format!("Codex unlim #{idx} 请 @Claude")))
+    });
+    let h0 = make_harness(
+        &tmp.path().join("home_unlim"),
+        |cfg| {
+            cfg.claude_auto_relay_max_rounds = 0;
+        },
+        &[],
+        claude_unlim,
+        codex_unlim,
+        noop_fn(),
+    );
+    let rid0 = h0
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Unlimited Relay Room".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let before0 = h0.engine.events().head_seq();
+    send_and_wait(&h0.engine, &rid0, "@Claude 开始无限测试").await;
+    assert_eq!(
+        unlim_claude.load(Ordering::SeqCst),
+        6,
+        "claude_auto_relay_max_rounds=0 must allow >3 auto-relay turns until AIs stop"
+    );
+    let evs0 = h0.engine.events().replay_since(before0, Some(&rid0)).unwrap();
+    assert!(
+        !evs0.iter().any(|e| {
+            e.event_type == "room.auto_chat.state"
+                && e.payload.get("paused_reason").and_then(|v| v.as_str())
+                    == Some("claude_auto_relay_cap")
+        }),
+        "unlimited mode must never emit claude_auto_relay_cap"
+    );
+    h0.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn frozen_system_prompt_stays_byte_identical_on_resume_and_resets_on_fresh_session() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        let sid = if idx < 2 { "sid_freeze_v1" } else { "sid_freeze_v2" };
+        Ok(ok_turn(Vendor::Claude, sid, &format!("reply {idx}")))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Original Title".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            auto_chat_enabled: false,
+            custom_system_prompt: Some("Rule v1: keep terse.".to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1: fresh session computes and freezes L1 system prompt.
+    send_and_wait(&h.engine, &rid, "@Claude turn 1").await;
+    let sp_turn1 = h.recorded.lock().unwrap()[0]
+        .system_prompt
+        .clone()
+        .expect("turn 1 must have system_prompt");
+    assert!(sp_turn1.contains("Original Title"));
+    assert!(sp_turn1.contains("Rule v1: keep terse."));
+    assert!(sp_turn1.contains("Codex"));
+    assert_eq!(
+        claude_member(&h.engine, &rid).frozen_system_prompt,
+        sp_turn1,
+        "frozen_system_prompt must be persisted alongside native_session_id"
+    );
+
+    // Mutate room title, auto-chat, custom prompt, and enabled members mid-session.
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                title: Some("Mutated Title".to_string()),
+                auto_chat_enabled: Some(true),
+                custom_system_prompt: Some("Rule v2: completely changed.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.engine
+        .update_room_member(
+            &rid,
+            Vendor::Codex,
+            parley_core::rooms::UpdateRoomMemberRequest {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Turn 2: resumed session MUST send the exact byte-identical frozen L1 system prompt,
+    // while L2 state delta carries the mutations in user prompt.
+    send_and_wait(&h.engine, &rid, "@Claude turn 2").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[1].session_id, "sid_freeze_v1");
+        assert_eq!(
+            recs[1].system_prompt.as_deref(),
+            Some(sp_turn1.as_str()),
+            "resumed turn must reuse byte-identical frozen L1 system prompt"
+        );
+        assert!(recs[1].prompt.contains("[Workspace state update:"));
+        assert!(recs[1].prompt.contains("Mutated Title"));
+        assert!(recs[1].prompt.contains("Peer handoffs enabled"));
+        assert!(recs[1].prompt.contains("Room custom instructions updated"));
+        assert!(recs[1]
+            .prompt
+            .contains("<room-custom-instructions>\nRule v2: completely changed.\n</room-custom-instructions>"));
+    }
+
+    // `/clear` resets native_session_id AND clears frozen_system_prompt.
+    h.engine
+        .clear_room_context(&rid, Some(Vendor::Claude))
+        .await
+        .unwrap();
+    let cleared = claude_member(&h.engine, &rid);
+    assert!(cleared.native_session_id.is_empty());
+    assert!(
+        cleared.frozen_system_prompt.is_empty(),
+        "/clear must clear frozen_system_prompt"
+    );
+
+    // Turn 3: fresh session computes the new L1 reflecting updated room metadata & freezes it.
+    send_and_wait(&h.engine, &rid, "@Claude turn 3").await;
+    let sp_turn3 = h.recorded.lock().unwrap()[2]
+        .system_prompt
+        .clone()
+        .expect("turn 3 must have system_prompt");
+    assert_ne!(sp_turn3, sp_turn1);
+    assert!(sp_turn3.contains("Mutated Title"));
+    assert!(sp_turn3.contains("Rule v2: completely changed."));
+    assert!(sp_turn3.contains("Peer handoffs are active"));
+    assert_eq!(claude_member(&h.engine, &rid).frozen_system_prompt, sp_turn3);
+
+    // Forced rollover compaction also clears frozen_system_prompt.
+    h.engine
+        .compact_room_member(&rid, Vendor::Claude, true)
+        .await
+        .unwrap();
+    let rolled = claude_member(&h.engine, &rid);
+    assert!(rolled.native_session_id.is_empty());
+    assert!(
+        rolled.frozen_system_prompt.is_empty(),
+        "rollover compaction must clear frozen_system_prompt"
+    );
+    h.engine.shutdown().await;
+
+    // Legacy DB backward-compatibility: a pre-existing room_members table lacking
+    // `frozen_system_prompt` migrates cleanly on engine open and reads empty default.
+    let legacy_home = tmp.path().join("legacy_home");
+    let legacy_db = legacy_home.join("data").join("parley.db");
+    std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE rooms (
+                room_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                repo_path TEXT DEFAULT '',
+                base_branch TEXT DEFAULT '',
+                edit_mode TEXT NOT NULL DEFAULT 'isolated',
+                auto_chat_enabled INTEGER NOT NULL DEFAULT 0,
+                auto_chat_max_rounds INTEGER NOT NULL DEFAULT 3,
+                write_lock_sticky INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_message_at TEXT DEFAULT ''
+            );
+            CREATE TABLE room_members (
+                room_id TEXT NOT NULL,
+                vendor TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                native_session_id TEXT DEFAULT '',
+                session_cwd TEXT DEFAULT '',
+                branch_name TEXT DEFAULT '',
+                last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+                model TEXT DEFAULT '',
+                effort TEXT DEFAULT '',
+                total_input_tokens INTEGER NOT NULL DEFAULT 0,
+                total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                total_output_tokens INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (room_id, vendor)
+            );
+            INSERT INTO rooms (room_id, title, created_at, updated_at)
+            VALUES ('rm_legacy1', 'Legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO room_members (room_id, vendor, native_session_id, updated_at)
+            VALUES ('rm_legacy1', 'claude', 'sid_old', '2026-01-01T00:00:00Z');
+            "#,
+        )
+        .unwrap();
+    }
+    let legacy_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Claude, "sid_old", "migrated ok")));
+    let h_leg = make_harness(&legacy_home, |_| {}, &[], legacy_fn, noop_fn(), noop_fn());
+    let leg_before = claude_member(&h_leg.engine, "rm_legacy1");
+    assert_eq!(leg_before.native_session_id, "sid_old");
+    assert!(leg_before.frozen_system_prompt.is_empty());
+    send_and_wait(&h_leg.engine, "rm_legacy1", "@Claude after upgrade").await;
+    let leg_after = claude_member(&h_leg.engine, "rm_legacy1");
+    assert!(!leg_after.frozen_system_prompt.is_empty());
+    h_leg.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn compact_idle_claude_sessions_skips_in_interactive_pty_mode() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_pty", "built", 300_000)));
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::InteractivePty;
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build in interactive pty").await;
+    age_member(&h.engine, &rid, Vendor::Claude, 52, Some(300_000));
+
+    let compacted = h.engine.compact_idle_claude_sessions().await;
+    assert!(
+        compacted.is_empty(),
+        "InteractivePty mode must skip background `claude -p -r` idle compaction"
+    );
+    assert!(
+        h.compact_cwds.lock().unwrap().is_empty(),
+        "no compact_session call may fire in InteractivePty mode"
+    );
+    assert_eq!(claude_member(&h.engine, &rid).last_turn_context_tokens, 300_000);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_statusline_quota_cache_update_trips_auto_relay_brake_and_idle_compactor() {
+    use parley_core::usage::{
+        write_claude_quota_cache, ClaudeQuotaCache, ClaudeQuotaWindowCache,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home1 = tmp.path().join("home_relay");
+    let home1_c = home1.clone();
+
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let cc = claude_calls.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, idx| {
+        cc.fetch_add(1, Ordering::SeqCst);
+        // Simulate Turn 1 returning before `statusLine` finishes flushing `claude-quota-cache.json`.
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_late_statusline_c",
+            if idx == 0 {
+                "写完了，请 @Codex 复查"
+            } else {
+                "should not have been called after 92% cache update"
+            },
+        ))
+    });
+    let xc = codex_calls.clone();
+    let codex_fn: ScriptFn = Arc::new(move |_req, _idx| {
+        xc.fetch_add(1, Ordering::SeqCst);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Late `statusLine` update lands while Codex is running (after Claude's turn already ended).
+        write_claude_quota_cache(
+            &home1_c,
+            &ClaudeQuotaCache {
+                updated_at: "2026-12-15T08:00:00Z".to_string(),
+                observed_at: now,
+                source: "statusline".to_string(),
+                plan: "Pro".to_string(),
+                five_hour: Some(ClaudeQuotaWindowCache {
+                    used_percentage: 92.0,
+                    resets_at: now + 3600,
+                    observed_at: now,
+                }),
+                seven_day: None,
+            },
+        )
+        .unwrap();
+        Ok(ok_turn(Vendor::Codex, "sid_late_statusline_x", "复查完成，交给 @Claude 收尾"))
+    });
+
+    let h = make_harness(&home1, |_| {}, &[], claude_fn, codex_fn, noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Late StatusLine Brake".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex],
+            auto_chat_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let before_seq = h.engine.events().head_seq();
+    send_and_wait(&h.engine, &rid, "@Claude 开始").await;
+
+    assert_eq!(
+        claude_calls.load(Ordering::SeqCst),
+        1,
+        "late 92% statusLine update must trip the 90% auto-relay brake before Claude runs again"
+    );
+    assert_eq!(codex_calls.load(Ordering::SeqCst), 1);
+
+    let pauses = h.engine.quota_pauses();
+    let pause = pauses
+        .get(&rid)
+        .expect("late statusLine 92% reading must record a quota pause on the room");
+    assert!((pause.util - 0.92).abs() < 1e-6, "expected 0.92, got {}", pause.util);
+
+    let evs = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+    let last_auto = evs
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "room.auto_chat.state")
+        .expect("must emit room.auto_chat.state");
+    assert_eq!(last_auto.payload["paused_reason"], "claude_quota");
+    h.engine.shutdown().await;
+
+    // Also verify `compact_idle_claude_sessions` syncs late statusLine cache updates before compacting.
+    let home2 = tmp.path().join("home_idle");
+    let claude_idle_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_late_idle", "built", 300_000)));
+    let h2 = make_harness(
+        &home2,
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_idle_fn,
+        noop_fn(),
+        noop_fn(),
+    );
+    let rid2 = h2
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h2.engine, &rid2, "build").await;
+    age_member(&h2.engine, &rid2, Vendor::Claude, 52, Some(300_000));
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_claude_quota_cache(
+        &home2,
+        &ClaudeQuotaCache {
+            updated_at: "2026-12-15T08:00:00Z".to_string(),
+            observed_at: now,
+            source: "statusline".to_string(),
+            plan: "Pro".to_string(),
+            five_hour: Some(ClaudeQuotaWindowCache {
+                used_percentage: 93.0,
+                resets_at: now + 3600,
+                observed_at: now,
+            }),
+            seven_day: None,
+        },
+    )
+    .unwrap();
+
+    assert!(
+        h2.engine.compact_idle_claude_sessions().await.is_empty(),
+        "idle compactor must sync late statusLine 93% reading and skip compaction"
+    );
+    assert!(h2.compact_cwds.lock().unwrap().is_empty());
+    h2.engine.shutdown().await;
+}
+
+// --- Audit fix regressions (#50 & #51) ---
+
+struct SetBoolOnDrop {
+    flag: Arc<AtomicBool>,
+    value: bool,
+}
+
+impl Drop for SetBoolOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(self.value, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn direct_mode_non_claude_sibling_and_snapshot_not_blocked_while_claude_waits_for_other_room() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo_direct");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_repo(&repo_dir);
+    let plain_dir = tmp.path().join("plain_parallel_ro");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::write(plain_dir.join("notes.txt"), "hello\n").unwrap();
+
+    let room_b_entered = Arc::new(AtomicBool::new(false));
+    let hold_room_b = Arc::new(AtomicBool::new(true));
+    let _release_room_b = SetBoolOnDrop {
+        flag: hold_room_b.clone(),
+        value: false,
+    };
+    let claude_active = Arc::new(AtomicUsize::new(0));
+
+    let rbe = room_b_entered.clone();
+    let hrb = hold_room_b.clone();
+    let ca = claude_active.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        ca.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            rbe.store(true, Ordering::SeqCst);
+            while hrb.load(Ordering::SeqCst) {
+                if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        ca.fetch_sub(1, Ordering::SeqCst);
+        Ok(ok_turn(Vendor::Claude, &format!("sid_cross_{idx}"), &format!("claude {idx}")))
+    });
+
+    let codex_ran_during_hold = Arc::new(AtomicUsize::new(0));
+    let crh = codex_ran_during_hold.clone();
+    let hrb_c = hold_room_b.clone();
+    let codex_fn: ScriptFn = Arc::new(move |_req, idx| {
+        if hrb_c.load(Ordering::SeqCst) {
+            crh.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(ok_turn(Vendor::Codex, &format!("sid_codex_{idx}"), &format!("codex {idx}")))
+    });
+
+    let h = make_harness(
+        &tmp.path().join("home"),
+        |_| {},
+        &[],
+        claude_fn,
+        codex_fn,
+        noop_fn(),
+    );
+
+    let rid_b = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Room B (holds Claude)".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let rid_a = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Room A (Direct)".to_string(),
+            repo_path: repo_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let rid_c = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Room C (Shared Folder Parallel RO)".to_string(),
+            repo_path: plain_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // 1. Room B holds the single global Claude execution permit.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_b.clone(),
+            text: "@Claude hold semaphore".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if room_b_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(room_b_entered.load(Ordering::SeqCst));
+
+    // 2. Room A queues a Direct Write Claude turn behind Room B.
+    let write_sent = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_a.clone(),
+            text: "@Claude edit later".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let claude_write_msg_id = write_sent.triggered_messages[0].msg_id;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(claude_active.load(Ordering::SeqCst), 1);
+
+    // 3. While Room A's Claude Write turn is waiting on Room B's semaphore:
+    //    (a) Room A's Codex Read-Only turn MUST NOT be starved by direct_repo_rwlock(write)!
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_a.clone(),
+            text: "@Codex inspect immediately".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Wait specifically for Codex's message to finish while Room A's Claude is still queued!
+    let mut codex_a_done = false;
+    for _ in 0..800 {
+        let d = h.engine.get_room_detail(&rid_a, 20, None).unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.sender == RoomSender::Vendor(Vendor::Codex) && m.status == RoomMessageStatus::Done)
+        {
+            codex_a_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        codex_a_done && hold_room_b.load(Ordering::SeqCst),
+        "Codex in Room A (Direct mode) must complete while Room B still holds Claude semaphore"
+    );
+
+    //    (b) Parallel Read-Only batch `@Claude @Codex` in Room C MUST NOT stall Codex 5s on BatchSnapshotGate!
+    let batch_start = std::time::Instant::now();
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_c.clone(),
+            text: "@Claude @Codex parallel ro while B busy".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut codex_c_done = false;
+    for _ in 0..400 {
+        let d = h.engine.get_room_detail(&rid_c, 20, None).unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.sender == RoomSender::Vendor(Vendor::Codex) && m.status == RoomMessageStatus::Done)
+        {
+            codex_c_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        codex_c_done && batch_start.elapsed() < Duration::from_secs(4),
+        "Codex sibling in parallel RO batch must not stall 5s behind another room's Claude ({:?})",
+        batch_start.elapsed()
+    );
+    assert_eq!(codex_ran_during_hold.load(Ordering::SeqCst), 2);
+
+    //    (c) External user edit made while Room A's Claude is queued must land BEFORE Claude's baseline snapshot.
+    let ext_file = repo_dir.join("external_while_claude_queued.txt");
+    std::fs::write(&ext_file, "user wrote this while Claude waited\n").unwrap();
+
+    // 4. Release Room B -> all queued Claude turns complete cleanly.
+    hold_room_b.store(false, Ordering::SeqCst);
+    for rid in [&rid_b, &rid_a, &rid_c] {
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 10.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+    }
+
+    let detail_a = h.engine.get_room_detail(&rid_a, 20, None).unwrap();
+    let claude_write_msg = detail_a
+        .messages
+        .iter()
+        .find(|m| m.msg_id == claude_write_msg_id)
+        .expect("Claude write message must exist");
+    assert_eq!(claude_write_msg.status, RoomMessageStatus::Done);
+    if let Some(att) = &claude_write_msg.attachment {
+        assert!(
+            !att.changed_files
+                .iter()
+                .any(|f| f.contains("external_while_claude_queued.txt")),
+            "external edit made before Claude acquired semaphore must not be blamed on Claude: {att:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&ext_file).unwrap(),
+        "user wrote this while Claude waited\n",
+        "external user file must remain untouched"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_sweep_returns_busy_without_stalling_and_rechecks_cold_cache_and_quota_brake() {
+    use parley_core::usage::{
+        write_claude_quota_cache, ClaudeQuotaCache, ClaudeQuotaWindowCache,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // Part 1: Held semaphore -> idle sweep returns immediately without stalling or hijacking
+    // member/CompactionRun, and forgets the attempt so the next sweep succeeds once free.
+    let home1 = tmp.path().join("home_busy");
+    let claude_fn1: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_idle_busy", "built", 300_000)));
+    let h1 = make_harness(
+        &home1,
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_fn1,
+        noop_fn(),
+        noop_fn(),
+    );
+    let rid1 = h1
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h1.engine, &rid1, "build").await;
+    age_member(&h1.engine, &rid1, Vendor::Claude, 52, Some(300_000));
+
+    let held = h1
+        .engine
+        .claude_exec_semaphore()
+        .try_acquire_owned()
+        .unwrap();
+    let sweep_started = std::time::Instant::now();
+    let res_busy = tokio::time::timeout(
+        Duration::from_secs(1),
+        h1.engine.compact_idle_claude_sessions(),
+    )
+    .await
+    .expect("idle sweep must not block when Claude semaphore is held");
+    assert!(res_busy.is_empty());
+    assert!(sweep_started.elapsed() < Duration::from_millis(500));
+    assert!(h1.compact_cwds.lock().unwrap().is_empty());
+    // Room metadata edits must not see a phantom active CompactionRun.
+    h1.engine
+        .update_room(
+            &rid1,
+            UpdateRoomRequest {
+                edit_mode: Some(RoomEditMode::Direct),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    drop(held);
+    let res_free = h1.engine.compact_idle_claude_sessions().await;
+    assert_eq!(
+        res_free,
+        vec![rid1.clone()],
+        "busy attempt must have been forgotten so next sweep compacts cleanly"
+    );
+    assert_eq!(h1.compact_cwds.lock().unwrap().len(), 1);
+    h1.engine.shutdown().await;
+
+    // Part 2: Two idle rooms; while Room 1 compacts, quota crosses 90% -> Room 2 MUST be skipped.
+    let home2 = tmp.path().join("home_quota_mid");
+    let claude_fn2: ScriptFn =
+        Arc::new(|_req, idx| Ok(ok_turn_ctx(&format!("sid_q_{idx}"), "built", 300_000)));
+    let h2 = make_harness(
+        &home2,
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_fn2,
+        noop_fn(),
+        noop_fn(),
+    );
+    let ra = h2
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let rb = h2
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h2.engine, &ra, "a").await;
+    send_and_wait(&h2.engine, &rb, "b").await;
+    age_member(&h2.engine, &ra, Vendor::Claude, 52, Some(300_000));
+    age_member(&h2.engine, &rb, Vendor::Claude, 52, Some(300_000));
+
+    h2.compact_gate.store(true, Ordering::SeqCst);
+    let _release_gate2 = SetBoolOnDrop {
+        flag: h2.compact_gate.clone(),
+        value: false,
+    };
+    let eng2 = h2.engine.clone();
+    let sweep_task2 = tokio::spawn(async move { eng2.compact_idle_claude_sessions().await });
+    for _ in 0..500 {
+        if h2.compact_cwds.lock().unwrap().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h2.compact_cwds.lock().unwrap().len(), 1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Simulate a Claude subscription compaction (non-API-key) alongside a concurrent 94% cache
+    // update so HeadlessPrint's API-key cache-clearing path does not wipe the subscription cache.
+    *h2.compact_quota.lock().unwrap() = Some(QuotaObservation {
+        five_hour_start: 0.60,
+        five_hour_end: 0.65,
+        resets_at: now + 3600,
+        observed_at: now,
+    });
+    write_claude_quota_cache(
+        &home2,
+        &ClaudeQuotaCache {
+            updated_at: "2026-12-15T08:00:00Z".to_string(),
+            observed_at: now,
+            source: "statusline".to_string(),
+            plan: "Pro".to_string(),
+            five_hour: Some(ClaudeQuotaWindowCache {
+                used_percentage: 94.0,
+                resets_at: now + 3600,
+                observed_at: now,
+            }),
+            seven_day: None,
+        },
+    )
+    .unwrap();
+    h2.compact_gate.store(false, Ordering::SeqCst);
+    let compacted2 = sweep_task2.await.unwrap();
+    assert_eq!(
+        compacted2.len(),
+        1,
+        "second idle room must be skipped after quota crossed 90% during first room's compaction"
+    );
+    assert_eq!(h2.compact_cwds.lock().unwrap().len(), 1);
+    h2.engine.shutdown().await;
+
+    // Part 3: Two idle rooms; while Room 1 compacts, Room 2 ages past T=60m -> Room 2 MUST be skipped.
+    let home3 = tmp.path().join("home_cold_mid");
+    let claude_fn3: ScriptFn =
+        Arc::new(|_req, idx| Ok(ok_turn_ctx(&format!("sid_c_{idx}"), "built", 300_000)));
+    let h3 = make_harness(
+        &home3,
+        |cfg| {
+            cfg.claude_execution_mode = ClaudeExecutionMode::HeadlessPrint;
+        },
+        &[Vendor::Claude],
+        claude_fn3,
+        noop_fn(),
+        noop_fn(),
+    );
+    let rc1 = h3
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let rc2 = h3
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h3.engine, &rc1, "c1").await;
+    send_and_wait(&h3.engine, &rc2, "c2").await;
+    age_member(&h3.engine, &rc1, Vendor::Claude, 52, Some(300_000));
+    age_member(&h3.engine, &rc2, Vendor::Claude, 52, Some(300_000));
+
+    h3.compact_gate.store(true, Ordering::SeqCst);
+    let _release_gate3 = SetBoolOnDrop {
+        flag: h3.compact_gate.clone(),
+        value: false,
+    };
+    let eng3 = h3.engine.clone();
+    let sweep_task3 = tokio::spawn(async move { eng3.compact_idle_claude_sessions().await });
+    for _ in 0..500 {
+        if h3.compact_cwds.lock().unwrap().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let first_sid = h3.compact_cwds.lock().unwrap()[0].0.clone();
+    let other_rid = if claude_member(&h3.engine, &rc1).native_session_id == first_sid {
+        rc2.clone()
+    } else {
+        rc1.clone()
+    };
+    // Age the waiting room past the 60-minute prompt-cache TTL before Room 1 finishes!
+    age_member(&h3.engine, &other_rid, Vendor::Claude, 65, Some(300_000));
+    h3.compact_gate.store(false, Ordering::SeqCst);
+    let compacted3 = sweep_task3.await.unwrap();
+    assert_eq!(
+        compacted3.len(),
+        1,
+        "second room aged past 60m cold TTL must be skipped instead of compacting an expired cache"
+    );
+    assert_eq!(h3.compact_cwds.lock().unwrap().len(), 1);
+    h3.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_snapshot_gate_with_concurrent_direct_writer_does_not_stall_five_seconds() {
+    let tmp = TempDir::new().unwrap();
+    // Plain folder uses the exact same `direct_repo_rwlock` + `BatchSnapshotGate` shared-read
+    // path without spawning git.exe subprocesses, keeping timing deterministic under parallel load.
+    let folder_dir = tmp.path().join("folder_rw_race");
+    std::fs::create_dir_all(&folder_dir).unwrap();
+    std::fs::write(folder_dir.join("hello.txt"), "initial line\n").unwrap();
+
+    let claude_fn: ScriptFn = Arc::new(|_req, _| {
+        std::thread::sleep(Duration::from_millis(40));
+        Ok(ok_turn(Vendor::Claude, "sid_ro_c", "claude ro"))
+    });
+    let codex_fn: ScriptFn = Arc::new(|_req, _| {
+        std::thread::sleep(Duration::from_millis(40));
+        Ok(ok_turn(Vendor::Codex, "sid_ro_x", "codex ro"))
+    });
+    let agy_fn: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("writer_edit.txt"), "writer landed\n").unwrap();
+        Ok(ok_turn(Vendor::Agy, "sid_wr_a", "agy wrote"))
+    });
+
+    let h = make_harness(
+        &tmp.path().join("home"),
+        |_| {},
+        &[],
+        claude_fn,
+        codex_fn,
+        agy_fn,
+    );
+
+    let rid_ro = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "RO Batch Room".to_string(),
+            repo_path: folder_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Codex],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    let rid_wr = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Concurrent Direct Writer".to_string(),
+            repo_path: folder_dir.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let started = std::time::Instant::now();
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_ro.clone(),
+            text: "@Claude @Codex inspect together".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Immediately launch a concurrent Direct Write on the exact same folder to race
+    // write-preferring `direct_repo_rwlock` against the parallel Read-Only batch.
+    h.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_wr.clone(),
+            text: "@Antigravity write file".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    for rid in [&rid_ro, &rid_wr] {
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 10.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "parallel RO batch + concurrent Direct writer must never hit the 5s BatchSnapshotGate stall (took {:?})",
+        started.elapsed()
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_session_custom_system_prompt_edit_and_clear_reach_resumed_turns_via_l2_delta() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, idx| Ok(ok_turn(Vendor::Claude, "sid_custom_delta", &format!("r{idx}"))));
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Custom Prompt Delta".to_string(),
+            members: vec![Vendor::Claude],
+            custom_system_prompt: Some("Rule v1: always answer in bullets.".to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1: fresh session gets v1 in L1 and freezes it.
+    send_and_wait(&h.engine, &rid, "@Claude turn 1").await;
+    let sp1 = h.recorded.lock().unwrap()[0].system_prompt.clone().unwrap();
+    assert!(sp1.contains("Rule v1: always answer in bullets."));
+    assert!(!h.recorded.lock().unwrap()[0]
+        .prompt
+        .contains("[Workspace state update:"));
+
+    // Edit custom_system_prompt mid-session -> Turn 2 keeps frozen L1, emits L2 delta with v2.
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                custom_system_prompt: Some("Rule v2: cite exact line numbers.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    send_and_wait(&h.engine, &rid, "@Claude turn 2").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs[1].system_prompt.as_deref(), Some(sp1.as_str()));
+        assert!(recs[1].prompt.contains("Room custom instructions updated"));
+        assert!(recs[1].prompt.contains(
+            "<room-custom-instructions>\nRule v2: cite exact line numbers.\n</room-custom-instructions>"
+        ));
+    }
+
+    // Turn 3 with unchanged v2 -> frozen L1, ZERO repeated custom instructions delta.
+    send_and_wait(&h.engine, &rid, "@Claude turn 3").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs[2].system_prompt.as_deref(), Some(sp1.as_str()));
+        assert!(!recs[2].prompt.contains("<room-custom-instructions>"));
+        assert!(!recs[2].prompt.contains("[Workspace state update:"));
+    }
+
+    // Clear custom_system_prompt mid-session -> Turn 4 keeps frozen L1, emits cleared notice.
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                custom_system_prompt: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    send_and_wait(&h.engine, &rid, "@Claude turn 4").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs[3].system_prompt.as_deref(), Some(sp1.as_str()));
+        assert!(recs[3]
+            .prompt
+            .contains("[Workspace state update: Room custom instructions cleared]"));
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_jsonl_compact_boundary_prevents_false_cold_rollover_at_61_min() {
+    use parley_core::runners::claude_pty::encode_claude_project_slug;
+
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        let sid = if req.session_id.is_empty() {
+            format!("sid_pty_fresh_{idx}")
+        } else {
+            req.session_id.clone()
+        };
+        Ok(ok_turn_ctx(&sid, &format!("reply {idx}"), 300_000))
+    });
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.isolate_claude_home = true;
+            cfg.claude_execution_mode = ClaudeExecutionMode::InteractivePty;
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        noop_fn(),
+        noop_fn(),
+    );
+
+    // 1. Room 1: Turn 1 creates a large session, then ages 61m in SQLite, while Claude Code's
+    //    native 54-min auto-compaction wrote a `compact_boundary` 7 minutes ago into `.jsonl`.
+    let rid_warm = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "PTY Native Auto-Compact".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid_warm, "@Claude turn 1").await;
+    let m1 = claude_member(&h.engine, &rid_warm);
+    assert_eq!(m1.native_session_id, "sid_pty_fresh_0");
+    age_member(&h.engine, &rid_warm, Vendor::Claude, 61, Some(300_000));
+
+    let slug = encode_claude_project_slug(Path::new(&m1.session_cwd));
+    let jsonl_dir = h.engine.config_snapshot().claude_home().join("projects").join(&slug);
+    std::fs::create_dir_all(&jsonl_dir).unwrap();
+    let ts_7m_ago = (chrono::Utc::now() - chrono::Duration::minutes(7))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let boundary_line = json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "timestamp": ts_7m_ago,
+        "compactMetadata": { "preTokens": 300_000, "postTokens": 28_000 }
+    });
+    std::fs::write(
+        jsonl_dir.join(format!("{}.jsonl", m1.native_session_id)),
+        format!("{boundary_line}\n"),
+    )
+    .unwrap();
+
+    let before_seq = h.engine.events().head_seq();
+    send_and_wait(&h.engine, &rid_warm, "@Claude turn 2 at 61m").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(
+            recs[1].session_id, "sid_pty_fresh_0",
+            "native compact_boundary newer than last_active_at must keep warm session instead of rolling over"
+        );
+    }
+    assert!(
+        h.cleaned_ids.lock().unwrap().is_empty(),
+        "live warm PTY session must not be cleaned up"
+    );
+    let evs = h
+        .engine
+        .events()
+        .replay_since(before_seq, Some(&rid_warm))
+        .unwrap();
+    assert!(
+        !evs.iter().any(|e| e.event_type == "room.session.rolled_over"),
+        "must not emit room.session.rolled_over when native compact_boundary kept cache warm"
+    );
+
+    // 2. Negative control: a stale `compact_boundary` OLDER than `last_active_at` (75m ago vs 61m)
+    //    must NOT prevent cold rollover.
+    let rid_cold = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "PTY Stale Boundary Rollover".to_string(),
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid_cold, "@Claude cold turn 1").await;
+    let m2 = claude_member(&h.engine, &rid_cold);
+    age_member(&h.engine, &rid_cold, Vendor::Claude, 61, Some(300_000));
+
+    let slug2 = encode_claude_project_slug(Path::new(&m2.session_cwd));
+    let jsonl_dir2 = h
+        .engine
+        .config_snapshot()
+        .claude_home()
+        .join("projects")
+        .join(&slug2);
+    std::fs::create_dir_all(&jsonl_dir2).unwrap();
+    let ts_75m_ago = (chrono::Utc::now() - chrono::Duration::minutes(75))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let old_boundary = json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "timestamp": ts_75m_ago,
+        "compactMetadata": { "preTokens": 300_000, "postTokens": 28_000 }
+    });
+    std::fs::write(
+        jsonl_dir2.join(format!("{}.jsonl", m2.native_session_id)),
+        format!("{old_boundary}\n"),
+    )
+    .unwrap();
+
+    send_and_wait(&h.engine, &rid_cold, "@Claude cold turn 2").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        let last = recs.last().unwrap();
+        assert!(
+            last.session_id.is_empty(),
+            "stale compact_boundary older than last_active_at must still roll over as cold"
+        );
+    }
+    assert!(
+        h.cleaned_ids
+            .lock()
+            .unwrap()
+            .contains(&m2.native_session_id),
+        "cold session must be cleaned up on rollover"
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_braked_and_claude_relay_capped_cleared_when_claude_runs_later_in_same_relay() {
+    let tmp = TempDir::new().unwrap();
+
+    // Part A: Quota brake hits while Codex queues `@Claude @Antigravity`; 5h window resets while
+    // Antigravity runs and tags `@Claude`; Claude runs and completes -> final event MUST be
+    // `reason: "completed"` with NO phantom `paused_reason: "claude_quota"`.
+    let claude_calls_a = Arc::new(AtomicUsize::new(0));
+    let cca = claude_calls_a.clone();
+    let claude_fn_a: ScriptFn = Arc::new(move |_req, idx| {
+        cca.fetch_add(1, Ordering::SeqCst);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if idx == 0 {
+            Ok(TurnResult {
+                quota: Some(QuotaObservation {
+                    five_hour_start: 0.90,
+                    five_hour_end: 0.93,
+                    resets_at: now + 1,
+                    observed_at: now,
+                }),
+                ..ok_turn(Vendor::Claude, "sid_br_c", "初始回复，请 @Codex 看一下")
+            })
+        } else {
+            Ok(ok_turn(Vendor::Claude, "sid_br_c", "窗口已重置，收尾完成。"))
+        }
+    });
+    let codex_fn_a: ScriptFn = Arc::new(|_req, _| {
+        Ok(ok_turn(
+            Vendor::Codex,
+            "sid_br_x",
+            "需要 @Claude 和 @Antigravity 接力",
+        ))
+    });
+    let agy_fn_a: ScriptFn = Arc::new(|_req, _| {
+        // Wait past the 1s resets_at boundary so the 5h quota window resets mid-relay.
+        std::thread::sleep(Duration::from_millis(1300));
+        Ok(ok_turn(Vendor::Agy, "sid_br_a", "我这边好了，请 @Claude 最终确认"))
+    });
+
+    let ha = make_harness(
+        &tmp.path().join("home_braked"),
+        |_| {},
+        &[],
+        claude_fn_a,
+        codex_fn_a,
+        agy_fn_a,
+    );
+    let rid_a = ha
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Stale Braked Clear".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let seq_a = ha.engine.events().head_seq();
+    send_and_wait(&ha.engine, &rid_a, "@Claude 启动").await;
+    assert_eq!(
+        claude_calls_a.load(Ordering::SeqCst),
+        2,
+        "Claude should run once initially and once after 5h window resets"
+    );
+    let evs_a = ha.engine.events().replay_since(seq_a, Some(&rid_a)).unwrap();
+    let last_auto_a = evs_a
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "room.auto_chat.state")
+        .expect("must emit room.auto_chat.state");
+    assert_eq!(last_auto_a.payload["reason"], "completed");
+    assert!(
+        last_auto_a.payload.get("paused_reason").is_none(),
+        "stale braked must not emit phantom paused_reason after Claude ran: {:?}",
+        last_auto_a.payload
+    );
+    assert!(ha.engine.quota_pauses().is_empty());
+    ha.engine.shutdown().await;
+
+    // Part B: Claude hits `claude_auto_relay_cap` (cap=1), user raises cap to 5 while Antigravity
+    // runs and tags `@Claude`, Claude runs Round 2 and finishes -> final event MUST be `completed`
+    // with NO phantom `paused_reason: "claude_auto_relay_cap"` and empty `auto_relay_cap_pauses`.
+    let claude_calls_b = Arc::new(AtomicUsize::new(0));
+    let ccb = claude_calls_b.clone();
+    let claude_fn_b: ScriptFn = Arc::new(move |_req, idx| {
+        ccb.fetch_add(1, Ordering::SeqCst);
+        let text = match idx {
+            0 => "Claude 0 请 @Codex",
+            1 => "Claude 1 请 @Codex",
+            _ => "Claude 2 提高上限后顺利完成。",
+        };
+        Ok(ok_turn(Vendor::Claude, "sid_cap_c", text))
+    });
+    let codex_fn_b: ScriptFn = Arc::new(|_req, idx| {
+        let text = if idx == 0 {
+            "Codex 0 请 @Claude"
+        } else {
+            "Codex 1 请 @Claude 和 @Antigravity"
+        };
+        Ok(ok_turn(Vendor::Codex, "sid_cap_x", text))
+    });
+    let engine_slot: Arc<Mutex<Option<ParleyEngine>>> = Arc::new(Mutex::new(None));
+    let eng_slot_agy = engine_slot.clone();
+    let agy_fn_b: ScriptFn = Arc::new(move |_req, _| {
+        let eng = eng_slot_agy.lock().unwrap().clone().unwrap();
+        eng.update_settings(GlobalSettingsUpdate {
+            claude_auto_relay_max_rounds: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+        Ok(ok_turn(Vendor::Agy, "sid_cap_a", "上限已提高，请 @Claude 继续完成"))
+    });
+
+    let hb = make_harness(
+        &tmp.path().join("home_capped"),
+        |cfg| {
+            cfg.claude_auto_relay_max_rounds = 1;
+        },
+        &[],
+        claude_fn_b,
+        codex_fn_b,
+        agy_fn_b,
+    );
+    *engine_slot.lock().unwrap() = Some(hb.engine.clone());
+
+    let rid_b = hb
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Stale Relay Cap Clear".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let seq_b = hb.engine.events().head_seq();
+    send_and_wait(&hb.engine, &rid_b, "@Claude 开始").await;
+    assert_eq!(claude_calls_b.load(Ordering::SeqCst), 3);
+    let evs_b = hb.engine.events().replay_since(seq_b, Some(&rid_b)).unwrap();
+    let last_auto_b = evs_b
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "room.auto_chat.state")
+        .expect("must emit room.auto_chat.state");
+    assert_eq!(last_auto_b.payload["reason"], "completed");
+    assert!(
+        last_auto_b.payload.get("paused_reason").is_none(),
+        "stale claude_relay_capped must not emit phantom paused_reason after Claude ran: {:?}",
+        last_auto_b.payload
+    );
+    assert!(hb.engine.auto_relay_cap_pauses().is_empty());
+    hb.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn engine_auto_relay_cap_pauses_set_and_cleared_across_lifecycle_paths() {
+    use parley_core::models::AutoRelayCapPauseState;
+    use parley_core::usage::{
+        write_claude_quota_cache, ClaudeQuotaCache, ClaudeQuotaWindowCache,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home_pauses");
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_pause_c",
+            &format!("Claude #{idx} 请 @Codex"),
+        ))
+    });
+    let codex_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(
+            Vendor::Codex,
+            "sid_pause_x",
+            &format!("Codex #{idx} 请 @Claude"),
+        ))
+    });
+
+    let h = make_harness(
+        &home,
+        |cfg| {
+            cfg.claude_auto_relay_max_rounds = 1;
+        },
+        &[Vendor::Claude],
+        claude_fn,
+        codex_fn,
+        noop_fn(),
+    );
+
+    let mk_room = |title: &str| {
+        h.engine
+            .create_room(CreateRoomRequest {
+                title: title.to_string(),
+                members: vec![Vendor::Claude, Vendor::Codex],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: None,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id
+    };
+
+    let trigger_cap = |eng: ParleyEngine, rid: String| async move {
+        send_and_wait(&eng, &rid, "@Claude 触发上限").await;
+        let pause = eng
+            .auto_relay_cap_pauses()
+            .get(&rid)
+            .cloned()
+            .expect("auto_relay_cap_pauses must be populated when Claude hits cap");
+        assert_eq!(
+            pause,
+            AutoRelayCapPauseState {
+                room_id: rid,
+                rounds: 1,
+                cap: 1,
+                write: false,
+            }
+        );
+    };
+
+    let rid = mk_room("Pause Clear Paths");
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+
+    // 1. Cleared by `compact_room_member` & `compact_room_context`:
+    h.engine
+        .compact_room_member(&rid, Vendor::Claude, false)
+        .await
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    h.engine
+        .compact_room_context(&rid, Some(Vendor::Claude))
+        .await
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+
+    // 2. Cleared by `reset_room_sessions`:
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    h.engine
+        .reset_room_sessions(&rid, Some(Vendor::Claude))
+        .await
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+
+    // 3. Cleared by `clear_room_context` (`/clear`):
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    h.engine.clear_room_context(&rid, None).await.unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+
+    // 4. Cleared by `delete_room_message` / `rewind_room_message`:
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    let last_msg_id = h
+        .engine
+        .get_room_detail(&rid, 20, None)
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .msg_id;
+    h.engine
+        .delete_room_message(DeleteRoomMessageRequest {
+            room_id: rid.clone(),
+            msg_id: last_msg_id,
+            scope: DeleteMessageScope::Single,
+            allow_unsettled: true,
+        })
+        .await
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+
+    // 5. Cleared by `retry_room_message` (check cleared before/during retry; stop immediately so
+    //    we specifically verify retry clears an existing pause rather than re-hitting cap):
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    let last_vendor_msg_id = h
+        .engine
+        .get_room_detail(&rid, 20, None)
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap()
+        .msg_id;
+    // Disable auto-chat so the retried turn completes without immediately re-triggering the cap.
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                auto_chat_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Re-set pause manually to verify `retry_room_message` itself clears it cleanly.
+    h.engine.set_auto_relay_cap_pause(AutoRelayCapPauseState {
+        room_id: rid.clone(),
+        rounds: 1,
+        cap: 1,
+        write: false,
+    });
+    h.engine
+        .retry_room_message(&rid, last_vendor_msg_id)
+        .await
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+    assert!(
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap()
+            .settled
+    );
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                auto_chat_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 6. Cleared by disabling Claude (`update_room_member`):
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    h.engine
+        .update_room_member(
+            &rid,
+            Vendor::Claude,
+            parley_core::rooms::UpdateRoomMemberRequest {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+    h.engine
+        .update_room_member(
+            &rid,
+            Vendor::Claude,
+            parley_core::rooms::UpdateRoomMemberRequest {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 7. Cleared by `send_room_message` (sending to Codex without Claude auto-chat):
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                auto_chat_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.engine.set_auto_relay_cap_pause(AutoRelayCapPauseState {
+        room_id: rid.clone(),
+        rounds: 1,
+        cap: 1,
+        write: false,
+    });
+    send_and_wait(&h.engine, &rid, "@Codex answer user").await;
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                auto_chat_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 8. Cleared by archiving room (`update_room(archived=true)`):
+    trigger_cap(h.engine.clone(), rid.clone()).await;
+    h.engine
+        .update_room(
+            &rid,
+            UpdateRoomRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid));
+
+    // 9. Cleared by `delete_room`:
+    let rid_del = mk_room("Pause Delete Room");
+    trigger_cap(h.engine.clone(), rid_del.clone()).await;
+    h.engine.delete_room(&rid_del).await.unwrap();
+    assert!(!h.engine.auto_relay_cap_pauses().contains_key(&rid_del));
+
+    // 10. Cleared when `claude_quota` triggers in the same room (supersedes auto-relay cap):
+    let rid_q = mk_room("Pause Quota Supersede");
+    trigger_cap(h.engine.clone(), rid_q.clone()).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_claude_quota_cache(
+        &home,
+        &ClaudeQuotaCache {
+            updated_at: "2026-12-15T08:00:00Z".to_string(),
+            observed_at: now,
+            source: "statusline".to_string(),
+            plan: "Pro".to_string(),
+            five_hour: Some(ClaudeQuotaWindowCache {
+                used_percentage: 95.0,
+                resets_at: now + 3600,
+                observed_at: now,
+            }),
+            seven_day: None,
+        },
+    )
+    .unwrap();
+    send_and_wait(&h.engine, &rid_q, "@Codex hand off to braked claude").await;
+    assert!(
+        h.engine.quota_pauses().contains_key(&rid_q),
+        "quota brake must set quota_pauses"
+    );
+    assert!(
+        !h.engine.auto_relay_cap_pauses().contains_key(&rid_q),
+        "claude_quota must clear auto_relay_cap_pauses so dismissing quota never resurrects cap banner"
+    );
+    h.engine.shutdown().await;
+
+    // 11. Dismissing `auto_relay_cap_pauses` mid-sibling-turn must NOT resurrect at chain end!
+    let home_dis = tmp.path().join("home_dismiss");
+    let agy_entered = Arc::new(AtomicBool::new(false));
+    let agy_release = Arc::new(AtomicBool::new(false));
+    let _release_agy = SetBoolOnDrop {
+        flag: agy_release.clone(),
+        value: true,
+    };
+    let ae = agy_entered.clone();
+    let ar = agy_release.clone();
+    let claude_fn_d: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(Vendor::Claude, "sid_dis_c", &format!("C{idx} 请 @Codex")))
+    });
+    let codex_fn_d: ScriptFn = Arc::new(|_req, idx| {
+        if idx == 0 {
+            Ok(ok_turn(Vendor::Codex, "sid_dis_x", "X0 请 @Claude"))
+        } else {
+            Ok(ok_turn(Vendor::Codex, "sid_dis_x", "X1 请 @Claude 和 @Antigravity"))
+        }
+    });
+    let agy_fn_d: ScriptFn = Arc::new(move |_req, _| {
+        ae.store(true, Ordering::SeqCst);
+        while !ar.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ok_turn(Vendor::Agy, "sid_dis_a", "Agy done."))
+    });
+    let hd = make_harness(
+        &home_dis,
+        |cfg| {
+            cfg.claude_auto_relay_max_rounds = 1;
+        },
+        &[],
+        claude_fn_d,
+        codex_fn_d,
+        agy_fn_d,
+    );
+    let rid_d = hd
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Dismiss Mid-Sibling".to_string(),
+            members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: None,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    let seq_d = hd.engine.events().head_seq();
+    hd.engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid_d.clone(),
+            text: "@Claude 启动".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        if agy_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(agy_entered.load(Ordering::SeqCst));
+    assert!(
+        hd.engine.auto_relay_cap_pauses().contains_key(&rid_d),
+        "cap pause must be recorded before sibling Agy finishes"
+    );
+    hd.engine.dismiss_auto_relay_cap_pause(&rid_d);
+    assert!(!hd.engine.auto_relay_cap_pauses().contains_key(&rid_d));
+    agy_release.store(true, Ordering::SeqCst);
+    assert!(
+        hd.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid_d.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap()
+            .settled
+    );
+    assert!(
+        !hd.engine.auto_relay_cap_pauses().contains_key(&rid_d),
+        "dismissed cap pause must stay cleared after sibling finishes"
+    );
+    let evs_d = hd.engine.events().replay_since(seq_d, Some(&rid_d)).unwrap();
+    let last_auto_d = evs_d
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "room.auto_chat.state")
+        .expect("must emit final room.auto_chat.state");
+    assert_eq!(last_auto_d.payload["reason"], "completed");
+    assert!(
+        last_auto_d.payload.get("paused_reason").is_none(),
+        "dismissed cap pause must not emit a second paused_reason event at chain end: {:?}",
+        last_auto_d.payload
+    );
+    hd.engine.shutdown().await;
 }

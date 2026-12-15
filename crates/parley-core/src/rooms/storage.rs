@@ -62,6 +62,7 @@ pub struct RoomMemberUpdateFields {
     pub increment_turn_count: bool,
     pub last_state_fingerprint: Option<String>,
     pub last_active_at: Option<String>,
+    pub frozen_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +202,11 @@ fn row_to_member(r: &Row<'_>) -> rusqlite::Result<RoomMemberRecord> {
             .ok()
             .flatten()
             .filter(|s| !s.is_empty()),
+        frozen_system_prompt: r
+            .get::<_, Option<String>>("frozen_system_prompt")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     })
 }
 
@@ -271,6 +277,24 @@ fn ensure_title_is_default_column(conn: &rusqlite::Connection) -> Result<()> {
     if !cols.iter().any(|name| name.eq_ignore_ascii_case("collab_mode")) {
         conn.execute_batch(
             "ALTER TABLE rooms ADD COLUMN collab_mode TEXT NOT NULL DEFAULT 'discuss';",
+        )?;
+    }
+    ensure_room_member_columns(conn)?;
+    Ok(())
+}
+
+fn ensure_room_member_columns(conn: &rusqlite::Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(room_members)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    if !cols
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("frozen_system_prompt"))
+    {
+        conn.execute_batch(
+            "ALTER TABLE room_members ADD COLUMN frozen_system_prompt TEXT NOT NULL DEFAULT '';",
         )?;
     }
     Ok(())
@@ -539,6 +563,7 @@ impl Storage {
     ) -> Result<RoomMemberRecord> {
         let now = utc_now_iso();
         let conn = self.conn_lock();
+        ensure_room_member_columns(&conn)?;
         let Some(mut cur) = conn
             .query_row(
                 "SELECT * FROM room_members WHERE room_id = ?1 AND vendor = ?2",
@@ -591,6 +616,11 @@ impl Storage {
         if let Some(ts) = &patch.last_active_at {
             cur.last_active_at = if ts.is_empty() { None } else { Some(ts.clone()) };
         }
+        if let Some(fsp) = &patch.frozen_system_prompt {
+            cur.frozen_system_prompt = fsp.clone();
+        } else if patch.native_session_id.as_deref() == Some("") {
+            cur.frozen_system_prompt.clear();
+        }
         conn.execute(
             r#"
             UPDATE room_members
@@ -599,7 +629,8 @@ impl Storage {
                 total_input_tokens = ?8, total_cache_read_tokens = ?9,
                 total_output_tokens = ?10, updated_at = ?11,
                 last_turn_context_tokens = ?14, turn_count = ?15,
-                last_state_fingerprint = ?16, last_active_at = ?17
+                last_state_fingerprint = ?16, last_active_at = ?17,
+                frozen_system_prompt = ?18
             WHERE room_id = ?12 AND vendor = ?13
             "#,
             params![
@@ -620,6 +651,7 @@ impl Storage {
                 cur.turn_count.min(i64::MAX as u64) as i64,
                 cur.last_state_fingerprint,
                 cur.last_active_at,
+                cur.frozen_system_prompt,
             ],
         )?;
         conn.query_row(
@@ -634,6 +666,7 @@ impl Storage {
     pub fn reset_room_member_sessions(&self, room_id: &str, vendors: &[Vendor]) -> Result<()> {
         let now = utc_now_iso();
         let conn = self.conn_lock();
+        ensure_room_member_columns(&conn)?;
         for v in vendors {
             conn.execute(
                 r#"
@@ -641,7 +674,7 @@ impl Storage {
                 SET native_session_id = '', session_cwd = '', last_seen_msg_id = 0,
                     total_input_tokens = 0, total_cache_read_tokens = 0, total_output_tokens = 0,
                     last_turn_context_tokens = 0, turn_count = 0, last_state_fingerprint = '',
-                    last_active_at = NULL, updated_at = ?1
+                    frozen_system_prompt = '', last_active_at = NULL, updated_at = ?1
                 WHERE room_id = ?2 AND vendor = ?3
                 "#,
                 params![now, room_id, v.as_str()],
@@ -655,11 +688,13 @@ impl Storage {
     pub fn clear_room_member_session(&self, room_id: &str, vendor: Vendor) -> Result<()> {
         let now = utc_now_iso();
         let conn = self.conn_lock();
+        ensure_room_member_columns(&conn)?;
         conn.execute(
             r#"
             UPDATE room_members
             SET native_session_id = '', session_cwd = '', last_turn_context_tokens = 0,
-                turn_count = 0, last_state_fingerprint = '', updated_at = ?1
+                turn_count = 0, last_state_fingerprint = '', frozen_system_prompt = '',
+                updated_at = ?1
             WHERE room_id = ?2 AND vendor = ?3
             "#,
             params![now, room_id, vendor.as_str()],

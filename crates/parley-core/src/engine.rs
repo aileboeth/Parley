@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::claude_sync::{sync_claude_env_block, write_claude_runtime_settings_with_options};
+use crate::claude_sync::{
+    ensure_claude_statusline_script, sync_claude_env_block, write_claude_runtime_settings_full,
+    ClaudeManagedSettingsExtras,
+};
 use crate::config::{normalize_path, repo_slug, ParleyConfig, RepoConfig};
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_live_log_line, EventBus};
@@ -28,12 +31,13 @@ use crate::git_ops::{
 };
 use crate::model_catalog::{ModelCatalogManager, ModelCatalogSnapshot};
 use crate::models::{
-    consult_result_schema, delegate_result_schema, review_result_schema, CleanupResult,
-    ConsultGroup, ConsultRequest, ConsultSubmitResult, DelegateRequest, DoctorReport,
-    GlobalSettingsUpdate, HealthSnapshot, JobDetail, JobFilter, JobKind, JobLogSnapshot, JobRecord,
-    JobStatus, MergePreview, MergeRequest, MergeResult, ParsedLogEntry, ProxyEnvSnapshot,
-    RepoDetail, RepoFilesResult, ReviewRequest, SettingsSnapshot, StatsSnapshot, StructuredDiff,
-    UnblockAction, UsageSnapshot, Vendor, WaitMode, WaitRequest, WaitResult, WorktreeSlot,
+    consult_result_schema, delegate_result_schema, review_result_schema, AutoRelayCapPauseState,
+    CleanupResult, ConsultGroup, ConsultRequest, ConsultSubmitResult, DelegateRequest,
+    DoctorReport, GlobalSettingsUpdate, HealthSnapshot, JobDetail, JobFilter, JobKind,
+    JobLogSnapshot, JobRecord, JobStatus, MergePreview, MergeRequest, MergeResult, ParsedLogEntry,
+    ProxyEnvSnapshot, RepoDetail, RepoFilesResult, ReviewRequest, SettingsSnapshot, StatsSnapshot,
+    StructuredDiff, UnblockAction, UsageSnapshot, Vendor, WaitMode, WaitRequest, WaitResult,
+    WorktreeSlot,
 };
 use crate::rooms::context::prune_spill_dir;
 use crate::rooms::models::{RoomGcReport, RoomGcRequest};
@@ -361,11 +365,18 @@ pub(crate) struct EngineInner {
     pub(crate) state_notify: Notify,
     /// Latest Claude five-hour quota reading from any turn (the quota is account-wide).
     pub(crate) claude_quota: Mutex<Option<crate::runners::QuotaObservation>>,
+    /// Monotonic epoch bumped whenever Claude home or execution mode switches so late/stale
+    /// telemetry from pre-switch turns or cache reads cannot resurrect old-account quota.
+    pub(crate) claude_config_epoch: AtomicU64,
     /// Idle periods (`session@last_active_at`) the idle-compaction sweep already tried.
     pub(crate) idle_compact_attempts: Mutex<std::collections::HashSet<String>>,
     /// Rooms whose auto-relay skipped Claude at the quota brake and still wait for the user.
     /// Kept here (not only in a window) so it survives the window being rebuilt from the tray.
     pub(crate) quota_pauses: Mutex<HashMap<String, QuotaPause>>,
+    /// Rooms whose auto-relay paused because Claude reached the configured auto-relay round cap.
+    /// Kept in-memory on the engine (mirroring `quota_pauses`) so UI/IPC never block on SQLite
+    /// event replay and survive window rebuilds / broadcast lag cleanly.
+    pub(crate) auto_relay_cap_pauses: Mutex<HashMap<String, AutoRelayCapPauseState>>,
 }
 
 /// A room whose auto-relay stopped handing turns to Claude at the 90% five-hour quota brake.
@@ -444,7 +455,7 @@ impl ParleyEngine {
         let storage = Arc::new(Storage::open(config.db_path(), config.jobs_dir())?);
         let events = Arc::new(EventBus::new(storage.clone(), 2000));
         let worktrees = WorktreeManager::new(storage.clone());
-        let usage = UsageMonitor::new(storage.clone(), 60);
+        let usage = UsageMonitor::with_parley_home(storage.clone(), config.parley_home.clone(), 60);
         let model_catalog = Arc::new(ModelCatalogManager::new(shared_config.clone()));
         let terminals = Arc::new(TerminalManager::new());
 
@@ -473,8 +484,10 @@ impl ParleyEngine {
                 update_cache: Mutex::new(None),
                 state_notify: Notify::new(),
                 claude_quota: Mutex::new(None),
+                claude_config_epoch: AtomicU64::new(0),
                 idle_compact_attempts: Mutex::new(std::collections::HashSet::new()),
                 quota_pauses: Mutex::new(HashMap::new()),
+                auto_relay_cap_pauses: Mutex::new(HashMap::new()),
             }),
         };
         engine.startup()?;
@@ -489,14 +502,21 @@ impl ParleyEngine {
         if cfg.isolate_claude_home {
             sync_claude_env_block(&cfg.claude_home(), None);
         } else {
-            let _ = write_claude_runtime_settings_with_options(
+            let statusline_cmd = ensure_claude_statusline_script(&cfg.parley_home).ok();
+            let _ = write_claude_runtime_settings_full(
                 &cfg.hooks_dir().join("claude-runtime-settings.json"),
                 &cfg.claude_home(),
                 None,
                 None,
                 cfg.claude_inherit_user_mcp_and_skills,
+                ClaudeManagedSettingsExtras {
+                    status_line_command: statusline_cmd.as_deref(),
+                    stop_hook_command: None,
+                    ..Default::default()
+                },
             );
         }
+        let _ = self.sync_claude_quota_from_cache();
         Ok(())
     }
 
@@ -528,47 +548,229 @@ impl ParleyEngine {
                 h.abort();
             }
         }
+        let runners: Vec<Arc<dyn VendorRunner>> = self.inner.runners.values().cloned().collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for runner in runners {
+                runner.shutdown();
+            }
+        })
+        .await;
         self.inner.terminals.kill_all();
+    }
+
+    /// Current monotonic Claude configuration epoch (bumped when `isolate_claude_home` or
+    /// `claude_execution_mode` switches).
+    pub fn claude_config_epoch(&self) -> u64 {
+        self.inner.claude_config_epoch.load(Ordering::SeqCst)
     }
 
     /// Keep the account-wide Claude five-hour reading current from any Claude turn (rooms and
     /// delegate / consult / review jobs alike); a successful turn reporting none clears it.
+    #[allow(dead_code)]
     pub(crate) fn note_claude_quota(&self, vendor: Vendor, t_res: &crate::runners::TurnResult) {
         if vendor == Vendor::Claude {
             self.note_claude_reading(t_res.quota, t_res.ok);
         }
     }
 
-    /// The one place Claude's five-hour reading is updated (turns, jobs and compactions).
+    /// Epoch-checked variant of [`note_claude_quota`]: silently drops readings belonging to an
+    /// older Claude configuration epoch (e.g. a turn started before an `isolate_claude_home` switch).
+    pub(crate) fn note_claude_quota_for_epoch(
+        &self,
+        vendor: Vendor,
+        t_res: &crate::runners::TurnResult,
+        epoch: u64,
+    ) {
+        if vendor == Vendor::Claude {
+            self.note_claude_reading_for_epoch(t_res.quota, t_res.ok, epoch);
+        }
+    }
+
+    /// The one place Claude's five-hour reading is updated (turns, jobs, compactions, and
+    /// `statusLine` cache syncs).
     /// `ok` = the run succeeded, so a missing reading means "no subscription quota" (API key).
-    /// Readings are parsed only after claude.exe exits, so arrival order says little: within one
-    /// five-hour window usage never goes down, so the higher reading wins; a reading from an
-    /// older window (earlier `resets_at`) is ignored.
+    /// Readings are parsed only after claude.exe exits (or asynchronously via `statusLine`), so
+    /// arrival order says little: within one five-hour window (±120s jitter tolerance) usage
+    /// never goes down, so the higher reading wins; a reading from an older window is ignored.
+    #[allow(dead_code)]
     pub(crate) fn note_claude_reading(
         &self,
         reading: Option<crate::runners::QuotaObservation>,
         ok: bool,
     ) {
-        let mut slot = self.inner.claude_quota.lock().expect("claude_quota lock");
-        match (reading, *slot) {
-            (Some(new), Some(old)) => {
-                let older_window =
-                    new.resets_at > 0 && old.resets_at > 0 && new.resets_at < old.resets_at;
-                let same_window = new.resets_at > 0 && new.resets_at == old.resets_at;
-                if older_window || (same_window && new.five_hour_end < old.five_hour_end) {
-                    // keep the current reading
-                } else {
-                    *slot = Some(new);
-                }
-            }
-            (Some(new), None) => *slot = Some(new),
-            (None, _) if ok => *slot = None,
-            (None, _) => {}
+        let epoch = self.claude_config_epoch();
+        let _ = self.note_claude_reading_with_source_for_epoch(
+            reading,
+            ok,
+            Some("turn_telemetry"),
+            epoch,
+        );
+    }
+
+    /// Epoch-checked variant of [`note_claude_reading`].
+    pub(crate) fn note_claude_reading_for_epoch(
+        &self,
+        reading: Option<crate::runners::QuotaObservation>,
+        ok: bool,
+        epoch: u64,
+    ) {
+        let _ = self.note_claude_reading_with_source_for_epoch(
+            reading,
+            ok,
+            Some("turn_telemetry"),
+            epoch,
+        );
+    }
+
+    fn note_claude_reading_with_source_for_epoch(
+        &self,
+        reading: Option<crate::runners::QuotaObservation>,
+        ok: bool,
+        persist_source: Option<&str>,
+        expected_epoch: u64,
+    ) -> Option<crate::runners::QuotaObservation> {
+        if self.claude_config_epoch() != expected_epoch {
+            return None;
         }
-        let current = *slot;
-        drop(slot);
-        // A fresh reading under the brake (or none: API key) ends every pending quota pause.
-        let fresh = reading.is_some() || ok;
+        let cfg = self.config_snapshot();
+        let is_interactive_pty =
+            cfg.claude_execution_mode == crate::config::ClaudeExecutionMode::InteractivePty;
+        let cached_fallback = if reading.is_none() && ok && is_interactive_pty {
+            crate::usage::quota_observation_from_claude_cache_for_mode(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+            )
+        } else {
+            None
+        };
+        let effective_reading = reading.or(cached_fallback);
+        let now_unix = crate::runners::claude::unix_now_secs();
+
+        let (current, state_changed, cleared_intentionally) = {
+            let mut slot = self.inner.claude_quota.lock().expect("claude_quota lock");
+            if self.claude_config_epoch() != expected_epoch {
+                return None;
+            }
+            let prev = *slot;
+            let mut changed = false;
+            let mut intentional_clear = false;
+
+            match (effective_reading, *slot) {
+                (Some(mut new), Some(old)) => {
+                    if new.observed_at == 0 {
+                        new.observed_at = now_unix;
+                    }
+                    let old_obs_at = if old.observed_at > 0 {
+                        old.observed_at
+                    } else {
+                        now_unix
+                    };
+                    let old_pct = if old.five_hour_end <= 1.0 {
+                        (old.five_hour_end * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        old.five_hour_end.clamp(0.0, 100.0)
+                    };
+                    let new_pct = if new.five_hour_end <= 1.0 {
+                        (new.five_hour_end * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        new.five_hour_end.clamp(0.0, 100.0)
+                    };
+                    let old_w = crate::usage::ClaudeQuotaWindowCache {
+                        used_percentage: old_pct,
+                        resets_at: old.resets_at,
+                        observed_at: old_obs_at,
+                    };
+                    let new_w = crate::usage::ClaudeQuotaWindowCache {
+                        used_percentage: new_pct,
+                        resets_at: new.resets_at,
+                        observed_at: new.observed_at,
+                    };
+                    let (merged_opt, accepted) = crate::usage::merge_quota_window(
+                        Some(old_w),
+                        Some(new_w),
+                        old_obs_at,
+                        new.observed_at,
+                        now_unix,
+                        5 * 3600,
+                    );
+                    if accepted {
+                        if let Some(merged_w) = merged_opt {
+                            let merged_end = (merged_w.used_percentage / 100.0).clamp(0.0, 1.0);
+                            let merged_obs = crate::runners::QuotaObservation {
+                                five_hour_start: if new.five_hour_start.is_finite() {
+                                    new.five_hour_start.clamp(0.0, 1.0)
+                                } else {
+                                    merged_end
+                                },
+                                five_hour_end: merged_end,
+                                resets_at: merged_w.resets_at,
+                                observed_at: merged_w.observed_at,
+                            };
+                            *slot = Some(merged_obs);
+                            changed = prev != *slot;
+                        }
+                    }
+                }
+                (Some(mut new), None) => {
+                    if new.five_hour_end.is_finite() {
+                        new.five_hour_end = if new.five_hour_end <= 1.0 {
+                            new.five_hour_end.clamp(0.0, 1.0)
+                        } else {
+                            (new.five_hour_end / 100.0).clamp(0.0, 1.0)
+                        };
+                        new.five_hour_start = if new.five_hour_start.is_finite() {
+                            if new.five_hour_start <= 1.0 {
+                                new.five_hour_start.clamp(0.0, 1.0)
+                            } else {
+                                (new.five_hour_start / 100.0).clamp(0.0, 1.0)
+                            }
+                        } else {
+                            new.five_hour_end
+                        };
+                        if new.observed_at == 0 {
+                            new.observed_at = now_unix;
+                        }
+                        *slot = Some(new);
+                        changed = true;
+                    }
+                }
+                (None, Some(old)) if ok && is_interactive_pty && old.still_current(now_unix) => {
+                    // In InteractivePty mode quota arrives asynchronously via official `statusLine`
+                    // rather than per-turn `rate_limit_event`; never wipe a still-current reading.
+                }
+                (None, prev_val) if ok => {
+                    *slot = None;
+                    intentional_clear = !is_interactive_pty && reading.is_none();
+                    changed = prev_val.is_some();
+                }
+                (None, _) => {}
+            }
+            (*slot, changed, intentional_clear)
+        };
+
+        if let (Some(new_obs), Some(src)) = (reading, persist_source) {
+            crate::usage::record_claude_quota_observation_for_mode_if(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+                new_obs,
+                src,
+                || self.claude_config_epoch() == expected_epoch,
+            );
+        } else if cleared_intentionally {
+            // In HeadlessPrint mode, a successful API-key turn reporting no quota clears the
+            // persisted subscription cache under lock so `sync_claude_quota_from_cache()` cannot
+            // immediately resurrect a stale >=90% reading from disk.
+            crate::usage::delete_claude_quota_cache_for_mode_if(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+                || self.claude_config_epoch() == expected_epoch,
+            );
+        }
+
+        // A fresh accepted reading under the brake (or intentional API-key clear) ends every
+        // pending quota pause.
+        let fresh = (state_changed && effective_reading.is_some())
+            || (ok && current.is_none() && (state_changed || cleared_intentionally));
         if fresh
             && current.map_or(true, |q| {
                 q.five_hour_end < crate::rooms::orchestrator::AUTO_CHAT_CLAUDE_QUOTA_BRAKE
@@ -586,20 +788,87 @@ impl ParleyEngine {
                 self.clear_quota_pause(&room_id);
             }
         }
-        // Lets every window drop quota pauses that no longer apply (jobs and compactions
-        // update the reading too, not only room turns).
-        if let Some(q) = current {
-            self.inner.events.emit_ephemeral(
-                "claude.quota",
-                serde_json::json!({
-                    "five_hour_end": q.five_hour_end,
-                    "resets_at": q.resets_at,
-                    "observed_at": q.observed_at,
-                }),
-                "",
-            );
-        } else if ok {
-            self.inner.events.emit_ephemeral("claude.quota", serde_json::json!({ "cleared": true }), "");
+        // Only broadcast `claude.quota` when state actually changed so rejected/unchanged
+        // readings do not spam duplicate UI updates.
+        if state_changed {
+            if let Some(q) = current {
+                self.inner.events.emit_ephemeral(
+                    "claude.quota",
+                    serde_json::json!({
+                        "five_hour_end": q.five_hour_end,
+                        "resets_at": q.resets_at,
+                        "observed_at": q.observed_at,
+                    }),
+                    "",
+                );
+            } else {
+                self.inner.events.emit_ephemeral(
+                    "claude.quota",
+                    serde_json::json!({ "cleared": true }),
+                    "",
+                );
+            }
+        }
+        current
+    }
+
+    /// Synchronize the engine's in-memory five-hour Claude quota state from
+    /// `<parley_home>/data/claude-quota-cache.json` (written by Claude Code's official
+    /// `statusLine` hook or prior turn telemetry), feeding updates into `note_claude_reading`
+    /// so the 90% auto-relay brake and `claude.quota` UI events stay current.
+    ///
+    /// When the cached window is absent/expired and the in-memory reading has expired, prunes
+    /// the expired in-memory slot and emits `claude.quota { "cleared": true }`.
+    pub fn sync_claude_quota_from_cache(&self) -> Option<crate::runners::QuotaObservation> {
+        let epoch = self.claude_config_epoch();
+        let cfg = self.config_snapshot();
+        let now_unix = crate::runners::claude::unix_now_secs();
+        let obs_opt = crate::usage::quota_observation_from_claude_cache_for_mode(
+            &cfg.parley_home,
+            cfg.isolate_claude_home,
+        );
+        if self.claude_config_epoch() != epoch {
+            return None;
+        }
+        match obs_opt {
+            Some(obs) => {
+                self.note_claude_reading_with_source_for_epoch(Some(obs), false, None, epoch)
+            }
+            None => {
+                let mut cleared_expired = false;
+                let current = {
+                    let mut slot = self.inner.claude_quota.lock().expect("claude_quota lock");
+                    if self.claude_config_epoch() != epoch {
+                        return None;
+                    }
+                    if let Some(old) = *slot {
+                        if !old.still_current(now_unix) {
+                            *slot = None;
+                            cleared_expired = true;
+                        }
+                    }
+                    *slot
+                };
+                if cleared_expired {
+                    let rooms: Vec<String> = self
+                        .inner
+                        .quota_pauses
+                        .lock()
+                        .expect("quota_pauses lock")
+                        .keys()
+                        .cloned()
+                        .collect();
+                    for room_id in rooms {
+                        self.clear_quota_pause(&room_id);
+                    }
+                    self.inner.events.emit_ephemeral(
+                        "claude.quota",
+                        serde_json::json!({ "cleared": true }),
+                        "",
+                    );
+                }
+                current
+            }
         }
     }
 
@@ -612,15 +881,20 @@ impl ParleyEngine {
     }
 
     /// Record a quota pause for a room (auto-relay skipped Claude).
+    /// Also supersedes any pending auto-relay cap pause for that room.
     pub(crate) fn set_quota_pause(&self, room_id: &str, pause: QuotaPause) {
-        self.inner
-            .quota_pauses
-            .lock()
-            .expect("quota_pauses lock")
-            .insert(room_id.to_string(), pause);
+        {
+            self.inner
+                .quota_pauses
+                .lock()
+                .expect("quota_pauses lock")
+                .insert(room_id.to_string(), pause);
+        }
+        self.clear_auto_relay_cap_pause(room_id);
     }
 
     /// Drop a room's quota pause (the user answered it, or the room went away) and tell windows.
+    /// Also clears any superseded auto-relay cap pause for that room.
     pub fn clear_quota_pause(&self, room_id: &str) {
         let removed = self
             .inner
@@ -636,17 +910,65 @@ impl ParleyEngine {
                 room_id,
             );
         }
+        self.clear_auto_relay_cap_pause(room_id);
+    }
+
+    /// Public UI Dismiss wrapper for a room's quota pause (also clears any auto-relay cap pause).
+    pub fn dismiss_quota_pause(&self, room_id: &str) {
+        self.clear_quota_pause(room_id);
+    }
+
+    /// Rooms currently paused at the Claude auto-relay round cap.
+    pub fn auto_relay_cap_pauses(&self) -> HashMap<String, AutoRelayCapPauseState> {
+        self.inner
+            .auto_relay_cap_pauses
+            .lock()
+            .expect("auto_relay_cap_pauses lock")
+            .clone()
+    }
+
+    /// Record an auto-relay round-cap pause for a room.
+    pub fn set_auto_relay_cap_pause(&self, pause: AutoRelayCapPauseState) {
+        self.inner
+            .auto_relay_cap_pauses
+            .lock()
+            .expect("auto_relay_cap_pauses lock")
+            .insert(pause.room_id.clone(), pause);
+    }
+
+    /// Clear a room's auto-relay round-cap pause and broadcast an ephemeral clear event if present.
+    pub fn clear_auto_relay_cap_pause(&self, room_id: &str) {
+        let removed = self
+            .inner
+            .auto_relay_cap_pauses
+            .lock()
+            .expect("auto_relay_cap_pauses lock")
+            .remove(room_id)
+            .is_some();
+        if removed {
+            self.inner.events.emit_ephemeral(
+                "room.auto_relay_cap.cleared",
+                serde_json::json!({ "room_id": room_id }),
+                room_id,
+            );
+        }
+    }
+
+    /// Public UI Dismiss wrapper for a room's auto-relay round-cap pause.
+    pub fn dismiss_auto_relay_cap_pause(&self, room_id: &str) {
+        self.clear_auto_relay_cap_pause(room_id);
     }
 
     /// Quota note + usage-log line for a delegate / consult / review turn.
-    pub(crate) fn record_job_turn(
+    pub(crate) fn record_job_turn_for_epoch(
         &self,
         kind: &str,
         job_id: &str,
         vendor: Vendor,
         t_res: &crate::runners::TurnResult,
+        claude_epoch: u64,
     ) {
-        self.note_claude_quota(vendor, t_res);
+        self.note_claude_quota_for_epoch(vendor, t_res, claude_epoch);
         crate::usage_log::append_usage_event(
             &self.config_snapshot(),
             "job_turn",
@@ -669,12 +991,66 @@ impl ParleyEngine {
         &self.inner.terminals
     }
 
+    /// Return read-only screen snapshots of all live interactive Claude ConPTY sessions
+    /// managed by the engine (used by the desktop terminal drawer's read-only preview).
+    pub fn active_claude_pty_snapshots(
+        &self,
+    ) -> Vec<crate::runners::claude_pty::ClaudePtySnapshot> {
+        self.inner
+            .runners
+            .get(&Vendor::Claude)
+            .map(|r| r.active_pty_snapshots())
+            .unwrap_or_default()
+    }
+
     pub fn storage(&self) -> &Arc<Storage> {
         &self.inner.storage
     }
 
     pub(crate) fn notify_state_change(&self) {
         self.inner.state_notify.notify_waiters();
+    }
+
+    /// Acquire the global per-engine Claude execution permit (max 1 concurrent Claude process
+    /// across rooms and delegate/consult/review jobs) with cooperative cancellation support.
+    /// Returns `Ok(None)` immediately for non-Claude vendors.
+    async fn acquire_job_claude_permit(
+        &self,
+        vendor: Vendor,
+        cancel: &AtomicBool,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if vendor != Vendor::Claude {
+            return Ok(None);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ParleyError::Cancelled("Cancelled".to_string()));
+        }
+        let sem = self.claude_exec_semaphore();
+        if let Ok(permit) = sem.clone().try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        let acquire_fut = sem.acquire_owned();
+        tokio::pin!(acquire_fut);
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut acquire_fut => {
+                    let permit = res.map_err(|_| {
+                        ParleyError::Runner("Claude execution semaphore closed".to_string())
+                    })?;
+                    if cancel.load(Ordering::SeqCst) {
+                        drop(permit);
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                    return Ok(Some(permit));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                }
+            }
+        }
     }
 
     async fn prepare_readonly_snapshot(
@@ -796,12 +1172,18 @@ impl ParleyEngine {
         let claude_sync = if cfg.isolate_claude_home {
             sync_claude_env_block(&cfg.claude_home(), None)
         } else {
-            write_claude_runtime_settings_with_options(
+            let statusline_cmd = ensure_claude_statusline_script(&cfg.parley_home).ok();
+            write_claude_runtime_settings_full(
                 &cfg.hooks_dir().join("claude-runtime-settings.json"),
                 &cfg.claude_home(),
                 None,
                 None,
                 cfg.claude_inherit_user_mcp_and_skills,
+                ClaudeManagedSettingsExtras {
+                    status_line_command: statusline_cmd.as_deref(),
+                    stop_hook_command: None,
+                    ..Default::default()
+                },
             )
             .unwrap_or_else(|_| crate::models::ClaudeEnvSyncReport {
                 synced_env_keys: Vec::new(),
@@ -835,12 +1217,42 @@ impl ParleyEngine {
     }
 
     pub fn usage(&self, force_refresh: bool, repo_path: Option<&str>) -> Result<UsageSnapshot> {
+        let _ = self.sync_claude_quota_from_cache();
+        let claude_obs = *self.inner.claude_quota.lock().expect("claude_quota lock");
+        let isolate = self.config_snapshot().isolate_claude_home;
+        let norm_repo = repo_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_path(Path::new(s)).to_string_lossy().to_string());
+        self.inner.usage.snapshot_with_claude_observation_for_mode(
+            force_refresh,
+            norm_repo.as_deref(),
+            claude_obs,
+            isolate,
+        )
+    }
+
+    /// Fast local-only usage refresh: reads Claude's local quota cache + Codex's offline session
+    /// logs immediately (bypassing Codex's 5s local TTL when `bypass_codex_ttl == true`) and
+    /// reuses any cached Antigravity snapshot without spawning a 30s `agy usage` subprocess.
+    pub fn usage_local_refresh(
+        &self,
+        repo_path: Option<&str>,
+        bypass_codex_ttl: bool,
+    ) -> Result<UsageSnapshot> {
+        let _ = self.sync_claude_quota_from_cache();
+        let claude_obs = *self.inner.claude_quota.lock().expect("claude_quota lock");
+        let isolate = self.config_snapshot().isolate_claude_home;
         let norm_repo = repo_path
             .filter(|s| !s.trim().is_empty())
             .map(|s| normalize_path(Path::new(s)).to_string_lossy().to_string());
         self.inner
             .usage
-            .snapshot(force_refresh, norm_repo.as_deref())
+            .local_snapshot_with_claude_observation_for_mode(
+                norm_repo.as_deref(),
+                claude_obs,
+                bypass_codex_ttl,
+                isolate,
+            )
     }
 
     /// Instant (`< 2ms`), zero-subprocess Tier 0 model & effort catalog snapshot.
@@ -865,6 +1277,11 @@ impl ParleyEngine {
             let runner = self.inner.runners.get(&v).cloned();
             let events = self.inner.events.clone();
             handles.push(tokio::task::spawn_blocking(move || {
+                if !force {
+                    if let Some(cached) = mgr.get_fresh_cached_vendor(v) {
+                        return cached;
+                    }
+                }
                 let diag = runner.as_ref().map(|r| r.detect());
                 let (catalog, refreshed) = mgr.refresh_vendor_with_status(v, force, diag.as_ref());
                 if refreshed || force {
@@ -899,9 +1316,11 @@ impl ParleyEngine {
 
     pub fn update_settings(&self, req: GlobalSettingsUpdate) -> Result<SettingsSnapshot> {
         let mut claude_home_switched = false;
-        let snap = {
+        let mut claude_mode_switched = false;
+        let (snap, prev_isolate_claude_home, next_isolate_claude_home) = {
             let mut cfg = self.inner.config.write().expect("config write lock");
             let mut next = cfg.clone();
+            let prev_iso = next.isolate_claude_home;
             if let Some(ports) = req.vendor_ports {
                 for (k, v) in ports {
                     next.vendor_ports.insert(k, v);
@@ -989,17 +1408,40 @@ impl ParleyEngine {
             if let Some(inherit_mcp) = req.claude_inherit_user_mcp_and_skills {
                 next.claude_inherit_user_mcp_and_skills = inherit_mcp;
             }
+            if let Some(exec_mode) = req.claude_execution_mode {
+                claude_mode_switched = exec_mode != next.claude_execution_mode;
+                next.claude_execution_mode = exec_mode;
+            }
+            if let Some(relay_cap) = req.claude_auto_relay_max_rounds {
+                next.claude_auto_relay_max_rounds = relay_cap.min(20);
+            }
             // Persist before swapping in-memory state so disk-write failures never leave
             // unsaved settings active in memory/UI.
             next.save_global_overrides()?;
+            let next_iso = next.isolate_claude_home;
             let snap = next.settings_snapshot();
             *cfg = next;
-            snap
+            if claude_home_switched || claude_mode_switched {
+                self.inner.claude_config_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            (snap, prev_iso, next_iso)
         };
         if claude_home_switched {
-            // Another Claude home can mean another account: its reading and the quota pauses
-            // recorded under the old one no longer apply (cleared only once the switch is saved).
+            // Another Claude home can mean another account: its reading, persisted quota cache,
+            // cached model catalog, and quota pauses recorded under the old one no longer apply.
+            // Clear both the old and new mode-scoped cache files so neither a stale pre-existing
+            // target cache nor a legacy unscoped file can bleed across the home switch.
+            let parley_home = self.config_snapshot().parley_home;
+            crate::usage::delete_claude_quota_cache_for_mode(
+                &parley_home,
+                prev_isolate_claude_home,
+            );
+            crate::usage::delete_claude_quota_cache_for_mode(
+                &parley_home,
+                next_isolate_claude_home,
+            );
             *self.inner.claude_quota.lock().expect("claude_quota lock") = None;
+            self.inner.model_catalog.invalidate_claude_cache();
             let rooms: Vec<String> = self
                 .inner
                 .quota_pauses
@@ -1010,6 +1452,18 @@ impl ParleyEngine {
                 .collect();
             for room_id in rooms {
                 self.clear_quota_pause(&room_id);
+            }
+            self.inner.events.emit_ephemeral(
+                "claude.quota",
+                serde_json::json!({ "cleared": true }),
+                "",
+            );
+        }
+        if claude_home_switched || claude_mode_switched {
+            // Synchronously detach / bump PTY pool generation BEFORE `update_settings` returns so
+            // any turn started immediately after the switch is never retired by a delayed shutdown.
+            if let Some(runner) = self.inner.runners.get(&Vendor::Claude) {
+                runner.shutdown_nonblocking();
             }
         }
         self.inner
@@ -1933,9 +2387,28 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
-            // Strict global lock hierarchy: vendor_locks -> slot_lock.
+            // Strict global lock hierarchy: vendor_locks -> claude_exec_sem -> slot_lock.
+            // Acquiring the global Claude semaphore BEFORE `slot_lock` and `prepare_branch_for_turn`
+            // prevents cross-repo starvation and avoids AB-BA deadlocks with room turns.
             let vlock = self.inner.vendor_locks[&vendor].clone();
             let _guard = vlock.lock().await;
+
+            let job_opt = self.inner.storage.get_job(&job_id)?;
+            if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
+                return Ok(());
+            }
+
+            let claude_permit = match self.acquire_job_claude_permit(vendor, &cancel_flag).await {
+                Ok(permit) => permit,
+                Err(ParleyError::Cancelled(_)) => {
+                    let cur = self.inner.storage.get_job(&job_id)?;
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = self.cancelled_before_start(&job_id, cur.as_ref(), &cancel_flag);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+
             let slot_lock = self.slot_resource_lock(&repo_path, vendor);
             let _slot_guard = slot_lock.lock().await;
 
@@ -2098,10 +2571,14 @@ impl ParleyEngine {
             };
 
             let runner = self.inner.runners[&vendor].clone();
-            let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
-                .await
-                .map_err(|e| ParleyError::Runner(format!("runner join error: {e}")))??;
-            self.record_job_turn("delegate", &job_id, vendor, &t_res);
+            let claude_epoch = self.claude_config_epoch();
+            let t_res = tokio::task::spawn_blocking(move || {
+                let _claude_permit = claude_permit;
+                runner.run_turn(&t_req)
+            })
+            .await
+            .map_err(|e| ParleyError::Runner(format!("runner join error: {e}")))??;
+            self.record_job_turn_for_epoch("delegate", &job_id, vendor, &t_res, claude_epoch);
             // The agent stopped mid-way (timeout or cancel): its partial edits are WIP.
             let interrupted = t_res.timed_out || cancel_flag.load(Ordering::SeqCst);
 
@@ -2579,15 +3056,31 @@ impl ParleyEngine {
             };
 
             let runner = self.inner.runners[&vendor].clone();
-            let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
-                .await
-                .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))?;
+            let mut claude_epoch = self.claude_config_epoch();
+            let t_res = match self.acquire_job_claude_permit(vendor, &cancel_flag).await {
+                Ok(claude_permit) => {
+                    claude_epoch = self.claude_config_epoch();
+                    tokio::task::spawn_blocking(move || {
+                        let _claude_permit = claude_permit;
+                        runner.run_turn(&t_req)
+                    })
+                    .await
+                    .map_err(|e| ParleyError::Runner(format!("consult join error: {e}")))?
+                }
+                Err(ParleyError::Cancelled(msg)) => Ok(TurnResult {
+                    ok: false,
+                    exit_code: -1,
+                    error: msg,
+                    ..Default::default()
+                }),
+                Err(e) => Err(e),
+            };
             let mut warnings = self.finish_readonly_snapshot(&job_id, vendor, snapshot).await;
             if let Some(w) = untrusted_cfg_warning {
                 warnings.push(w);
             }
             let t_res = t_res?;
-            self.record_job_turn("consult", &job_id, vendor, &t_res);
+            self.record_job_turn_for_epoch("consult", &job_id, vendor, &t_res, claude_epoch);
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let status = if cancelled {
@@ -2815,9 +3308,25 @@ impl ParleyEngine {
             };
 
             let runner = self.inner.runners[&reviewer].clone();
-            let t_res = tokio::task::spawn_blocking(move || runner.run_turn(&t_req))
-                .await
-                .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))?;
+            let mut claude_epoch = self.claude_config_epoch();
+            let t_res = match self.acquire_job_claude_permit(reviewer, &cancel_flag).await {
+                Ok(claude_permit) => {
+                    claude_epoch = self.claude_config_epoch();
+                    tokio::task::spawn_blocking(move || {
+                        let _claude_permit = claude_permit;
+                        runner.run_turn(&t_req)
+                    })
+                    .await
+                    .map_err(|e| ParleyError::Runner(format!("review join error: {e}")))?
+                }
+                Err(ParleyError::Cancelled(msg)) => Ok(TurnResult {
+                    ok: false,
+                    exit_code: -1,
+                    error: msg,
+                    ..Default::default()
+                }),
+                Err(e) => Err(e),
+            };
             let mut warnings = self
                 .finish_readonly_snapshot(&job_id, reviewer, snapshot)
                 .await;
@@ -2825,7 +3334,7 @@ impl ParleyEngine {
                 warnings.push(w);
             }
             let t_res = t_res?;
-            self.record_job_turn("review", &job_id, reviewer, &t_res);
+            self.record_job_turn_for_epoch("review", &job_id, reviewer, &t_res, claude_epoch);
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let status = if cancelled {

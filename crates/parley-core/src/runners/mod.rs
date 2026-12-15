@@ -2,6 +2,7 @@
 
 pub mod agy;
 pub mod claude;
+pub mod claude_pty;
 pub mod codex;
 
 use std::path::{Path, PathBuf};
@@ -320,5 +321,22 @@ pub trait VendorRunner: Send + Sync {
             post_tokens: None,
             quota: None,
         }
+    }
+
+    /// Return read-only screen snapshots of any live interactive PTY sessions managed by this runner.
+    fn active_pty_snapshots(&self) -> Vec<crate::runners::claude_pty::ClaudePtySnapshot> {
+        Vec::new()
+    }
+
+    /// Gracefully shut down any long-lived runner processes (e.g. interactive PTY pool).
+    /// Defaults to a no-op for runners that spawn short-lived subprocesses per turn.
+    fn shutdown(&self) {}
+
+    /// Synchronously detach / retire any long-lived runner sessions (e.g. bump PTY pool
+    /// generation and mark active sessions `retire_after_turn`) without blocking the caller on
+    /// child exit, offloading graceful close of idle detached sessions to a background thread.
+    /// Defaults to [`Self::shutdown`].
+    fn shutdown_nonblocking(&self) {
+        self.shutdown();
     }
 }

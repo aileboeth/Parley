@@ -7,8 +7,11 @@
 //!   `<CODEX_HOME>/config.toml` + `model_catalog_json` / `models_cache.json`,
 //!   and Parley's persisted `<PARLEY_HOME>/data/model-catalog-cache.json`),
 //!   falling back cleanly to curated defaults.
-//! - Tier 1 (async background refresh, 10-min TTL, per-vendor dedup):
-//!   - Claude: official Agent SDK stdio `initialize` control request (`~130ms`, zero API call).
+//! - Tier 1 (async background refresh, 10-min TTL for Codex/Agy, 24-hour TTL for Claude
+//!   to avoid unnecessary `sdk-cli` process launches on startup when disk cache is fresh,
+//!   per-vendor dedup):
+//!   - Claude: official Agent SDK stdio `initialize` control request (`~130ms`, zero API call),
+//!     throttled behind a 24-hour disk & memory TTL unless `force == true`.
 //!   - Codex: official `codex app-server --listen stdio://` `model/list` (`~110–200ms`).
 //!   - Antigravity: official `agy --output-format json models` (fallback TSV `agy models`,
 //!     always with `AGY_CLI_DISABLE_AUTO_UPDATE=true`), folding effort-suffixed variants.
@@ -43,6 +46,9 @@ use crate::runners::codex::{
 use crate::storage::utc_now_iso;
 
 const DEFAULT_CACHE_TTL_SEC: u64 = 600;
+/// 24-hour TTL for Claude's live `sdk-cli` model probe so startup/background refreshes reuse
+/// fresh local/persisted Claude model catalogs unless explicit force-refresh is requested.
+pub const CLAUDE_LIVE_PROBE_TTL_SEC: u64 = 24 * 60 * 60;
 const CLAUDE_PROBE_TIMEOUT: Duration = Duration::from_millis(3_000);
 const CODEX_PROBE_TIMEOUT: Duration = Duration::from_millis(3_500);
 const AGY_PROBE_TIMEOUT_SEC: f64 = 12.0;
@@ -1951,10 +1957,40 @@ fn probe_agy_live(
 
 // --- Tier 0 Local Disk Discovery ---
 
-fn read_claude_local_disk_catalog(
+const FUTURE_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
+fn remaining_iso_ttl(iso: &str, max_age: Duration) -> Option<Duration> {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    let max_chrono = chrono::Duration::from_std(max_age).ok()?;
+    let age = chrono::Utc::now().signed_duration_since(dt.with_timezone(&chrono::Utc));
+    if age < chrono::Duration::minutes(-5) || age > max_chrono {
+        return None;
+    }
+    if age <= chrono::Duration::zero() {
+        Some(max_age)
+    } else {
+        let age_std = age.to_std().unwrap_or(Duration::ZERO);
+        Some(max_age.saturating_sub(age_std))
+    }
+}
+
+fn remaining_mtime_ttl(mtime: std::time::SystemTime, max_age: Duration) -> Option<Duration> {
+    match std::time::SystemTime::now().duration_since(mtime) {
+        Ok(age) if age <= max_age => Some(max_age.saturating_sub(age)),
+        Ok(_) => None,
+        Err(skew) if skew.duration() <= FUTURE_CLOCK_SKEW => Some(max_age),
+        Err(_) => None,
+    }
+}
+
+fn read_claude_local_disk_catalog_with_mtime(
     claude_dir: &Path,
     settings: &ClaudeUserSettingsMeta,
-) -> Option<VendorModelCatalog> {
+) -> Option<(VendorModelCatalog, std::time::SystemTime)> {
     let cat_dir = claude_dir.join("cache").join("model-catalog");
     if !cat_dir.is_dir() || is_symlink_or_reparse(&cat_dir) {
         return None;
@@ -1991,14 +2027,21 @@ fn read_claude_local_disk_catalog(
     cc_candidates.sort_by(|a, b| b.0.cmp(&a.0));
     pub_candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-    for (_, path) in cc_candidates.into_iter().chain(pub_candidates) {
+    for (mtime, path) in cc_candidates.into_iter().chain(pub_candidates) {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Some(cat) = parse_claude_local_catalog_json(&raw, settings) {
-                return Some(cat);
+                return Some((cat, mtime));
             }
         }
     }
     None
+}
+
+fn read_claude_local_disk_catalog(
+    claude_dir: &Path,
+    settings: &ClaudeUserSettingsMeta,
+) -> Option<VendorModelCatalog> {
+    read_claude_local_disk_catalog_with_mtime(claude_dir, settings).map(|(cat, _)| cat)
 }
 
 fn read_codex_local_disk_catalog(
@@ -2032,26 +2075,93 @@ fn read_codex_local_disk_catalog(
 
 // --- Persistent Parley Disk Cache ---
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskModelCatalogCache {
+    #[serde(flatten)]
+    snapshot: ModelCatalogSnapshot,
+    /// Normalized active Claude config directory that produced `vendors["claude"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_dir: Option<String>,
+}
+
+fn active_claude_scope_key(
+    cfg: &ParleyConfig,
+    diag: Option<&VendorDiagnostic>,
+) -> Option<String> {
+    let dir = diag
+        .and_then(|d| d.claude_home.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_active_claude_dir(&cfg.claude_home(), cfg.isolate_claude_home))?;
+    let posix = crate::config::to_posix_string(&normalize_path(&dir));
+    #[cfg(windows)]
+    {
+        Some(posix.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(posix)
+    }
+}
+
+fn disk_claude_scope_matches(saved: Option<&str>, active: Option<&str>) -> bool {
+    let Some(saved_dir) = saved.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Legacy cache files written before `claude_dir` tagging remain readable.
+        return true;
+    };
+    let Some(active_dir) = active.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        saved_dir.eq_ignore_ascii_case(active_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        saved_dir == active_dir
+    }
+}
+
+fn cached_default_model_id_hint(cached: &VendorModelCatalog) -> Option<&str> {
+    cached
+        .models
+        .iter()
+        .find(|m| m.is_default)
+        .map(|m| m.id.as_str())
+        .or_else(|| (!cached.default_model.is_empty()).then_some(cached.default_model.as_str()))
+}
+
 fn disk_cache_path(cfg: &ParleyConfig) -> PathBuf {
     cfg.data_dir().join("model-catalog-cache.json")
 }
 
-fn load_disk_cache(cfg: &ParleyConfig) -> Option<ModelCatalogSnapshot> {
+fn load_disk_cache(cfg: &ParleyConfig) -> Option<DiskModelCatalogCache> {
     let path = disk_cache_path(cfg);
     if !path.is_file() || is_symlink_or_reparse(&path) {
         return None;
     }
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<ModelCatalogSnapshot>(strip_bom(&raw)).ok()
+    serde_json::from_str::<DiskModelCatalogCache>(strip_bom(&raw)).ok()
 }
 
-fn persist_vendor_to_disk_cache(cfg: &ParleyConfig, catalog: &VendorModelCatalog) {
-    let mut snap = load_disk_cache(cfg).unwrap_or(ModelCatalogSnapshot {
-        vendors: BTreeMap::new(),
+fn persist_vendor_to_disk_cache(
+    cfg: &ParleyConfig,
+    catalog: &VendorModelCatalog,
+    claude_scope: Option<&str>,
+) {
+    let mut disk = load_disk_cache(cfg).unwrap_or(DiskModelCatalogCache {
+        snapshot: ModelCatalogSnapshot {
+            vendors: BTreeMap::new(),
+        },
+        claude_dir: None,
     });
-    snap.vendors
+    disk.snapshot
+        .vendors
         .insert(catalog.vendor.as_str().to_string(), catalog.clone());
-    if let Ok(serialized) = serde_json::to_string_pretty(&snap) {
+    if catalog.vendor == Vendor::Claude {
+        disk.claude_dir = claude_scope.map(str::to_string);
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&disk) {
         let _ = atomic_write_file(
             &disk_cache_path(cfg),
             format!("{serialized}\n").as_bytes(),
@@ -2064,7 +2174,10 @@ fn persist_vendor_to_disk_cache(cfg: &ParleyConfig, catalog: &VendorModelCatalog
 struct CachedVendorEntry {
     catalog: VendorModelCatalog,
     fetched: Instant,
+    ttl: Duration,
     refreshed: bool,
+    /// Active Claude config directory scope key (populated only for `Vendor::Claude`).
+    scope_key: Option<String>,
 }
 
 pub struct ModelCatalogManager {
@@ -2097,6 +2210,33 @@ impl ModelCatalogManager {
             .clone()
     }
 
+    /// Clear Claude's in-memory and persisted disk catalog cache (called when
+    /// `isolate_claude_home` switches so the previous account's models are never served).
+    pub fn invalidate_claude_cache(&self) {
+        {
+            let mut mem = self.memory.lock().expect("model catalog memory lock");
+            mem.remove(&Vendor::Claude);
+        }
+        let cfg = self.cfg();
+        let _disk_guard = self.disk_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut disk) = load_disk_cache(&cfg) {
+            let had_claude = disk
+                .snapshot
+                .vendors
+                .remove(Vendor::Claude.as_str())
+                .is_some();
+            let had_dir = disk.claude_dir.take().is_some();
+            if had_claude || had_dir {
+                if let Ok(serialized) = serde_json::to_string_pretty(&disk) {
+                    let _ = atomic_write_file(
+                        &disk_cache_path(&cfg),
+                        format!("{serialized}\n").as_bytes(),
+                    );
+                }
+            }
+        }
+    }
+
     /// Instant (`< 2ms`), zero-subprocess Tier 0 catalog snapshot for all 3 vendors.
     ///
     /// Returns live in-memory cached entries when present; otherwise seeds immediately from
@@ -2104,12 +2244,15 @@ impl ModelCatalogManager {
     /// `<PARLEY_HOME>/data/model-catalog-cache.json`, falling back to curated defaults.
     pub fn snapshot(&self) -> ModelCatalogSnapshot {
         let cfg = self.cfg();
+        let claude_scope = active_claude_scope_key(&cfg, None);
         let disk_snap = load_disk_cache(&cfg);
         let mem = self.memory.lock().expect("model catalog memory lock");
         let mut vendors = BTreeMap::new();
 
         for v in Vendor::ALL {
-            let catalog = if let Some(entry) = mem.get(&v) {
+            let catalog = if let Some(entry) = mem.get(&v).filter(|e| {
+                v != Vendor::Claude || e.scope_key == claude_scope
+            }) {
                 entry.catalog.clone()
             } else {
                 self.seed_vendor_tier0(&cfg, v, disk_snap.as_ref())
@@ -2118,6 +2261,41 @@ impl ModelCatalogManager {
         }
 
         ModelCatalogSnapshot { vendors }
+    }
+
+    /// Return an already-fresh cached catalog for `vendor` without invoking `runner.detect()`
+    /// or spawning any live probe subprocess. Returns `None` when a live probe is needed.
+    pub fn get_fresh_cached_vendor(&self, vendor: Vendor) -> Option<VendorModelCatalog> {
+        let cfg = self.cfg();
+        let claude_scope = (vendor == Vendor::Claude).then(|| active_claude_scope_key(&cfg, None)).flatten();
+        {
+            let mem = self.memory.lock().expect("model catalog memory lock");
+            if let Some(entry) = mem.get(&vendor) {
+                let scope_ok = vendor != Vendor::Claude || entry.scope_key == claude_scope;
+                if scope_ok && entry.refreshed && entry.fetched.elapsed() < entry.ttl {
+                    return Some(entry.catalog.clone());
+                }
+            }
+        }
+        if vendor == Vendor::Claude {
+            if let Some((cached, remaining_ttl)) =
+                self.fresh_claude_disk_catalog_with_remaining(&cfg, None)
+            {
+                let mut mem = self.memory.lock().expect("model catalog memory lock");
+                mem.insert(
+                    vendor,
+                    CachedVendorEntry {
+                        catalog: cached.clone(),
+                        fetched: Instant::now(),
+                        ttl: remaining_ttl,
+                        refreshed: true,
+                        scope_key: claude_scope,
+                    },
+                );
+                return Some(cached);
+            }
+        }
+        None
     }
 
     /// Refresh a single vendor's model catalog via its official CLI (bounded timeout, 10-min TTL,
@@ -2133,7 +2311,7 @@ impl ModelCatalogManager {
     }
 
     /// Like [`refresh_vendor`], also returning `true` when a fresh live probe was executed
-    /// (as opposed to returning an already-cached in-memory catalog within TTL).
+    /// (as opposed to returning an already-cached in-memory or fresh disk catalog within TTL).
     pub fn refresh_vendor_with_status(
         &self,
         vendor: Vendor,
@@ -2147,16 +2325,46 @@ impl ModelCatalogManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
 
+        let ttl = if vendor == Vendor::Claude {
+            Duration::from_secs(CLAUDE_LIVE_PROBE_TTL_SEC)
+        } else {
+            self.cache_ttl
+        };
+
+        let cfg = self.cfg();
+        let claude_scope = (vendor == Vendor::Claude)
+            .then(|| active_claude_scope_key(&cfg, diag))
+            .flatten();
+
         if !force {
             let mem = self.memory.lock().expect("model catalog memory lock");
             if let Some(entry) = mem.get(&vendor) {
-                if entry.refreshed && entry.fetched.elapsed() < self.cache_ttl {
+                let scope_ok = vendor != Vendor::Claude || entry.scope_key == claude_scope;
+                if scope_ok && entry.refreshed && entry.fetched.elapsed() < entry.ttl {
                     return (entry.catalog.clone(), false);
                 }
             }
         }
 
-        let cfg = self.cfg();
+        if vendor == Vendor::Claude && !force {
+            if let Some((cached, remaining_ttl)) =
+                self.fresh_claude_disk_catalog_with_remaining(&cfg, diag)
+            {
+                let mut mem = self.memory.lock().expect("model catalog memory lock");
+                mem.insert(
+                    vendor,
+                    CachedVendorEntry {
+                        catalog: cached.clone(),
+                        fetched: Instant::now(),
+                        ttl: remaining_ttl,
+                        refreshed: true,
+                        scope_key: claude_scope,
+                    },
+                );
+                return (cached, false);
+            }
+        }
+
         let live_res = match vendor {
             Vendor::Claude => {
                 let settings = self.read_claude_settings(&cfg, diag);
@@ -2169,38 +2377,106 @@ impl ModelCatalogManager {
             Vendor::Agy => probe_agy_live(diag),
         };
 
-        let catalog = match live_res {
+        let (catalog, probe_succeeded) = match live_res {
             Ok(cat) if !cat.models.is_empty() => {
                 {
                     let _disk_guard = self.disk_lock.lock().unwrap_or_else(|p| p.into_inner());
-                    persist_vendor_to_disk_cache(&cfg, &cat);
+                    persist_vendor_to_disk_cache(&cfg, &cat, claude_scope.as_deref());
                 }
-                cat
+                (cat, true)
             }
             Ok(_) => {
                 let disk_snap = load_disk_cache(&cfg);
                 let mut fallback = self.seed_vendor_tier0(&cfg, vendor, disk_snap.as_ref());
                 fallback.error = format!("{} live probe returned an empty model list", vendor);
-                fallback
+                (fallback, false)
             }
             Err(err) => {
                 let disk_snap = load_disk_cache(&cfg);
                 let mut fallback = self.seed_vendor_tier0(&cfg, vendor, disk_snap.as_ref());
                 fallback.error = err;
-                fallback
+                (fallback, false)
             }
         };
 
+        // Never poison the cache for 24h (or cache_ttl) with a failed/Fallback probe result.
+        let cache_as_refreshed = probe_succeeded && catalog.source != CatalogSource::Fallback;
         let mut mem = self.memory.lock().expect("model catalog memory lock");
         mem.insert(
             vendor,
             CachedVendorEntry {
                 catalog: catalog.clone(),
                 fetched: Instant::now(),
-                refreshed: true,
+                ttl,
+                refreshed: cache_as_refreshed,
+                scope_key: claude_scope,
             },
         );
         (catalog, true)
+    }
+
+    /// Returns `true` when a fresh (< 24h) Claude model catalog is already available on disk
+    /// (either Claude Code's own local cache or Parley's persisted `model-catalog-cache.json`)
+    /// so non-forced refreshes can skip spawning `probe_claude_live`.
+    pub fn has_fresh_claude_disk_cache(&self, diag: Option<&VendorDiagnostic>) -> bool {
+        let cfg = self.cfg();
+        self.fresh_claude_disk_catalog_with_remaining(&cfg, diag)
+            .is_some()
+    }
+
+    fn fresh_claude_disk_catalog_with_remaining(
+        &self,
+        cfg: &ParleyConfig,
+        diag: Option<&VendorDiagnostic>,
+    ) -> Option<(VendorModelCatalog, Duration)> {
+        let ttl = Duration::from_secs(CLAUDE_LIVE_PROBE_TTL_SEC);
+        let dir = diag
+            .and_then(|d| d.claude_home.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| resolve_active_claude_dir(&cfg.claude_home(), cfg.isolate_claude_home));
+        let active_scope = active_claude_scope_key(cfg, diag);
+        let settings = inspect_claude_user_settings(
+            dir.as_ref().map(|d| d.join("settings.json")).as_deref(),
+        );
+
+        if let Some(active_dir) = dir.as_deref() {
+            if let Some((cat, mtime)) =
+                read_claude_local_disk_catalog_with_mtime(active_dir, &settings)
+            {
+                if let Some(rem) = remaining_mtime_ttl(mtime, ttl) {
+                    if !cat.models.is_empty() {
+                        return Some((cat, rem));
+                    }
+                }
+            }
+        }
+
+        let disk = load_disk_cache(cfg)?;
+        if !disk_claude_scope_matches(disk.claude_dir.as_deref(), active_scope.as_deref()) {
+            return None;
+        }
+        let cached = disk
+            .snapshot
+            .vendors
+            .get(Vendor::Claude.as_str())
+            .filter(|c| !c.models.is_empty() && c.source != CatalogSource::Fallback)?;
+        let rem = remaining_iso_ttl(&cached.fetched_at, ttl)?;
+        let default_hint = cached_default_model_id_hint(cached);
+        let (models, default_model, default_effort) =
+            apply_claude_settings_and_defaults(cached.models.clone(), default_hint, &settings);
+        Some((
+            VendorModelCatalog {
+                vendor: Vendor::Claude,
+                source: CatalogSource::LocalCache,
+                fetched_at: cached.fetched_at.clone(),
+                default_model,
+                default_effort,
+                models,
+                error: String::new(),
+            },
+            rem,
+        ))
     }
 
     fn read_claude_settings(
@@ -2226,12 +2502,14 @@ impl ModelCatalogManager {
         &self,
         cfg: &ParleyConfig,
         vendor: Vendor,
-        disk_snap: Option<&ModelCatalogSnapshot>,
+        disk_cache: Option<&DiskModelCatalogCache>,
     ) -> VendorModelCatalog {
+        let disk_snap = disk_cache.map(|d| &d.snapshot);
         match vendor {
             Vendor::Claude => {
                 let active_dir =
                     resolve_active_claude_dir(&cfg.claude_home(), cfg.isolate_claude_home);
+                let active_scope = active_claude_scope_key(cfg, None);
                 let settings_path = active_dir.as_ref().map(|d| d.join("settings.json"));
                 let settings = inspect_claude_user_settings(settings_path.as_deref());
                 if let Some(dir) = active_dir.as_deref() {
@@ -2239,24 +2517,33 @@ impl ModelCatalogManager {
                         return cat;
                     }
                 }
-                if let Some(cached) = disk_snap
-                    .and_then(|s| s.vendors.get(vendor.as_str()))
-                    .filter(|c| !c.models.is_empty())
-                {
-                    let (models, default_model, default_effort) = apply_claude_settings_and_defaults(
-                        cached.models.clone(),
-                        (!cached.default_model.is_empty()).then_some(cached.default_model.as_str()),
-                        &settings,
-                    );
-                    return VendorModelCatalog {
-                        vendor: Vendor::Claude,
-                        source: CatalogSource::LocalCache,
-                        fetched_at: cached.fetched_at.clone(),
-                        default_model,
-                        default_effort,
-                        models,
-                        error: String::new(),
-                    };
+                let scope_ok = disk_cache
+                    .map(|d| {
+                        disk_claude_scope_matches(d.claude_dir.as_deref(), active_scope.as_deref())
+                    })
+                    .unwrap_or(false);
+                if scope_ok {
+                    if let Some(cached) = disk_snap
+                        .and_then(|s| s.vendors.get(vendor.as_str()))
+                        .filter(|c| !c.models.is_empty() && c.source != CatalogSource::Fallback)
+                    {
+                        let default_hint = cached_default_model_id_hint(cached);
+                        let (models, default_model, default_effort) =
+                            apply_claude_settings_and_defaults(
+                                cached.models.clone(),
+                                default_hint,
+                                &settings,
+                            );
+                        return VendorModelCatalog {
+                            vendor: Vendor::Claude,
+                            source: CatalogSource::LocalCache,
+                            fetched_at: cached.fetched_at.clone(),
+                            default_model,
+                            default_effort,
+                            models,
+                            error: String::new(),
+                        };
+                    }
                 }
                 fallback_claude_catalog(&settings)
             }
@@ -2407,6 +2694,7 @@ mod tests {
             effort_level: "medium".to_string(),
             available_models: vec!["sonnet".to_string(), "custom-proxy-model".to_string()],
             model_effort_levels: BTreeMap::new(),
+            ..Default::default()
         };
         let cat2 = parse_claude_sdk_initialize_response(&line, &restricted).unwrap();
         let ids: Vec<&str> = cat2.models.iter().map(|m| m.id.as_str()).collect();
@@ -2685,11 +2973,14 @@ mod tests {
             ]),
             error: String::new(),
         };
-        persist_vendor_to_disk_cache(&cfg, &agy_cat);
+        persist_vendor_to_disk_cache(&cfg, &agy_cat, None);
 
         let loaded = load_disk_cache(&cfg).unwrap();
-        assert_eq!(loaded.vendors["agy"].models.len(), 1);
-        assert_eq!(loaded.vendors["agy"].models[0].id, "gemini-4-neon-high");
+        assert_eq!(loaded.snapshot.vendors["agy"].models.len(), 1);
+        assert_eq!(
+            loaded.snapshot.vendors["agy"].models[0].id,
+            "gemini-4-neon-high"
+        );
 
         let mgr = ModelCatalogManager::new(Arc::new(RwLock::new(cfg)));
         let snap = mgr.snapshot();

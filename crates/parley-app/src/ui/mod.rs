@@ -34,10 +34,11 @@ use gpui::{
     Subscription, Task, Window,
 };
 use parley_core::{
-    DeleteMessageScope, DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus,
-    MergePreview, ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest,
-    RepoDetail, RoomFilePreview, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
-    RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, RoomWorkspaceHealth,
+    config::ClaudeExecutionMode, AutoRelayCapPauseState, DeleteMessageScope,
+    DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview,
+    ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest, RepoDetail,
+    RoomFilePreview, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord,
+    RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, RoomWorkspaceHealth,
     SendRoomMessageRequest, StructuredDiff, UpdateDownloadProgress, UpdateRoomMemberRequest,
     UpdateRoomRequest, UsageSnapshot, Vendor, VendorModelCatalog,
 };
@@ -357,6 +358,14 @@ pub enum Modal {
     Settings,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingClaudePtyOpen {
+    /// Opened from the terminal drawer toolbar button: prefer active room key, else fall back to first.
+    Any(String),
+    /// Opened from a specific room's member popover: open only this exact key (show a toast if evicted).
+    Exact(String),
+}
+
 pub struct Workbench {
     pub(crate) lang: Lang,
     pub(crate) prefs: UiPrefs,
@@ -378,6 +387,8 @@ pub struct Workbench {
     pub(crate) auto: HashMap<String, AutoState>,
     /// Rooms whose auto-relay paused because Claude's five-hour quota passed the brake.
     pub(crate) quota_paused: HashMap<String, parley_core::engine::QuotaPause>,
+    /// Rooms whose auto-relay paused because Claude hit its unattended auto-relay round cap.
+    pub(crate) auto_relay_cap_paused: HashMap<String, AutoRelayCapPauseState>,
     /// In-flight replies in every room: msg_id → (room_id, vendor).
     pub(crate) active: HashMap<i64, (String, Vendor)>,
     /// Live streaming buffers across all rooms: msg_id → (room_id, streamed_text).
@@ -459,10 +470,15 @@ pub struct Workbench {
     pub(crate) collab_popover_dismissed: Option<Instant>,
     pub(crate) terminal_open: bool,
     pub(crate) terminals: Entity<TerminalPanel>,
+    pub(crate) claude_pty_sync_in_flight: bool,
+    pub(crate) pending_open_claude_pty: Option<PendingClaudePtyOpen>,
     pub(crate) modal: Option<Modal>,
     pub(crate) settings: settings::SettingsState,
     pub(crate) doctor: Load<DoctorReport>,
     pub(crate) usage: Load<UsageSnapshot>,
+    pub(crate) usage_req_seq: u64,
+    pub(crate) claude_usage_followup_seq: u64,
+    pub(crate) claude_usage_followup_task: Option<Task<()>>,
 
     pub(crate) notice: Option<Notice>,
     pub(crate) notice_seq: u64,
@@ -549,6 +565,7 @@ impl Workbench {
             auto: HashMap::new(),
             // Restored from the engine, so a window rebuilt from the tray still shows them.
             quota_paused: Self::engine(cx).quota_pauses(),
+            auto_relay_cap_paused: Self::engine(cx).auto_relay_cap_pauses(),
             active: HashMap::new(),
             live_buffers: HashMap::new(),
             pending_deltas: HashMap::new(),
@@ -611,10 +628,15 @@ impl Workbench {
             collab_popover_dismissed: None,
             terminal_open: false,
             terminals,
+            claude_pty_sync_in_flight: false,
+            pending_open_claude_pty: None,
             modal: None,
             settings,
             doctor: Load::Loading,
             usage: Load::Loading,
+            usage_req_seq: 0,
+            claude_usage_followup_seq: 0,
+            claude_usage_followup_task: None,
             notice: None,
             notice_seq: 0,
             notice_timer_seq: 0,
@@ -651,6 +673,11 @@ impl Workbench {
                 let alive = this.update(cx, |wb, cx| {
                     if !wb.active.is_empty() || !wb.active_jobs.is_empty() {
                         cx.notify();
+                    }
+                    let mode = Self::engine(cx).config_snapshot().claude_execution_mode;
+                    let ro_count = wb.terminals.read(cx).readonly_preview_count();
+                    if should_poll_claude_pty_on_tick(wb.terminal_open, mode, ro_count) {
+                        wb.sync_claude_pty_previews(cx);
                     }
                     if n % 300 == 0 {
                         wb.load_usage(false, cx);
@@ -1074,6 +1101,12 @@ impl Workbench {
             custom_model_input: custom_input,
             _sub: sub,
         });
+        if vendor == Vendor::Claude
+            && Self::engine(cx).config_snapshot().claude_execution_mode
+                == ClaudeExecutionMode::InteractivePty
+        {
+            self.sync_claude_pty_previews(cx);
+        }
         cx.notify();
     }
 
@@ -1147,12 +1180,43 @@ impl Workbench {
     }
 
     pub(crate) fn load_usage(&mut self, force: bool, cx: &mut Context<Self>) {
-        self.run_blocking(cx, move |eng| eng.usage(force, None), |wb, res, _| {
-            wb.usage = match res {
-                Ok(u) => Load::Ready(u),
-                Err(e) => Load::Failed(e),
-            };
+        self.usage_req_seq = self.usage_req_seq.wrapping_add(1);
+        let seq = self.usage_req_seq;
+        self.run_blocking(cx, move |eng| eng.usage(force, None), move |wb, res, _| {
+            apply_usage_result(&mut wb.usage, wb.usage_req_seq, seq, res);
         });
+    }
+
+    /// Fast local-only usage refresh: reads Claude's local quota cache + Codex's offline session
+    /// logs immediately (optionally bypassing Codex's 5s local TTL) and reuses cached Antigravity
+    /// quota without spawning a 30s `agy usage` subprocess.
+    pub(crate) fn load_usage_local(&mut self, bypass_codex_ttl: bool, cx: &mut Context<Self>) {
+        self.usage_req_seq = self.usage_req_seq.wrapping_add(1);
+        let seq = self.usage_req_seq;
+        self.run_blocking(
+            cx,
+            move |eng| eng.usage_local_refresh(None, bypass_codex_ttl),
+            move |wb, res, _| {
+                apply_usage_result(&mut wb.usage, wb.usage_req_seq, seq, res);
+            },
+        );
+    }
+
+    /// Coalesced 1s Claude follow-up refresh to catch late `statusLine` writes after `Stop`.
+    /// Dropping any previous pending `Task` ensures bursty turns never spawn duplicate timers.
+    pub(crate) fn schedule_claude_usage_followup(&mut self, cx: &mut Context<Self>) {
+        self.claude_usage_followup_seq = self.claude_usage_followup_seq.wrapping_add(1);
+        let seq = self.claude_usage_followup_seq;
+        self.claude_usage_followup_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.claude_usage_followup_seq != seq {
+                    return;
+                }
+                wb.claude_usage_followup_task = None;
+                wb.load_usage_local(false, cx);
+            });
+        }));
     }
 
     pub(crate) fn is_refreshing_models(&self) -> bool {
@@ -1322,8 +1386,9 @@ impl Workbench {
         self.workspace_health = None;
         self.health_busy.clear();
         self.abort_op_confirm = false;
-        // Events may have been missed: take the engine's quota pauses as the truth again.
+        // Events may have been missed: resync both quota pauses and auto-relay cap pauses from engine.
         self.quota_paused = Self::engine(cx).quota_pauses();
+        self.auto_relay_cap_paused = Self::engine(cx).auto_relay_cap_pauses();
         self.seed_active(cx);
         if let Some(id) = self.room.as_ref().map(|r| r.room.room_id.clone()) {
             self.load_room(id, false, cx);
@@ -1517,6 +1582,9 @@ impl Workbench {
         }
         self.refresh_workspace_health(cx);
         self.update_placeholder(cx);
+        if self.terminal_open {
+            self.sync_claude_pty_previews(cx);
+        }
     }
 
     /// Jump directly to a specific message ID (used by `Ctrl+K` search hits).
@@ -1724,6 +1792,9 @@ impl Workbench {
         if let Some(rv) = &self.room {
             rv.list.remeasure();
         }
+        if self.terminal_open {
+            self.sync_claude_pty_previews(cx);
+        }
         cx.notify();
     }
 
@@ -1771,6 +1842,13 @@ impl Workbench {
             }
             "job.created" | "job.turn_started" | "job.status_changed" | "job.merged" | "job.cleaned" => {
                 self.reload_jobs(cx);
+                cx.notify();
+            }
+            "settings.updated" => {
+                if self.terminal_open {
+                    self.sync_claude_pty_previews(cx);
+                }
+                self.load_usage_local(false, cx);
                 cx.notify();
             }
             _ => {}
@@ -1866,9 +1944,21 @@ impl Workbench {
                         rv.remeasure(ix);
                     }
                 }
+                if self.terminal_open {
+                    self.sync_claude_pty_previews(cx);
+                }
             }
             "room.message.created" | "room.message.finished" | "room.message.updated" => {
                 let Some(rec) = p.get("message").cloned().and_then(|m| serde_json::from_value::<RoomMessageRecord>(m).ok()) else { return };
+                if kind == "room.message.created"
+                    && (rec.sender == RoomSender::User
+                        || rec
+                            .attachment
+                            .as_ref()
+                            .is_some_and(|a| a.kind == "context_clear" || a.kind == "context_compact"))
+                {
+                    self.auto_relay_cap_paused.remove(&room_id);
+                }
                 let id = rec.msg_id;
                 match (rec.status.is_active(), rec.sender.as_vendor()) {
                     (true, Some(v)) => {
@@ -1909,9 +1999,26 @@ impl Workbench {
                 }
                 if kind != "room.message.updated" {
                     self.reload_rooms(cx);
+                    if self.terminal_open {
+                        self.sync_claude_pty_previews(cx);
+                    }
                 }
                 if kind == "room.message.finished" {
                     self.reload_jobs(cx);
+                    match finished_vendor {
+                        Some(Vendor::Claude) => {
+                            // Zero-network local cache read: surfaces official statusLine /
+                            // turn telemetry immediately without blocking behind 30s `agy usage`.
+                            self.load_usage_local(false, cx);
+                            // One coalesced follow-up catches late statusLine writes after Stop.
+                            self.schedule_claude_usage_followup(cx);
+                        }
+                        Some(Vendor::Codex) => {
+                            // Bypass Codex's 5s local TTL so first-turn session-log quota surfaces immediately.
+                            self.load_usage_local(true, cx);
+                        }
+                        _ => {}
+                    }
                     if here {
                         self.refresh_repo_dirty(cx);
                         self.refresh_workspace_health(cx);
@@ -1948,6 +2055,7 @@ impl Workbench {
                 }
             }
             "room.messages.deleted" => {
+                self.auto_relay_cap_paused.remove(&room_id);
                 let ids: Vec<i64> = p
                     .get("deleted_msg_ids")
                     .and_then(Value::as_array)
@@ -2037,16 +2145,28 @@ impl Workbench {
                     // and the skipped Claude turn still needs the user's "继续".
                     self.auto.insert(room_id, st);
                 } else {
-                    if p.get("paused_reason").and_then(Value::as_str) == Some("claude_quota") {
-                        self.quota_paused.insert(
-                            room_id.clone(),
-                            parley_core::engine::QuotaPause {
-                                util: p.get("five_hour").and_then(Value::as_f64).unwrap_or(0.0),
-                                resets_at: p.get("resets_at").and_then(Value::as_u64).unwrap_or(0),
-                                observed_at: chrono::Utc::now().timestamp().max(0) as u64,
-                                write: p.get("mode").and_then(Value::as_str) == Some("write"),
-                            },
+                    let paused_reason = p.get("paused_reason").and_then(Value::as_str);
+                    if paused_reason == Some("claude_quota") {
+                        self.auto_relay_cap_paused.remove(&room_id);
+                        let engine_pause = Self::engine(cx).quota_pauses().remove(&room_id);
+                        sync_quota_pause_from_engine(
+                            &mut self.quota_paused,
+                            &room_id,
+                            engine_pause,
                         );
+                    } else if paused_reason == Some("claude_auto_relay_cap") {
+                        let engine_pause =
+                            Self::engine(cx).auto_relay_cap_pauses().remove(&room_id);
+                        sync_auto_relay_cap_from_engine(
+                            &mut self.auto_relay_cap_paused,
+                            &room_id,
+                            engine_pause,
+                        );
+                    } else if !Self::engine(cx)
+                        .auto_relay_cap_pauses()
+                        .contains_key(&room_id)
+                    {
+                        self.auto_relay_cap_paused.remove(&room_id);
                     }
                     self.auto.remove(&room_id);
                 }
@@ -2058,23 +2178,29 @@ impl Workbench {
                 let cleared = p.get("cleared").and_then(Value::as_bool).unwrap_or(false);
                 let end = p.get("five_hour_end").and_then(Value::as_f64).unwrap_or(0.0);
                 let resets = p.get("resets_at").and_then(Value::as_u64).unwrap_or(0);
-                if cleared || end < 0.90 {
-                    self.quota_paused.clear();
-                } else {
-                    let now = chrono::Utc::now().timestamp().max(0) as u64;
-                    self.quota_paused.retain(|_, pause| pause.still_current(now));
-                    for pause in self.quota_paused.values_mut() {
-                        if resets > 0 && pause.resets_at == resets {
-                            pause.util = end;
-                        }
-                    }
-                }
+                let now = chrono::Utc::now().timestamp().max(0) as u64;
+                apply_claude_quota_event_to_pauses(
+                    &mut self.quota_paused,
+                    &mut self.auto_relay_cap_paused,
+                    cleared,
+                    end,
+                    resets,
+                    now,
+                );
+                self.load_usage_local(false, cx);
             }
             "room.quota_pause.cleared" => {
                 self.quota_paused.remove(&room_id);
+                self.auto_relay_cap_paused.remove(&room_id);
+            }
+            "room.auto_relay_cap.cleared" => {
+                self.auto_relay_cap_paused.remove(&room_id);
             }
             "room.member.updated" => {
                 let Some(member) = p.get("member").cloned().and_then(|m| serde_json::from_value::<RoomMemberRecord>(m).ok()) else { return };
+                if member.vendor == Vendor::Claude && !member.enabled {
+                    self.auto_relay_cap_paused.remove(&room_id);
+                }
                 let compacted = p.get("compacted").and_then(Value::as_str);
                 let idle_compact = p.get("idle").and_then(Value::as_bool).unwrap_or(false);
                 let v = member.vendor;
@@ -2115,7 +2241,13 @@ impl Workbench {
                 }
             }
             "room.updated" => {
+                if p.get("sessions_reset").and_then(Value::as_bool) == Some(true) {
+                    self.auto_relay_cap_paused.remove(&room_id);
+                }
                 if let Some(room) = p.get("room").cloned().and_then(|r| serde_json::from_value::<RoomRecord>(r).ok()) {
+                    if room.archived {
+                        self.auto_relay_cap_paused.remove(&room_id);
+                    }
                     if here {
                         let mode_changed = self.room.as_ref().map(|rv| rv.room.edit_mode != room.edit_mode || rv.room.repo_path != room.repo_path).unwrap_or(false);
                         if let Some(rv) = self.room.as_mut() {
@@ -2142,6 +2274,7 @@ impl Workbench {
                 self.stopping_rooms.remove(&room_id);
                 self.auto.remove(&room_id);
                 self.quota_paused.remove(&room_id);
+                self.auto_relay_cap_paused.remove(&room_id);
                 self.drafts.remove(&room_id);
                 if self
                     .pending_edit
@@ -2679,6 +2812,7 @@ impl Workbench {
         if !jumped_old {
             rv.list.set_follow_mode(FollowMode::Tail);
         }
+        self.auto_relay_cap_paused.remove(&req.room_id);
         self.composer.update(cx, |t, cx| t.set_text("", cx));
         self.attach_files.clear();
         if let Some(edit) = pending_edit {
@@ -2691,9 +2825,6 @@ impl Workbench {
         } else {
             self.dispatch(req, Some((text, restore_allow_write, restore_files)), cx);
         }
-        if jumped_old {
-            self.load_room(rid, false, cx);
-        }
     }
 
     fn dispatch_edit_resend(
@@ -2705,6 +2836,7 @@ impl Workbench {
     ) {
         let engine = Self::engine(cx);
         let room_id = req.room_id.clone();
+        self.auto_relay_cap_paused.remove(&room_id);
         let del_req = DeleteRoomMessageRequest {
             room_id: edit.room_id.clone(),
             msg_id: edit.msg_id,
@@ -2727,16 +2859,16 @@ impl Workbench {
             move |wb, outer, cx| match outer {
                 Ok((Ok(result), _)) => {
                     if wb.current_room_id() == Some(room_id.as_str()) {
-                        if let Some(rv) = wb.room.as_mut() {
-                            if !rv.has_newer {
-                                rv.upsert(result.user_message);
-                                for m in result.triggered_messages {
-                                    if rv.index_of(m.msg_id).is_none() {
-                                        rv.upsert(m);
-                                    }
+                        if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
+                            wb.load_room(room_id.clone(), false, cx);
+                        } else if let Some(rv) = wb.room.as_mut() {
+                            rv.upsert(result.user_message);
+                            for m in result.triggered_messages {
+                                if rv.index_of(m.msg_id).is_none() {
+                                    rv.upsert(m);
                                 }
-                                rv.list.scroll_to_end();
                             }
+                            rv.list.scroll_to_end();
                         }
                         if !edit.saved_draft.trim().is_empty()
                             && wb.composer.read(cx).text().is_empty()
@@ -2785,21 +2917,22 @@ impl Workbench {
     pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<(String, bool, Vec<String>)>, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
         let room_id = req.room_id.clone();
-        // Any message the user sends in the room answers a quota pause.
+        // Any message the user sends in the room answers a quota or auto-relay cap pause.
         self.quota_paused.remove(&room_id);
+        self.auto_relay_cap_paused.remove(&room_id);
         self.run_async(cx, async move { engine.send_room_message(req).await }, move |wb, res, cx| match res {
             Ok(result) => {
                 if wb.current_room_id() == Some(room_id.as_str()) {
-                    if let Some(rv) = wb.room.as_mut() {
-                        if !rv.has_newer {
-                            rv.upsert(result.user_message);
-                            for m in result.triggered_messages {
-                                if rv.index_of(m.msg_id).is_none() {
-                                    rv.upsert(m);
-                                }
+                    if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
+                        wb.load_room(room_id, false, cx);
+                    } else if let Some(rv) = wb.room.as_mut() {
+                        rv.upsert(result.user_message);
+                        for m in result.triggered_messages {
+                            if rv.index_of(m.msg_id).is_none() {
+                                rv.upsert(m);
                             }
-                            rv.list.scroll_to_end();
                         }
+                        rv.list.scroll_to_end();
                     }
                 }
             }
@@ -2910,6 +3043,7 @@ impl Workbench {
             return;
         }
         self.busy.insert((msg_id, "rewind"));
+        self.auto_relay_cap_paused.remove(&room_id);
         let engine = Self::engine(cx);
         let rid_check = room_id.clone();
         self.run_async(
@@ -2970,6 +3104,7 @@ impl Workbench {
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let l = self.lang;
         self.busy.insert((msg_id, "delete"));
+        self.auto_relay_cap_paused.remove(&room_id);
         let engine = Self::engine(cx);
         let req = DeleteRoomMessageRequest {
             room_id,
@@ -3123,6 +3258,7 @@ impl Workbench {
         let room_check = room_id.clone();
         let engine = Self::engine(cx);
         self.quota_paused.remove(&room_id);
+        self.auto_relay_cap_paused.remove(&room_id);
         self.busy.insert((msg_id, "retry"));
         self.run_async(
             cx,
@@ -3161,6 +3297,7 @@ impl Workbench {
     pub(crate) fn clear_context_for_room(&mut self, room_id: String, vendor: Option<Vendor>, cx: &mut Context<Self>) {
         let l = self.lang;
         let room_check = room_id.clone();
+        self.auto_relay_cap_paused.remove(&room_id);
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.clear_room_context(&room_id, vendor).await }, move |wb, res, cx| match res {
             Ok(cleared) => {
@@ -3182,6 +3319,7 @@ impl Workbench {
     pub(crate) fn compact_context_for_room(&mut self, room_id: String, vendor: Option<Vendor>, cx: &mut Context<Self>) {
         let l = self.lang;
         let room_check = room_id.clone();
+        self.auto_relay_cap_paused.remove(&room_id);
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.compact_room_context(&room_id, vendor).await }, move |wb, res, cx| match res {
             Ok(compacted) => {
@@ -3332,11 +3470,132 @@ impl Workbench {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
+            self.sync_claude_pty_previews(cx);
             self.focus_terminal(window, cx);
         } else {
             let fh = self.composer.focus_handle(cx);
             window.focus(&fh, cx);
         }
+        cx.notify();
+    }
+
+    /// Fetch live interactive Claude ConPTY screen snapshots off the UI thread and feed them to
+    /// `TerminalPanel`'s read-only preview tabs. Avoids notifying `Workbench` when the preview
+    /// list is unchanged so idle 1Hz polls do not trigger full-window re-renders.
+    pub(crate) fn sync_claude_pty_previews(&mut self, cx: &mut Context<Self>) {
+        if self.claude_pty_sync_in_flight {
+            return;
+        }
+        self.claude_pty_sync_in_flight = true;
+        let host = cx.global::<ParleyHost>();
+        let engine = host.engine.clone();
+        let handle = host
+            .runtime
+            .spawn_blocking(move || engine.active_claude_pty_snapshots());
+        cx.spawn(async move |this, cx| {
+            let res = handle.await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.claude_pty_sync_in_flight = false;
+                let Ok(snapshots) = res else {
+                    wb.pending_open_claude_pty = None;
+                    return;
+                };
+                let active_sid = wb
+                    .room
+                    .as_ref()
+                    .and_then(|rv| rv.member(Vendor::Claude))
+                    .map(|m| m.native_session_id.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let previews = terminal::read_only_previews_from_claude_snapshots(
+                    snapshots,
+                    active_sid.as_deref(),
+                    wb.lang,
+                );
+                let pending = wb.pending_open_claude_pty.take();
+                let (changed, missed_exact) = wb.terminals.update(cx, |t, cx| {
+                    let changed = t.sync_readonly_previews(previews, cx);
+                    let mut missed_exact = false;
+                    if let Some(req) = pending {
+                        match req {
+                            PendingClaudePtyOpen::Exact(key) => {
+                                if !t.open_readonly_preview(&key, cx) {
+                                    missed_exact = true;
+                                }
+                            }
+                            PendingClaudePtyOpen::Any(preferred_key) => {
+                                let opened = if !preferred_key.is_empty() {
+                                    t.open_readonly_preview(&preferred_key, cx)
+                                } else {
+                                    false
+                                };
+                                if !opened {
+                                    t.open_first_readonly_preview(cx);
+                                }
+                            }
+                        }
+                    }
+                    (changed, missed_exact)
+                });
+                if missed_exact {
+                    let msg = wb.lang.t(
+                        "该群当前没有运行中的 Claude 终端会话（可能已闲置回收或尚未启动）。",
+                        "No live Claude PTY session for this room (it may have been evicted or not started yet).",
+                    );
+                    wb.notify_user_auto(Tone::Neutral, msg, cx);
+                    cx.notify();
+                } else if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the terminal drawer and jump to a live read-only Claude ConPTY preview tab.
+    pub(crate) fn open_claude_pty_preview(
+        &mut self,
+        session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.member_popover = None;
+        self.terminal_open = true;
+        let explicit_sid = session_id.filter(|s| !s.trim().is_empty());
+        let pending = if let Some(sid) = explicit_sid {
+            let key = terminal::claude_pty_preview_key(&sid);
+            self.terminals.update(cx, |t, cx| {
+                t.open_readonly_preview(&key, cx);
+            });
+            PendingClaudePtyOpen::Exact(key)
+        } else {
+            let preferred_key = self
+                .room
+                .as_ref()
+                .and_then(|rv| rv.member(Vendor::Claude))
+                .map(|m| m.native_session_id.clone())
+                .filter(|s| !s.trim().is_empty())
+                .as_deref()
+                .map(terminal::claude_pty_preview_key)
+                .unwrap_or_default();
+            self.terminals.update(cx, |t, cx| {
+                let opened = if !preferred_key.is_empty() {
+                    t.open_readonly_preview(&preferred_key, cx)
+                } else {
+                    false
+                };
+                if !opened {
+                    t.open_first_readonly_preview(cx);
+                }
+            });
+            PendingClaudePtyOpen::Any(preferred_key)
+        };
+        self.pending_open_claude_pty = Some(pending);
+        self.sync_claude_pty_previews(cx);
+        // Focus `TerminalPanel` directly (not `focus_terminal`, which would focus an interactive
+        // `TerminalView` that is about to unmount when switching to the read-only preview) so Esc
+        // closes the drawer cleanly even when an interactive shell tab exists.
+        let fh = self.terminals.focus_handle(cx);
+        window.focus(&fh, cx);
         cx.notify();
     }
 
@@ -3551,6 +3810,102 @@ fn merge_model_catalog_snapshot(
     }
 }
 
+fn should_poll_claude_pty_on_tick(
+    terminal_open: bool,
+    mode: ClaudeExecutionMode,
+    readonly_preview_count: usize,
+) -> bool {
+    terminal_open && (mode != ClaudeExecutionMode::HeadlessPrint || readonly_preview_count > 0)
+}
+
+fn apply_usage_result(
+    current: &mut Load<UsageSnapshot>,
+    latest_seq: u64,
+    req_seq: u64,
+    res: Result<UsageSnapshot, String>,
+) -> bool {
+    if req_seq == latest_seq {
+        *current = match res {
+            Ok(u) => Load::Ready(u),
+            Err(e) => Load::Failed(e),
+        };
+        return true;
+    }
+    // An older slow full refresh (`agy usage`) finishing after a newer fast local refresh must
+    // never overwrite newer Claude/Codex/local_stats back to `"pending"`; only opportunistically
+    // merge a strictly fresher available `agy` snapshot.
+    if let (Load::Ready(cur), Ok(old)) = (current, res) {
+        if old.agy.available
+            && (cur.agy.fetched_at.is_empty() || old.agy.fetched_at > cur.agy.fetched_at)
+        {
+            cur.agy = old.agy;
+            return true;
+        }
+    }
+    false
+}
+
+fn sync_auto_relay_cap_from_engine(
+    local: &mut HashMap<String, AutoRelayCapPauseState>,
+    room_id: &str,
+    engine_pause: Option<AutoRelayCapPauseState>,
+) {
+    match engine_pause {
+        Some(pause) => {
+            local.insert(room_id.to_string(), pause);
+        }
+        None => {
+            local.remove(room_id);
+        }
+    }
+}
+
+fn sync_quota_pause_from_engine(
+    local: &mut HashMap<String, parley_core::engine::QuotaPause>,
+    room_id: &str,
+    engine_pause: Option<parley_core::engine::QuotaPause>,
+) {
+    match engine_pause {
+        Some(pause) => {
+            local.insert(room_id.to_string(), pause);
+        }
+        None => {
+            local.remove(room_id);
+        }
+    }
+}
+
+fn apply_claude_quota_event_to_pauses(
+    quota_paused: &mut HashMap<String, parley_core::engine::QuotaPause>,
+    auto_relay_cap_paused: &mut HashMap<String, AutoRelayCapPauseState>,
+    cleared: bool,
+    end: f64,
+    resets: u64,
+    now: u64,
+) {
+    if cleared || end < 0.90 {
+        for rid in quota_paused.keys() {
+            auto_relay_cap_paused.remove(rid);
+        }
+        quota_paused.clear();
+    } else {
+        let expired: Vec<String> = quota_paused
+            .iter()
+            .filter(|(_, pause)| !pause.still_current(now))
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        for rid in expired {
+            quota_paused.remove(&rid);
+            auto_relay_cap_paused.remove(&rid);
+        }
+        for pause in quota_paused.values_mut() {
+            if resets > 0 && pause.resets_at == resets {
+                pause.util = end;
+            }
+        }
+    }
+}
+
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Clear any stale tray hover tooltip as soon as the window regains focus (if no other rooms are unread).
@@ -3602,12 +3957,16 @@ impl Render for Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_completion_notification, mention_token, merge_model_catalog_snapshot,
-        merge_vendor_catalog_if_fresher, notice_renders_in_timeline, slash_token,
+        apply_claude_quota_event_to_pauses, apply_usage_result, format_completion_notification,
+        mention_token, merge_model_catalog_snapshot, merge_vendor_catalog_if_fresher,
+        notice_renders_in_timeline, should_poll_claude_pty_on_tick, slash_token,
+        sync_auto_relay_cap_from_engine, sync_quota_pause_from_engine, Load,
     };
     use crate::ui::Lang;
     use parley_core::{
-        CatalogSource, ModelCatalogSnapshot, RoomMessageStatus, Vendor, VendorModelCatalog,
+        config::ClaudeExecutionMode, engine::QuotaPause, AgyUsageSnapshot, AutoRelayCapPauseState,
+        CatalogSource, ModelCatalogSnapshot, RoomMessageStatus, StatsSnapshot, UsageSnapshot,
+        Vendor, VendorModelCatalog, VendorQuotaSnapshot,
     };
     use std::collections::{BTreeMap, HashMap};
 
@@ -3717,5 +4076,151 @@ mod tests {
             dst.vendors["agy"].default_model, "fresh-agy",
             "non-superseded vendor in parallel refresh must still update"
         );
+    }
+
+    fn sample_usage(
+        claude_status: &str,
+        claude_available: bool,
+        agy_available: bool,
+        agy_fetched_at: &str,
+    ) -> UsageSnapshot {
+        UsageSnapshot {
+            agy: AgyUsageSnapshot {
+                available: agy_available,
+                fetched_at: agy_fetched_at.to_string(),
+                quotas: Vec::new(),
+                raw: String::new(),
+                error: String::new(),
+            },
+            claude: VendorQuotaSnapshot {
+                available: claude_available,
+                status: claude_status.to_string(),
+                ..Default::default()
+            },
+            codex: VendorQuotaSnapshot::default(),
+            local_stats: StatsSnapshot {
+                total_jobs: 0,
+                vendors: BTreeMap::new(),
+            },
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn usage_seq_guard_blocks_stale_pending_overwrite_and_merges_fresh_agy() {
+        let mut cur = Load::Ready(sample_usage("ok", true, false, ""));
+
+        // Stale seq=1 finishing after seq=2 with `claude="pending"` and unavailable agy
+        // must NOT overwrite newer `claude="ok"`.
+        let stale_no_agy = sample_usage("pending", false, false, "");
+        assert!(!apply_usage_result(&mut cur, 2, 1, Ok(stale_no_agy)));
+        assert_eq!(cur.ready().unwrap().claude.status, "ok");
+        assert!(cur.ready().unwrap().claude.available);
+
+        // Stale seq=1 finishing after seq=2 with `claude="pending"` and fresh `agy`
+        // upgrades `agy` without touching `claude="ok"`.
+        let stale_with_agy = sample_usage("pending", false, true, "2026-12-15T10:00:00Z");
+        assert!(apply_usage_result(&mut cur, 2, 1, Ok(stale_with_agy)));
+        assert_eq!(cur.ready().unwrap().claude.status, "ok");
+        assert!(cur.ready().unwrap().agy.available);
+        assert_eq!(cur.ready().unwrap().agy.fetched_at, "2026-12-15T10:00:00Z");
+
+        // Older agy timestamp must not overwrite a newer agy timestamp (even if newer fetch failed).
+        let older_agy = sample_usage("pending", false, true, "2026-12-15T09:59:00Z");
+        assert!(!apply_usage_result(&mut cur, 3, 1, Ok(older_agy)));
+        assert_eq!(cur.ready().unwrap().agy.fetched_at, "2026-12-15T10:00:00Z");
+
+        let mut newer_failed_agy = Load::Ready(sample_usage(
+            "ok",
+            true,
+            false,
+            "2026-12-15T10:05:00Z",
+        ));
+        let stale_ok_agy = sample_usage("pending", false, true, "2026-12-15T10:00:00Z");
+        assert!(!apply_usage_result(&mut newer_failed_agy, 4, 1, Ok(stale_ok_agy)));
+        assert!(!newer_failed_agy.ready().unwrap().agy.available);
+        assert_eq!(
+            newer_failed_agy.ready().unwrap().agy.fetched_at,
+            "2026-12-15T10:05:00Z"
+        );
+
+        // Latest seq=3 (e.g. account switch clearing Claude quota to "pending") applies cleanly.
+        let cleared = sample_usage("pending", false, true, "2026-12-15T10:00:00Z");
+        assert!(apply_usage_result(&mut cur, 3, 3, Ok(cleared)));
+        assert_eq!(cur.ready().unwrap().claude.status, "pending");
+        assert!(!cur.ready().unwrap().claude.available);
+    }
+
+    #[test]
+    fn engine_backed_pause_sync_prevents_lagged_resurrection_and_superseded_popback() {
+        let mut local_cap: HashMap<String, AutoRelayCapPauseState> = HashMap::new();
+        let pause = AutoRelayCapPauseState {
+            room_id: "rm_1".into(),
+            rounds: 3,
+            cap: 3,
+            write: true,
+        };
+        sync_auto_relay_cap_from_engine(&mut local_cap, "rm_1", Some(pause.clone()));
+        assert_eq!(local_cap.get("rm_1"), Some(&pause));
+
+        // Simulate lagged/duplicate broadcast event arriving AFTER engine dismissed/cleared pause:
+        // engine reports `None`, so local map drops/refuses to resurrect it.
+        sync_auto_relay_cap_from_engine(&mut local_cap, "rm_1", None);
+        assert!(!local_cap.contains_key("rm_1"));
+
+        // Same non-resurrection invariant for quota_paused.
+        let mut local_quota: HashMap<String, QuotaPause> = HashMap::new();
+        let qp = QuotaPause {
+            util: 0.92,
+            resets_at: 2_000,
+            observed_at: 1_000,
+            write: true,
+        };
+        sync_quota_pause_from_engine(&mut local_quota, "rm_1", Some(qp));
+        assert!(local_quota.contains_key("rm_1"));
+        sync_quota_pause_from_engine(&mut local_quota, "rm_1", None);
+        assert!(!local_quota.contains_key("rm_1"));
+
+        // When a quota pause clears (`cleared=true` or `< 90%`), any superseded auto-relay cap
+        // on that room is also cleared, while an unrelated room's auto-relay cap stays intact.
+        local_quota.insert("rm_1".into(), qp);
+        local_cap.insert("rm_1".into(), pause.clone());
+        local_cap.insert(
+            "rm_2".into(),
+            AutoRelayCapPauseState {
+                room_id: "rm_2".into(),
+                rounds: 2,
+                cap: 2,
+                write: false,
+            },
+        );
+        apply_claude_quota_event_to_pauses(&mut local_quota, &mut local_cap, true, 0.0, 0, 1_500);
+        assert!(local_quota.is_empty());
+        assert!(!local_cap.contains_key("rm_1"));
+        assert!(local_cap.contains_key("rm_2"));
+    }
+
+    #[test]
+    fn claude_pty_tick_skips_headless_when_no_previews_exist() {
+        assert!(!should_poll_claude_pty_on_tick(
+            false,
+            ClaudeExecutionMode::InteractivePty,
+            1
+        ));
+        assert!(should_poll_claude_pty_on_tick(
+            true,
+            ClaudeExecutionMode::InteractivePty,
+            0
+        ));
+        assert!(!should_poll_claude_pty_on_tick(
+            true,
+            ClaudeExecutionMode::HeadlessPrint,
+            0
+        ));
+        assert!(should_poll_claude_pty_on_tick(
+            true,
+            ClaudeExecutionMode::HeadlessPrint,
+            1
+        ));
     }
 }

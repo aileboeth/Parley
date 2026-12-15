@@ -12,19 +12,28 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::claude_sync::{
-    atomic_write_file, ensure_claude_folder_trusted, has_claude_env_auth,
-    inspect_claude_user_settings, is_claude_dir_authenticated, resolve_active_claude_dir,
-    resolve_source_claude_dir, sync_claude_env_block, write_claude_runtime_settings_with_hook,
-    write_claude_runtime_settings_with_options,
+    atomic_write_file, ensure_claude_folder_trusted_for_mode, ensure_claude_statusline_script,
+    has_claude_env_auth, inspect_claude_user_settings, is_claude_dir_authenticated,
+    resolve_active_claude_dir, resolve_source_claude_dir, sync_claude_env_block,
+    write_claude_runtime_settings_full, ClaudeManagedSettingsExtras,
 };
-use crate::config::{normalize_path, strip_verbatim_prefix, to_posix_string, ParleyConfig};
+use crate::config::{
+    normalize_path, strip_verbatim_prefix, to_posix_string, ClaudeExecutionMode, ParleyConfig,
+};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{ClaudeWritePermission, CleanupResult, Vendor, VendorDiagnostic};
+use crate::runners::claude_pty::{
+    cleanup_pty_session_artifacts, ClaudePtyPool, ClaudePtyPoolOptions,
+};
+pub use crate::runners::claude_pty::ClaudePtySnapshot;
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
     resolve_turn_timeouts, CompactContext, CompactResult, QuotaObservation, SessionErrorKind,
     TurnRequest, TurnResult, VendorRunner,
+};
+use crate::usage::{
+    claude_quota_cache_path_for_mode, quota_observation_from_claude_cache_for_mode,
 };
 use crate::win_job::{
     run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
@@ -59,9 +68,9 @@ fn readonly_hook_lock() -> &'static Mutex<()> {
 }
 
 #[cfg(windows)]
-const DEFAULT_MANAGED_MCP_CONFIG: &str = r"C:\Program Files\ClaudeCode\managed-mcp.json";
+pub(crate) const DEFAULT_MANAGED_MCP_CONFIG: &str = r"C:\Program Files\ClaudeCode\managed-mcp.json";
 #[cfg(not(windows))]
-const DEFAULT_MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
+pub(crate) const DEFAULT_MANAGED_MCP_CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 
 /// Maximum total byte budget for `<parley-project-instructions>` (`CLAUDE.md` + `.claude/rules/*.md`).
 pub const MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES: usize = 32 * 1024;
@@ -113,6 +122,14 @@ process.stdin.on('end', () => {
     deny('Parley read-only guard: failed to parse hook payload.');
     return;
   }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    deny('Parley read-only guard: hook payload must be a JSON object.');
+    return;
+  }
+  if (payload.tool_name !== undefined && payload.tool_name !== null && typeof payload.tool_name !== 'string') {
+    deny('Parley read-only guard: invalid tool_name.');
+    return;
+  }
 
   const tool = String(payload.tool_name || '');
   const writeTools = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
@@ -152,7 +169,12 @@ process.stdin.on('end', () => {
   }
 
   if (tool === 'Bash' || tool === 'PowerShell') {
-    const input = payload.tool_input || {};
+    const rawInput = payload.tool_input;
+    if (rawInput !== undefined && rawInput !== null && (typeof rawInput !== 'object' || Array.isArray(rawInput))) {
+      deny('Parley read-only turn: invalid tool_input object.');
+      return;
+    }
+    const input = rawInput || {};
     const cmd = String(input.command || '').trim();
     if (!cmd) {
       deny('Parley read-only turn: empty shell command blocked.');
@@ -228,8 +250,13 @@ try:
     payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
 except Exception:
     deny("Parley read-only guard: failed to parse hook payload.")
+if not isinstance(payload, dict):
+    deny("Parley read-only guard: hook payload must be a JSON object.")
 
-tool = str(payload.get("tool_name") or "")
+raw_tool = payload.get("tool_name")
+if raw_tool is not None and not isinstance(raw_tool, str):
+    deny("Parley read-only guard: invalid tool_name.")
+tool = raw_tool or ""
 if tool in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
     deny(f'Parley read-only turn: tool "{tool}" is disabled.')
 
@@ -255,7 +282,14 @@ if tool.startswith("mcp__"):
     sys.exit(0)
 
 if tool in {"Bash", "PowerShell"}:
-    cmd = str((payload.get("tool_input") or {}).get("command") or "").strip()
+    raw_input = payload.get("tool_input")
+    if raw_input is None:
+        tool_input = {}
+    elif isinstance(raw_input, dict):
+        tool_input = raw_input
+    else:
+        deny("Parley read-only turn: invalid tool_input object.")
+    cmd = str(tool_input.get("command") or "").strip()
     if not cmd:
         deny("Parley read-only turn: empty shell command blocked.")
     forbidden = re.compile(
@@ -289,8 +323,8 @@ if tool in {"Bash", "PowerShell"}:
 "#;
 
 const READONLY_GUARD_PS1: &str = r#"# Managed by Parley: enforces read-only Claude turns without mutating the tool schema.
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-$raw = [Console]::In.ReadToEnd()
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$raw = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8).ReadToEnd()
 function Respond([string]$decision, [string]$reason) {
   $obj = @{
     hookSpecificOutput = @{
@@ -299,15 +333,27 @@ function Respond([string]$decision, [string]$reason) {
       permissionDecisionReason = $reason
     }
   }
-  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
+  $json = ($obj | ConvertTo-Json -Compress -Depth 4)
+  $sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
+  $sw.WriteLine($json)
+  $sw.Flush()
   exit 0
 }
 function Deny([string]$reason) { Respond "deny" $reason }
 function Allow([string]$reason) { Respond "allow" $reason }
+function IsJsonObject($v) {
+  return ($null -ne $v) -and (($v -is [System.Management.Automation.PSCustomObject]) -or ($v -is [System.Collections.IDictionary]))
+}
 try {
   $payload = if ([string]::IsNullOrWhiteSpace($raw)) { @{} } else { $raw | ConvertFrom-Json }
 } catch {
   Deny "Parley read-only guard: failed to parse hook payload."
+}
+if (-not (IsJsonObject $payload)) {
+  Deny "Parley read-only guard: hook payload must be a JSON object."
+}
+if ($null -ne $payload.tool_name -and -not ($payload.tool_name -is [string])) {
+  Deny "Parley read-only guard: invalid tool_name."
 }
 $tool = [string]$payload.tool_name
 if ($tool -in @("Edit", "Write", "MultiEdit", "NotebookEdit")) {
@@ -335,7 +381,11 @@ if ($tool.StartsWith("mcp__")) {
   exit 0
 }
 if ($tool -in @("Bash", "PowerShell")) {
-  $cmd = ([string]$payload.tool_input.command).Trim()
+  $rawInput = $payload.tool_input
+  if ($null -ne $rawInput -and -not (IsJsonObject $rawInput)) {
+    Deny "Parley read-only turn: invalid tool_input object."
+  }
+  $cmd = if ($null -ne $rawInput) { ([string]$rawInput.command).Trim() } else { "" }
   if ([string]::IsNullOrEmpty($cmd)) {
     Deny "Parley read-only turn: empty shell command blocked."
   }
@@ -424,7 +474,7 @@ fn guard_word_list(words: &[&str], quote: char) -> String {
 
 /// Fill the MCP word-list placeholders of a guard script (`[..]` lists for JS / Python, bare
 /// comma lists inside `@(..)` for PowerShell).
-fn render_guard(src: &str, quote: char, bracketed: bool) -> String {
+pub(crate) fn render_guard(src: &str, quote: char, bracketed: bool) -> String {
     let list = |words: &[&str]| {
         let inner = guard_word_list(words, quote);
         if bracketed {
@@ -487,7 +537,8 @@ sys.exit(0)
 "#;
 
 const NO_SHELL_GUARD_PS1: &str = r#"# Managed by Parley: EditsOnly write turns allow file edits but no shell commands.
-$null = [Console]::In.ReadToEnd()
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$null = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8).ReadToEnd()
 $obj = @{
   hookSpecificOutput = @{
     hookEventName = "PreToolUse"
@@ -495,7 +546,10 @@ $obj = @{
     permissionDecisionReason = "Parley edits-only mode: shell commands are disabled in write turns."
   }
 }
-[Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
+$json = ($obj | ConvertTo-Json -Compress -Depth 4)
+$sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
+$sw.WriteLine($json)
+$sw.Flush()
 exit 0
 "#;
 
@@ -527,6 +581,14 @@ process.stdin.on('end', () => {
     deny('Parley safe-write guard: failed to parse hook payload.');
     return;
   }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    deny('Parley safe-write guard: hook payload must be a JSON object.');
+    return;
+  }
+  if (payload.tool_name !== undefined && payload.tool_name !== null && typeof payload.tool_name !== 'string') {
+    deny('Parley safe-write guard: invalid tool_name.');
+    return;
+  }
 
   const tool = String(payload.tool_name || '');
   if (tool !== 'Bash' && tool !== 'PowerShell') {
@@ -535,7 +597,12 @@ process.stdin.on('end', () => {
     return;
   }
 
-  const input = payload.tool_input || {};
+  const rawInput = payload.tool_input;
+  if (rawInput !== undefined && rawInput !== null && (typeof rawInput !== 'object' || Array.isArray(rawInput))) {
+    deny('Parley safe-write turn: invalid tool_input object.');
+    return;
+  }
+  const input = rawInput || {};
   const cmd = String(input.command || '').trim();
   if (!cmd) {
     deny('Parley safe-write turn: empty shell command blocked.');
@@ -626,12 +693,24 @@ try:
     payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
 except Exception:
     deny("Parley safe-write guard: failed to parse hook payload.")
+if not isinstance(payload, dict):
+    deny("Parley safe-write guard: hook payload must be a JSON object.")
 
-tool = str(payload.get("tool_name") or "")
+raw_tool = payload.get("tool_name")
+if raw_tool is not None and not isinstance(raw_tool, str):
+    deny("Parley safe-write guard: invalid tool_name.")
+tool = raw_tool or ""
 if tool not in {"Bash", "PowerShell"}:
     sys.exit(0)
 
-cmd = str((payload.get("tool_input") or {}).get("command") or "").strip()
+raw_input = payload.get("tool_input")
+if raw_input is None:
+    tool_input = {}
+elif isinstance(raw_input, dict):
+    tool_input = raw_input
+else:
+    deny("Parley safe-write turn: invalid tool_input object.")
+cmd = str(tool_input.get("command") or "").strip()
 if not cmd:
     deny("Parley safe-write turn: empty shell command blocked.")
 
@@ -687,8 +766,8 @@ allow("Parley safe-write turn: command is in the safe-write allowlist.")
 
 const WRITE_SAFE_GUARD_PS1: &str = r#"# Managed by Parley: auto-allows safe build/test/inspect shell commands in SafeWrite mode
 # while denying destructive commands / metacharacters and letting Edit/Write pass through to acceptEdits.
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-$raw = [Console]::In.ReadToEnd()
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$raw = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8).ReadToEnd()
 function Respond([string]$decision, [string]$reason) {
   $obj = @{
     hookSpecificOutput = @{
@@ -697,21 +776,37 @@ function Respond([string]$decision, [string]$reason) {
       permissionDecisionReason = $reason
     }
   }
-  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
+  $json = ($obj | ConvertTo-Json -Compress -Depth 4)
+  $sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
+  $sw.WriteLine($json)
+  $sw.Flush()
   exit 0
 }
 function Deny([string]$reason) { Respond "deny" $reason }
 function Allow([string]$reason) { Respond "allow" $reason }
+function IsJsonObject($v) {
+  return ($null -ne $v) -and (($v -is [System.Management.Automation.PSCustomObject]) -or ($v -is [System.Collections.IDictionary]))
+}
 try {
   $payload = if ([string]::IsNullOrWhiteSpace($raw)) { @{} } else { $raw | ConvertFrom-Json }
 } catch {
   Deny "Parley safe-write guard: failed to parse hook payload."
 }
+if (-not (IsJsonObject $payload)) {
+  Deny "Parley safe-write guard: hook payload must be a JSON object."
+}
+if ($null -ne $payload.tool_name -and -not ($payload.tool_name -is [string])) {
+  Deny "Parley safe-write guard: invalid tool_name."
+}
 $tool = [string]$payload.tool_name
 if ($tool -notin @("Bash", "PowerShell")) {
   exit 0
 }
-$cmd = ([string]$payload.tool_input.command).Trim()
+$rawInput = $payload.tool_input
+if ($null -ne $rawInput -and -not (IsJsonObject $rawInput)) {
+  Deny "Parley safe-write turn: invalid tool_input object."
+}
+$cmd = if ($null -ne $rawInput) { ([string]$rawInput.command).Trim() } else { "" }
 if ([string]::IsNullOrEmpty($cmd)) {
   Deny "Parley safe-write turn: empty shell command blocked."
 }
@@ -769,12 +864,53 @@ if (-not $ok) {
 Allow "Parley safe-write turn: command is in the safe-write allowlist."
 "#;
 
-fn session_id_re() -> &'static Regex {
+pub(crate) fn session_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
             .unwrap()
     })
+}
+
+/// Returns `true` if the user's Claude `settings.json` explicitly sets `"disableAllHooks": true`.
+/// When true and Parley attaches managed hooks (which force `"disableAllHooks": false` in
+/// `--settings`), callers drop `"user"` from `--setting-sources` so user-disabled hooks stay off.
+pub(crate) fn user_settings_disables_all_hooks(user_claude_dir: Option<&Path>) -> bool {
+    let settings_path = user_claude_dir.map(|d| d.join("settings.json"));
+    inspect_claude_user_settings(settings_path.as_deref()).disable_all_hooks
+}
+
+/// Decide whether a `HeadlessPrint` turn with no inline `rate_limit_event` should backfill
+/// `TurnResult.quota` from `claude-quota-cache.json`.
+///
+/// Only backfills when `statusLine` actually wrote a newer reading during this turn (never
+/// resurrects a stale pre-turn disk cache on API-key/relay turns, so switching away from a
+/// 90%-braked subscription clears the brake cleanly).
+pub fn select_headless_cache_quota_backfill(
+    pre_mtime: Option<std::time::SystemTime>,
+    pre_obs: Option<QuotaObservation>,
+    post_mtime: Option<std::time::SystemTime>,
+    post_obs: Option<QuotaObservation>,
+) -> Option<QuotaObservation> {
+    let post = post_obs?;
+    match pre_obs {
+        None => Some(post),
+        Some(pre) => {
+            let newer_obs = post.observed_at > pre.observed_at;
+            let newer_mtime = match (pre_mtime, post_mtime) {
+                (None, Some(_)) => true,
+                (Some(a), Some(b)) => b > a,
+                _ => false,
+            };
+            let changed_reading = post.resets_at != pre.resets_at
+                || (post.five_hour_end - pre.five_hour_end).abs() > 1e-9;
+            if newer_obs || (newer_mtime && changed_reading) {
+                Some(post)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Scrub `PARLEY_READONLY_EXTRA_ALLOWED_CMDS` and `PARLEY_WRITE_EXTRA_ALLOWED_CMDS`
@@ -834,7 +970,7 @@ fn is_exe(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_cmd_shim(path: &Path) -> bool {
+pub(crate) fn is_cmd_shim(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
@@ -1237,7 +1373,7 @@ pub fn classify_claude_error(
     SessionErrorKind::Other
 }
 
-fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1267,7 +1403,7 @@ fn is_windows_store_python_stub(path: &Path) -> bool {
     }
 }
 
-fn find_non_stub_python() -> Option<PathBuf> {
+pub(crate) fn find_non_stub_python() -> Option<PathBuf> {
     for bin in ["python3", "python"] {
         if let Ok(iter) = which::which_all(bin) {
             for cand in iter {
@@ -1280,7 +1416,7 @@ fn find_non_stub_python() -> Option<PathBuf> {
     None
 }
 
-fn is_symlink_or_reparse(path: &Path) -> bool {
+pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -1521,19 +1657,125 @@ impl Drop for TempFileGuard {
     }
 }
 
+pub(crate) fn build_combined_system_prompt(
+    cfg: &ParleyConfig,
+    req: &TurnRequest,
+    inherit_native_mcp_skills: bool,
+    user_claude_dir: Option<&Path>,
+) -> Option<String> {
+    let base_sp = req
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_instructions = if cfg.claude_load_project_instructions && !req.disable_all_tools {
+        // With `--setting-sources user` Claude Code loads `~/.claude/CLAUDE.md` itself; injecting
+        // it again would send it twice. Repo-level files are not loaded by that source, so
+        // Parley keeps injecting those.
+        let effective_user_dir = if !cfg.isolate_claude_home && !inherit_native_mcp_skills {
+            user_claude_dir
+        } else {
+            None
+        };
+        // Under the user source Claude Code loads ~/.claude/CLAUDE.md itself; never inject it
+        // again, even when the room folder resolves to that same file.
+        let natively_loaded = if inherit_native_mcp_skills {
+            user_claude_dir.map(|d| d.join("CLAUDE.md"))
+        } else {
+            None
+        };
+        load_claude_project_instructions_excluding(
+            &req.cwd,
+            effective_user_dir,
+            natively_loaded.as_deref(),
+        )
+    } else {
+        None
+    };
+    match (base_sp, project_instructions) {
+        (Some(sp), Some(pi)) => Some(format!("{sp}\n\n{pi}")),
+        (Some(sp), None) => Some(sp.to_string()),
+        (None, Some(pi)) => Some(pi),
+        (None, None) => None,
+    }
+}
+
 pub struct ClaudeRunner {
     config: Arc<RwLock<ParleyConfig>>,
+    pty_pool: ClaudePtyPool,
 }
 
 impl ClaudeRunner {
     pub fn new(config: ParleyConfig) -> Self {
         Self {
             config: Arc::new(RwLock::new(config)),
+            pty_pool: ClaudePtyPool::new(),
         }
     }
 
     pub fn with_shared_config(config: Arc<RwLock<ParleyConfig>>) -> Self {
-        Self { config }
+        Self {
+            config,
+            pty_pool: ClaudePtyPool::new(),
+        }
+    }
+
+    /// Construct a `ClaudeRunner` with custom interactive PTY pool options (e.g. offline mock
+    /// binary or shortened timeouts in tests).
+    pub fn with_pty_options(config: ParleyConfig, pty_options: ClaudePtyPoolOptions) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+            pty_pool: ClaudePtyPool::with_options(pty_options),
+        }
+    }
+
+    /// Construct a `ClaudeRunner` sharing a live config lock with custom interactive PTY options.
+    pub fn with_shared_config_and_pty_options(
+        config: Arc<RwLock<ParleyConfig>>,
+        pty_options: ClaudePtyPoolOptions,
+    ) -> Self {
+        Self {
+            config,
+            pty_pool: ClaudePtyPool::with_options(pty_options),
+        }
+    }
+
+    /// Read-only snapshots of all live interactive Claude PTY sessions for Parley's terminal drawer.
+    pub fn active_pty_snapshots(&self) -> Vec<ClaudePtySnapshot> {
+        self.pty_pool.active_snapshots()
+    }
+
+    /// Read-only snapshot for one live interactive Claude PTY session, if active.
+    pub fn pty_snapshot_for_session(&self, session_id: &str) -> Option<ClaudePtySnapshot> {
+        self.pty_pool.snapshot_for_session(session_id)
+    }
+
+    /// Gracefully close one live interactive Claude PTY session (if present in the pool).
+    pub fn close_pty_session(&self, session_id: &str) {
+        self.pty_pool.close_session(session_id);
+    }
+
+    /// Gracefully shut down all live interactive Claude PTY sessions in the pool.
+    pub fn shutdown_all_pty(&self) {
+        self.pty_pool.shutdown_all();
+    }
+
+    /// Synchronously bump PTY pool generation and retire/detach older sessions without blocking,
+    /// spawning a detached thread only to close returned idle sessions.
+    pub fn shutdown_all_pty_nonblocking(&self) {
+        let to_close = self.pty_pool.begin_shutdown_all();
+        if to_close.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("parley-claude-pty-shutdown".to_string())
+            .spawn(move || {
+                for sess in to_close {
+                    sess.close_gracefully(std::time::Duration::from_millis(
+                        crate::runners::claude_pty::GRACEFUL_EXIT_WAIT_MS,
+                    ));
+                }
+            });
     }
 
     fn cfg(&self) -> ParleyConfig {
@@ -1664,12 +1906,18 @@ impl ClaudeRunner {
             ClaudeHookMode::NoShell => "claude-runtime-settings-ns.json",
         };
         let dest = hooks_dir.join(filename);
-        let _ = write_claude_runtime_settings_with_options(
+        let statusline_cmd = ensure_claude_statusline_script(&cfg.parley_home).ok();
+        let _ = write_claude_runtime_settings_full(
             &dest,
             &cfg.claude_home(),
             None,
             hook_spec.as_ref().map(|(m, c)| (*m, c.as_str())),
             cfg.claude_inherit_user_mcp_and_skills,
+            ClaudeManagedSettingsExtras {
+                status_line_command: statusline_cmd.as_deref(),
+                stop_hook_command: None,
+                ..Default::default()
+            },
         )?;
         Ok(dest)
     }
@@ -1693,11 +1941,18 @@ impl ClaudeRunner {
         };
         let dest = hooks_dir.join(filename);
         let isolated_src = cfg.claude_home().join("settings.json");
-        let _ = write_claude_runtime_settings_with_hook(
+        let statusline_cmd = ensure_claude_statusline_script(&cfg.parley_home).ok();
+        let _ = write_claude_runtime_settings_full(
             &dest,
             &cfg.claude_home(),
             Some(&isolated_src),
             hook_spec.as_ref().map(|(m, c)| (*m, c.as_str())),
+            false,
+            ClaudeManagedSettingsExtras {
+                status_line_command: statusline_cmd.as_deref(),
+                stop_hook_command: None,
+                ..Default::default()
+            },
         )?;
         Ok(dest)
     }
@@ -1763,6 +2018,24 @@ impl ClaudeRunner {
         let inherit_native_mcp_skills = cfg.claude_inherit_user_mcp_and_skills
             && !req.disable_all_tools
             && !cfg.isolate_claude_home;
+        let hook_mode = if req.disable_all_tools {
+            ClaudeHookMode::Off
+        } else if req.readonly {
+            ClaudeHookMode::ReadOnly
+        } else {
+            match cfg.claude_write_permission {
+                ClaudeWritePermission::SafeWrite => ClaudeHookMode::WriteSafeAllow,
+                ClaudeWritePermission::EditsOnly => ClaudeHookMode::NoShell,
+                ClaudeWritePermission::FullAccess => ClaudeHookMode::Off,
+            }
+        };
+        let has_managed_hooks = hook_mode != ClaudeHookMode::Off;
+        let user_hooks_disabled = user_settings_disables_all_hooks(user_claude_dir);
+        // When user settings explicitly set `disableAllHooks: true` and Parley attaches managed
+        // hooks (which force `disableAllHooks: false`), drop `"user"` from `--setting-sources`
+        // so Parley never silently re-enables user-disabled hooks.
+        let use_user_setting_source =
+            inherit_native_mcp_skills && !(has_managed_hooks && user_hooks_disabled);
 
         let mut argv = vec![
             exe,
@@ -1788,42 +2061,8 @@ impl ClaudeRunner {
             argv.push("--include-partial-messages".to_string());
         }
 
-        let base_sp = req
-            .system_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let project_instructions = if cfg.claude_load_project_instructions && !req.disable_all_tools
-        {
-            // With `--setting-sources user` Claude Code loads `~/.claude/CLAUDE.md` itself; injecting
-            // it again would send it twice. Repo-level files are not loaded by that source, so
-            // Parley keeps injecting those.
-            let effective_user_dir = if !cfg.isolate_claude_home && !inherit_native_mcp_skills {
-                user_claude_dir
-            } else {
-                None
-            };
-            // Under the user source Claude Code loads ~/.claude/CLAUDE.md itself; never inject it
-            // again, even when the room folder resolves to that same file.
-            let natively_loaded = if inherit_native_mcp_skills {
-                user_claude_dir.map(|d| d.join("CLAUDE.md"))
-            } else {
-                None
-            };
-            load_claude_project_instructions_excluding(
-                &req.cwd,
-                effective_user_dir,
-                natively_loaded.as_deref(),
-            )
-        } else {
-            None
-        };
-        let combined_sp: Option<String> = match (base_sp, project_instructions) {
-            (Some(sp), Some(pi)) => Some(format!("{sp}\n\n{pi}")),
-            (Some(sp), None) => Some(sp.to_string()),
-            (None, Some(pi)) => Some(pi),
-            (None, None) => None,
-        };
+        let combined_sp =
+            build_combined_system_prompt(&cfg, req, use_user_setting_source, user_claude_dir);
 
         let mut staged_guard = TempFileGuard(None);
         if let Some(sp) = combined_sp {
@@ -1857,26 +2096,16 @@ impl ClaudeRunner {
         }
 
         let isolate = cfg.isolate_claude_home;
-        let hook_mode = if req.disable_all_tools {
-            ClaudeHookMode::Off
-        } else if req.readonly {
-            ClaudeHookMode::ReadOnly
-        } else {
-            match cfg.claude_write_permission {
-                ClaudeWritePermission::SafeWrite => ClaudeHookMode::WriteSafeAllow,
-                ClaudeWritePermission::EditsOnly => ClaudeHookMode::NoShell,
-                ClaudeWritePermission::FullAccess => ClaudeHookMode::Off,
-            }
-        };
 
         // Never load the `project` / `local` sources, so untrusted repositories can never execute
         // `.claude/settings.json` / `.claude/settings.local.json` hooks. When the user chose to
-        // inherit their own Claude Code setup, load the `user` source: that is what brings their
-        // MCP servers, skills, plugins and `~/.claude/CLAUDE.md`, exactly as a native launch does
-        // (`""` dropped all of them even with the inherit option on). Isolated homes and tool-less
-        // turns keep `""`. Parley's runtime settings and guards still arrive via `--settings`.
+        // inherit their own Claude Code setup (and hasn't disabled all hooks while Parley attaches
+        // managed hooks), load the `user` source: that brings their MCP servers, skills, plugins
+        // and `~/.claude/CLAUDE.md`, exactly as a native launch does. Isolated homes, tool-less
+        // turns, and `disableAllHooks: true` + managed-hook turns keep `""`. Parley's runtime
+        // settings and guards still arrive via `--settings`.
         argv.push("--setting-sources".to_string());
-        argv.push(if inherit_native_mcp_skills {
+        argv.push(if use_user_setting_source {
             "user".to_string()
         } else {
             String::new()
@@ -2356,6 +2585,7 @@ impl ClaudeRunner {
             .ok_or_else(|| ParleyError::Runner(format!("{src} is not a JSON object")))?;
         obj.insert("disableAllHooks".to_string(), Value::Bool(true));
         obj.remove("hooks");
+        obj.remove("statusLine");
         let dest = self.cfg().hooks_dir().join(if self.cfg().isolate_claude_home {
             "claude-compact-settings-isolated.json"
         } else {
@@ -2374,6 +2604,12 @@ impl ClaudeRunner {
         let mut env = build_seat_env(&cfg.hooks_dir(), self.vendor().as_str(), req.port, None)?;
         sanitize_claude_env(&mut env);
         apply_claude_extra_allowed_cmds_env(&mut env, req, cfg.claude_write_permission);
+        env.insert(
+            "PARLEY_CLAUDE_QUOTA_CACHE".to_string(),
+            claude_quota_cache_path_for_mode(&cfg.parley_home, cfg.isolate_claude_home)
+                .to_string_lossy()
+                .to_string(),
+        );
         if cfg.isolate_claude_home {
             // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
             env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
@@ -2614,12 +2850,30 @@ impl VendorRunner for ClaudeRunner {
 
     fn run_turn(&self, req: &TurnRequest) -> Result<TurnResult> {
         let cfg = self.cfg();
+        // Zero-tool pure-chat turns (`disable_all_tools == true`) have no tool-schema cache cost
+        // and pass arbitrary text safely over stdin via `HeadlessPrint` (avoiding ConPTY slash
+        // command injection or large bracketed-paste writes).
+        if cfg.claude_execution_mode == ClaudeExecutionMode::InteractivePty
+            && !req.is_ephemeral()
+            && req.schema.is_none()
+            && !req.disable_all_tools
+        {
+            return self.pty_pool.run_turn(&cfg, req);
+        }
+
+        // Before taking the `HeadlessPrint` (`claude -p -r <sid>`) path for a persistent session,
+        // close any still-live interactive PTY holding `<sid>` to prevent `SessionInUse` or
+        // concurrent `.jsonl` writes.
+        if !req.is_ephemeral() && !req.session_id.trim().is_empty() {
+            self.close_pty_session(req.session_id.trim());
+        }
+
         let isolate = cfg.isolate_claude_home;
         let claude_home = cfg.claude_home();
         if isolate {
             sync_claude_env_block(&claude_home, None);
-            let _ = ensure_claude_folder_trusted(&claude_home, &req.cwd);
         }
+        let _ = ensure_claude_folder_trusted_for_mode(&claude_home, isolate, &req.cwd);
 
         let assigned_sid = if !req.session_id.is_empty() && !req.is_ephemeral() {
             req.session_id.clone()
@@ -2638,6 +2892,19 @@ impl VendorRunner for ClaudeRunner {
 
         let env = self.child_env(&cfg, req)?;
 
+        // Snapshot pre-turn quota cache state so `HeadlessPrint` only backfills from disk cache
+        // if `statusLine` actually wrote a newer reading during this turn (never resurrecting a
+        // stale subscription cache on API-key turns).
+        let quota_cache_path =
+            claude_quota_cache_path_for_mode(&cfg.parley_home, cfg.isolate_claude_home);
+        let pre_cache_mtime = std::fs::metadata(&quota_cache_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let pre_cache_obs = quota_observation_from_claude_cache_for_mode(
+            &cfg.parley_home,
+            cfg.isolate_claude_home,
+        );
+
         let timeouts = resolve_turn_timeouts(&cfg, req);
         let proc_res = run_process_in_job_with_idle(
             RunProcessOptions {
@@ -2654,6 +2921,21 @@ impl VendorRunner for ClaudeRunner {
         )?;
 
         let mut res = Self::parse_stream_json(&proc_res, &assigned_sid);
+        if res.quota.is_none() {
+            let post_cache_mtime = std::fs::metadata(&quota_cache_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let post_cache_obs = quota_observation_from_claude_cache_for_mode(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+            );
+            res.quota = select_headless_cache_quota_backfill(
+                pre_cache_mtime,
+                pre_cache_obs,
+                post_cache_mtime,
+                post_cache_obs,
+            );
+        }
         if proc_res.timed_out && proc_res.timed_out_idle {
             res.error = format_turn_timeout_error(
                 "Claude",
@@ -2684,13 +2966,18 @@ impl VendorRunner for ClaudeRunner {
         if !session_id_re().is_match(sid) {
             return fail(format!("Refused: unexpected session id format: {sid:?}"));
         }
+        let cfg = self.cfg();
+        if cfg.claude_execution_mode == ClaudeExecutionMode::InteractivePty {
+            return self.pty_pool.compact_live_session(&cfg, sid, ctx);
+        }
+        // Close any still-live interactive PTY holding `sid` before running `claude -p -r /compact`.
+        self.close_pty_session(sid);
         let Some(cwd) = ctx.cwd.clone().filter(|p| p.is_dir()) else {
             return fail("the session's folder no longer exists".to_string());
         };
         if find_claude_binary().is_none() {
             return fail("Claude Code CLI (`claude.exe`) not found on PATH.".to_string());
         }
-        let cfg = self.cfg();
         if cfg.isolate_claude_home {
             sync_claude_env_block(&cfg.claude_home(), None);
         }
@@ -2828,6 +3115,11 @@ impl VendorRunner for ClaudeRunner {
         }
 
         let cfg = self.cfg();
+        // Close any live interactive PTY holding this session BEFORE deleting files on disk
+        // (prevents Windows sharing locks on `.jsonl` and session subdirectories).
+        self.close_pty_session(sid);
+        cleanup_pty_session_artifacts(&cfg.parley_home, sid);
+
         let mut homes: Vec<PathBuf> = Vec::new();
         if let Some(active) = resolve_active_claude_dir(&cfg.claude_home(), cfg.isolate_claude_home)
         {
@@ -2939,6 +3231,18 @@ impl VendorRunner for ClaudeRunner {
             stderr: String::new(),
         }
     }
+
+    fn active_pty_snapshots(&self) -> Vec<ClaudePtySnapshot> {
+        ClaudeRunner::active_pty_snapshots(self)
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_all_pty();
+    }
+
+    fn shutdown_nonblocking(&self) {
+        self.shutdown_all_pty_nonblocking();
+    }
 }
 
 #[cfg(test)]
@@ -3019,6 +3323,24 @@ mod tests {
             "curl https://evil.example",
         ] {
             assert_eq!(decision(bad_cmd), "deny", "expected deny for `{bad_cmd}`");
+        }
+
+        // Fail-closed on valid non-object JSON payloads and non-object tool_input.
+        for malformed in [
+            "null",
+            "[]",
+            "123",
+            r#""string""#,
+            r#"{"tool_name":"Bash","tool_input":[1,2]}"#,
+            r#"{"tool_name":"Bash","tool_input":"git status"}"#,
+        ] {
+            let res = run(malformed);
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n"))
+                .unwrap_or_else(|e| panic!("invalid JSON for `{malformed}` ({e}): {:?}", res.stdout_lines));
+            assert_eq!(
+                val["hookSpecificOutput"]["permissionDecision"], "deny",
+                "expected fail-closed deny for `{malformed}`"
+            );
         }
     }
 
@@ -3126,6 +3448,34 @@ mod tests {
         ] {
             assert_eq!(mcp(write_tool).as_deref(), Some("deny"), "expected RO deny for `{write_tool}`");
         }
+
+        // Fail-closed on valid non-object JSON payloads and non-object tool_input.
+        for malformed in [
+            "null",
+            "[]",
+            "123",
+            r#"{"tool_name":"Bash","tool_input":[1,2]}"#,
+            r#"{"tool_name":"Bash","tool_input":"git status"}"#,
+        ] {
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: cmd.clone(),
+                cwd,
+                env: &env,
+                stdin_text: Some(malformed),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr_text);
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n"))
+                .unwrap_or_else(|e| panic!("invalid JSON for `{malformed}` ({e}): {:?}", res.stdout_lines));
+            assert_eq!(
+                val["hookSpecificOutput"]["permissionDecision"], "deny",
+                "expected RO fail-closed deny for `{malformed}`"
+            );
+        }
     }
 
     fn assert_no_shell_guard_denies(cmd: ProcessCommand, cwd: &Path) {
@@ -3196,6 +3546,9 @@ mod tests {
 
     #[test]
     fn guards_js_python_and_powershell_parity_and_git_grep_hardening() {
+        assert!(!READONLY_GUARD_PS1.contains("[Console]::InputEncoding"));
+        assert!(!WRITE_SAFE_GUARD_PS1.contains("[Console]::InputEncoding"));
+        assert!(!NO_SHELL_GUARD_PS1.contains("[Console]::InputEncoding"));
         let tmp = tempfile::TempDir::new().unwrap();
 
         if let Ok(node) = which::which("node") {

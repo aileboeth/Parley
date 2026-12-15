@@ -796,6 +796,58 @@ pub fn default_claude_inherit_user_mcp_and_skills() -> bool {
     true
 }
 
+/// Execution mode for Claude Code turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeExecutionMode {
+    InteractivePty,
+    HeadlessPrint,
+}
+
+impl Default for ClaudeExecutionMode {
+    fn default() -> Self {
+        default_claude_execution_mode()
+    }
+}
+
+impl ClaudeExecutionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClaudeExecutionMode::InteractivePty => "interactive_pty",
+            ClaudeExecutionMode::HeadlessPrint => "headless_print",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "interactive_pty" | "interactive-pty" | "interactive" | "pty" => {
+                ClaudeExecutionMode::InteractivePty
+            }
+            "headless_print" | "headless-print" | "headless" | "print" => {
+                ClaudeExecutionMode::HeadlessPrint
+            }
+            _ => default_claude_execution_mode(),
+        }
+    }
+}
+
+impl std::fmt::Display for ClaudeExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default Claude execution mode: native interactive `claude.exe` inside Windows ConPTY.
+pub fn default_claude_execution_mode() -> ClaudeExecutionMode {
+    ClaudeExecutionMode::InteractivePty
+}
+
+/// Maximum unattended auto-relay turns handed to Claude within a single relay chain
+/// (`0` = unlimited, clamped `0..=20`, default `3`).
+pub fn default_claude_auto_relay_max_rounds() -> u32 {
+    3
+}
+
 pub fn default_events_max_rows() -> usize {
     20_000
 }
@@ -863,6 +915,12 @@ pub struct ParleyConfig {
     /// (while keeping repository-level `.claude/settings.json` hooks blocked; default `true`).
     #[serde(default = "default_claude_inherit_user_mcp_and_skills")]
     pub claude_inherit_user_mcp_and_skills: bool,
+    /// Execution mode for Claude Code (`interactive_pty` or `headless_print`).
+    #[serde(default = "default_claude_execution_mode")]
+    pub claude_execution_mode: ClaudeExecutionMode,
+    /// Maximum unattended auto-relay turns handed to Claude per chain (`0` = unlimited, clamped `0..=20`, default `3`).
+    #[serde(default = "default_claude_auto_relay_max_rounds")]
+    pub claude_auto_relay_max_rounds: u32,
 }
 
 pub fn default_direct_auto_undo_commits() -> bool {
@@ -909,6 +967,8 @@ impl Default for ParleyConfig {
             max_turn_timeout_sec: default_max_turn_timeout_sec(),
             claude_autocompact_tokens: default_claude_autocompact_tokens(),
             claude_inherit_user_mcp_and_skills: default_claude_inherit_user_mcp_and_skills(),
+            claude_execution_mode: default_claude_execution_mode(),
+            claude_auto_relay_max_rounds: default_claude_auto_relay_max_rounds(),
         }
     }
 }
@@ -938,6 +998,8 @@ struct RoomsConfigSection {
     max_turn_timeout_sec: Option<u64>,
     claude_autocompact_tokens: Option<u64>,
     claude_inherit_user_mcp_and_skills: Option<bool>,
+    claude_execution_mode: Option<String>,
+    claude_auto_relay_max_rounds: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1183,6 +1245,12 @@ impl ParleyConfig {
             if let Some(v) = rooms.claude_inherit_user_mcp_and_skills {
                 self.claude_inherit_user_mcp_and_skills = v;
             }
+            if let Some(ref s) = rooms.claude_execution_mode {
+                self.claude_execution_mode = ClaudeExecutionMode::from_str_lossy(s);
+            }
+            if let Some(v) = rooms.claude_auto_relay_max_rounds {
+                self.claude_auto_relay_max_rounds = v.min(20);
+            }
         }
     }
 
@@ -1245,6 +1313,14 @@ impl ParleyConfig {
             "claude_inherit_user_mcp_and_skills = {}",
             self.claude_inherit_user_mcp_and_skills
         ));
+        lines.push(format!(
+            "claude_execution_mode = {}",
+            toml_str(self.claude_execution_mode.as_str())
+        ));
+        lines.push(format!(
+            "claude_auto_relay_max_rounds = {}",
+            self.claude_auto_relay_max_rounds.min(20)
+        ));
         lines.push(String::new());
 
         lines.push("[vendor_ports]".to_string());
@@ -1301,6 +1377,8 @@ impl ParleyConfig {
             max_turn_timeout_sec: self.max_turn_timeout_sec,
             claude_autocompact_tokens: self.claude_autocompact_tokens,
             claude_inherit_user_mcp_and_skills: self.claude_inherit_user_mcp_and_skills,
+            claude_execution_mode: self.claude_execution_mode,
+            claude_auto_relay_max_rounds: self.claude_auto_relay_max_rounds,
         }
     }
 

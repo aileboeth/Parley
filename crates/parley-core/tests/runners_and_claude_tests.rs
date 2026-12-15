@@ -30,8 +30,8 @@ use parley_core::runners::agy::{
 use parley_core::runners::claude::{
     apply_claude_extra_allowed_cmds_env, classify_claude_error, discover_claude_binary_in,
     load_claude_project_instructions, parse_claude_auth_status_json, sanitize_claude_env,
-    should_use_strict_mcp_config, ClaudeRunner, CLAUDE_HOST_ENV_VARS,
-    MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES,
+    select_headless_cache_quota_backfill, should_use_strict_mcp_config, ClaudeRunner,
+    CLAUDE_HOST_ENV_VARS, MAX_CLAUDE_PROJECT_INSTRUCTIONS_BYTES,
 };
 use parley_core::runners::codex::{
     classify_codex_error, inspect_codex_user_config, CodexRunner,
@@ -2093,6 +2093,7 @@ fn claude_runtime_settings_syncs_available_models_and_effort_level_and_inspects_
             "claude-opus-5-5".to_string(),
             "high".to_string(),
         )]),
+        disable_all_hooks: false,
     };
     assert_eq!(meta_fallback.effective_effort(None), "high");
     assert_eq!(
@@ -2352,4 +2353,176 @@ fn claude_cache_creation_and_agy_step_context_accounting_are_accurate() {
     assert_eq!(a_res.last_turn_context_tokens, Some(89_649));
     assert_eq!(a_res.input_tokens, 91_930);
     assert_eq!(a_res.cache_read_tokens, 506_050);
+}
+
+#[test]
+fn claude_headless_runtime_settings_injects_statusline_and_runner_shutdown_is_safe() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.isolate_claude_home = true;
+    cfg.ensure_dirs().unwrap();
+    std::fs::write(cfg.claude_home().join("settings.json"), "{}\n").unwrap();
+
+    let claude = ClaudeRunner::new(cfg.clone());
+    let settings_path = claude
+        .ensure_isolated_runtime_settings(parley_core::runners::claude::ClaudeHookMode::Off)
+        .unwrap();
+    let val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(val["statusLine"]["type"], "command");
+    assert!(val["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("claude-statusline-quota"));
+
+    // VendorRunner::shutdown() is safe to call on all three runners.
+    let codex = CodexRunner::new(cfg.clone());
+    let agy = AgyRunner::new(cfg);
+    claude.shutdown();
+    codex.shutdown();
+    agy.shutdown();
+    assert!(claude.active_pty_snapshots().is_empty());
+}
+
+#[test]
+fn claude_headless_quota_backfill_non_resurrection_and_disable_all_hooks_setting_sources() {
+    use parley_core::runners::QuotaObservation;
+    use std::time::SystemTime;
+
+    // 1. #53 Medium #7: HeadlessPrint API-key cache non-resurrection.
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t1 = t0 + Duration::from_secs(2);
+    let stale = QuotaObservation {
+        five_hour_start: 0.92,
+        five_hour_end: 0.92,
+        resets_at: 1_700_018_000,
+        observed_at: 1_700_000_000,
+    };
+    // Unchanged cache -> must return None so API-key turns clear the 90% brake.
+    assert_eq!(
+        select_headless_cache_quota_backfill(Some(t0), Some(stale), Some(t0), Some(stale)),
+        None
+    );
+    // Touched mtime with identical reading -> still None.
+    assert_eq!(
+        select_headless_cache_quota_backfill(Some(t0), Some(stale), Some(t1), Some(stale)),
+        None
+    );
+    // Newer observed_at written by statusLine during this turn -> backfill accepted.
+    let newer_obs = QuotaObservation {
+        observed_at: 1_700_000_005,
+        ..stale
+    };
+    assert_eq!(
+        select_headless_cache_quota_backfill(Some(t0), Some(stale), Some(t1), Some(newer_obs)),
+        Some(newer_obs)
+    );
+    // Same unix second, newer mtime, changed reading -> backfill accepted.
+    let changed_same_sec = QuotaObservation {
+        five_hour_end: 0.95,
+        ..stale
+    };
+    assert_eq!(
+        select_headless_cache_quota_backfill(
+            Some(t0),
+            Some(stale),
+            Some(t1),
+            Some(changed_same_sec),
+        ),
+        Some(changed_same_sec)
+    );
+    // No pre-turn cache, fresh cache written during turn -> backfill accepted.
+    assert_eq!(
+        select_headless_cache_quota_backfill(None, None, Some(t1), Some(newer_obs)),
+        Some(newer_obs)
+    );
+
+    // 2. #52 Medium #7: When user settings have `disableAllHooks: true`, drop `"user"` from
+    // `--setting-sources` whenever Parley attaches managed hooks (RO / SafeWrite / EditsOnly),
+    // while keeping `"user"` on FullAccess write turns (no managed hooks) and injecting
+    // `~/.claude/CLAUDE.md` when `"user"` is dropped.
+    let tmp = TempDir::new().unwrap();
+    let user_claude = tmp.path().join("user-claude");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&user_claude).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(user_claude.join("CLAUDE.md"), "GLOBAL HOOKS DISABLED RULE").unwrap();
+    std::fs::write(
+        user_claude.join("settings.json"),
+        r#"{"disableAllHooks": true, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-hook"}]}]}}"#,
+    )
+    .unwrap();
+
+    let flag_val = |argv: &[String], flag: &str| -> Option<String> {
+        argv.iter()
+            .position(|a| a == flag)
+            .and_then(|i| argv.get(i + 1))
+            .cloned()
+    };
+    let missing_managed = tmp.path().join("missing-managed.json");
+
+    let mut cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.isolate_claude_home = false;
+    cfg.claude_inherit_user_mcp_and_skills = true;
+    cfg.claude_load_project_instructions = true;
+    cfg.claude_write_permission = ClaudeWritePermission::FullAccess;
+    cfg.ensure_dirs().unwrap();
+    let runner = ClaudeRunner::new(cfg.clone());
+
+    let mut ro_req = sample_turn_request(Vendor::Claude, &repo);
+    ro_req.readonly = true;
+    let ro_argv = runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &ro_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    assert_eq!(
+        flag_val(&ro_argv, "--setting-sources").as_deref(),
+        Some(""),
+        "Managed RO hook forces disableAllHooks:false, so user source must be dropped"
+    );
+    let ro_sp = flag_val(&ro_argv, "--append-system-prompt").unwrap();
+    assert!(
+        ro_sp.contains("GLOBAL HOOKS DISABLED RULE"),
+        "When user source is dropped, ~/.claude/CLAUDE.md must be injected by Parley"
+    );
+
+    // FullAccess write turn has ClaudeHookMode::Off (no managed hooks), so user source stays active.
+    let mut rw_full_req = sample_turn_request(Vendor::Claude, &repo);
+    rw_full_req.readonly = false;
+    let rw_full_argv = runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &rw_full_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    assert_eq!(
+        flag_val(&rw_full_argv, "--setting-sources").as_deref(),
+        Some("user")
+    );
+
+    // SafeWrite write turn attaches managed WriteSafeAllow hook -> drops `"user"` source.
+    let mut safe_cfg = cfg;
+    safe_cfg.claude_write_permission = ClaudeWritePermission::SafeWrite;
+    let safe_runner = ClaudeRunner::new(safe_cfg);
+    let rw_safe_argv = safe_runner
+        .build_argv_for_binary_with_user_claude_dir(
+            "claude.exe".to_string(),
+            &rw_full_req,
+            "11111111-2222-3333-4444-555555555555",
+            &missing_managed,
+            Some(&user_claude),
+        )
+        .unwrap();
+    assert_eq!(
+        flag_val(&rw_safe_argv, "--setting-sources").as_deref(),
+        Some("")
+    );
 }
