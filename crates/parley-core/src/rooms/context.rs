@@ -531,6 +531,9 @@ pub enum HandoffReason {
     ManualCompact,
     RoomFork,
     HistoryEdited,
+    /// The previous native session sat idle past its prompt-cache lifetime; resuming it would have
+    /// rewritten its whole context into the cache.
+    CacheExpired,
 }
 
 impl HandoffReason {
@@ -542,6 +545,7 @@ impl HandoffReason {
             HandoffReason::ManualCompact => "manual_compact",
             HandoffReason::RoomFork => "room_fork",
             HandoffReason::HistoryEdited => "history_edited",
+            HandoffReason::CacheExpired => "cache_expired",
         }
     }
 
@@ -560,6 +564,9 @@ impl HandoffReason {
             HandoffReason::RoomFork => "new topic room forked with a budgeted summary of prior context",
             HandoffReason::HistoryEdited => {
                 "fresh native session rebuilt from current room history after message deletion or edit"
+            }
+            HandoffReason::CacheExpired => {
+                "fresh native session because the previous one sat idle past its prompt-cache lifetime"
             }
         }
     }

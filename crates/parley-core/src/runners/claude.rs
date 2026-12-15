@@ -23,7 +23,8 @@ use crate::git_ops::build_seat_env;
 use crate::models::{ClaudeWritePermission, CleanupResult, Vendor, VendorDiagnostic};
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
-    resolve_turn_timeouts, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
+    resolve_turn_timeouts, CompactContext, CompactResult, QuotaObservation, SessionErrorKind,
+    TurnRequest, TurnResult, VendorRunner,
 };
 use crate::win_job::{
     run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
@@ -1725,6 +1726,7 @@ impl ClaudeRunner {
         let mut last_assistant_context_tokens: Option<u64> = None;
         let mut last_assistant_cache_creation: Option<u64> = None;
         let mut rate_limit_hint: Option<String> = None;
+        let mut quota: Option<QuotaObservation> = None;
         let mut api_error_code = String::new();
         let mut error_msg = String::new();
         let mut is_error_event = false;
@@ -1835,6 +1837,17 @@ impl ClaudeRunner {
                             });
                         if hint.is_some() {
                             rate_limit_hint = hint;
+                        }
+                        if let Some((util, resets_at)) = five_hour_utilization(info) {
+                            let q = quota.get_or_insert(QuotaObservation {
+                                five_hour_start: util,
+                                five_hour_end: util,
+                                resets_at,
+                            });
+                            q.five_hour_end = util;
+                            if resets_at > 0 {
+                                q.resets_at = resets_at;
+                            }
                         }
                     }
                 }
@@ -2007,8 +2020,92 @@ impl ClaudeRunner {
             session_error_kind,
             last_turn_context_tokens,
             cache_creation_tokens,
+            quota,
         }
     }
+
+    /// Environment for a Claude child process (seat env, host-session scrubbing, isolated home).
+    fn child_env(&self, cfg: &ParleyConfig, req: &TurnRequest) -> Result<HashMap<String, String>> {
+        let mut env = build_seat_env(&cfg.hooks_dir(), self.vendor().as_str(), req.port, None)?;
+        sanitize_claude_env(&mut env);
+        apply_claude_extra_allowed_cmds_env(&mut env, req, cfg.claude_write_permission);
+        if cfg.isolate_claude_home {
+            // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
+            env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
+            env.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                cfg.claude_home().to_string_lossy().to_string(),
+            );
+        }
+        Ok(env)
+    }
+}
+
+/// Read the five-hour window from a `rate_limit_event` payload: `(utilization, resets_at_unix)`.
+/// Prefers `unifiedWindows.five_hour`; falls back to the top-level fields when the event itself
+/// is about the five-hour window.
+pub fn five_hour_utilization(info: &serde_json::Map<String, Value>) -> Option<(f64, u64)> {
+    let as_secs = |v: Option<&Value>| -> u64 {
+        v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .unwrap_or(0)
+    };
+    if let Some(w) = info
+        .get("unifiedWindows")
+        .and_then(|u| u.get("five_hour"))
+        .and_then(Value::as_object)
+    {
+        if let Some(util) = w.get("utilization").and_then(Value::as_f64) {
+            return Some((util, as_secs(w.get("resetsAt"))));
+        }
+    }
+    if info.get("rateLimitType").and_then(Value::as_str) == Some("five_hour") {
+        if let Some(util) = info.get("utilization").and_then(Value::as_f64) {
+            return Some((util, as_secs(info.get("resetsAt"))));
+        }
+    }
+    None
+}
+
+/// Read `/compact` output: `(compacted, post_tokens, error)`.
+pub fn parse_claude_compact_output(lines: &[String]) -> (bool, Option<u64>, String) {
+    let mut compacted = false;
+    let mut post_tokens = None;
+    let mut error = String::new();
+    for line in lines {
+        let s = line.trim();
+        if !s.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(s) else {
+            continue;
+        };
+        match (
+            val.get("type").and_then(Value::as_str),
+            val.get("subtype").and_then(Value::as_str),
+        ) {
+            (Some("system"), Some("compact_boundary")) => {
+                compacted = true;
+                let md = val
+                    .get("compact_metadata")
+                    .or_else(|| val.get("compactMetadata"));
+                post_tokens = md
+                    .and_then(|m| m.get("post_tokens").or_else(|| m.get("postTokens")))
+                    .and_then(Value::as_u64);
+            }
+            (Some("result"), _) => {
+                if val.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+                    error = val
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Claude reported an error while compacting")
+                        .to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    (compacted && error.is_empty(), post_tokens, error)
 }
 
 impl VendorRunner for ClaudeRunner {
@@ -2124,22 +2221,7 @@ impl VendorRunner for ClaudeRunner {
             .map(|w| PathBuf::from(&w[1]));
         let _sysprompt_guard = TempFileGuard(staged_sysprompt);
 
-        let mut env = build_seat_env(
-            &cfg.hooks_dir(),
-            self.vendor().as_str(),
-            req.port,
-            None,
-        )?;
-        sanitize_claude_env(&mut env);
-        apply_claude_extra_allowed_cmds_env(&mut env, req, cfg.claude_write_permission);
-        if isolate {
-            // Normalize CLAUDE_CONFIG_DIR case-insensitively on Windows.
-            env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
-            env.insert(
-                "CLAUDE_CONFIG_DIR".to_string(),
-                claude_home.to_string_lossy().to_string(),
-            );
-        }
+        let env = self.child_env(&cfg, req)?;
 
         let timeouts = resolve_turn_timeouts(&cfg, req);
         let proc_res = run_process_in_job_with_idle(
@@ -2166,6 +2248,118 @@ impl VendorRunner for ClaudeRunner {
             );
         }
         Ok(res)
+    }
+
+    /// Compact a native session in place with Claude Code's own `/compact`, run headless against
+    /// the session (`claude -p -r <sid>`). Verified 12-14 on Claude Code 2.1.346: the call emits a
+    /// `compact_boundary` event, the next resumed turn still knows the earlier conversation, and
+    /// while the prompt cache is warm the summary request reads the cache instead of rewriting it.
+    fn compact_session(&self, session_id: &str, ctx: &CompactContext) -> CompactResult {
+        let sid = session_id.trim();
+        let fail = |reason: String| CompactResult {
+            supported: true,
+            compacted: false,
+            session_id: sid.to_string(),
+            reason,
+            ..Default::default()
+        };
+        if sid.is_empty() {
+            return fail("no session_id to compact".to_string());
+        }
+        if !session_id_re().is_match(sid) {
+            return fail(format!("Refused: unexpected session id format: {sid:?}"));
+        }
+        let Some(cwd) = ctx.cwd.clone().filter(|p| p.is_dir()) else {
+            return fail("the session's folder no longer exists".to_string());
+        };
+        if find_claude_binary().is_none() {
+            return fail("Claude Code CLI (`claude.exe`) not found on PATH.".to_string());
+        }
+        let cfg = self.cfg();
+        if cfg.isolate_claude_home {
+            sync_claude_env_block(&cfg.claude_home(), None);
+        }
+        let req = TurnRequest {
+            job_id: format!("compact_{sid}"),
+            turn_no: 0,
+            kind: crate::models::JobKind::Consult,
+            vendor: Vendor::Claude,
+            cwd: cwd.clone(),
+            prompt: "/compact".to_string(),
+            log_path: PathBuf::new(),
+            port: cfg
+                .vendor_ports
+                .get(Vendor::Claude.as_str())
+                .copied()
+                .unwrap_or(0),
+            timeout_sec: 0.0,
+            session_id: sid.to_string(),
+            ephemeral: false,
+            // Read-only keeps the same tool definitions as every room turn (prompt-cache prefix).
+            readonly: true,
+            schema: None,
+            model: ctx.model.clone(),
+            effort: ctx.effort.clone(),
+            extra_allowed_cmds: Vec::new(),
+            skip_git_repo_check: false,
+            stream_partial_text: false,
+            disable_all_tools: false,
+            system_prompt: None,
+            ephemeral_session: false,
+            cancel: None,
+            on_stdout_line: None,
+        };
+        let mut argv = match self.build_argv(&req, sid) {
+            Ok(a) => a,
+            Err(e) => return fail(format!("could not build the compact command: {e}")),
+        };
+        // `/compact` is a built-in command; this flag would refuse it.
+        argv.retain(|a| a != "--disable-slash-commands");
+        let staged = argv
+            .windows(2)
+            .find(|w| w[0] == "--append-system-prompt-file")
+            .map(|w| PathBuf::from(&w[1]));
+        let _staged_guard = TempFileGuard(staged);
+        let env = match self.child_env(&cfg, &req) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("could not prepare the environment: {e}")),
+        };
+        let proc_res = match run_process_in_job(RunProcessOptions {
+            cmd: ProcessCommand::Argv(argv),
+            cwd: &cwd,
+            env: &env,
+            stdin_text: Some("/compact"),
+            timeout_sec: 600.0,
+            log_path: None,
+            cancel: None,
+            on_stdout_line: None,
+        }) {
+            Ok(r) => r,
+            Err(e) => return fail(format!("could not start Claude Code: {e}")),
+        };
+        let (compacted, post_tokens, error) = parse_claude_compact_output(&proc_res.stdout_lines);
+        let reason = if compacted {
+            String::new()
+        } else if proc_res.timed_out {
+            "Claude Code did not finish compacting within 10 minutes".to_string()
+        } else if !error.is_empty() {
+            error
+        } else if proc_res.exit_code != 0 {
+            let tail: String = proc_res.stderr_text.trim().chars().take(300).collect();
+            format!("Claude Code exited with code {}: {tail}", proc_res.exit_code)
+        } else {
+            "Claude Code finished without compacting the session".to_string()
+        };
+        CompactResult {
+            supported: true,
+            compacted,
+            session_id: sid.to_string(),
+            exit_code: Some(proc_res.exit_code),
+            stdout: String::new(),
+            stderr: proc_res.stderr_text.chars().take(2000).collect(),
+            reason,
+            post_tokens,
+        }
     }
 
     /// Delete ONE session's data from Claude's config directory (strictly UUID-validated and

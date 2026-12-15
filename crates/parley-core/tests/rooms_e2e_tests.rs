@@ -21,7 +21,10 @@ use parley_core::rooms::{
 };
 use parley_core::runners::claude::ClaudeRunner;
 use parley_core::runners::codex::CodexRunner;
-use parley_core::runners::{CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner};
+use parley_core::runners::{
+    CompactContext, CompactResult, QuotaObservation, SessionErrorKind, TurnRequest, TurnResult,
+    VendorRunner,
+};
 
 fn init_repo(dir: &Path) {
     run_git(dir, &["init", "-b", "main"], true).unwrap();
@@ -59,7 +62,12 @@ struct ScriptedRunner {
     handler: ScriptFn,
     cleaned_ids: Arc<Mutex<Vec<String>>>,
     compactable: bool,
+    /// Every `compact_session` call: (session id, folder passed in the compact context).
+    compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>)>>>,
 }
+
+/// Context size the mock reports after a successful native compaction.
+const MOCK_POST_COMPACT_TOKENS: u64 = 12_345;
 
 impl ScriptedRunner {
     fn new(
@@ -76,6 +84,7 @@ impl ScriptedRunner {
             handler,
             cleaned_ids: Arc::new(Mutex::new(Vec::new())),
             compactable: false,
+            compact_cwds: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -138,7 +147,11 @@ impl VendorRunner for ScriptedRunner {
         }
     }
 
-    fn compact_session(&self, session_id: &str) -> CompactResult {
+    fn compact_session(&self, session_id: &str, ctx: &CompactContext) -> CompactResult {
+        self.compact_cwds
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), ctx.cwd.clone()));
         CompactResult {
             supported: self.compactable,
             compacted: self.compactable,
@@ -151,6 +164,7 @@ impl VendorRunner for ScriptedRunner {
             } else {
                 "mock unsupported".to_string()
             },
+            post_tokens: self.compactable.then_some(MOCK_POST_COMPACT_TOKENS),
         }
     }
 }
@@ -217,6 +231,7 @@ struct Harness {
     recorded: Arc<Mutex<Vec<RecordedTurn>>>,
     cleanups: Arc<AtomicUsize>,
     cleaned_ids: Arc<Mutex<Vec<String>>>,
+    compact_cwds: Arc<Mutex<Vec<(String, Option<PathBuf>)>>>,
 }
 
 fn make_harness(
@@ -230,6 +245,7 @@ fn make_harness(
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let cleanups = Arc::new(AtomicUsize::new(0));
     let cleaned_ids = Arc::new(Mutex::new(Vec::new()));
+    let compact_cwds = Arc::new(Mutex::new(Vec::new()));
     let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
     for (vendor, handler) in [
         (Vendor::Claude, claude_fn),
@@ -239,6 +255,7 @@ fn make_harness(
         let mut r = ScriptedRunner::new(vendor, recorded.clone(), cleanups.clone(), handler);
         r.cleaned_ids = cleaned_ids.clone();
         r.compactable = compactable.contains(&vendor);
+        r.compact_cwds = compact_cwds.clone();
         runners.insert(vendor, Arc::new(r));
     }
     let mut cfg = ParleyConfig::new(home.to_path_buf());
@@ -249,6 +266,7 @@ fn make_harness(
         recorded,
         cleanups,
         cleaned_ids,
+        compact_cwds,
     }
 }
 
@@ -1906,7 +1924,8 @@ async fn compact_room_member_native_and_forced_rollover() {
     assert_eq!(r1.cleared_context_tokens, 5_000);
     let agy = member_of(&h.engine, &rid, Vendor::Agy);
     assert_eq!(agy.native_session_id, "sid_a1");
-    assert_eq!(agy.last_turn_context_tokens, 0);
+    // Occupancy becomes what the vendor reported after compacting (0 when it reports nothing).
+    assert_eq!(agy.last_turn_context_tokens, MOCK_POST_COMPACT_TOKENS);
 
     // Claude has no CLI compaction -> falls back to rollover of ONLY Claude.
     let r2 = h.engine.compact_room_member(&rid, Vendor::Claude, false).await.unwrap();
@@ -8834,4 +8853,252 @@ async fn compact_room_context_inserts_divider_and_preserves_history_for_handoff(
     }
 
     engine.shutdown().await;
+}
+
+
+// --- 2026-12-14 native parity: idle compaction, cold resume, quota brake, rate-limit retry ---
+
+fn claude_member(engine: &ParleyEngine, rid: &str) -> parley_core::rooms::RoomMemberRecord {
+    engine
+        .get_room_detail(rid, 50, None)
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.vendor == Vendor::Claude)
+        .unwrap()
+}
+
+/// Pretend the member's session was last used `minutes` ago (optionally with a given context size).
+fn age_member(engine: &ParleyEngine, rid: &str, vendor: Vendor, minutes: i64, ctx: Option<u64>) {
+    let ts = (chrono::Utc::now() - chrono::Duration::minutes(minutes))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    engine
+        .storage()
+        .update_room_member(
+            rid,
+            vendor,
+            &parley_core::rooms::storage::RoomMemberUpdateFields {
+                last_active_at: Some(ts),
+                last_turn_context_tokens: ctx,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn idle_claude_session_is_compacted_natively_before_its_cache_expires() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn =
+        Arc::new(|_req, _| Ok(ok_turn_ctx("sid_claude_big", "built the mod", 300_000)));
+    let h = make_harness(tmp.path(), |_| {}, &[Vendor::Claude], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build it").await;
+    let before = claude_member(&h.engine, &rid);
+    assert_eq!(before.native_session_id, "sid_claude_big");
+    assert_eq!(before.last_turn_context_tokens, 300_000);
+
+    // 30 min idle: cache still has half an hour, nothing to do yet.
+    age_member(&h.engine, &rid, Vendor::Claude, 30, None);
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    // 52 min idle but small context: compacting would not save anything worth a request.
+    age_member(&h.engine, &rid, Vendor::Claude, 52, Some(40_000));
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    assert!(h.compact_cwds.lock().unwrap().is_empty());
+
+    // 52 min idle with 300k context: compact in place now, while the 1 h cache is warm.
+    age_member(&h.engine, &rid, Vendor::Claude, 52, Some(300_000));
+    assert_eq!(h.engine.compact_idle_claude_sessions().await, vec![rid.clone()]);
+    let after = claude_member(&h.engine, &rid);
+    assert_eq!(after.native_session_id, "sid_claude_big", "native compaction keeps the session");
+    assert_eq!(after.last_turn_context_tokens, MOCK_POST_COMPACT_TOKENS);
+    {
+        let calls = h.compact_cwds.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sid_claude_big");
+        assert_eq!(
+            calls[0].1.as_deref().map(|p| p.to_string_lossy().to_string()),
+            Some(before.session_cwd.clone()),
+            "Claude looks sessions up per folder, so the compact call must run in the session's folder"
+        );
+    }
+    // A second sweep finds nothing: the compacted session is small and freshly used.
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+
+    // Past the cache lifetime the sweep leaves it alone (the next turn rolls over instead).
+    age_member(&h.engine, &rid, Vendor::Claude, 75, Some(300_000));
+    assert!(h.engine.compact_idle_claude_sessions().await.is_empty());
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_large_claude_session_starts_fresh_instead_of_rewriting_the_cache() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(match idx {
+            0 => ok_turn_ctx("sid_claude_big", "first", 300_000),
+            1 => ok_turn_ctx("sid_claude_fresh", "after a long break", 30_000),
+            _ => ok_turn_ctx("sid_claude_fresh", "warm follow-up", 320_000),
+        })
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "turn one").await;
+
+    // Parley was closed through the idle window: 90 min later the 1 h cache is gone.
+    age_member(&h.engine, &rid, Vendor::Claude, 90, None);
+    send_and_wait(&h.engine, &rid, "back after lunch").await;
+    {
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert!(
+            recs[1].session_id.is_empty(),
+            "a 300k session idle past its cache lifetime must not be resumed cold"
+        );
+        assert!(recs[1].prompt.contains("turn one"), "the fresh session gets the room handoff");
+    }
+    assert!(h.cleaned_ids.lock().unwrap().iter().any(|s| s == "sid_claude_big"));
+
+    // Within the cache lifetime a large session is resumed as usual.
+    age_member(&h.engine, &rid, Vendor::Claude, 20, Some(300_000));
+    send_and_wait(&h.engine, &rid, "quick follow-up").await;
+    let recs = h.recorded.lock().unwrap();
+    assert_eq!(recs[2].session_id, "sid_claude_fresh");
+    drop(recs);
+    h.engine.shutdown().await;
+}
+
+fn quota_turn(sid: &str, text: &str, end: f64) -> TurnResult {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    TurnResult {
+        quota: Some(QuotaObservation {
+            five_hour_start: 0.10,
+            five_hour_end: end,
+            resets_at: now + 3600,
+        }),
+        ..ok_turn(Vendor::Claude, sid, text)
+    }
+}
+
+async fn run_relay_with_claude_quota(end: f64) -> (usize, usize) {
+    let tmp = TempDir::new().unwrap();
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let agy_calls = Arc::new(AtomicUsize::new(0));
+    let cc = claude_calls.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, idx| {
+        cc.fetch_add(1, Ordering::SeqCst);
+        Ok(if idx == 0 {
+            quota_turn("sid_claude_q", "写完了 @Antigravity 你来接", end)
+        } else {
+            quota_turn("sid_claude_q", "收尾完成", end)
+        })
+    });
+    let ac = agy_calls.clone();
+    let agy_fn: ScriptFn = Arc::new(move |_req, _| {
+        ac.fetch_add(1, Ordering::SeqCst);
+        Ok(ok_turn(Vendor::Agy, "sid_agy_q", "资源好了 @Claude 该你了"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude 开始").await;
+    let counts = (claude_calls.load(Ordering::SeqCst), agy_calls.load(Ordering::SeqCst));
+    h.engine.shutdown().await;
+    counts
+}
+
+#[tokio::test]
+async fn auto_relay_stops_handing_claude_turns_at_ninety_percent_five_hour_quota() {
+    // Claude reports 92% of its five-hour window: Antigravity still answers (its own quota),
+    // but its @Claude hand-back is not run automatically.
+    assert_eq!(run_relay_with_claude_quota(0.92).await, (1, 1));
+    // At 89% the relay carries on as before.
+    assert_eq!(run_relay_with_claude_quota(0.89).await, (2, 1));
+}
+
+#[tokio::test]
+async fn retrying_a_rate_limited_large_claude_turn_starts_a_fresh_session() {
+    let tmp = TempDir::new().unwrap();
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(match idx {
+            0 => ok_turn_ctx("sid_claude_big", "big build", 420_000),
+            1 => err_turn(
+                SessionErrorKind::RateLimited {
+                    reset_hint: Some("1797263400".to_string()),
+                },
+                "You've hit your 5-hour limit",
+            ),
+            _ => ok_turn(Vendor::Claude, "sid_claude_after", "done on the other account"),
+        })
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            members: vec![Vendor::Claude],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "build").await;
+    let second = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "keep going".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    let failed = second.triggered_messages[0].msg_id;
+    assert_eq!(
+        claude_member(&h.engine, &rid).native_session_id,
+        "sid_claude_big",
+        "the rate-limited turn keeps the native session"
+    );
+
+    // Plain retry (no "compact first" button): still must not resume the 420k session cold.
+    h.engine.retry_room_message(&rid, failed).await.unwrap();
+    h.engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 15.0 })
+        .await
+        .unwrap();
+    let recs = h.recorded.lock().unwrap();
+    assert_eq!(recs.len(), 3);
+    assert!(recs[2].session_id.is_empty(), "retry after a rate limit starts a fresh session");
+    drop(recs);
+    assert!(h.cleaned_ids.lock().unwrap().iter().any(|s| s == "sid_claude_big"));
+    h.engine.shutdown().await;
 }

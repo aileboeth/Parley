@@ -59,7 +59,7 @@ fn short_id(prefix: &str) -> String {
     format!("{prefix}_{}", &hex[..8])
 }
 
-fn parse_iso_utc(ts: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_iso_utc(ts: &str) -> Option<DateTime<Utc>> {
     if ts.trim().is_empty() {
         return None;
     }
@@ -359,6 +359,8 @@ pub(crate) struct EngineInner {
     pub(crate) bg_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     pub(crate) update_cache: Mutex<Option<(Instant, UpdateCheckResult)>>,
     pub(crate) state_notify: Notify,
+    /// Latest Claude five-hour quota reading from any turn (the quota is account-wide).
+    pub(crate) claude_quota: Mutex<Option<crate::runners::QuotaObservation>>,
 }
 
 /// Primary in-process handle to the native Parley backend engine.
@@ -438,6 +440,7 @@ impl ParleyEngine {
                 bg_tasks: Mutex::new(HashMap::new()),
                 update_cache: Mutex::new(None),
                 state_notify: Notify::new(),
+                claude_quota: Mutex::new(None),
             }),
         };
         engine.startup()?;

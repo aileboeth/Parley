@@ -573,6 +573,7 @@ impl CodexRunner {
             session_error_kind,
             last_turn_context_tokens,
             cache_creation_tokens: None,
+            quota: None,
         }
     }
 }

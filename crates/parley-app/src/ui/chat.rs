@@ -10,8 +10,8 @@ use gpui::{
 };
 use parley_core::{
     BrokenSlotInfo, DeleteMessageScope, PausedGitOp, RoomCollabMode, RoomMessageStatus, RoomSender,
-    RoomStepRecord, RoomWorkspaceHealth, SlotRecoveryResult, UpdateRoomRequest,
-    Vendor, VendorModelCatalog, VendorModelOption,
+    RoomStepRecord, RoomWorkspaceHealth, SendRoomMessageRequest, SlotRecoveryResult,
+    UpdateRoomRequest, Vendor, VendorModelCatalog, VendorModelOption,
 };
 
 use super::components::{
@@ -167,6 +167,9 @@ impl Workbench {
                 .flex()
                 .flex_col();
             if let Some(banner) = self.render_workspace_health_banner(cx) {
+                chat_col = chat_col.child(banner);
+            }
+            if let Some(banner) = self.render_quota_pause_banner(cx) {
                 chat_col = chat_col.child(banner);
             }
             chat_col = chat_col
@@ -1522,6 +1525,98 @@ impl Workbench {
 
     /// Calm amber hairline banner directly below the room header, shown ONLY when the main
     /// repository has a paused git operation or one or more isolated slots need recovery.
+    /// Shown when auto-relay stopped handing turns to Claude because its five-hour quota passed
+    /// the brake (90%). "继续" sends `@Claude 继续`, which runs Claude with everything it missed.
+    fn render_quota_pause_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rv = self.room.as_ref()?;
+        let room_id = rv.room.room_id.clone();
+        let &(util, resets_at) = self.quota_paused.get(&room_id)?;
+        let l = self.lang;
+        let pct = (util * 100.0).round() as i64;
+        let reset_txt = quota_reset_clock(resets_at);
+        let text = match (l, reset_txt) {
+            (Lang::Zh, Some(t)) => format!(
+                "Claude 的 5 小时额度已用 {pct}%，自动接力先停在这里（{t} 重置）。要继续就点「继续」，或者自己发消息。"
+            ),
+            (Lang::Zh, None) => format!(
+                "Claude 的 5 小时额度已用 {pct}%，自动接力先停在这里。要继续就点「继续」，或者自己发消息。"
+            ),
+            (Lang::En, Some(t)) => format!(
+                "Claude has used {pct}% of its five-hour quota, so auto-relay paused here (resets {t}). Click Continue or send a message to go on."
+            ),
+            (Lang::En, None) => format!(
+                "Claude has used {pct}% of its five-hour quota, so auto-relay paused here. Click Continue or send a message to go on."
+            ),
+        };
+        let rid_go = room_id.clone();
+        let rid_close = room_id;
+        let row = div()
+            .w_full()
+            .max_w(px(COL))
+            .min_w(px(0.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(brand(Vendor::Claude, 15.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().AMBER_INK))
+                    .child(text),
+            )
+            .child(
+                small_btn("quota-pause-dismiss", false)
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.quota_paused.remove(&rid_close);
+                        cx.notify();
+                    }))
+                    .child(l.t("知道了", "Dismiss")),
+            )
+            .child(
+                small_solid("quota-pause-continue", true)
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.quota_paused.remove(&rid_go);
+                        let collab_mode = wb
+                            .room
+                            .as_ref()
+                            .map(|rv| rv.room.collab_mode)
+                            .unwrap_or_default();
+                        let req = SendRoomMessageRequest {
+                            room_id: rid_go.clone(),
+                            text: "@Claude 继续".to_string(),
+                            targets: vec![Vendor::Claude],
+                            allow_write: collab_mode.allows_write(),
+                            reply_to_msg_id: None,
+                            files: Vec::new(),
+                            timeout_sec: None,
+                            collab_mode: Some(collab_mode),
+                        };
+                        wb.dispatch(req, None, cx);
+                        cx.notify();
+                    }))
+                    .child(l.t("继续", "Continue")),
+            );
+        Some(
+            div()
+                .id("quota-pause-banner")
+                .flex_none()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .py(px(8.))
+                .bg(c(theme::p().AMBER_TINT))
+                .border_b_1()
+                .border_color(c(theme::p().AMBER_LINE))
+                .child(row)
+                .into_any_element(),
+        )
+    }
+
     fn render_workspace_health_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rv = self.room.as_ref()?;
         let health = self
@@ -2841,7 +2936,7 @@ impl Workbench {
                 Vendor::Claude if cfg_snap.claude_autocompact_tokens >= 100_000 => {
                     (cfg_snap.claude_autocompact_tokens as f64 * 0.75) as u64
                 }
-                Vendor::Claude => (native_window as f64 * 0.75) as u64,
+                Vendor::Claude => CLAUDE_CONTEXT_WARN_TOKENS.min((native_window as f64 * 0.75) as u64),
                 Vendor::Agy => ((cfg_snap.agy_context_window_tokens as f64)
                     * (cfg_snap.agy_auto_rollover_ratio as f64)
                     * 0.75) as u64,
@@ -3913,6 +4008,19 @@ fn is_rate_limit_error(error: &str) -> bool {
         || low.contains("429")
         || error.contains("限额")
 }
+
+/// Local wall-clock time (`HH:MM`) of a quota window reset given as unix seconds.
+fn quota_reset_clock(resets_at: u64) -> Option<String> {
+    if resets_at == 0 {
+        return None;
+    }
+    let dt = chrono::DateTime::from_timestamp(resets_at as i64, 0)?;
+    Some(dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+}
+
+/// Claude context size at which the composer pill turns amber when no auto-compact cap is set:
+/// every tool call re-reads the whole context, so cost climbs long before the 1M window fills.
+const CLAUDE_CONTEXT_WARN_TOKENS: u64 = 200_000;
 
 /// Returns how many minutes a member's large native session (`>= 150k` tokens) has been idle
 /// once it crosses 60 minutes (when prompt caches like Anthropic's 1h ephemeral cache expire).

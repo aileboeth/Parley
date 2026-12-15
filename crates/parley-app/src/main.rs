@@ -180,6 +180,12 @@ fn main() {
         }))
     };
 
+    {
+        // Compact idle Claude room sessions before their prompt cache expires (native parity).
+        let eng = engine.clone();
+        runtime.block_on(async move { eng.spawn_idle_compactor() });
+    }
+
     let ipc_handle = {
         let eng = engine.clone();
         let pipe = pipe_name.clone();

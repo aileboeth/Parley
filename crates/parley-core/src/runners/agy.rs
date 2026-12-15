@@ -14,7 +14,7 @@ use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
 use crate::runners::claude::sanitize_claude_env;
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
-    resolve_turn_timeouts, CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
+    resolve_turn_timeouts, CompactContext, CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
 };
 use crate::win_job::{
     run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
@@ -660,6 +660,7 @@ impl AgyRunner {
                 session_error_kind,
                 last_turn_context_tokens,
                 cache_creation_tokens: None,
+                quota: None,
             },
             observed_conv_id,
         )
@@ -825,7 +826,7 @@ impl VendorRunner for AgyRunner {
         Ok(result)
     }
 
-    fn compact_session(&self, session_id: &str) -> CompactResult {
+    fn compact_session(&self, session_id: &str, _ctx: &CompactContext) -> CompactResult {
         let sid = session_id.trim();
         if sid.is_empty() {
             return CompactResult {
@@ -836,6 +837,7 @@ impl VendorRunner for AgyRunner {
                 stdout: String::new(),
                 stderr: String::new(),
                 reason: "no conversation_id to compact".to_string(),
+                post_tokens: None,
             };
         }
         if !is_safe_agy_session_id(sid) {
@@ -847,6 +849,7 @@ impl VendorRunner for AgyRunner {
                 stdout: String::new(),
                 stderr: String::new(),
                 reason: format!("Refused: unexpected agy conversation id {sid:?}"),
+                post_tokens: None,
             };
         }
         let Some(exe) = find_agy_binary() else {
@@ -858,6 +861,7 @@ impl VendorRunner for AgyRunner {
                 stdout: String::new(),
                 stderr: String::new(),
                 reason: "agy binary not found".to_string(),
+                post_tokens: None,
             };
         };
 
@@ -877,6 +881,7 @@ impl VendorRunner for AgyRunner {
                     .collect(),
                 stderr: res.stderr_text.trim().chars().take(300).collect(),
                 reason: "agy conversations compact timed out after 60s".to_string(),
+                post_tokens: None,
             },
             Ok(res) => CompactResult {
                 supported: true,
@@ -892,6 +897,7 @@ impl VendorRunner for AgyRunner {
                     .collect(),
                 stderr: res.stderr_text.trim().chars().take(300).collect(),
                 reason: String::new(),
+                post_tokens: None,
             },
             Err(e) => CompactResult {
                 supported: true,
@@ -901,6 +907,7 @@ impl VendorRunner for AgyRunner {
                 stdout: String::new(),
                 stderr: String::new(),
                 reason: e.to_string(),
+                post_tokens: None,
             },
         }
     }

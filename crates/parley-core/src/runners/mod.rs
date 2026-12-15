@@ -79,6 +79,18 @@ pub struct CompactResult {
     pub stdout: String,
     pub stderr: String,
     pub reason: String,
+    /// Context size the vendor reported right after compaction, when it reports one.
+    #[serde(default)]
+    pub post_tokens: Option<u64>,
+}
+
+/// What a runner needs to resume a native session just to compact it.
+#[derive(Debug, Clone, Default)]
+pub struct CompactContext {
+    /// Folder the session was created in (Claude looks sessions up per project folder).
+    pub cwd: Option<PathBuf>,
+    pub model: String,
+    pub effort: String,
 }
 
 /// Parse a JSON object from raw model output with graceful fallback.
@@ -235,6 +247,19 @@ pub struct TurnResult {
     pub last_turn_context_tokens: Option<u64>,
     /// Prompt-cache creation tokens reported by the provider (e.g. Claude `cache_creation_input_tokens`).
     pub cache_creation_tokens: Option<u64>,
+    /// Subscription quota windows the vendor reported during the turn (Claude `rate_limit_event`).
+    pub quota: Option<QuotaObservation>,
+}
+
+/// Five-hour subscription quota use reported while a turn ran (`0.0..=1.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaObservation {
+    /// First five-hour utilization reported in the turn.
+    pub five_hour_start: f64,
+    /// Last five-hour utilization reported in the turn.
+    pub five_hour_end: f64,
+    /// Unix seconds when the five-hour window resets (`0` = unknown).
+    pub resets_at: u64,
 }
 
 impl TurnResult {
@@ -257,7 +282,7 @@ pub trait VendorRunner: Send + Sync {
 
     /// Optionally compact an existing native session via the vendor's official CLI.
     /// Defaults to unsupported no-op for vendors without a standalone compaction subcommand.
-    fn compact_session(&self, session_id: &str) -> CompactResult {
+    fn compact_session(&self, session_id: &str, _ctx: &CompactContext) -> CompactResult {
         CompactResult {
             supported: false,
             compacted: false,
@@ -266,6 +291,7 @@ pub trait VendorRunner: Send + Sync {
             stdout: String::new(),
             stderr: String::new(),
             reason: format!("{} does not support CLI session compaction", self.vendor()),
+            post_tokens: None,
         }
     }
 }

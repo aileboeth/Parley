@@ -56,13 +56,84 @@ use crate::rooms::prompt::{
 use crate::rooms::storage::{
     NewRoomMessage, NewRoomRecord, RoomMemberUpdateFields, RoomMessageFinish, RoomUpdateFields,
 };
-use crate::runners::{SessionErrorKind, TurnRequest, TurnResult};
+use crate::runners::{CompactContext, QuotaObservation, SessionErrorKind, TurnRequest, TurnResult};
 use crate::safety::{
     is_protected_config_path, is_sensitive_path, scan_direct_paths, scan_secret_line,
     stage_scan_and_commit, SafetyVerdict,
 };
 use crate::storage::utc_now_iso;
 use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
+
+/// Claude sessions at least this large are compacted while idle, and rolled over instead of being
+/// resumed once their prompt cache has expired.
+pub const CLAUDE_IDLE_COMPACT_MIN_TOKENS: u64 = 100_000;
+/// Native Claude Code compacts an idle session 53-55 minutes after its last request, just before
+/// the 1-hour prompt cache expires (seen in the user's own transcripts, 12-14). Parley does the
+/// same when a member's last activity falls inside this window.
+pub const CLAUDE_IDLE_COMPACT_FROM_MIN: i64 = 50;
+pub const CLAUDE_IDLE_COMPACT_UNTIL_MIN: i64 = 58;
+/// Lifetime of Claude Code's prompt cache; resuming a session idle longer than this rewrites its
+/// whole context into the cache.
+pub const CLAUDE_CACHE_TTL_MIN: i64 = 60;
+/// Auto-relay stops handing turns to Claude once its five-hour quota reaches this share (user, 12-14).
+pub const AUTO_CHAT_CLAUDE_QUOTA_BRAKE: f64 = 0.90;
+
+/// Minutes since the member's native session was last used, if known.
+pub(crate) fn member_idle_minutes(
+    m: &RoomMemberRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<i64> {
+    let ts = m
+        .last_active_at
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(m.updated_at.as_str());
+    crate::engine::parse_iso_utc(ts.trim()).map(|t| (now - t).num_minutes())
+}
+
+/// True when a Claude member's session should be compacted now because it has sat idle almost as
+/// long as its prompt cache lives (the cache is still warm, so compaction is cheap).
+pub(crate) fn claude_needs_idle_compact(
+    m: &RoomMemberRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    m.vendor == Vendor::Claude
+        && m.enabled
+        && !m.native_session_id.is_empty()
+        && m.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS
+        && member_idle_minutes(m, now).is_some_and(|mins| {
+            (CLAUDE_IDLE_COMPACT_FROM_MIN..CLAUDE_IDLE_COMPACT_UNTIL_MIN).contains(&mins)
+        })
+}
+
+/// True when resuming a Claude member's session would rewrite a large context into an expired
+/// prompt cache, so the next turn should start a fresh session with a room handoff instead.
+pub(crate) fn claude_resume_would_be_cold(
+    m: &RoomMemberRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    m.vendor == Vendor::Claude
+        && !m.native_session_id.is_empty()
+        && m.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS
+        && member_idle_minutes(m, now).is_some_and(|mins| mins >= CLAUDE_CACHE_TTL_MIN)
+}
+
+/// True when a stored message error is a vendor rate-limit / usage-limit failure.
+pub(crate) fn is_rate_limit_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("rate limit reached")
+        || lower.contains("usage limit")
+        || lower.contains("hit your 5-hour limit")
+        || lower.contains("hit your weekly limit")
+}
+
+/// True when the latest Claude quota reading says auto-relay must not hand Claude another turn.
+pub(crate) fn claude_quota_brake_engaged(q: Option<QuotaObservation>, now_unix: u64) -> bool {
+    q.is_some_and(|q| {
+        let window_still_open = q.resets_at == 0 || now_unix < q.resets_at;
+        window_still_open && q.five_hour_end >= AUTO_CHAT_CLAUDE_QUOTA_BRAKE
+    })
+}
 
 fn vendor_epoch_idx(vendor: Vendor) -> usize {
     match vendor {
@@ -3651,6 +3722,17 @@ impl ParleyEngine {
         }
         let member_lock = self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
         let _member_guard = member_lock.lock().await;
+        self.compact_room_member_locked(room_id, vendor, force_rollover)
+            .await
+    }
+
+    /// [`Self::compact_room_member`] body; the caller holds the `room:{id}:{vendor}` lock.
+    async fn compact_room_member_locked(
+        &self,
+        room_id: &str,
+        vendor: Vendor,
+        force_rollover: bool,
+    ) -> Result<CompactMemberResult> {
         let Some(member) = self.inner.storage.get_room_member(room_id, vendor)? else {
             return Err(ParleyError::NotFound(format!(
                 "Member `{vendor}` missing in room `{room_id}`"
@@ -3673,7 +3755,12 @@ impl ParleyEngine {
         if !force_rollover {
             let runner = self.inner.runners[&vendor].clone();
             let sid_c = sid.clone();
-            let res = tokio::task::spawn_blocking(move || runner.compact_session(&sid_c))
+            let ctx = CompactContext {
+                cwd: (!member.session_cwd.is_empty()).then(|| PathBuf::from(&member.session_cwd)),
+                model: member.model.clone(),
+                effort: member.effort.clone(),
+            };
+            let res = tokio::task::spawn_blocking(move || runner.compact_session(&sid_c, &ctx))
                 .await
                 .map_err(|e| ParleyError::Runner(format!("compact join error: {e}")))?;
             if res.supported && res.compacted {
@@ -3681,7 +3768,9 @@ impl ParleyEngine {
                     room_id,
                     vendor,
                     &RoomMemberUpdateFields {
-                        last_turn_context_tokens: Some(0),
+                        last_turn_context_tokens: Some(res.post_tokens.unwrap_or(0)),
+                        // The compacted session was just used, so its new cache is warm.
+                        last_active_at: Some(utc_now_iso()),
                         ..Default::default()
                     },
                 )?;
@@ -3724,6 +3813,76 @@ impl ParleyEngine {
                 vendor.display_name()
             ),
         })
+    }
+
+    /// Start the background sweep that compacts idle Claude sessions the way native Claude Code
+    /// does: once a large session has sat idle for ~50 minutes, just before its 1-hour prompt cache
+    /// expires, run Claude Code's own `/compact` on it while the cache is still warm. Without this,
+    /// coming back to a room later rewrote the whole context into the cache. Call once from inside
+    /// a Tokio runtime; `shutdown()` stops it.
+    pub fn spawn_idle_compactor(&self) {
+        let eng = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let _ = eng.compact_idle_claude_sessions().await;
+            }
+        });
+        if let Some(old) = self
+            .inner
+            .bg_tasks
+            .lock()
+            .expect("bg_tasks lock")
+            .insert("room_idle_compactor".to_string(), handle)
+        {
+            old.abort();
+        }
+    }
+
+    /// One sweep of [`Self::spawn_idle_compactor`]: compact every enabled Claude member whose large
+    /// session is inside the idle window and not in a turn. Returns the room ids it compacted.
+    pub async fn compact_idle_claude_sessions(&self) -> Vec<String> {
+        let mut compacted = Vec::new();
+        let Ok(rooms) = self.inner.storage.list_rooms(false, None) else {
+            return compacted;
+        };
+        for room in rooms {
+            if self.room_control(&room.room_id).is_deleting() {
+                continue;
+            }
+            let Ok(members) = self.inner.storage.list_room_members(&room.room_id) else {
+                continue;
+            };
+            for m in members
+                .into_iter()
+                .filter(|m| claude_needs_idle_compact(m, chrono::Utc::now()))
+            {
+                let lock =
+                    self.resource_lock(&format!("room:{}:{}", room.room_id, m.vendor.as_str()));
+                // A running turn holds this lock; never wait on it (the session is in use).
+                let Ok(_guard) = lock.try_lock() else {
+                    continue;
+                };
+                let still_idle = matches!(
+                    self.inner.storage.get_room_member(&room.room_id, m.vendor),
+                    Ok(Some(ref fresh)) if claude_needs_idle_compact(fresh, chrono::Utc::now())
+                );
+                if !still_idle {
+                    continue;
+                }
+                if let Ok(res) = self
+                    .compact_room_member_locked(&room.room_id, m.vendor, false)
+                    .await
+                {
+                    if res.mode == "native_compact" {
+                        compacted.push(room.room_id.clone());
+                    }
+                }
+            }
+        }
+        compacted
     }
 
     async fn cleanup_native_session(
@@ -4106,7 +4265,13 @@ impl ParleyEngine {
                 vendor.display_name()
             )));
         }
-        if compact_before_retry {
+        // Retrying a Claude turn that hit its rate limit usually means another account (its own
+        // prompt cache) or a wait past the reset (cache expired): resuming a large session then
+        // rewrites the whole context into the cache. Start fresh with a room handoff by default.
+        let rate_limited_large_claude = vendor == Vendor::Claude
+            && is_rate_limit_error(&orig.error)
+            && member.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS;
+        if compact_before_retry || rate_limited_large_claude {
             let _ = self.compact_room_member(&room_id, vendor, true).await?;
         }
         let mode = orig.mode;
@@ -4732,6 +4897,31 @@ impl ParleyEngine {
             if !enabled.contains(&next_vendor) {
                 continue;
             }
+            if next_vendor == Vendor::Claude {
+                let q = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if claude_quota_brake_engaged(q, now_unix) {
+                    let q = q.unwrap_or_default();
+                    self.inner.events.emit(
+                        "room.auto_chat.state",
+                        json!({
+                            "room_id": room_id,
+                            "active": false,
+                            "paused_reason": "claude_quota",
+                            "five_hour": q.five_hour_end,
+                            "resets_at": q.resets_at,
+                            "skipped_vendor": "claude",
+                            "reply_to_msg_id": reply_to_id,
+                        }),
+                        &room_id,
+                    );
+                    // Only Claude's quota is at stake: other members queued in this relay go on.
+                    continue;
+                }
+            }
 
             round = round.saturating_add(1);
             ctrl.auto_chat_round.store(round, Ordering::SeqCst);
@@ -5309,6 +5499,34 @@ impl ParleyEngine {
                     );
                     rollover_info = Some((old_sid, old_ctx, "threshold"));
                 }
+            }
+
+            // A large Claude session idle past its prompt-cache lifetime (Parley was closed while
+            // it would have been compacted, or the user simply came back later): resuming it
+            // would rewrite the whole context into the cache, which cost one 413k-token resume
+            // about a fifth of a Pro five-hour window. Start fresh with a room handoff instead.
+            if claude_resume_would_be_cold(&member, chrono::Utc::now()) {
+                let old_sid = member.native_session_id.clone();
+                let old_ctx = member.last_turn_context_tokens;
+                let idle = member_idle_minutes(&member, chrono::Utc::now()).unwrap_or(0);
+                let _ = self
+                    .cleanup_native_session(vendor, &old_sid, &member.session_cwd)
+                    .await;
+                self.inner.storage.clear_room_member_session(room_id, vendor)?;
+                clear_member_session_local(&mut member);
+                handoff_reason = Some(HandoffReason::CacheExpired);
+                self.push_info_step(
+                    room_id,
+                    msg_id,
+                    vendor,
+                    &step_counter,
+                    "Fresh session (cache expired)",
+                    &format!(
+                        "{} sat idle {idle} min with {old_ctx} tokens of context; its prompt cache had expired, so this turn starts a fresh session with a room handoff instead of rewriting that context.",
+                        vendor.display_name()
+                    ),
+                );
+                rollover_info = Some((old_sid, old_ctx, "cache_expired"));
             }
 
             if member.native_session_id.is_empty() && handoff_reason.is_none() {
@@ -7757,6 +7975,35 @@ impl ParleyEngine {
                 Some(_) => Some(String::new()),
                 None => None,
             };
+            if vendor == Vendor::Claude {
+                if let Some(q) = t_res.quota {
+                    *self.inner.claude_quota.lock().expect("claude_quota lock") = Some(q);
+                    self.push_info_step(
+                        room_id,
+                        msg_id,
+                        vendor,
+                        &step_counter,
+                        "Claude 5-hour quota",
+                        &format!(
+                            "{:.0}% → {:.0}% of the five-hour window during this turn.",
+                            q.five_hour_start * 100.0,
+                            q.five_hour_end * 100.0
+                        ),
+                    );
+                    self.inner.events.emit(
+                        "room.claude_quota",
+                        json!({
+                            "room_id": room_id,
+                            "msg_id": msg_id,
+                            "five_hour_start": q.five_hour_start,
+                            "five_hour_end": q.five_hour_end,
+                            "resets_at": q.resets_at,
+                        }),
+                        room_id,
+                    );
+                }
+            }
+
             let done = status == RoomMessageStatus::Done;
             let session_reset = new_session_id.as_deref() == Some("");
             let ctx_tokens = t_res.last_turn_context_tokens.unwrap_or_else(|| {

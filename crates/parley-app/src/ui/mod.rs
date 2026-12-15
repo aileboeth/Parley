@@ -376,6 +376,9 @@ pub struct Workbench {
     pub(crate) show_archived: bool,
     pub(crate) room: Option<RoomView>,
     pub(crate) auto: HashMap<String, AutoState>,
+    /// Rooms whose auto-relay paused because Claude's five-hour quota passed the brake:
+    /// room_id → (utilization 0..1, window reset as unix seconds, 0 = unknown).
+    pub(crate) quota_paused: HashMap<String, (f64, u64)>,
     /// In-flight replies in every room: msg_id → (room_id, vendor).
     pub(crate) active: HashMap<i64, (String, Vendor)>,
     /// Live streaming buffers across all rooms: msg_id → (room_id, streamed_text).
@@ -545,6 +548,7 @@ impl Workbench {
             show_archived: false,
             room: None,
             auto: HashMap::new(),
+            quota_paused: HashMap::new(),
             active: HashMap::new(),
             live_buffers: HashMap::new(),
             pending_deltas: HashMap::new(),
@@ -2003,12 +2007,15 @@ impl Workbench {
             }
             "room.session.rolled_over" => {
                 let vendor = p.get("vendor").and_then(Value::as_str).and_then(|s| s.parse::<Vendor>().ok());
+                let cache_expired = p.get("reason").and_then(Value::as_str) == Some("cache_expired");
                 if here {
                     self.refresh_room_members(&room_id, cx);
                     if let Some(v) = vendor {
-                        let msg = match self.lang {
-                            Lang::Zh => format!("{} 上下文接近上限，已平滑续接到新会话。", format::member_name(v)),
-                            Lang::En => format!("{} reached its context threshold; rolled over seamlessly to a fresh session.", format::member_name(v)),
+                        let msg = match (self.lang, cache_expired) {
+                            (Lang::Zh, true) => format!("{} 闲置超过 1 小时，缓存已过期；这轮换新会话并带上群聊摘要，避免重写整个上下文。", format::member_name(v)),
+                            (Lang::En, true) => format!("{} sat idle over an hour and its cache expired; this turn starts a fresh session with a room summary instead of rewriting the whole context.", format::member_name(v)),
+                            (Lang::Zh, false) => format!("{} 上下文接近上限，已平滑续接到新会话。", format::member_name(v)),
+                            (Lang::En, false) => format!("{} reached its context threshold; rolled over seamlessly to a fresh session.", format::member_name(v)),
                         };
                         self.notify_user_auto(Tone::Neutral, msg, cx);
                     }
@@ -2022,8 +2029,14 @@ impl Workbench {
                         max_rounds: p.get("max_rounds").and_then(Value::as_u64).unwrap_or(0) as u8,
                         next_vendor: p.get("next_vendor").and_then(Value::as_str).and_then(|s| s.parse().ok()),
                     };
+                    self.quota_paused.remove(&room_id);
                     self.auto.insert(room_id, st);
                 } else {
+                    if p.get("paused_reason").and_then(Value::as_str) == Some("claude_quota") {
+                        let util = p.get("five_hour").and_then(Value::as_f64).unwrap_or(0.0);
+                        let resets = p.get("resets_at").and_then(Value::as_u64).unwrap_or(0);
+                        self.quota_paused.insert(room_id.clone(), (util, resets));
+                    }
                     self.auto.remove(&room_id);
                 }
             }
@@ -2619,6 +2632,7 @@ impl Workbench {
             timeout_sec: None,
             collab_mode: Some(collab_mode),
         };
+        self.quota_paused.remove(&req.room_id);
         let jumped_old = rv.has_newer;
         let rid = rv.room.room_id.clone();
         let pending_edit = self
