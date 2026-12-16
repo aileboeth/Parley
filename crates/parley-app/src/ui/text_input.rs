@@ -146,6 +146,7 @@ struct InputLayout {
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     placeholder: bool,
+    mask_map: Option<MaskOffsetMap>,
 }
 
 pub struct TextInput {
@@ -164,6 +165,7 @@ pub struct TextInput {
     line_px: f32,
     mono: bool,
     bare: bool,
+    masked: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -206,6 +208,7 @@ impl TextInput {
             line_px: 20.,
             mono: false,
             bare: false,
+            masked: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -226,6 +229,12 @@ impl TextInput {
 
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    /// Mask displayed characters (for API keys / secrets); disables copy/cut of plaintext.
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
         self
     }
 
@@ -534,18 +543,26 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        if !self.masked && !self.selected_range.is_empty() {
+            let range = clamp_range(&self.content, self.selected_range.clone());
+            if !range.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    self.content[range].to_string(),
+                ));
+            }
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            if !self.masked {
+                let range = clamp_range(&self.content, self.selected_range.clone());
+                if !range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.content[range].to_string(),
+                    ));
+                }
+            }
             self.replace_text_in_range(None, "", window, cx);
         }
     }
@@ -591,6 +608,7 @@ impl TextInput {
     // --- offsets ---
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = clamp_char_boundary(&self.content, offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         if self.capture_nav {
@@ -600,6 +618,8 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = clamp_char_boundary(&self.content, offset);
+        self.selected_range = clamp_range(&self.content, self.selected_range.clone());
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -613,6 +633,13 @@ impl TextInput {
     }
 
     fn select_word_at(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if self.masked {
+            self.selected_range = 0..self.content.len();
+            self.selection_reversed = false;
+            cx.notify();
+            return;
+        }
+        let offset = clamp_char_boundary(&self.content, offset);
         let mut start = 0;
         for (idx, word) in self.content.split_word_bound_indices() {
             if idx <= offset && offset <= idx + word.len() {
@@ -655,12 +682,16 @@ impl TextInput {
         if layout.placeholder {
             return Some(point(px(0.), px(0.)));
         }
+        let display_offset =
+            resolve_raw_offset_to_display(&self.content, layout.mask_map.as_ref(), offset);
         let laid = layout
             .lines
             .iter()
-            .find(|l| offset >= l.start && offset <= l.end)
+            .find(|l| display_offset >= l.start && display_offset <= l.end)
             .or(layout.lines.last())?;
-        let local = offset.saturating_sub(laid.start).min(laid.end - laid.start);
+        let local = display_offset
+            .saturating_sub(laid.start)
+            .min(laid.end - laid.start);
         let p = laid.line.position_for_index(local, layout.line_height)?;
         Some(point(p.x, p.y + laid.y))
     }
@@ -686,7 +717,8 @@ impl TextInput {
         let ix = match laid.line.closest_index_for_position(local, layout.line_height) {
             Ok(i) | Err(i) => i,
         };
-        (laid.start + ix).min(laid.end)
+        let display_offset = (laid.start + ix).min(laid.end);
+        resolve_display_offset_to_raw(&self.content, layout.mask_map.as_ref(), display_offset)
     }
 
     fn offset_for_window_point(&self, position: Point<Pixels>) -> usize {
@@ -804,18 +836,17 @@ impl EntityInputHandler for TextInput {
         } else {
             new_text.replace(['\r', '\n'], " ")
         };
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let before = self.pre_mark_snapshot.take().unwrap_or_else(|| self.snapshot());
-        let next_content = format!("{}{}{}", &self.content[..range.start], new_text, &self.content[range.end..]);
+        let (next_content, caret) = apply_text_edit(&self.content, raw_range, &new_text);
         if next_content != before.content {
             self.history.push(before);
         }
         self.content = next_content;
-        let caret = range.start + new_text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -836,16 +867,18 @@ impl EntityInputHandler for TextInput {
         if self.marked_range.is_none() && self.pre_mark_snapshot.is_none() {
             self.pre_mark_snapshot = Some(self.snapshot());
         }
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.content = format!("{}{}{}", &self.content[..range.start], new_text, &self.content[range.end..]);
+        let range = clamp_range(&self.content, raw_range);
+        let (next_content, caret) = apply_text_edit(&self.content, range.clone(), new_text);
+        self.content = next_content;
         self.marked_range = if new_text.is_empty() {
             None
         } else {
-            Some(range.start..range.start + new_text.len())
+            Some(range.start..caret)
         };
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
         let inserted_len_utf16 = new_text.encode_utf16().count();
@@ -856,7 +889,7 @@ impl EntityInputHandler for TextInput {
                         ..insertion_start_utf16 + sel.end.min(inserted_len_utf16)),
                 )
             })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+            .unwrap_or_else(|| caret..caret);
         self.selection_reversed = false;
         cx.notify();
     }
@@ -908,6 +941,7 @@ struct InputPrepaint {
     lines: Vec<LaidLine>,
     line_height: Pixels,
     placeholder: bool,
+    mask_map: Option<MaskOffsetMap>,
     scroll: Point<Pixels>,
     selection: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
@@ -954,10 +988,18 @@ impl Element for InputElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let placeholder = input.content.is_empty();
-        let (text, color): (SharedString, gpui::Hsla) = if placeholder {
-            (input.placeholder.clone(), c(theme::p().PLACEHOLDER).into())
-        } else {
-            (input.content.clone().into(), style.color)
+        let (text, color, mask_map): (SharedString, gpui::Hsla, Option<MaskOffsetMap>) =
+            if placeholder {
+                (input.placeholder.clone(), c(theme::p().PLACEHOLDER).into(), None)
+            } else if input.masked {
+                let (masked_text, map) = mask_display_text_with_map(&input.content);
+                (masked_text.into(), style.color, Some(map))
+            } else {
+                (input.content.clone().into(), style.color, None)
+            };
+        let to_display = |raw_offset: usize| -> usize {
+            resolve_raw_offset_to_display(&input.content, mask_map.as_ref(), raw_offset)
+                .min(text.len())
         };
         let base = TextRun {
             len: text.len(),
@@ -968,18 +1010,26 @@ impl Element for InputElement {
             strikethrough: None,
         };
         let runs: Vec<TextRun> = match input.marked_range.as_ref().filter(|_| !placeholder) {
-            Some(m) => vec![
-                TextRun { len: m.start, ..base.clone() },
-                TextRun {
-                    len: m.end - m.start,
-                    underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false }),
-                    ..base.clone()
-                },
-                TextRun { len: text.len() - m.end, ..base },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect(),
+            Some(m) => {
+                let m_start = to_display(m.start);
+                let m_end = to_display(m.end).clamp(m_start, text.len());
+                vec![
+                    TextRun { len: m_start, ..base.clone() },
+                    TextRun {
+                        len: m_end - m_start,
+                        underline: Some(UnderlineStyle {
+                            color: Some(color),
+                            thickness: px(1.),
+                            wavy: false,
+                        }),
+                        ..base.clone()
+                    },
+                    TextRun { len: text.len() - m_end, ..base },
+                ]
+                .into_iter()
+                .filter(|r| r.len > 0)
+                .collect()
+            }
             None => vec![base],
         };
         let wrap = if input.multiline { Some(bounds.size.width) } else { None };
@@ -1000,25 +1050,27 @@ impl Element for InputElement {
         }
         let content_h = y;
 
-        // Cursor / selection geometry (relative to the text origin).
-        let point_for = |offset: usize| -> Point<Pixels> {
+        // Cursor / selection geometry (relative to the text origin; offsets are display bytes).
+        let point_for_display = |display_offset: usize| -> Point<Pixels> {
             if placeholder {
                 return point(px(0.), px(0.));
             }
             let laid = lines
                 .iter()
-                .find(|l| offset >= l.start && offset <= l.end)
+                .find(|l| display_offset >= l.start && display_offset <= l.end)
                 .or(lines.last());
             match laid {
                 Some(l) => {
-                    let local = offset.saturating_sub(l.start).min(l.end - l.start);
+                    let local = display_offset
+                        .saturating_sub(l.start)
+                        .min(l.end - l.start);
                     let p = l.line.position_for_index(local, line_height).unwrap_or_default();
                     point(p.x, p.y + l.y)
                 }
                 None => point(px(0.), px(0.)),
             }
         };
-        let cursor_pt = point_for(input.cursor_offset());
+        let cursor_pt = point_for_display(to_display(input.cursor_offset()));
 
         // Keep the cursor visible.
         let mut scroll = input.scroll;
@@ -1051,15 +1103,16 @@ impl Element for InputElement {
                 c(theme::p().TEXT),
             ));
         } else {
-            let (s, e) = (input.selected_range.start, input.selected_range.end);
+            let s = to_display(input.selected_range.start);
+            let e = to_display(input.selected_range.end).max(s);
             for l in &lines {
                 if e < l.start || s > l.end {
                     continue;
                 }
                 let ls = s.max(l.start);
                 let le = e.min(l.end);
-                let p1 = point_for(ls);
-                let p2 = point_for(le);
+                let p1 = point_for_display(ls);
+                let p2 = point_for_display(le);
                 let row_w = if input.multiline { bounds.size.width } else { l.line.width() };
                 let mut y = p1.y;
                 while y <= p2.y {
@@ -1075,7 +1128,7 @@ impl Element for InputElement {
             }
         }
 
-        InputPrepaint { lines, line_height, placeholder, scroll, selection, cursor }
+        InputPrepaint { lines, line_height, placeholder, mask_map, scroll, selection, cursor }
     }
 
     fn paint(
@@ -1108,12 +1161,13 @@ impl Element for InputElement {
 
         let lines = std::mem::take(&mut prepaint.lines);
         let placeholder = prepaint.placeholder;
+        let mask_map = prepaint.mask_map.take();
         let scroll = prepaint.scroll;
         let content_h = lines.last().map(|l| l.y + l.height).unwrap_or(line_height);
         let rows = if placeholder { 1 } else { ((content_h / line_height).ceil() as usize).max(1) };
         let grew = self.input.update(cx, |input, _| {
             input.scroll = scroll;
-            input.layout = Some(InputLayout { lines, bounds, line_height, placeholder });
+            input.layout = Some(InputLayout { lines, bounds, line_height, placeholder, mask_map });
             let changed = input.multiline && input.max_rows > input.rows && input.visual_rows != rows;
             input.visual_rows = rows;
             changed
@@ -1313,10 +1367,102 @@ pub(crate) fn next_word_boundary(s: &str, offset: usize) -> usize {
     i
 }
 
+const MASK_CHAR: char = '•';
+const MASK_CHAR_LEN: usize = MASK_CHAR.len_utf8();
+
+/// Bidirectional `raw_byte <-> display_byte` mapping for masked `TextInput`, where every
+/// Unicode scalar (`char`) in raw content renders as a single uniform `'•'`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MaskOffsetMap {
+    /// Sorted UTF-8 byte offsets in raw text: one per `char` plus `raw.len()`.
+    /// Entry `i` corresponds to display byte offset `i * MASK_CHAR_LEN`.
+    raw_boundaries: Vec<usize>,
+}
+
+impl MaskOffsetMap {
+    fn from_raw(raw: &str) -> Self {
+        let mut raw_boundaries = Vec::with_capacity(raw.chars().count() + 1);
+        for (idx, _) in raw.char_indices() {
+            raw_boundaries.push(idx);
+        }
+        raw_boundaries.push(raw.len());
+        Self { raw_boundaries }
+    }
+
+    fn raw_to_display(&self, raw_offset: usize) -> usize {
+        let char_idx = match self.raw_boundaries.binary_search(&raw_offset) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        char_idx * MASK_CHAR_LEN
+    }
+
+    fn display_to_raw(&self, display_offset: usize) -> usize {
+        let last = self.raw_boundaries.len().saturating_sub(1);
+        let char_idx = (display_offset / MASK_CHAR_LEN).min(last);
+        self.raw_boundaries[char_idx]
+    }
+}
+
+fn clamp_range(content: &str, range: Range<usize>) -> Range<usize> {
+    let start = clamp_char_boundary(content, range.start);
+    let end = clamp_char_boundary(content, range.end).max(start);
+    start..end
+}
+
+fn apply_text_edit(content: &str, range: Range<usize>, new_text: &str) -> (String, usize) {
+    let range = clamp_range(content, range);
+    let next = format!("{}{}{}", &content[..range.start], new_text, &content[range.end..]);
+    let caret = range.start + new_text.len();
+    (next, caret)
+}
+
+fn resolve_raw_offset_to_display(
+    content: &str,
+    mask_map: Option<&MaskOffsetMap>,
+    raw_offset: usize,
+) -> usize {
+    match mask_map {
+        Some(map) => map.raw_to_display(raw_offset),
+        None => clamp_char_boundary(content, raw_offset),
+    }
+}
+
+fn resolve_display_offset_to_raw(
+    content: &str,
+    mask_map: Option<&MaskOffsetMap>,
+    display_offset: usize,
+) -> usize {
+    let raw = match mask_map {
+        Some(map) => map.display_to_raw(display_offset),
+        None => display_offset,
+    };
+    clamp_char_boundary(content, raw)
+}
+
+/// Produce a masked display string (one uniform `'•'` per `char`) along with its
+/// explicit `raw_byte <-> display_byte` mapping.
+fn mask_display_text_with_map(raw: &str) -> (String, MaskOffsetMap) {
+    let map = MaskOffsetMap::from_raw(raw);
+    let char_count = map.raw_boundaries.len().saturating_sub(1);
+    let mut out = String::with_capacity(char_count * MASK_CHAR_LEN);
+    for _ in 0..char_count {
+        out.push(MASK_CHAR);
+    }
+    (out, map)
+}
+
+#[cfg(test)]
+fn mask_display_text(raw: &str) -> String {
+    mask_display_text_with_map(raw).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_char_boundary, next_word_boundary, prev_word_boundary, vertical_key_event,
+        apply_text_edit, clamp_char_boundary, clamp_range, mask_display_text,
+        mask_display_text_with_map, next_word_boundary, prev_word_boundary,
+        resolve_display_offset_to_raw, resolve_raw_offset_to_display, vertical_key_event,
         EditHistory, EditSnapshot, InputEvent, MAX_UNDO_HISTORY,
     };
 
@@ -1437,5 +1583,98 @@ mod tests {
         h.clear();
         assert!(h.undo(snap("x")).is_none());
         assert!(h.redo(snap("x")).is_none());
+    }
+
+    #[test]
+    fn mask_display_text_uses_uniform_bullets_and_bidirectional_utf8_mapping() {
+        for s in ["", "sk-test-1234", "café", "aé中🔑b", "秘钥abc🔑£Ж🚀"] {
+            let (masked, map) = mask_display_text_with_map(s);
+            assert_eq!(masked, mask_display_text(s));
+            assert_eq!(masked.chars().count(), s.chars().count());
+            assert!(masked.chars().all(|ch| ch == '•'));
+            if !s.is_empty() {
+                assert_ne!(masked, s);
+            }
+
+            // Every raw char boundary round-trips cleanly raw -> display -> raw.
+            let mut raw_boundaries: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+            raw_boundaries.push(s.len());
+            for &raw_off in &raw_boundaries {
+                let disp = resolve_raw_offset_to_display(s, Some(&map), raw_off);
+                assert!(
+                    masked.is_char_boundary(disp),
+                    "raw_off={raw_off} mapped to non-boundary disp={disp} in {s:?}"
+                );
+                let back = resolve_display_offset_to_raw(s, Some(&map), disp);
+                assert_eq!(back, raw_off, "round-trip mismatch for {s:?} at raw_off={raw_off}");
+            }
+
+            // Every possible display byte offset (including interior bytes & out-of-bounds)
+            // always maps to a valid UTF-8 char boundary in `s`.
+            for disp_off in 0..=(masked.len() + 4) {
+                let raw_off = resolve_display_offset_to_raw(s, Some(&map), disp_off);
+                assert!(
+                    raw_off <= s.len() && s.is_char_boundary(raw_off),
+                    "disp_off={disp_off} produced invalid raw_off={raw_off} for {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn masked_click_selection_and_edit_with_2byte_and_4byte_utf8_never_panics() {
+        // 1-byte ('a','b'), 2-byte ('é'), 3-byte ('秘'), 4-byte ('🔑')
+        let raw = "aé秘🔑b";
+        let (masked, map) = mask_display_text_with_map(raw);
+        assert_eq!(masked, "•••••");
+
+        // Simulate clicking between every pair of masked bullets and inserting/deleting.
+        let disp_boundaries: Vec<usize> = masked
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(masked.len()))
+            .collect();
+        assert_eq!(disp_boundaries, vec![0, 3, 6, 9, 12, 15]);
+
+        let raw_clicks: Vec<usize> = disp_boundaries
+            .iter()
+            .map(|&d| resolve_display_offset_to_raw(raw, Some(&map), d))
+            .collect();
+        assert_eq!(raw_clicks, vec![0, 1, 3, 6, 10, 11]);
+
+        // Select 'é' (click index 1 -> 2) and replace with 'X'.
+        let (edited_2byte, caret) = apply_text_edit(raw, raw_clicks[1]..raw_clicks[2], "X");
+        assert_eq!(edited_2byte, "aX秘🔑b");
+        assert_eq!(caret, 2);
+
+        // Select '🔑' (click index 3 -> 4) and delete (backspace/cut).
+        let (edited_4byte, caret) = apply_text_edit(raw, raw_clicks[3]..raw_clicks[4], "");
+        assert_eq!(edited_4byte, "aé秘b");
+        assert_eq!(caret, 6);
+
+        // Select across 2-byte and 4-byte chars ("é秘🔑") and paste a new key chunk.
+        let (edited_span, caret) = apply_text_edit(raw, raw_clicks[1]..raw_clicks[4], "sk");
+        assert_eq!(edited_span, "askb");
+        assert_eq!(caret, 3);
+
+        // Marked IME range mapping on masked input never underflows `masked.len() - m_end`.
+        let m_start = resolve_raw_offset_to_display(raw, Some(&map), raw_clicks[1]);
+        let m_end = resolve_raw_offset_to_display(raw, Some(&map), raw_clicks[4]);
+        assert_eq!((m_start, m_end), (3, 12));
+        assert!(m_start <= m_end && m_end <= masked.len());
+        assert_eq!(m_start + (m_end - m_start) + (masked.len() - m_end), masked.len());
+
+        // Defensive clamp: even intentionally corrupted mid-UTF-8 offsets inside 'é' (2) or
+        // '🔑' (7..9) clamp cleanly instead of panicking in replace_text_in_range.
+        let clamped = clamp_range(raw, 2..8);
+        assert!(raw.is_char_boundary(clamped.start) && raw.is_char_boundary(clamped.end));
+        let (safe_edit, _) = apply_text_edit(raw, 2..8, "!");
+        assert_eq!(safe_edit, "a!🔑b");
+
+        // Stale layout map after content shrinks still clamps safely against shorter content.
+        let shorter = "aé";
+        let safe_raw = resolve_display_offset_to_raw(shorter, Some(&map), 15);
+        assert_eq!(safe_raw, shorter.len());
+        assert!(shorter.is_char_boundary(safe_raw));
     }
 }

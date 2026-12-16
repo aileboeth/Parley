@@ -18,10 +18,14 @@ pub enum RoomEditMode {
     Direct,
 }
 
-/// Three-phase multi-AI collaboration mode selectable per room / per turn.
+/// Multi-AI collaboration mode selectable per room / per turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomCollabMode {
+    /// Arbiter-managed automatic mode: dynamically selects Discuss / ParallelDev / SequentialDev
+    /// / Single and target vendors per turn when an arbiter is enabled (falls back to Discuss
+    /// when arbiter is off).
+    Auto,
     /// Blind parallel read-only brainstorm: all targets run simultaneously without seeing each
     /// other's in-flight replies (zero anchor bias, zero accidental edits).
     #[default]
@@ -37,6 +41,7 @@ pub enum RoomCollabMode {
 impl RoomCollabMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            RoomCollabMode::Auto => "auto",
             RoomCollabMode::Discuss => "discuss",
             RoomCollabMode::ParallelDev => "parallel_dev",
             RoomCollabMode::SequentialDev => "sequential_dev",
@@ -45,6 +50,10 @@ impl RoomCollabMode {
 
     pub fn allows_write(&self) -> bool {
         matches!(self, RoomCollabMode::ParallelDev | RoomCollabMode::SequentialDev)
+    }
+
+    pub fn is_auto(&self) -> bool {
+        matches!(self, RoomCollabMode::Auto)
     }
 }
 
@@ -59,6 +68,7 @@ impl FromStr for RoomCollabMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "arbiter" | "smart" => Ok(RoomCollabMode::Auto),
             "discuss" | "parallel_discuss" | "brainstorm" | "readonly" => {
                 Ok(RoomCollabMode::Discuss)
             }
@@ -67,7 +77,7 @@ impl FromStr for RoomCollabMode {
                 Ok(RoomCollabMode::SequentialDev)
             }
             other => Err(ParleyError::InvalidInput(format!(
-                "Unknown collaboration mode `{other}` (expected: discuss, parallel_dev, sequential_dev)"
+                "Unknown collaboration mode `{other}` (expected: auto, discuss, parallel_dev, sequential_dev)"
             ))),
         }
     }
@@ -300,7 +310,7 @@ pub struct RoomRecord {
     /// Runtime workspace status: true when `repo_path` is a Git repo with at least one commit (`HEAD`).
     #[serde(default)]
     pub has_git_head: bool,
-    /// Three-phase collaboration mode (`discuss`, `parallel_dev`, `sequential_dev`).
+    /// Collaboration mode (`auto`, `discuss`, `parallel_dev`, `sequential_dev`).
     #[serde(default)]
     pub collab_mode: RoomCollabMode,
 }
@@ -514,7 +524,7 @@ pub struct SendRoomMessageRequest {
     pub files: Vec<String>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
-    /// Explicit collaboration mode override for this turn (`discuss` | `parallel_dev` | `sequential_dev`).
+    /// Explicit collaboration mode override for this turn (`auto` | `discuss` | `parallel_dev` | `sequential_dev`).
     /// When `None`, falls back to legacy `allow_write` semantics for backward compatibility.
     #[serde(default)]
     pub collab_mode: Option<RoomCollabMode>,

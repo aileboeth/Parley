@@ -7,8 +7,8 @@ use gpui::{
 };
 use parley_core::{
     resolve_model_effort_selection, split_saved_model_effort, CatalogSource, CreateRoomRequest,
-    ForkRoomRequest, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
-    VendorModelCatalog, VendorModelOption,
+    ForkRoomRequest, RoomCollabMode, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest,
+    Vendor, VendorModelCatalog, VendorModelOption,
 };
 
 use super::chat::small_btn;
@@ -39,6 +39,7 @@ pub struct RoomForm {
     /// Repository to bind; `None` = discussion only.
     pub repo: Option<String>,
     pub edit_mode: RoomEditMode,
+    pub collab_mode: RoomCollabMode,
     pub members: [bool; 3],
     /// Selected catalog option ID (`""` = CLI/config default) or custom ID.
     pub member_models: [String; 3],
@@ -324,12 +325,18 @@ impl Workbench {
         }
         let fh = input.focus_handle(cx);
         window.focus(&fh, cx);
+        let default_collab = if Self::engine(cx).config_snapshot().arbiter.is_enabled() {
+            RoomCollabMode::Auto
+        } else {
+            RoomCollabMode::Discuss
+        };
         RoomForm {
             editing,
             title: input,
             custom_prompt,
             repo: None,
             edit_mode: RoomEditMode::Isolated,
+            collab_mode: default_collab,
             members: [true; 3],
             member_models: [String::new(), String::new(), String::new()],
             member_efforts: [String::new(), String::new(), String::new()],
@@ -533,6 +540,7 @@ impl Workbench {
         form.custom_model_mode = custom_modes;
         form.repo = (!room.repo_path.is_empty()).then(|| room.repo_path.clone());
         form.edit_mode = room.edit_mode;
+        form.collab_mode = room.collab_mode;
         form.members = members;
         form.auto_chat = room.auto_chat_enabled;
         form.max_rounds = 0;
@@ -600,6 +608,7 @@ impl Workbench {
         }
         let repo = form.repo.clone().unwrap_or_default();
         let mode = form.edit_mode;
+        let collab_mode = form.collab_mode;
         let auto = form.auto_chat;
         let members = form.members;
         let editing = form.editing.clone();
@@ -631,7 +640,7 @@ impl Workbench {
                     auto_chat_max_rounds: Some(0),
                     write_lock_sticky: false,
                     custom_system_prompt: (!custom_prompt_text.is_empty()).then_some(custom_prompt_text),
-                    collab_mode: None,
+                    collab_mode: Some(collab_mode),
                 };
                 self.run_blocking(
                     cx,
@@ -724,6 +733,7 @@ impl Workbench {
                         .then_some(false),
                     custom_system_prompt: (custom_prompt_text != room.custom_system_prompt)
                         .then_some(custom_prompt_text),
+                    collab_mode: (collab_mode != room.collab_mode).then_some(collab_mode),
                     ..Default::default()
                 };
                 let member_patches: Vec<(Vendor, UpdateRoomMemberRequest)> = Vendor::ALL
@@ -1773,6 +1783,71 @@ impl Workbench {
                     )),
             );
 
+        let collab_mode = form.collab_mode;
+        let arbiter_on = Self::engine(cx).config_snapshot().arbiter.is_enabled();
+        let collab_desc = match collab_mode {
+            RoomCollabMode::Auto if arbiter_on => l.t(
+                "由裁判自动判断每轮走讨论、并行开发、顺序接力或单点回复，并支持直接止损与防返工。",
+                "Arbiter routes each turn automatically with direct stop-loss and anti-rework.",
+            ),
+            RoomCollabMode::Auto => l.t(
+                "裁判当前未开启（默认按并行讨论运行）；可在「设置 → 代理与登录」启用裁判，或随时在输入框手动切换模式。",
+                "Arbiter is currently off (falls back to parallel discuss); enable it in Settings → Agents & login or override in chat.",
+            ),
+            RoomCollabMode::Discuss => l.t(
+                "全员同时只读盲评出主意，不改文件。",
+                "All members brainstorm read-only in parallel with zero anchor bias.",
+            ),
+            RoomCollabMode::ParallelDev => l.t(
+                "全员同时写代码提速（聊天框左下角可随时切换）。",
+                "All members code concurrently (switchable anytime in the composer).",
+            ),
+            RoomCollabMode::SequentialDev => l.t(
+                "逐个排队接力修改，后者可见前者最新产出。",
+                "Members code turn-by-turn so later peers see earlier edits.",
+            ),
+        };
+        let set_collab = |m: RoomCollabMode| {
+            move |wb: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if let Some(f) = wb.form_mut() {
+                    f.collab_mode = m;
+                }
+                cx.notify();
+            }
+        };
+        let collab_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(field_label(l.t("协作模式", "Collaboration mode")))
+            .child(
+                div().flex().child(
+                    segmented()
+                        .child(
+                            segment("modal-collab-auto", l.t("自动（裁判）", "Auto (Arbiter)"), collab_mode == RoomCollabMode::Auto)
+                                .on_click(cx.listener(set_collab(RoomCollabMode::Auto))),
+                        )
+                        .child(
+                            segment("modal-collab-discuss", l.t("并行讨论", "Discuss"), collab_mode == RoomCollabMode::Discuss)
+                                .on_click(cx.listener(set_collab(RoomCollabMode::Discuss))),
+                        )
+                        .child(
+                            segment("modal-collab-parallel", l.t("并行开发", "Parallel dev"), collab_mode == RoomCollabMode::ParallelDev)
+                                .on_click(cx.listener(set_collab(RoomCollabMode::ParallelDev))),
+                        )
+                        .child(
+                            segment("modal-collab-seq", l.t("顺序接力", "Sequential"), collab_mode == RoomCollabMode::SequentialDev)
+                                .on_click(cx.listener(set_collab(RoomCollabMode::SequentialDev))),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().FAINT))
+                    .child(collab_desc),
+            );
+
         let auto = form.auto_chat;
         let auto_block = div()
             .flex()
@@ -1999,6 +2074,7 @@ impl Workbench {
             .when_some(trust_block, |d, b| d.child(b))
             .child(div().flex().flex_col().gap(px(6.)).child(members_header).child(members))
             .child(prompt_block)
+            .child(collab_block)
             .child(div().flex().flex_col().gap(px(8.)).child(field_label(l.t("自动互聊", "Auto-chat"))).child(auto_block));
 
         if editing {

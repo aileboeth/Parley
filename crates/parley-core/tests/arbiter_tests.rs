@@ -1,0 +1,1609 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use parley_core::arbiter::{
+    arbiter_cwd_path, arbiter_secret_path, build_agy_arbiter_argv, build_codex_arbiter_argv,
+    build_curl_arbiter_argv, build_entry_prompt, build_handoff_prompt, build_stop_loss_prompt,
+    clear_arbiter_api_key, dpapi_protect, dpapi_unprotect, extract_json_object,
+    has_arbiter_api_key, load_arbiter_api_key, parse_entry_decision, parse_handoff_decision,
+    parse_stop_loss_decision, save_arbiter_api_key, scrub_arbiter_text, test_arbiter_connection,
+    ArbiterFuture, ArbiterService, ArbiterTestRequest, ClaudeArbiterRequest,
+    ClaudeArbiterTransport, EntryAction, EntryDecision, EntrySnapshot, HandoffAction,
+    HandoffSnapshot, InflightAction, InflightTurnSummary, MockArbiterTransport,
+    RecentMessageSummary, StopLossSnapshot,
+};
+use parley_core::config::{
+    default_agy_auto_rollover_ratio, default_claude_autocompact_tokens, ArbiterApiConfig,
+    ArbiterApiConfigUpdate, ArbiterApiProvider, ArbiterCliConfig, ArbiterCliConfigUpdate,
+    ArbiterConfig, ArbiterConfigUpdate, ArbiterMode, ParleyConfig,
+    CURRENT_GLOBAL_CONFIG_VERSION,
+};
+use parley_core::models::Vendor;
+use parley_core::rooms::models::{RoomCollabMode, RoomEditMode, RoomMessageStatus, RoomTurnMode};
+use parley_core::rooms::storage::{NewRoomRecord, RoomUpdateFields};
+use parley_core::storage::Storage;
+use parley_core::{ParleyError, Result};
+use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------
+// 1. Native context defaults & Arbiter config TOML roundtrip (zero plaintext key)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn native_context_defaults_and_config_roundtrip() {
+    assert_eq!(default_agy_auto_rollover_ratio(), 0.0);
+    assert_eq!(default_claude_autocompact_tokens(), 0);
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("parley-home");
+    let mut cfg = ParleyConfig::new(home.clone());
+    assert_eq!(cfg.agy_auto_rollover_ratio, 0.0);
+    assert_eq!(cfg.claude_autocompact_tokens, 0);
+    assert_eq!(cfg.arbiter.mode, ArbiterMode::Off);
+    assert_eq!(cfg.arbiter.timeout_sec, 15);
+    assert!(!cfg.arbiter.is_enabled());
+
+    // Saving default 0.0 must reload as 0.0 (must NOT be clamped up to 0.30).
+    cfg.save_global_overrides().unwrap();
+    let reloaded = ParleyConfig::new(home.clone());
+    assert_eq!(reloaded.agy_auto_rollover_ratio, 0.0);
+    assert_eq!(reloaded.arbiter.mode, ArbiterMode::Off);
+
+    // Explicit non-zero ratio is preserved; out-of-range positive values clamp to 0.30..=0.95.
+    cfg.agy_auto_rollover_ratio = 0.72;
+    cfg.save_global_overrides().unwrap();
+    let reloaded_nonzero = ParleyConfig::new(home.clone());
+    assert!((reloaded_nonzero.agy_auto_rollover_ratio - 0.72).abs() < 1e-4);
+
+    // Arbiter update with CLI + API settings + DPAPI secret.
+    let secret = "sk-parley-super-secret-key-98765";
+    let upd = ArbiterConfigUpdate {
+        mode: Some(ArbiterMode::Api),
+        timeout_sec: Some(20),
+        cli: Some(ArbiterCliConfigUpdate {
+            vendor: Some(Vendor::Claude),
+            model: Some("haiku".to_string()),
+            effort: Some("low".to_string()),
+        }),
+        api: Some(ArbiterApiConfigUpdate {
+            provider: Some(ArbiterApiProvider::Anthropic),
+            base_url: Some("https://api.anthropic.com/v1/".to_string()),
+            model: Some("claude-haiku-4-5".to_string()),
+            api_key: Some(secret.to_string()),
+        }),
+    };
+
+    // Debug output MUST redact api_key.
+    let dbg = format!("{upd:?}");
+    assert!(!dbg.contains(secret), "Debug leaked plaintext key: {dbg}");
+    assert!(dbg.contains("<redacted>"));
+
+    cfg.apply_arbiter_update(upd).unwrap();
+    cfg.save_global_overrides().unwrap();
+
+    // Global config.toml MUST NOT contain the plaintext API key.
+    let toml_text = std::fs::read_to_string(cfg.global_config_path()).unwrap();
+    assert!(
+        !toml_text.contains(secret),
+        "config.toml leaked plaintext API key!"
+    );
+    assert!(toml_text.contains("[arbiter]"));
+    assert!(toml_text.contains("mode = \"api\""));
+    assert!(toml_text.contains("provider = \"anthropic\""));
+
+    // Reload from disk and verify SettingsSnapshot exposes `has_api_key == true` with zero secret.
+    let reloaded2 = ParleyConfig::new(home.clone());
+    assert_eq!(reloaded2.arbiter.mode, ArbiterMode::Api);
+    assert_eq!(reloaded2.arbiter.timeout_sec, 20);
+    assert_eq!(reloaded2.arbiter.cli.vendor, Vendor::Claude);
+    assert_eq!(reloaded2.arbiter.cli.model, "haiku");
+    assert_eq!(reloaded2.arbiter.cli.effort, "low");
+    assert_eq!(reloaded2.arbiter.api.provider, ArbiterApiProvider::Anthropic);
+    assert_eq!(
+        reloaded2.arbiter.api.base_url,
+        "https://api.anthropic.com/v1"
+    );
+    assert_eq!(reloaded2.arbiter.api.model, "claude-haiku-4-5");
+
+    let snap = reloaded2.settings_snapshot();
+    assert!(snap.arbiter.has_api_key);
+    let snap_json = serde_json::to_string(&snap).unwrap();
+    assert!(!snap_json.contains(secret));
+
+    // Partial update with `api_key: None` preserves existing DPAPI secret.
+    let mut cfg3 = reloaded2;
+    cfg3.apply_arbiter_update(ArbiterConfigUpdate {
+        api: Some(ArbiterApiConfigUpdate {
+            model: Some("claude-haiku-4-5-20251001".to_string()),
+            api_key: None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(has_arbiter_api_key(&home));
+    assert_eq!(
+        load_arbiter_api_key(&home).unwrap().as_deref(),
+        Some(secret)
+    );
+
+    // Partial update with `api_key: Some("")` clears the DPAPI secret.
+    cfg3.apply_arbiter_update(ArbiterConfigUpdate {
+        api: Some(ArbiterApiConfigUpdate {
+            api_key: Some(String::new()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!has_arbiter_api_key(&home));
+    assert!(!cfg3.settings_snapshot().arbiter.has_api_key);
+    assert_eq!(load_arbiter_api_key(&home).unwrap(), None);
+}
+
+#[test]
+fn arbiter_cli_and_api_provider_presets() {
+    let claude = ArbiterCliConfig::default_for_vendor(Vendor::Claude);
+    assert_eq!(claude.model, "haiku");
+    assert_eq!(claude.effort, "low");
+
+    let codex = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+    assert_eq!(codex.model, "gpt-6-luna");
+    assert_eq!(codex.effort, "low");
+
+    let agy = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+    assert_eq!(agy.model, "gemini-4-carbon-low");
+    assert_eq!(agy.effort, "");
+
+    assert_eq!(
+        serde_json::to_string(&ArbiterApiProvider::OpenAiCompat).unwrap(),
+        "\"openai_compat\""
+    );
+    assert_eq!(
+        ArbiterApiProvider::from_str("openai_compat").unwrap(),
+        ArbiterApiProvider::OpenAiCompat
+    );
+    assert_eq!(
+        ArbiterApiProvider::from_str("gemini").unwrap(),
+        ArbiterApiProvider::Gemini
+    );
+    assert_eq!(
+        ArbiterApiProvider::from_str("anthropic").unwrap(),
+        ArbiterApiProvider::Anthropic
+    );
+    assert!(ArbiterApiProvider::from_str("unknown_vendor").is_err());
+
+    let clamped = ArbiterConfig {
+        timeout_sec: 1,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(clamped.timeout_sec, 3);
+    let clamped_hi = ArbiterConfig {
+        timeout_sec: 999,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(clamped_hi.timeout_sec, 60);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Windows DPAPI Encrypt / Decrypt & Atomic File Storage
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn dpapi_protect_unprotect_and_file_storage_roundtrip() {
+    let secret_str = "sk-proj-TestKey_2026_中文符号!@#$%^&*()";
+    let blob = dpapi_protect(secret_str.as_bytes()).unwrap();
+    assert!(!blob.is_empty());
+    assert_ne!(blob, secret_str.as_bytes());
+    // Raw ciphertext must not contain plaintext bytes.
+    assert!(
+        !blob
+            .windows(secret_str.len())
+            .any(|w| w == secret_str.as_bytes()),
+        "DPAPI ciphertext should not contain plaintext bytes"
+    );
+
+    let recovered = dpapi_unprotect(&blob).unwrap();
+    assert_eq!(recovered, secret_str.as_bytes());
+
+    // Tampered ciphertext must fail decryption.
+    let mut bad = blob.clone();
+    if let Some(last) = bad.last_mut() {
+        *last ^= 0xFF;
+    }
+    assert!(dpapi_unprotect(&bad).is_err());
+
+    // File-level save/load/clear under isolated temp PARLEY_HOME.
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("parley-dpapi");
+    assert!(!has_arbiter_api_key(&home));
+    assert_eq!(load_arbiter_api_key(&home).unwrap(), None);
+
+    save_arbiter_api_key(&home, secret_str).unwrap();
+    assert!(has_arbiter_api_key(&home));
+    let secret_file = arbiter_secret_path(&home);
+    assert!(secret_file.is_file());
+    let disk_bytes = std::fs::read(&secret_file).unwrap();
+    assert!(
+        !disk_bytes
+            .windows(secret_str.len())
+            .any(|w| w == secret_str.as_bytes()),
+        "arbiter-secret.dpapi must not store plaintext"
+    );
+    assert_eq!(
+        load_arbiter_api_key(&home).unwrap().as_deref(),
+        Some(secret_str)
+    );
+
+    // Overwrite atomically with a second key.
+    save_arbiter_api_key(&home, "sk-second-key").unwrap();
+    assert_eq!(
+        load_arbiter_api_key(&home).unwrap().as_deref(),
+        Some("sk-second-key")
+    );
+
+    // Control characters in API keys are rejected (prevents HTTP header injection).
+    let err = save_arbiter_api_key(&home, "sk-bad\r\nX-Injected: 1").unwrap_err();
+    assert!(matches!(err, ParleyError::InvalidInput(_)));
+
+    // Clear removes file cleanly.
+    assert!(clear_arbiter_api_key(&home).unwrap());
+    assert!(!clear_arbiter_api_key(&home).unwrap());
+    assert!(!has_arbiter_api_key(&home));
+    assert_eq!(load_arbiter_api_key(&home).unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------
+// 3. RoomCollabMode::Auto Model & SQLite DB Roundtrip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn room_collab_mode_auto_parse_serialize_and_db_roundtrip() {
+    assert_eq!(RoomCollabMode::default(), RoomCollabMode::Discuss);
+    assert_eq!(RoomCollabMode::Auto.as_str(), "auto");
+    assert!(RoomCollabMode::Auto.is_auto());
+    assert!(!RoomCollabMode::Auto.allows_write());
+    assert!(!RoomCollabMode::Discuss.is_auto());
+
+    assert_eq!(RoomCollabMode::from_str("auto").unwrap(), RoomCollabMode::Auto);
+    assert_eq!(RoomCollabMode::from_str("ARBITER").unwrap(), RoomCollabMode::Auto);
+    assert_eq!(RoomCollabMode::from_str("smart").unwrap(), RoomCollabMode::Auto);
+    assert_eq!(RoomCollabMode::from_str("discuss").unwrap(), RoomCollabMode::Discuss);
+    assert_eq!(
+        RoomCollabMode::from_str("parallel_dev").unwrap(),
+        RoomCollabMode::ParallelDev
+    );
+    assert_eq!(
+        RoomCollabMode::from_str("sequential_dev").unwrap(),
+        RoomCollabMode::SequentialDev
+    );
+    assert!(RoomCollabMode::from_str("invalid_mode").is_err());
+
+    let ser = serde_json::to_string(&RoomCollabMode::Auto).unwrap();
+    assert_eq!(ser, "\"auto\"");
+    let de: RoomCollabMode = serde_json::from_str(&ser).unwrap();
+    assert_eq!(de, RoomCollabMode::Auto);
+
+    let tmp = TempDir::new().unwrap();
+    let storage = Storage::open(
+        tmp.path().join("data").join("parley.db"),
+        tmp.path().join("data").join("jobs"),
+    )
+    .unwrap();
+
+    let created = storage
+        .create_room(
+            &NewRoomRecord {
+                room_id: "rm_auto_1".to_string(),
+                title: "Auto Room".to_string(),
+                repo_path: String::new(),
+                base_branch: String::new(),
+                edit_mode: RoomEditMode::Isolated,
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: 3,
+                write_lock_sticky: false,
+                custom_system_prompt: String::new(),
+                title_is_default: false,
+                collab_mode: RoomCollabMode::Auto,
+            },
+            &Vendor::ALL,
+        )
+        .unwrap();
+    assert_eq!(created.collab_mode, RoomCollabMode::Auto);
+
+    let fetched = storage.get_room("rm_auto_1").unwrap().unwrap();
+    assert_eq!(fetched.collab_mode, RoomCollabMode::Auto);
+
+    let listed = storage.list_rooms(false, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].collab_mode, RoomCollabMode::Auto);
+
+    let updated = storage
+        .update_room(
+            "rm_auto_1",
+            &RoomUpdateFields {
+                collab_mode: Some(RoomCollabMode::SequentialDev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.collab_mode, RoomCollabMode::SequentialDev);
+
+    let back_to_auto = storage
+        .update_room(
+            "rm_auto_1",
+            &RoomUpdateFields {
+                collab_mode: Some(RoomCollabMode::Auto),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(back_to_auto.collab_mode, RoomCollabMode::Auto);
+
+    // Existing legacy rooms (created before `collab_mode` column existed) default to Discuss.
+    let legacy_tmp = TempDir::new().unwrap();
+    let legacy_db = legacy_tmp.path().join("data").join("parley.db");
+    let legacy_storage = Storage::open(legacy_db.clone(), legacy_tmp.path().join("data").join("jobs")).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute(
+            "INSERT INTO rooms (room_id, title, repo_path, base_branch, edit_mode, auto_chat_enabled, auto_chat_max_rounds, write_lock_sticky, archived, created_at, updated_at, last_message_at)
+             VALUES ('rm_legacy', 'Legacy Room', '', '', 'isolated', 0, 3, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '')",
+            [],
+        )
+        .unwrap();
+    }
+    legacy_storage.ensure_room_ux_columns().unwrap();
+    let legacy_room = legacy_storage.get_room("rm_legacy").unwrap().unwrap();
+    assert_eq!(legacy_room.collab_mode, RoomCollabMode::Discuss);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Resilient JSON Extraction & Decision Parsing / Fallbacks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extract_json_object_handles_fences_prose_and_escaped_braces() {
+    assert!(extract_json_object("").is_none());
+    assert!(extract_json_object("just plain text without json").is_none());
+
+    let direct = extract_json_object("\u{feff}  {\"action\":\"discuss\"}  ").unwrap();
+    assert_eq!(direct["action"], "discuss");
+
+    let fenced = "Here is my decision:\n```json\n{\"action\":\"single\",\"targets\":[\"claude\"],\"reason\":\"Keep {braces} inside string\"}\n```\nThanks!";
+    let parsed = extract_json_object(fenced).unwrap();
+    assert_eq!(parsed["action"], "single");
+    assert_eq!(parsed["reason"], "Keep {braces} inside string");
+
+    let multi = "Ignore earlier draft {\"action\":\"discuss\"} -> final:\n{\"action\":\"parallel_dev\",\"targets\":[\"claude\",\"codex\"]}";
+    let last = extract_json_object(multi).unwrap();
+    assert_eq!(last["action"], "parallel_dev");
+}
+
+#[test]
+fn entry_decision_parser_validation_and_fallback() {
+    let snap = EntrySnapshot {
+        room_id: "rm_1".to_string(),
+        room_title: "Feature".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "Stop old task and implement login".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![InflightTurnSummary {
+            vendor: Vendor::Codex,
+            msg_id: 12,
+            mode: RoomTurnMode::Readonly,
+            elapsed_sec: 18,
+            prompt_excerpt: "Old exploration".to_string(),
+            recent_steps: vec!["Read foo.rs".to_string()],
+            partial_output: String::new(),
+        }],
+        recent_messages: vec![],
+    };
+
+    let raw = r#"```json
+    {
+      "action": "parallel_dev",
+      "targets": ["@Claude", "codex", "agy", "claude"],
+      "inflight_actions": {
+        "codex": "cancel_and_restart",
+        "claude": "cancel_and_restart"
+      },
+      "focus_notes": {
+        "claude": "Focus on UI form",
+        "agy": "Disabled vendor ignored"
+      },
+      "reason": "Both can build in parallel worktrees"
+    }
+    ```"#;
+
+    let dec = parse_entry_decision(raw, &snap).unwrap();
+    assert_eq!(dec.action, EntryAction::ParallelDev);
+    assert!(dec.allows_write());
+    assert_eq!(dec.effective_collab_mode(), RoomCollabMode::ParallelDev);
+    // Disabled `agy` and duplicate `claude` stripped.
+    assert_eq!(dec.targets, vec![Vendor::Claude, Vendor::Codex]);
+    // Only actually in-flight `codex` kept in inflight_actions.
+    assert_eq!(dec.inflight_actions.len(), 1);
+    assert_eq!(
+        dec.inflight_actions.get(&Vendor::Codex),
+        Some(&InflightAction::CancelAndRestart)
+    );
+    // Disabled `agy` stripped from focus_notes.
+    assert_eq!(dec.focus_notes.len(), 1);
+    assert_eq!(
+        dec.focus_notes.get(&Vendor::Claude).map(String::as_str),
+        Some("Focus on UI form")
+    );
+
+    // Pure-discussion room (has_repo=false) downgrades ParallelDev -> Discuss.
+    let mut no_repo_snap = snap.clone();
+    no_repo_snap.has_repo = false;
+    let downgraded = parse_entry_decision(raw, &no_repo_snap).unwrap();
+    assert_eq!(downgraded.action, EntryAction::Discuss);
+    assert!(!downgraded.allows_write());
+
+    // Single action truncates targets to 1 and respects allow_write.
+    let single_raw =
+        r#"{"action":"single","targets":["codex","claude"],"allow_write":true,"reason":"one"}"#;
+    let single = parse_entry_decision(single_raw, &snap).unwrap();
+    assert_eq!(single.action, EntryAction::Single);
+    assert_eq!(single.targets, vec![Vendor::Codex]);
+    assert!(single.allows_write());
+
+    // Malformed reply fails parse; fallback stays read-only with empty inflight_actions.
+    assert!(parse_entry_decision("not json at all", &snap).is_err());
+    let fb = EntryDecision::fallback(&snap, "timeout");
+    assert_eq!(fb.action, EntryAction::Discuss);
+    assert!(!fb.allows_write());
+    assert!(fb.inflight_actions.is_empty());
+    assert_eq!(fb.targets, vec![Vendor::Claude, Vendor::Codex]);
+}
+
+#[test]
+fn stop_loss_and_handoff_decision_parsers_enforce_safety_bounds() {
+    let sl_snap = StopLossSnapshot {
+        room_id: "rm_2".to_string(),
+        trigger_vendor: Vendor::Claude,
+        trigger_msg_id: 40,
+        trigger_has_choice_block: true,
+        trigger_content_excerpt: "Choose option A or B before proceeding".to_string(),
+        inflight_siblings: vec![InflightTurnSummary {
+            vendor: Vendor::Agy,
+            msg_id: 41,
+            mode: RoomTurnMode::Write,
+            elapsed_sec: 22,
+            prompt_excerpt: "Implement feature".to_string(),
+            recent_steps: vec!["Editing main.rs".to_string()],
+            partial_output: String::new(),
+        }],
+        user_message_excerpt: "Implement feature".to_string(),
+    };
+
+    // Attempt to cancel trigger_vendor (`claude`) + non-running (`codex`) + valid sibling (`agy`).
+    let sl = parse_stop_loss_decision(
+        r#"{"cancel_vendors":["claude","codex","agy","agy"],"reason":"Waiting on user choice"}"#,
+        &sl_snap,
+    )
+    .unwrap();
+    assert_eq!(sl.cancel_vendors, vec![Vendor::Agy]);
+    assert_eq!(sl.reason, "Waiting on user choice");
+
+    // Missing cancel_vendors array must fail rather than silently passing.
+    assert!(parse_stop_loss_decision(r#"{"reason":"oops"}"#, &sl_snap).is_err());
+
+    // Handoff targeting quota-blocked Claude safely downgrades to Done.
+    let ho_snap = HandoffSnapshot {
+        room_id: "rm_2".to_string(),
+        has_repo: true,
+        collab_mode: RoomCollabMode::Auto,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+        current_round: 1,
+        max_rounds: 3,
+        user_message_excerpt: "Fix bug".to_string(),
+        batch_messages: vec![RecentMessageSummary {
+            msg_id: 50,
+            sender: "codex".to_string(),
+            mode: RoomTurnMode::Write,
+            status: RoomMessageStatus::Done,
+            content_excerpt: "Fixed tests, @claude please review".to_string(),
+            mentions: vec![Vendor::Claude],
+            has_choice_block: false,
+            changed_files: vec!["src/lib.rs".to_string()],
+        }],
+        recent_messages: vec![],
+        blocked_vendors: vec![Vendor::Claude],
+    };
+
+    let blocked = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","focus_note":"Review diff","reason":"Need review"}"#,
+        &ho_snap,
+    )
+    .unwrap();
+    assert_eq!(blocked.decision, HandoffAction::Done);
+    assert_eq!(blocked.next_vendor, None);
+    assert_eq!(blocked.blocked_target, Some(Vendor::Claude));
+
+    // Valid handoff to non-blocked vendor succeeds.
+    let allowed = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"agy","focus_note":"Run UI check only","reason":"Verify UI"}"#,
+        &ho_snap,
+    )
+    .unwrap();
+    assert_eq!(allowed.decision, HandoffAction::Handoff);
+    assert_eq!(allowed.next_vendor, Some(Vendor::Agy));
+    assert_eq!(allowed.blocked_target, None);
+    assert_eq!(allowed.focus_note, "Run UI check only");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Prompt Construction (Concise, Zero-Tool, UTF-8 Safe Truncation)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prompt_builders_include_constraints_and_truncate_utf8_cleanly() {
+    let long_cjk = "测试中文内容".repeat(300);
+    let entry_snap = EntrySnapshot {
+        room_id: "rm_p".to_string(),
+        room_title: "测试群聊".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+        user_message: long_cjk.clone(),
+        explicit_targets: vec![Vendor::Codex],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let (sys_e, usr_e) = build_entry_prompt(&entry_snap);
+    assert!(sys_e.contains("Do NOT use any tools"));
+    assert!(sys_e.contains("cancel_and_restart"));
+    assert!(usr_e.contains("claude, codex, agy"));
+    assert!(usr_e.contains('…'));
+
+    let sl_snap = StopLossSnapshot {
+        room_id: "rm_p".to_string(),
+        trigger_vendor: Vendor::Claude,
+        trigger_msg_id: 10,
+        trigger_has_choice_block: true,
+        trigger_content_excerpt: long_cjk.clone(),
+        inflight_siblings: vec![],
+        user_message_excerpt: "hi".to_string(),
+    };
+    let (sys_s, usr_s) = build_stop_loss_prompt(&sl_snap);
+    assert!(sys_s.contains("cancel_vendors"));
+    assert!(usr_s.contains("has_choice_block=true"));
+
+    let ho_snap = HandoffSnapshot {
+        room_id: "rm_p".to_string(),
+        has_repo: true,
+        collab_mode: RoomCollabMode::Auto,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        current_round: 1,
+        max_rounds: 3,
+        user_message_excerpt: long_cjk,
+        batch_messages: vec![],
+        recent_messages: vec![],
+        blocked_vendors: vec![Vendor::Claude],
+    };
+    let (sys_h, usr_h) = build_handoff_prompt(&ho_snap);
+    assert!(sys_h.contains("ANTI-REWORK"));
+    assert!(usr_h.contains("Blocked vendors (cannot select): claude"));
+}
+
+// ---------------------------------------------------------------------------
+// 6. ArbiterService: Mock Transport, Timeout Fallback, 1-Permit CLI Gate
+// ---------------------------------------------------------------------------
+
+struct StaticMockTransport {
+    reply: String,
+    delay: Duration,
+}
+
+impl MockArbiterTransport for StaticMockTransport {
+    fn complete<'a>(
+        &'a self,
+        _system_prompt: String,
+        _user_prompt: String,
+        _timeout: Duration,
+    ) -> ArbiterFuture<'a, Result<String>> {
+        let reply = self.reply.clone();
+        let delay = self.delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(reply)
+        })
+    }
+}
+
+struct CountingClaudeTransport {
+    active: Arc<AtomicUsize>,
+    max_seen: Arc<AtomicUsize>,
+    seen_reqs: Arc<Mutex<Vec<ClaudeArbiterRequest>>>,
+    delay: Duration,
+}
+
+impl ClaudeArbiterTransport for CountingClaudeTransport {
+    fn run_arbiter_turn<'a>(
+        &'a self,
+        req: ClaudeArbiterRequest,
+    ) -> ArbiterFuture<'a, Result<String>> {
+        let active = self.active.clone();
+        let max_seen = self.max_seen.clone();
+        let seen_reqs = self.seen_reqs.clone();
+        let delay = self.delay;
+        Box::pin(async move {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_seen.fetch_max(cur, Ordering::SeqCst);
+            // Scratch dir must exist and be empty.
+            assert!(req.scratch_dir.is_dir());
+            assert_eq!(std::fs::read_dir(&req.scratch_dir).unwrap().count(), 0);
+            seen_reqs.lock().unwrap().push(req);
+            tokio::time::sleep(delay).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(r#"{"action":"single","targets":["claude"],"allow_write":false,"reason":"Claude PTY arbiter ok"}"#.to_string())
+        })
+    }
+}
+
+#[tokio::test]
+async fn arbiter_service_mock_success_fallback_and_cli_single_permit_serialization() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ParleyConfig::new(tmp.path().join("home"));
+    cfg.arbiter.mode = ArbiterMode::Cli;
+    cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Claude);
+    cfg.arbiter.timeout_sec = 3;
+    let shared_cfg = Arc::new(RwLock::new(cfg));
+
+    let entry_snap = EntrySnapshot {
+        room_id: "rm_s".to_string(),
+        room_title: "Test".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "Explain parser".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+
+    // 1. Valid mock reply -> used_fallback == false (also verifies futures are `Send` inside `tokio::spawn`).
+    let svc = ArbiterService::with_mock_transport(
+        shared_cfg.clone(),
+        Arc::new(StaticMockTransport {
+            reply: r#"{"action":"single","targets":["codex"],"allow_write":false,"reason":"quick answer"}"#.to_string(),
+            delay: Duration::ZERO,
+        }),
+    );
+    let svc_spawn = svc.clone();
+    let snap_spawn = entry_snap.clone();
+    let out = tokio::spawn(async move { svc_spawn.decide_entry(&snap_spawn).await })
+        .await
+        .unwrap();
+    assert!(!out.meta.used_fallback);
+    assert_eq!(out.decision.action, EntryAction::Single);
+    assert_eq!(out.decision.targets, vec![Vendor::Codex]);
+
+    // 2. Malformed mock reply -> safe fallback.
+    svc.set_mock_transport(Some(Arc::new(StaticMockTransport {
+        reply: "oops not json".to_string(),
+        delay: Duration::ZERO,
+    })));
+    let fb = svc.decide_entry(&entry_snap).await;
+    assert!(fb.meta.used_fallback);
+    assert!(fb.meta.error.is_some());
+    assert_eq!(fb.decision.action, EntryAction::Discuss);
+
+    // 3. Dedicated 1-permit CLI semaphore strictly serializes two concurrent Claude PTY arbiter calls
+    //    and reuses a single stable empty `<parley_home>/data/arbiter-cwd` directory (sweeping any
+    //    stale Codex `-o` temp file from an earlier crash).
+    let home_dir = tmp.path().join("home");
+    let expected_cwd = arbiter_cwd_path(&home_dir);
+    std::fs::create_dir_all(&expected_cwd).unwrap();
+    std::fs::write(expected_cwd.join("arbiter_last_stale.txt"), "stale").unwrap();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let seen_reqs = Arc::new(Mutex::new(Vec::new()));
+    let cli_svc = ArbiterService::new(
+        shared_cfg.clone(),
+        Some(Arc::new(CountingClaudeTransport {
+            active: active.clone(),
+            max_seen: max_seen.clone(),
+            seen_reqs: seen_reqs.clone(),
+            delay: Duration::from_millis(80),
+        })),
+    );
+    assert_eq!(cli_svc.arbiter_semaphore().available_permits(), 1);
+
+    let (o1, o2) = tokio::join!(
+        cli_svc.decide_entry(&entry_snap),
+        cli_svc.decide_entry(&entry_snap)
+    );
+    assert!(!o1.meta.used_fallback);
+    assert!(!o2.meta.used_fallback);
+    assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    let reqs = seen_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].model, "haiku");
+    assert_eq!(reqs[0].effort, "low");
+    // Both turns must share the single stable `<parley_home>/data/arbiter-cwd` directory,
+    // never creating per-call random UUID `arbiter-scratch/<uuid>` directories.
+    assert_eq!(reqs[0].scratch_dir, expected_cwd);
+    assert_eq!(reqs[1].scratch_dir, expected_cwd);
+    assert!(reqs[0].cancel.is_some());
+    assert!(expected_cwd.is_dir());
+    assert_eq!(std::fs::read_dir(&expected_cwd).unwrap().count(), 0);
+    assert!(!home_dir.join("data").join("arbiter-scratch").exists());
+
+    // 4. Without ClaudeArbiterTransport attached, Claude CLI arbiter NEVER spawns `claude -p` and safely falls back.
+    let no_transport_svc = ArbiterService::new(shared_cfg, None);
+    let no_tr_out = no_transport_svc.decide_entry(&entry_snap).await;
+    assert!(no_tr_out.meta.used_fallback);
+    assert!(no_tr_out
+        .meta
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("Claude interactive PTY arbiter transport"));
+}
+
+// ---------------------------------------------------------------------------
+// 7. External HTTP API Client (OpenAI-compat, Gemini, Anthropic) via Local Mock Server
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CapturedHttpReq {
+    request_line: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+fn spawn_single_http_mock(
+    status_line: &'static str,
+    response_body: String,
+) -> (u16, Arc<Mutex<Option<CapturedHttpReq>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(None));
+    let cap_clone = captured.clone();
+
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr_text = String::from_utf8_lossy(&raw[..pos]);
+                                for line in hdr_text.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if let Some(end) = header_end {
+                let hdr_text = String::from_utf8_lossy(&raw[..end - 4]);
+                let mut lines = hdr_text.lines();
+                let request_line = lines.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let body = String::from_utf8_lossy(&raw[end..]).to_string();
+                *cap_clone.lock().unwrap() = Some(CapturedHttpReq {
+                    request_line,
+                    headers,
+                    body,
+                });
+            }
+
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (port, captured)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn external_api_client_supports_openai_gemini_anthropic_and_test_connection() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("api-home");
+
+    // 1. OpenAI-compatible
+    let (port_oai, cap_oai) = spawn_single_http_mock(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#.to_string(),
+    );
+    let oai_cfg = ArbiterConfig {
+        mode: ArbiterMode::Api,
+        api: ArbiterApiConfig {
+            provider: ArbiterApiProvider::OpenAiCompat,
+            base_url: format!("http://127.0.0.1:{port_oai}/v1"),
+            model: "gpt-4o-mini".to_string(),
+        },
+        timeout_sec: 10,
+        ..Default::default()
+    };
+    let oai_res = test_arbiter_connection(&home, &oai_cfg, Some("sk-oai-test"), None, None, None).await;
+    assert!(oai_res.ok, "OpenAI test failed: {oai_res:?}");
+    let req_oai = cap_oai.lock().unwrap().clone().unwrap();
+    assert!(req_oai.request_line.starts_with("POST /v1/chat/completions "));
+    assert_eq!(
+        req_oai.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-oai-test")
+    );
+    assert!(req_oai.body.contains("\"gpt-4o-mini\""));
+
+    // 2. Gemini (verifies `x-goog-api-key`, `maxOutputTokens: 2048`, `thinkingBudget: 0` on
+    //    `gemini-2.5-flash`, and skipping `thought: true` parts)
+    let (port_gem, cap_gem) = spawn_single_http_mock(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking..."},{"text":"{\"ok\":true}"}]}}]}"#.to_string(),
+    );
+    let gem_cfg = ArbiterConfig {
+        mode: ArbiterMode::Api,
+        api: ArbiterApiConfig {
+            provider: ArbiterApiProvider::Gemini,
+            base_url: format!("http://127.0.0.1:{port_gem}/v1beta"),
+            model: "gemini-2.5-flash".to_string(),
+        },
+        timeout_sec: 10,
+        ..Default::default()
+    };
+    let gem_res = test_arbiter_connection(&home, &gem_cfg, Some("AIza-test-key"), None, None, None).await;
+    assert!(gem_res.ok, "Gemini test failed: {gem_res:?}");
+    let req_gem = cap_gem.lock().unwrap().clone().unwrap();
+    assert!(req_gem
+        .request_line
+        .starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent "));
+    assert_eq!(
+        req_gem.headers.get("x-goog-api-key").map(String::as_str),
+        Some("AIza-test-key")
+    );
+    assert!(!req_gem.request_line.contains("AIza-test-key"));
+    assert_eq!(gem_res.raw_reply_excerpt, "{\"ok\":true}");
+    let gem_body: serde_json::Value = serde_json::from_str(&req_gem.body).unwrap();
+    assert_eq!(gem_body["generationConfig"]["maxOutputTokens"], 2048);
+    assert_eq!(
+        gem_body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+
+    // 2b. Non-flash Gemini model (`gemini-2.5-pro`) raises `maxOutputTokens` to 2048 without
+    //     sending `thinkingBudget: 0` (which `gemini-2.5-pro` rejects).
+    let (port_gem_pro, cap_gem_pro) = spawn_single_http_mock(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"{\"ok\":true}"}]}}]}"#.to_string(),
+    );
+    let gem_pro_cfg = ArbiterConfig {
+        mode: ArbiterMode::Api,
+        api: ArbiterApiConfig {
+            provider: ArbiterApiProvider::Gemini,
+            base_url: format!("http://127.0.0.1:{port_gem_pro}/v1beta"),
+            model: "gemini-2.5-pro".to_string(),
+        },
+        timeout_sec: 10,
+        ..Default::default()
+    };
+    let gem_pro_res =
+        test_arbiter_connection(&home, &gem_pro_cfg, Some("AIza-test-key"), None, None, None).await;
+    assert!(gem_pro_res.ok, "Gemini pro test failed: {gem_pro_res:?}");
+    let req_gem_pro = cap_gem_pro.lock().unwrap().clone().unwrap();
+    let gem_pro_body: serde_json::Value = serde_json::from_str(&req_gem_pro.body).unwrap();
+    assert_eq!(gem_pro_body["generationConfig"]["maxOutputTokens"], 2048);
+    assert!(gem_pro_body["generationConfig"].get("thinkingConfig").is_none());
+
+    // 2c. Malformed API URL with `?key=...` never leaks query secret in `parse_api_url` errors.
+    let bad_url_cfg = ArbiterConfig {
+        mode: ArbiterMode::Api,
+        api: ArbiterApiConfig {
+            provider: ArbiterApiProvider::Gemini,
+            base_url: "generativelanguage.googleapis.com/v1beta?key=AIzaQueryMustNotLeak"
+                .to_string(),
+            model: "gemini-2.5-flash".to_string(),
+        },
+        timeout_sec: 10,
+        ..Default::default()
+    };
+    let bad_url_res =
+        test_arbiter_connection(&home, &bad_url_cfg, Some("AIza-other"), None, None, None).await;
+    assert!(!bad_url_res.ok);
+    assert!(
+        !bad_url_res.message.contains("AIzaQueryMustNotLeak"),
+        "query secret leaked in parse_api_url error: {}",
+        bad_url_res.message
+    );
+    assert!(!bad_url_res.message.contains("?key="));
+
+    // 3. Anthropic (verifies `x-api-key` and `anthropic-version`, plus DPAPI key load via ArbiterService)
+    save_arbiter_api_key(&home, "sk-ant-dpapi-secret").unwrap();
+    let (port_ant, cap_ant) = spawn_single_http_mock(
+        "200 OK",
+        r#"{"content":[{"type":"text","text":"{\"ok\":true}"}]}"#.to_string(),
+    );
+    let mut parley_cfg = ParleyConfig::new(home.clone());
+    parley_cfg.arbiter = ArbiterConfig {
+        mode: ArbiterMode::Api,
+        api: ArbiterApiConfig {
+            provider: ArbiterApiProvider::Anthropic,
+            base_url: format!("http://127.0.0.1:{port_ant}/v1"),
+            model: "claude-haiku-4-5".to_string(),
+        },
+        timeout_sec: 10,
+        ..Default::default()
+    };
+    let svc = ArbiterService::new(Arc::new(RwLock::new(parley_cfg)), None);
+    let ant_res = svc.test_connection(None).await;
+    assert!(ant_res.ok, "Anthropic test failed: {ant_res:?}");
+    let req_ant = cap_ant.lock().unwrap().clone().unwrap();
+    assert!(req_ant.request_line.starts_with("POST /v1/messages "));
+    assert_eq!(
+        req_ant.headers.get("x-api-key").map(String::as_str),
+        Some("sk-ant-dpapi-secret")
+    );
+    assert_eq!(
+        req_ant.headers.get("anthropic-version").map(String::as_str),
+        Some("2023-06-01")
+    );
+
+    // 4. HTTP 401 whose upstream JSON echoes the submitted API key returns ok=false with `<redacted>` (never leaks api_key).
+    let (port_err, _) = spawn_single_http_mock(
+        "401 Unauthorized",
+        r#"{"error":{"message":"Incorrect API key provided: sk-secret-must-not-leak. You can find your API key in settings."}}"#.to_string(),
+    );
+    let err_res = svc
+        .test_connection(Some(ArbiterTestRequest {
+            mode: Some(ArbiterMode::Api),
+            api: Some(ArbiterApiConfig {
+                provider: ArbiterApiProvider::OpenAiCompat,
+                base_url: format!("http://127.0.0.1:{port_err}/v1"),
+                model: "gpt-4o-mini".to_string(),
+            }),
+            api_key: Some("sk-secret-must-not-leak".to_string()),
+            ..Default::default()
+        }))
+        .await;
+    assert!(!err_res.ok);
+    assert!(err_res.message.contains("HTTP 401"));
+    assert!(err_res.message.contains("Incorrect API key provided"));
+    assert!(
+        err_res.message.contains("<redacted>"),
+        "expected echoed key to be replaced with <redacted>, got: {}",
+        err_res.message
+    );
+    assert!(
+        !err_res.message.contains("sk-secret-must-not-leak"),
+        "echoed API key leaked in error message: {}",
+        err_res.message
+    );
+
+    // 5. Raw non-JSON HTTP 400 echoing the key near the truncation boundary also scrubs before truncating.
+    let (port_err_raw, _) = spawn_single_http_mock(
+        "400 Bad Request",
+        format!("{}sk-secret-must-not-leak trailing", "x".repeat(170)),
+    );
+    let raw_err_res = svc
+        .test_connection(Some(ArbiterTestRequest {
+            mode: Some(ArbiterMode::Api),
+            api: Some(ArbiterApiConfig {
+                provider: ArbiterApiProvider::OpenAiCompat,
+                base_url: format!("http://127.0.0.1:{port_err_raw}/v1"),
+                model: "gpt-4o-mini".to_string(),
+            }),
+            api_key: Some("sk-secret-must-not-leak".to_string()),
+            ..Default::default()
+        }))
+        .await;
+    assert!(!raw_err_res.ok);
+    assert!(raw_err_res.message.contains("HTTP 400"));
+    assert!(
+        !raw_err_res.message.contains("sk-secret"),
+        "half-truncated API key leaked: {}",
+        raw_err_res.message
+    );
+
+    // Verify ArbiterTestRequest Debug redacts api_key as well.
+    let req_dbg = format!(
+        "{:?}",
+        ArbiterTestRequest {
+            api_key: Some("sk-secret-must-not-leak".to_string()),
+            ..Default::default()
+        }
+    );
+    assert!(!req_dbg.contains("sk-secret-must-not-leak"));
+    assert!(req_dbg.contains("<redacted>"));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Audit Fix Regression Tests (Config Migration, Vendor/Provider Reset,
+//    Semaphore Teardown Lifetime, CLI Flags, Scrubbing, JSON & Decision Guards)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn config_version_v2_migrates_legacy_agy_rollover_and_resets_vendor_provider_defaults() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Legacy unversioned config.toml with old default 0.85 migrates to 0.0 (native).
+    let legacy_home = tmp.path().join("legacy-085");
+    std::fs::create_dir_all(&legacy_home).unwrap();
+    std::fs::write(
+        legacy_home.join("config.toml"),
+        "[runtime]\nagy_auto_rollover_ratio = 0.85\n",
+    )
+    .unwrap();
+    let migrated = ParleyConfig::new(legacy_home.clone());
+    assert_eq!(migrated.agy_auto_rollover_ratio, 0.0);
+
+    // 1b. Legacy config_version = 1 with 0.8505 (within 1e-3) also migrates to 0.0.
+    let legacy_v1 = tmp.path().join("legacy-v1");
+    std::fs::create_dir_all(&legacy_v1).unwrap();
+    std::fs::write(
+        legacy_v1.join("config.toml"),
+        "[runtime]\nconfig_version = 1\nagy_auto_rollover_ratio = 0.8505\n",
+    )
+    .unwrap();
+    assert_eq!(ParleyConfig::new(legacy_v1).agy_auto_rollover_ratio, 0.0);
+
+    // 1c. Legacy config.toml with explicit non-0.85 ratio (e.g. 0.72) is preserved.
+    let legacy_custom = tmp.path().join("legacy-custom");
+    std::fs::create_dir_all(&legacy_custom).unwrap();
+    std::fs::write(
+        legacy_custom.join("config.toml"),
+        "[runtime]\nagy_auto_rollover_ratio = 0.72\n",
+    )
+    .unwrap();
+    assert!((ParleyConfig::new(legacy_custom).agy_auto_rollover_ratio - 0.72).abs() < 1e-4);
+
+    // 1d. Saving writes `config_version = 2` under `[runtime]`, and an explicit 0.85 in a v2
+    //     config is preserved without re-migrating.
+    let v2_home = tmp.path().join("v2-home");
+    let mut v2_cfg = ParleyConfig::new(v2_home.clone());
+    v2_cfg.agy_auto_rollover_ratio = 0.85;
+    v2_cfg.save_global_overrides().unwrap();
+    let v2_toml = std::fs::read_to_string(v2_cfg.global_config_path()).unwrap();
+    assert!(
+        v2_toml.contains(&format!(
+            "config_version = {CURRENT_GLOBAL_CONFIG_VERSION}"
+        )),
+        "expected config_version = {CURRENT_GLOBAL_CONFIG_VERSION} in config.toml:\n{v2_toml}"
+    );
+    let v2_reloaded = ParleyConfig::new(v2_home);
+    assert!((v2_reloaded.agy_auto_rollover_ratio - 0.85).abs() < 1e-4);
+
+    // 2. Switching `arbiter.cli.vendor` / `arbiter.api.provider` in `apply_arbiter_update` resets
+    //    stale cross-vendor models and URLs to the new vendor/provider defaults.
+    let mut cfg = ParleyConfig::new(tmp.path().join("switch-update"));
+    assert_eq!(cfg.arbiter.cli.vendor, Vendor::Agy);
+    assert_eq!(cfg.arbiter.cli.model, "gemini-4-carbon-low");
+
+    cfg.apply_arbiter_update(ArbiterConfigUpdate {
+        cli: Some(ArbiterCliConfigUpdate {
+            vendor: Some(Vendor::Claude),
+            model: None,
+            effort: None,
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.arbiter.cli, ArbiterCliConfig::default_for_vendor(Vendor::Claude));
+
+    // Explicit model with new vendor resets stale Claude effort ("low") to Agy default ("").
+    cfg.apply_arbiter_update(ArbiterConfigUpdate {
+        cli: Some(ArbiterCliConfigUpdate {
+            vendor: Some(Vendor::Agy),
+            model: Some("gemini-4-neon-xhigh".to_string()),
+            effort: None,
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.arbiter.cli.vendor, Vendor::Agy);
+    assert_eq!(cfg.arbiter.cli.model, "gemini-4-neon-xhigh");
+    assert_eq!(cfg.arbiter.cli.effort, "");
+
+    // Switch API provider with omitted base_url/model -> resets to Gemini defaults.
+    cfg.apply_arbiter_update(ArbiterConfigUpdate {
+        api: Some(ArbiterApiConfigUpdate {
+            provider: Some(ArbiterApiProvider::Gemini),
+            base_url: None,
+            model: None,
+            api_key: None,
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        cfg.arbiter.api,
+        ArbiterApiConfig::default_for_provider(ArbiterApiProvider::Gemini)
+    );
+
+    // Switch API provider while carrying stale built-in defaults of another provider -> resets!
+    cfg.apply_arbiter_update(ArbiterConfigUpdate {
+        api: Some(ArbiterApiConfigUpdate {
+            provider: Some(ArbiterApiProvider::Anthropic),
+            base_url: Some(ArbiterApiProvider::Gemini.default_base_url().to_string()),
+            model: Some(ArbiterApiProvider::Gemini.default_model().to_string()),
+            api_key: None,
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        cfg.arbiter.api,
+        ArbiterApiConfig::default_for_provider(ArbiterApiProvider::Anthropic)
+    );
+
+    // Switch API provider with explicit custom URL/model -> applies custom overrides.
+    cfg.apply_arbiter_update(ArbiterConfigUpdate {
+        api: Some(ArbiterApiConfigUpdate {
+            provider: Some(ArbiterApiProvider::OpenAiCompat),
+            base_url: Some("https://relay.example.com/v1/".to_string()),
+            model: Some("my-custom-fast".to_string()),
+            api_key: None,
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.arbiter.api.provider, ArbiterApiProvider::OpenAiCompat);
+    assert_eq!(cfg.arbiter.api.base_url, "https://relay.example.com/v1");
+    assert_eq!(cfg.arbiter.api.model, "my-custom-fast");
+
+    // 3. Same vendor/provider reset applies in `load_global_overrides` for partial config.toml.
+    let partial_home = tmp.path().join("partial-toml");
+    std::fs::create_dir_all(&partial_home).unwrap();
+    std::fs::write(
+        partial_home.join("config.toml"),
+        "[arbiter]\nmode = \"cli\"\n\n[arbiter.cli]\nvendor = \"codex\"\n\n[arbiter.api]\nprovider = \"gemini\"\n",
+    )
+    .unwrap();
+    let partial_loaded = ParleyConfig::new(partial_home);
+    assert_eq!(
+        partial_loaded.arbiter.cli,
+        ArbiterCliConfig::default_for_vendor(Vendor::Codex)
+    );
+    assert_eq!(
+        partial_loaded.arbiter.api,
+        ArbiterApiConfig::default_for_provider(ArbiterApiProvider::Gemini)
+    );
+
+    let stale_toml_home = tmp.path().join("stale-toml");
+    std::fs::create_dir_all(&stale_toml_home).unwrap();
+    std::fs::write(
+        stale_toml_home.join("config.toml"),
+        "[arbiter.api]\nprovider = \"anthropic\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-4o-mini\"\n",
+    )
+    .unwrap();
+    let stale_loaded = ParleyConfig::new(stale_toml_home);
+    assert_eq!(
+        stale_loaded.arbiter.api,
+        ArbiterApiConfig::default_for_provider(ArbiterApiProvider::Anthropic)
+    );
+}
+
+#[tokio::test]
+async fn cli_arbiter_holds_semaphore_through_cancel_teardown_and_shares_sem_in_test_connection() {
+    struct SlowTeardownClaudeTransport {
+        active: Arc<AtomicUsize>,
+        max_seen: Arc<AtomicUsize>,
+        saw_cancel: Arc<AtomicBool>,
+        first_teardown_done: Arc<AtomicBool>,
+        second_started_after_teardown: Arc<AtomicBool>,
+        call_no: Arc<AtomicUsize>,
+    }
+
+    impl ClaudeArbiterTransport for SlowTeardownClaudeTransport {
+        fn run_arbiter_turn<'a>(
+            &'a self,
+            req: ClaudeArbiterRequest,
+        ) -> ArbiterFuture<'a, Result<String>> {
+            let active = self.active.clone();
+            let max_seen = self.max_seen.clone();
+            let saw_cancel = self.saw_cancel.clone();
+            let first_teardown_done = self.first_teardown_done.clone();
+            let second_started_after_teardown = self.second_started_after_teardown.clone();
+            let idx = self.call_no.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(cur, Ordering::SeqCst);
+                if idx == 0 {
+                    // Wait until caller timeout/drop flips `req.cancel`, then simulate slow
+                    // child teardown + `pool.shutdown_all()` (250ms).
+                    let cancel = req.cancel.expect("ClaudeArbiterRequest must pass cancel flag");
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while !cancel.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    saw_cancel.store(cancel.load(Ordering::SeqCst), Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    first_teardown_done.store(true, Ordering::SeqCst);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Err(ParleyError::Runner("cancelled".into()))
+                } else {
+                    second_started_after_teardown
+                        .store(first_teardown_done.load(Ordering::SeqCst), Ordering::SeqCst);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(r#"{"ok":true}"#.to_string())
+                }
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("sem-home");
+    let mut cfg = ParleyConfig::new(home.clone());
+    cfg.arbiter.mode = ArbiterMode::Cli;
+    cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Claude);
+    cfg.arbiter.timeout_sec = 5;
+    let arb_cfg = cfg.arbiter.clone();
+    let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let first_teardown_done = Arc::new(AtomicBool::new(false));
+    let second_started_after_teardown = Arc::new(AtomicBool::new(false));
+
+    let transport: Arc<dyn ClaudeArbiterTransport> = Arc::new(SlowTeardownClaudeTransport {
+        active: active.clone(),
+        max_seen: max_seen.clone(),
+        saw_cancel: saw_cancel.clone(),
+        first_teardown_done: first_teardown_done.clone(),
+        second_started_after_teardown: second_started_after_teardown.clone(),
+        call_no: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let svc = ArbiterService::new(shared_cfg, Some(transport.clone()));
+    let entry_snap = EntrySnapshot {
+        room_id: "rm_sem".to_string(),
+        room_title: "Sem".to_string(),
+        has_repo: false,
+        is_git_repo: false,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude],
+        user_message: "hello".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+
+    // Abort/drop the first decide_entry mid-flight (simulating timeout / stop_room cancellation).
+    let timed_out = tokio::time::timeout(Duration::from_millis(80), svc.decide_entry(&entry_snap))
+        .await
+        .is_err();
+    assert!(timed_out);
+
+    // Permit MUST stay held (0 available) while slow teardown is still running!
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        saw_cancel.load(Ordering::SeqCst),
+        "dropping decide_entry must flip ClaudeArbiterRequest.cancel immediately"
+    );
+    assert!(
+        !first_teardown_done.load(Ordering::SeqCst),
+        "first teardown should still be in progress"
+    );
+    assert_eq!(
+        svc.arbiter_semaphore().available_permits(),
+        0,
+        "arbiter_sem permit MUST NOT be released early before child teardown completes!"
+    );
+
+    // A concurrent standalone `test_arbiter_connection` sharing `svc.arbiter_semaphore()` must
+    // block until the first call's teardown completes, keeping max concurrency strictly == 1.
+    let shared_sem = svc.arbiter_semaphore();
+    let test_res = test_arbiter_connection(
+        &home,
+        &arb_cfg,
+        None,
+        Some(&transport),
+        Some(&cfg),
+        Some(&shared_sem),
+    )
+    .await;
+    assert!(test_res.ok, "second call should succeed after teardown: {test_res:?}");
+    assert!(
+        second_started_after_teardown.load(Ordering::SeqCst),
+        "second CLI arbiter call started BEFORE first teardown finished!"
+    );
+    assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    assert_eq!(svc.arbiter_semaphore().available_permits(), 1);
+}
+
+#[test]
+fn codex_agy_and_curl_arbiter_argv_hardening_and_secret_scrubbing() {
+    // 1. Codex CLI arbiter disables hooks, desktop notify, and mcp_servers.
+    let codex_cfg = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+    let codex_argv = build_codex_arbiter_argv(
+        "codex.exe".to_string(),
+        &codex_cfg,
+        Path::new("C:\\tmp\\arbiter_last_123.txt"),
+        "Return strict JSON",
+    )
+    .unwrap();
+    assert!(
+        codex_argv.windows(2).any(|w| w == ["--disable", "hooks"]),
+        "missing --disable hooks: {codex_argv:?}"
+    );
+    assert!(
+        codex_argv.windows(2).any(|w| w == ["-c", "notify=[]"]),
+        "missing -c notify=[]: {codex_argv:?}"
+    );
+    assert!(
+        codex_argv.windows(2).any(|w| w == ["-c", "mcp_servers={}"]),
+        "missing -c mcp_servers={{}}: {codex_argv:?}"
+    );
+    assert!(codex_argv.iter().any(|a| a == "--ephemeral"));
+
+    // 2. Agy CLI arbiter aligns `--print-timeout` with `remaining` (no 5s floor) and enables `--sandbox`.
+    let agy_cfg = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+    let agy_argv_2s =
+        build_agy_arbiter_argv("agy.exe".to_string(), &agy_cfg, Duration::from_secs(2));
+    assert!(
+        agy_argv_2s.windows(2).any(|w| w == ["--print-timeout", "2s"]),
+        "expected aligned 2s print-timeout: {agy_argv_2s:?}"
+    );
+    assert!(
+        agy_argv_2s.iter().any(|a| a == "--sandbox"),
+        "missing --sandbox on agy arbiter argv: {agy_argv_2s:?}"
+    );
+    assert!(agy_argv_2s.windows(2).any(|w| w == ["--mode", "plan"]));
+    assert!(agy_argv_2s.iter().any(|a| a == "--disable-slash-commands"));
+
+    let agy_argv_subsec =
+        build_agy_arbiter_argv("agy.exe".to_string(), &agy_cfg, Duration::from_millis(500));
+    assert!(agy_argv_subsec
+        .windows(2)
+        .any(|w| w == ["--print-timeout", "1s"]));
+
+    // 3. Curl SOCKS5 fallback enforces `--max-filesize 1048576` and `-K -`.
+    let curl_argv = build_curl_arbiter_argv(Path::new("curl.exe"), Duration::from_secs(8));
+    assert!(curl_argv
+        .windows(2)
+        .any(|w| w == ["--max-filesize", "1048576"]));
+    assert!(curl_argv.windows(2).any(|w| w == ["-K", "-"]));
+    assert!(curl_argv
+        .windows(2)
+        .any(|w| w == ["--write-out", r"\n%{http_code}"]));
+
+    // 4. Secret scrubbing removes proxy userinfo, query secrets, and API keys.
+    let raw_err = "curl: (5) Unsupported proxy syntax in 'socks5://proxyuser:ProxyPassSecret999@127.0.0.1:1080' calling https://generativelanguage.googleapis.com/v1beta/m?key=AIzaQuerySecret&alt=json with sk-api-key-999";
+    let scrubbed = scrub_arbiter_text(raw_err, Some("sk-api-key-999"));
+    assert!(!scrubbed.contains("ProxyPassSecret999"), "proxy pass leaked: {scrubbed}");
+    assert!(!scrubbed.contains("proxyuser"), "proxy user leaked: {scrubbed}");
+    assert!(!scrubbed.contains("AIzaQuerySecret"), "query key leaked: {scrubbed}");
+    assert!(!scrubbed.contains("sk-api-key-999"), "api key leaked: {scrubbed}");
+    assert!(scrubbed.contains("socks5://<redacted>@127.0.0.1:1080"));
+    assert!(scrubbed.contains("?key=<redacted>&alt=json"));
+}
+
+#[test]
+fn resilient_json_extraction_and_schema_key_selection() {
+    // 1. Leading prose with unmatched `{` resumes scanning at subsequent `{`.
+    let stray_open = "User quoted fn foo() { so route to Claude:\n{\"action\":\"single\",\"targets\":[\"claude\"],\"reason\":\"ok\"}";
+    let val = extract_json_object(stray_open).expect("must recover JSON after stray `{`");
+    assert_eq!(val["action"], "single");
+
+    // 2. Trailing prose with `{}` does not shadow the decision object.
+    let trailing_empty = "{\"action\":\"single\",\"targets\":[\"claude\"],\"reason\":\"ok\"}\nNote: focus_notes is {}.";
+    let val2 = extract_json_object(trailing_empty).expect("must skip trailing `{}`");
+    assert_eq!(val2["action"], "single");
+
+    // 3. Decision parsers prefer the last valid JSON object containing their expected schema key
+    //    even when trailing prose contains another non-empty JSON object.
+    let entry_snap = EntrySnapshot {
+        room_id: "rm_j".to_string(),
+        room_title: "JSON".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "fix".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let entry_raw = "Leading { fn bar() {\n{\"action\":\"single\",\"targets\":[\"codex\"],\"allow_write\":true,\"reason\":\"ok\"}\nDebug metadata: {\"ignored\":true} and {}";
+    let entry_dec = parse_entry_decision(entry_raw, &entry_snap).unwrap();
+    assert_eq!(entry_dec.action, EntryAction::Single);
+    assert_eq!(entry_dec.targets, vec![Vendor::Codex]);
+    assert!(entry_dec.allows_write());
+
+    let sl_snap = StopLossSnapshot {
+        room_id: "rm_j".to_string(),
+        trigger_vendor: Vendor::Claude,
+        trigger_msg_id: 1,
+        trigger_has_choice_block: true,
+        trigger_content_excerpt: "Pick A or B".to_string(),
+        inflight_siblings: vec![InflightTurnSummary {
+            vendor: Vendor::Agy,
+            msg_id: 2,
+            mode: RoomTurnMode::Readonly,
+            elapsed_sec: 5,
+            prompt_excerpt: "p".to_string(),
+            recent_steps: vec![],
+            partial_output: String::new(),
+        }],
+        user_message_excerpt: "u".to_string(),
+    };
+    let sl_raw = "Quote { \"unclosed\n{\"cancel_vendors\":[\"agy\"],\"reason\":\"redundant\"}\nExtra: {\"foo\":1}";
+    let sl_dec = parse_stop_loss_decision(sl_raw, &sl_snap).unwrap();
+    assert_eq!(sl_dec.cancel_vendors, vec![Vendor::Agy]);
+
+    let ho_snap = HandoffSnapshot {
+        room_id: "rm_j".to_string(),
+        has_repo: true,
+        collab_mode: RoomCollabMode::Auto,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        current_round: 1,
+        max_rounds: 3,
+        user_message_excerpt: "u".to_string(),
+        batch_messages: vec![],
+        recent_messages: vec![],
+        blocked_vendors: vec![],
+    };
+    let ho_raw = "Note: if (ok) {\n{\"decision\":\"handoff\",\"next_vendor\":\"codex\",\"focus_note\":\"run tests\",\"reason\":\"verify\"}\nTrailing: {\"note\":\"done\"}";
+    let ho_dec = parse_handoff_decision(ho_raw, &ho_snap).unwrap();
+    assert_eq!(ho_dec.decision, HandoffAction::Handoff);
+    assert_eq!(ho_dec.next_vendor, Some(Vendor::Codex));
+}
+
+#[test]
+fn entry_explicit_targets_hard_constraint_and_handoff_blocked_target_and_unlimited_rounds() {
+    // 1. Entry prompt instructs preserving explicit targets.
+    let snap_single_explicit = EntrySnapshot {
+        room_id: "rm_ex".to_string(),
+        room_title: "Explicit".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "@Codex fix this bug".to_string(),
+        explicit_targets: vec![Vendor::Codex, Vendor::Agy], // Agy disabled -> filtered to [Codex]
+        inflight_turns: vec![InflightTurnSummary {
+            vendor: Vendor::Codex,
+            msg_id: 7,
+            mode: RoomTurnMode::Readonly,
+            elapsed_sec: 10,
+            prompt_excerpt: "old".to_string(),
+            recent_steps: vec![],
+            partial_output: String::new(),
+        }],
+        recent_messages: vec![],
+    };
+    let (sys_e, _) = build_entry_prompt(&snap_single_explicit);
+    assert!(
+        sys_e.contains("Explicit @mentions/targets") && sys_e.contains("MUST preserve"),
+        "entry prompt must instruct preserving explicit_targets: {sys_e}"
+    );
+
+    // LLM attempts to substitute Claude and `keep_and_skip` Codex -> parser enforces Codex
+    // and upgrades `keep_and_skip` -> `keep_and_queue`.
+    let dec = parse_entry_decision(
+        r#"{"action":"single","targets":["claude"],"allow_write":true,"inflight_actions":{"codex":"keep_and_skip"},"reason":"reroute"}"#,
+        &snap_single_explicit,
+    )
+    .unwrap();
+    assert_eq!(dec.targets, vec![Vendor::Codex]);
+    assert_eq!(
+        dec.inflight_actions.get(&Vendor::Codex),
+        Some(&InflightAction::KeepAndQueue)
+    );
+
+    // 2. Multiple explicit targets while LLM returns `single` -> preserves ALL explicit targets
+    //    and upgrades `single` to `Discuss` (readonly) or `SequentialDev` (allow_write).
+    let mut snap_multi_explicit = snap_single_explicit.clone();
+    snap_multi_explicit.explicit_targets = vec![Vendor::Claude, Vendor::Codex];
+    let dec_ro = parse_entry_decision(
+        r#"{"action":"single","targets":["claude"],"allow_write":false,"reason":"compare"}"#,
+        &snap_multi_explicit,
+    )
+    .unwrap();
+    assert_eq!(dec_ro.targets, vec![Vendor::Claude, Vendor::Codex]);
+    assert_eq!(dec_ro.action, EntryAction::Discuss);
+    assert!(!dec_ro.allows_write());
+
+    let dec_rw = parse_entry_decision(
+        r#"{"action":"single","targets":["claude"],"allow_write":true,"reason":"implement"}"#,
+        &snap_multi_explicit,
+    )
+    .unwrap();
+    assert_eq!(dec_rw.targets, vec![Vendor::Claude, Vendor::Codex]);
+    assert_eq!(dec_rw.action, EntryAction::SequentialDev);
+    assert!(dec_rw.allows_write());
+
+    // 3. HandoffDecision.blocked_target distinguishes blocked target vs disabled/done, and
+    //    `build_handoff_prompt` formats `max_rounds == 0` as `unlimited` (never `round X/0`).
+    let ho_unlim = HandoffSnapshot {
+        room_id: "rm_u".to_string(),
+        has_repo: true,
+        collab_mode: RoomCollabMode::Auto,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        current_round: 2,
+        max_rounds: 0,
+        user_message_excerpt: "keep going".to_string(),
+        batch_messages: vec![],
+        recent_messages: vec![],
+        blocked_vendors: vec![Vendor::Claude],
+    };
+    let (_, usr_h) = build_handoff_prompt(&ho_unlim);
+    assert!(
+        usr_h.contains("round 2 (unlimited)"),
+        "expected unlimited round format, got:\n{usr_h}"
+    );
+    assert!(!usr_h.contains("round 2/0"), "must never emit round 2/0");
+
+    // Blocked enabled vendor -> Done + blocked_target = Some(Claude).
+    let blocked = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","reason":"need claude"}"#,
+        &ho_unlim,
+    )
+    .unwrap();
+    assert_eq!(blocked.decision, HandoffAction::Done);
+    assert_eq!(blocked.next_vendor, None);
+    assert_eq!(blocked.blocked_target, Some(Vendor::Claude));
+
+    // Disabled vendor -> Done + blocked_target = None.
+    let disabled = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"agy","reason":"try disabled"}"#,
+        &ho_unlim,
+    )
+    .unwrap();
+    assert_eq!(disabled.decision, HandoffAction::Done);
+    assert_eq!(disabled.next_vendor, None);
+    assert_eq!(disabled.blocked_target, None);
+
+    // Explicit Done/AskUser while Claude is blocked -> blocked_target = None (no false quota pause).
+    let legit_done = parse_handoff_decision(
+        r#"{"decision":"done","reason":"already answered"}"#,
+        &ho_unlim,
+    )
+    .unwrap();
+    assert_eq!(legit_done.decision, HandoffAction::Done);
+    assert_eq!(legit_done.blocked_target, None);
+}

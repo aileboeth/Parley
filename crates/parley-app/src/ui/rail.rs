@@ -346,6 +346,20 @@ impl Workbench {
                     Lang::Zh => format!("{} 正在回复…", names.join("、")),
                     Lang::En => format!("{} replying…", names.join(", ")),
                 }))
+        } else if self.is_room_arbiter_routing(&r.room_id) {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w(px(0.))
+                .text_color(c(theme::p().BLUE_INK))
+                .child(live_dot())
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(l.t("裁判正在规划调度…", "Arbiter routing…")),
+                )
         } else {
             let preview = self.cached_room_preview(r);
             div().min_w(px(0.)).truncate().child(preview)

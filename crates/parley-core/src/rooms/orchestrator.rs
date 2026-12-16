@@ -1,21 +1,24 @@
 //! Multi-AI group chat room engine, incremental cache-preserving sync, and auto-chat orchestrator.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedSemaphorePermit,
-    RwLock as AsyncRwLock, Semaphore,
+    Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore,
 };
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
+use crate::arbiter::{
+    EntryAction, EntrySnapshot, HandoffAction, HandoffSnapshot, InflightAction,
+    InflightTurnSummary, RecentMessageSummary, StopLossSnapshot,
+};
 use crate::config::{
     normalize_path, repo_config_trust, repo_slug, strip_verbatim_prefix, to_posix_string,
     ClaudeExecutionMode, ParleyConfig, RepoConfig,
@@ -23,7 +26,7 @@ use crate::config::{
 use crate::diff_parser::parse_unified_diff;
 use crate::engine::{
     build_write_extra_allowed_cmds, format_turn_timeout_error_for_engine,
-    resolve_effective_req_timeout_sec, EngineInner, ParleyEngine,
+    resolve_effective_req_timeout_sec, ParleyEngine,
 };
 use crate::error::{ParleyError, Result};
 use crate::events::{parse_room_stream_line, RoomStreamChunk};
@@ -53,8 +56,8 @@ use crate::rooms::models::{
     SendRoomMessageRequest, SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
-    build_room_turn_prompt_v2, contains_choice_block, resolve_auto_chat_targets,
-    resolve_user_targets, RoomStateFingerprint, RoomTurnPromptV2Input,
+    blank_markdown_non_prose, build_room_turn_prompt_v2, contains_choice_block,
+    resolve_auto_chat_targets, resolve_user_targets, RoomStateFingerprint, RoomTurnPromptV2Input,
 };
 use crate::rooms::storage::{
     NewRoomMessage, NewRoomRecord, RoomMemberUpdateFields, RoomMessageFinish, RoomUpdateFields,
@@ -80,9 +83,19 @@ pub const CLAUDE_IDLE_COMPACT_UNTIL_MIN: i64 = 58;
 pub const CLAUDE_CACHE_TTL_MIN: i64 = 60;
 /// Auto-relay stops handing turns to Claude once its five-hour quota reaches this share (user, 12-14).
 pub const AUTO_CHAT_CLAUDE_QUOTA_BRAKE: f64 = 0.90;
-/// Maximum number of local Claude CLI processes allowed to execute concurrently per engine
-/// (shared across all rooms, turns, jobs, and compactions).
-pub const MAX_CONCURRENT_CLAUDE_EXECUTIONS: usize = 3;
+/// Maximum number of local `Claude` + `Codex` worker processes allowed to execute concurrently
+/// per engine (shared across all rooms, turns, jobs, and compactions). Combined with the
+/// dedicated 1-slot arbiter gate, total concurrent `Claude + Codex` processes stay strictly `<= 4`.
+/// `Vendor::Agy` is unconstrained so native Antigravity subagents run freely.
+pub const MAX_CONCURRENT_RESTRICTED_WORKERS: usize = 3;
+/// Backward-compatible alias for [`MAX_CONCURRENT_RESTRICTED_WORKERS`].
+pub const MAX_CONCURRENT_CLAUDE_EXECUTIONS: usize = MAX_CONCURRENT_RESTRICTED_WORKERS;
+
+/// True for vendors subject to the shared 3-worker execution semaphore (`Claude` and `Codex`).
+/// `Vendor::Agy` is never gated by this semaphore.
+pub const fn is_restricted_concurrency_vendor(vendor: Vendor) -> bool {
+    matches!(vendor, Vendor::Claude | Vendor::Codex)
+}
 
 /// Minutes since the member's native session was last used, if known.
 pub(crate) fn member_idle_minutes(
@@ -112,18 +125,6 @@ pub(crate) fn claude_needs_idle_compact(
         })
 }
 
-/// True when resuming a Claude member's session would rewrite a large context into an expired
-/// prompt cache, so the next turn should start a fresh session with a room handoff instead.
-pub(crate) fn claude_resume_would_be_cold(
-    m: &RoomMemberRecord,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    m.vendor == Vendor::Claude
-        && !m.native_session_id.is_empty()
-        && m.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS
-        && member_idle_minutes(m, now).is_some_and(|mins| mins >= CLAUDE_CACHE_TTL_MIN)
-}
-
 /// Identifies one idle period of a member's session for the idle-compaction sweep.
 fn idle_attempt_key(m: &RoomMemberRecord) -> String {
     format!(
@@ -131,16 +132,6 @@ fn idle_attempt_key(m: &RoomMemberRecord) -> String {
         m.native_session_id,
         m.last_active_at.as_deref().unwrap_or(m.updated_at.as_str())
     )
-}
-
-/// True when a stored message error is a vendor rate-limit / usage-limit failure.
-pub(crate) fn is_rate_limit_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("rate limit reached")
-        || lower.contains("usage limit")
-        || lower.contains("you've hit your")
-        || lower.contains("hit your 5-hour limit")
-        || lower.contains("hit your weekly limit")
 }
 
 /// True when the latest Claude quota reading says auto-relay must not hand Claude another turn.
@@ -181,12 +172,228 @@ fn vendor_epoch_idx(vendor: Vendor) -> usize {
     }
 }
 
+/// Live metadata for an in-flight room turn, used to build `EntrySnapshot` / `StopLossSnapshot`.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveTurnMeta {
+    pub vendor: Vendor,
+    pub msg_id: i64,
+    pub mode: RoomTurnMode,
+    pub started_at: Instant,
+    pub prompt_excerpt: String,
+    pub streamed_buf: Option<Arc<Mutex<String>>>,
+}
+
+/// Mode-aware async lock for a shared working directory (Direct Git repo or plain folder):
+/// - `ReadShared`: multiple read-only turns share concurrently; mutually excludes both
+///   `ParallelWriteShared` and `ExclusiveWrite` (so a read-only baseline/revert never collides
+///   with or deletes files written by a concurrent `ParallelDev` writer).
+/// - `ParallelWriteShared`: multiple `ParallelDev` writers share concurrently; mutually excludes
+///   both `ReadShared` and `ExclusiveWrite`.
+/// - `ExclusiveWrite`: exclusive access for serial write turns, merges, reverts, and git aborts;
+///   mutually excludes all other modes.
+///
+/// 100% cancel-safe: dropping an in-flight `acquire()` future always cleans up `waiting_exclusive`
+/// and wakes waiting tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FolderLockMode {
+    ReadShared,
+    ParallelWriteShared,
+    ExclusiveWrite,
+}
+
+#[derive(Default)]
+struct FolderLockState {
+    readers: usize,
+    parallel_writers: usize,
+    exclusive: bool,
+    waiting_exclusive: usize,
+}
+
+pub(crate) struct FolderAccessLock {
+    state: Mutex<FolderLockState>,
+    notify: Notify,
+}
+
+pub(crate) struct FolderAccessGuard {
+    lock: Arc<FolderAccessLock>,
+    mode: FolderLockMode,
+}
+
+impl Drop for FolderAccessGuard {
+    fn drop(&mut self) {
+        let should_wake = {
+            let mut st = self.lock.state.lock().expect("folder lock state");
+            match self.mode {
+                FolderLockMode::ReadShared => {
+                    st.readers = st.readers.saturating_sub(1);
+                    st.readers == 0
+                }
+                FolderLockMode::ParallelWriteShared => {
+                    st.parallel_writers = st.parallel_writers.saturating_sub(1);
+                    st.parallel_writers == 0
+                }
+                FolderLockMode::ExclusiveWrite => {
+                    st.exclusive = false;
+                    true
+                }
+            }
+        };
+        if should_wake {
+            self.lock.notify.notify_waiters();
+        }
+    }
+}
+
+impl FolderAccessLock {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(FolderLockState::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn can_grant_locked(st: &FolderLockState, mode: FolderLockMode) -> bool {
+        match mode {
+            FolderLockMode::ReadShared => {
+                !st.exclusive && st.parallel_writers == 0 && st.waiting_exclusive == 0
+            }
+            FolderLockMode::ParallelWriteShared => {
+                !st.exclusive && st.readers == 0 && st.waiting_exclusive == 0
+            }
+            FolderLockMode::ExclusiveWrite => {
+                !st.exclusive && st.readers == 0 && st.parallel_writers == 0
+            }
+        }
+    }
+
+    pub fn try_acquire(self: &Arc<Self>, mode: FolderLockMode) -> Option<FolderAccessGuard> {
+        let mut st = self.state.lock().expect("folder lock state");
+        if !Self::can_grant_locked(&st, mode) {
+            return None;
+        }
+        match mode {
+            FolderLockMode::ReadShared => st.readers += 1,
+            FolderLockMode::ParallelWriteShared => st.parallel_writers += 1,
+            FolderLockMode::ExclusiveWrite => st.exclusive = true,
+        }
+        Some(FolderAccessGuard {
+            lock: self.clone(),
+            mode,
+        })
+    }
+
+    pub async fn acquire(self: &Arc<Self>, mode: FolderLockMode) -> FolderAccessGuard {
+        if let Some(guard) = self.try_acquire(mode) {
+            return guard;
+        }
+        struct ExclusiveWaitGuard {
+            lock: Arc<FolderAccessLock>,
+            armed: bool,
+        }
+        impl Drop for ExclusiveWaitGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.armed = false;
+                    let wake = {
+                        let mut st = self.lock.state.lock().expect("folder lock state");
+                        st.waiting_exclusive = st.waiting_exclusive.saturating_sub(1);
+                        st.waiting_exclusive == 0
+                    };
+                    if wake {
+                        self.lock.notify.notify_waiters();
+                    }
+                }
+            }
+        }
+
+        let mut excl_wait = if mode == FolderLockMode::ExclusiveWrite {
+            let mut st = self.state.lock().expect("folder lock state");
+            st.waiting_exclusive += 1;
+            Some(ExclusiveWaitGuard {
+                lock: self.clone(),
+                armed: true,
+            })
+        } else {
+            None
+        };
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut st = self.state.lock().expect("folder lock state");
+                if Self::can_grant_locked(&st, mode) {
+                    match mode {
+                        FolderLockMode::ReadShared => st.readers += 1,
+                        FolderLockMode::ParallelWriteShared => st.parallel_writers += 1,
+                        FolderLockMode::ExclusiveWrite => {
+                            st.exclusive = true;
+                            if let Some(ref mut g) = excl_wait {
+                                g.armed = false;
+                                st.waiting_exclusive = st.waiting_exclusive.saturating_sub(1);
+                            }
+                        }
+                    }
+                    return FolderAccessGuard {
+                        lock: self.clone(),
+                        mode,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn acquire_cancellable(
+        self: &Arc<Self>,
+        mode: FolderLockMode,
+        cancel: &AtomicBool,
+    ) -> Result<FolderAccessGuard> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ParleyError::Cancelled("Cancelled".to_string()));
+        }
+        if let Some(guard) = self.try_acquire(mode) {
+            return Ok(guard);
+        }
+        let fut = self.acquire(mode);
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                guard = &mut fut => {
+                    if cancel.load(Ordering::SeqCst) {
+                        drop(guard);
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                    return Ok(guard);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Per-room runtime coordinator for cancellation, auto-chat generations, and active turn tracking.
 pub(crate) struct RoomControl {
     pub generation: AtomicU64,
     pub active_orchestrations: AtomicUsize,
     pub auto_chat_round: AtomicU8,
-    pub active_cancels: Mutex<HashMap<i64, (Vendor, Arc<AtomicBool>)>>,
+    /// Active per-message cancel entries: `(vendor, cancel_flag, committing_terminal)`.
+    /// Once a turn enters `try_begin_commit_done`, `committing_terminal = true` prevents any late
+    /// `CancelAndRestart` or `decide_stop_loss` from attaching a cancel step to a `Done` card.
+    pub active_cancels: Mutex<HashMap<i64, (Vendor, Arc<AtomicBool>, bool)>>,
+    pub active_turn_meta: Mutex<HashMap<i64, ActiveTurnMeta>>,
+    /// Serializes per-room async `decide_entry` routing so concurrent sends never race out of order.
+    pub entry_route_lock: Arc<AsyncMutex<()>>,
+    /// Active in-flight `decide_entry` routing tasks keyed by `user_msg_id` so `stop_room`,
+    /// `delete_room`, and `shutdown_rooms` cancel routing immediately and report active count >= 1.
+    pub active_entry_routes: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Stop fence: replies with `msg_id <= stopped_through_msg_id` never enqueue auto-chat.
     pub stopped_through_msg_id: AtomicI64,
@@ -197,6 +404,9 @@ pub(crate) struct RoomControl {
     /// under an older epoch must never write its native session back (it cleans up any
     /// session it created instead), without disturbing sibling vendors.
     pub session_epochs: [AtomicU64; 3],
+    /// Positive `msg_id` of the turn currently holding `room:{room_id}:{vendor}` `member_lock`
+    /// (0 when idle), used to surface clear `等待 <Vendor> 完成上一轮 #<prev_msg_id>...` steps.
+    pub running_member_msg_ids: [AtomicI64; 3],
     /// Guard set during `delete_room` so concurrent sends/retries/updates cannot race DB/dir cleanup.
     pub deleting: AtomicBool,
 }
@@ -208,12 +418,114 @@ impl RoomControl {
             active_orchestrations: AtomicUsize::new(0),
             auto_chat_round: AtomicU8::new(0),
             active_cancels: Mutex::new(HashMap::new()),
+            active_turn_meta: Mutex::new(HashMap::new()),
+            entry_route_lock: Arc::new(AsyncMutex::new(())),
+            active_entry_routes: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             stopped_through_msg_id: AtomicI64::new(0),
             pending_handoffs: Mutex::new(HashMap::new()),
             session_epochs: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            running_member_msg_ids: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
             deleting: AtomicBool::new(false),
         }
+    }
+
+    pub fn register_active_turn_meta(
+        &self,
+        msg_id: i64,
+        vendor: Vendor,
+        mode: RoomTurnMode,
+        prompt_excerpt: String,
+    ) {
+        self.active_turn_meta
+            .lock()
+            .expect("active_turn_meta lock")
+            .insert(
+                msg_id,
+                ActiveTurnMeta {
+                    vendor,
+                    msg_id,
+                    mode,
+                    started_at: Instant::now(),
+                    prompt_excerpt,
+                    streamed_buf: None,
+                },
+            );
+    }
+
+    pub fn attach_turn_stream_buf(&self, msg_id: i64, buf: Arc<Mutex<String>>) {
+        if let Some(meta) = self
+            .active_turn_meta
+            .lock()
+            .expect("active_turn_meta lock")
+            .get_mut(&msg_id)
+        {
+            meta.streamed_buf = Some(buf);
+        }
+    }
+
+    pub fn snapshot_active_turns(&self, exclude_msg_id: Option<i64>) -> Vec<ActiveTurnMeta> {
+        let mut out: Vec<ActiveTurnMeta> = self
+            .active_turn_meta
+            .lock()
+            .expect("active_turn_meta lock")
+            .values()
+            .filter(|m| m.msg_id > 0 && Some(m.msg_id) != exclude_msg_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.msg_id);
+        out
+    }
+
+    pub fn running_member_msg_id(&self, vendor: Vendor) -> Option<i64> {
+        let id = self.running_member_msg_ids[vendor_epoch_idx(vendor)].load(Ordering::SeqCst);
+        (id > 0).then_some(id)
+    }
+
+    pub fn set_running_member_msg_id(&self, vendor: Vendor, msg_id: i64) {
+        self.running_member_msg_ids[vendor_epoch_idx(vendor)].store(msg_id, Ordering::SeqCst);
+    }
+
+    pub fn clear_running_member_msg_id(&self, vendor: Vendor, msg_id: i64) {
+        let _ = self.running_member_msg_ids[vendor_epoch_idx(vendor)].compare_exchange(
+            msg_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    pub fn earliest_other_vendor_msg_id(&self, vendor: Vendor, exclude_msg_id: i64) -> Option<i64> {
+        self.active_cancels
+            .lock()
+            .expect("active_cancels lock")
+            .iter()
+            .filter_map(|(&id, (v, _, _))| {
+                if *v == vendor && id > 0 && id != exclude_msg_id {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .min()
+    }
+
+    pub fn active_vendor_msg_ids_before(&self, vendor: Vendor, before_msg_id: i64) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .active_cancels
+            .lock()
+            .expect("active_cancels lock")
+            .iter()
+            .filter_map(|(&id, (v, _, committing))| {
+                if *v == vendor && id > 0 && id < before_msg_id && !*committing {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn is_deleting(&self) -> bool {
@@ -257,10 +569,17 @@ impl RoomControl {
     }
 
     pub fn active_run_count(&self) -> usize {
-        self.active_cancels
+        let msg_runs = self
+            .active_cancels
             .lock()
             .expect("active_cancels lock")
-            .len()
+            .len();
+        let entry_routes = self
+            .active_entry_routes
+            .lock()
+            .expect("active_entry_routes lock")
+            .len();
+        msg_runs + entry_routes
     }
 
     pub fn has_active_vendor_run(&self, vendor: Vendor) -> bool {
@@ -268,7 +587,31 @@ impl RoomControl {
             .lock()
             .expect("active_cancels lock")
             .values()
-            .any(|(v, _)| *v == vendor)
+            .any(|(v, _, _)| *v == vendor)
+    }
+
+    pub fn has_active_entry_route(&self) -> bool {
+        !self
+            .active_entry_routes
+            .lock()
+            .expect("active_entry_routes lock")
+            .is_empty()
+    }
+
+    pub fn register_entry_route(&self, user_msg_id: i64) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.active_entry_routes
+            .lock()
+            .expect("active_entry_routes lock")
+            .insert(user_msg_id, flag.clone());
+        flag
+    }
+
+    pub fn unregister_entry_route(&self, user_msg_id: i64) {
+        self.active_entry_routes
+            .lock()
+            .expect("active_entry_routes lock")
+            .remove(&user_msg_id);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -278,18 +621,30 @@ impl RoomControl {
     pub fn cancel_all_runs(&self) -> usize {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.auto_chat_round.store(0, Ordering::SeqCst);
-        let flags = self.active_cancels.lock().expect("active_cancels lock");
-        let count = flags.len();
-        for (_, flag) in flags.values() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        count
+        let msg_count = {
+            let flags = self.active_cancels.lock().expect("active_cancels lock");
+            for (_, flag, _) in flags.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            flags.len()
+        };
+        let route_count = {
+            let routes = self
+                .active_entry_routes
+                .lock()
+                .expect("active_entry_routes lock");
+            for flag in routes.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            routes.len()
+        };
+        msg_count + route_count
     }
 
     pub fn cancel_vendor_runs(&self, vendor: Vendor) -> usize {
         let flags = self.active_cancels.lock().expect("active_cancels lock");
         let mut count = 0usize;
-        for (v, flag) in flags.values() {
+        for (v, flag, _) in flags.values() {
             if *v == vendor {
                 flag.store(true, Ordering::SeqCst);
                 count += 1;
@@ -300,11 +655,50 @@ impl RoomControl {
 
     pub fn cancel_message_run(&self, msg_id: i64) -> bool {
         let flags = self.active_cancels.lock().expect("active_cancels lock");
-        if let Some((_, flag)) = flags.get(&msg_id) {
+        if let Some((_, flag, _)) = flags.get(&msg_id) {
             flag.store(true, Ordering::SeqCst);
             true
         } else {
             false
+        }
+    }
+
+    /// Atomically cancel `msg_id` ONLY if it has not yet started committing a terminal status
+    /// (`Done`/`Error`) and was not already cancelled. Eliminates TOCTOU between arbiter
+    /// `CancelAndRestart` / `decide_stop_loss` and a sibling finishing `Done`.
+    pub fn try_cancel_active_msg_run(&self, msg_id: i64) -> bool {
+        let flags = self.active_cancels.lock().expect("active_cancels lock");
+        if let Some((_, flag, committing)) = flags.get(&msg_id) {
+            if *committing {
+                return false;
+            }
+            !flag.swap(true, Ordering::SeqCst)
+        } else {
+            false
+        }
+    }
+
+    /// Atomically transition a running turn into committing `Done` iff no cancel won the race.
+    /// Returns `false` if a cancel flag was already set (caller must persist `Cancelled` instead).
+    pub fn try_begin_commit_done(&self, msg_id: i64) -> bool {
+        let mut flags = self.active_cancels.lock().expect("active_cancels lock");
+        if let Some((_, flag, committing)) = flags.get_mut(&msg_id) {
+            if flag.load(Ordering::SeqCst) {
+                *committing = true;
+                false
+            } else {
+                *committing = true;
+                true
+            }
+        } else {
+            true
+        }
+    }
+
+    pub fn mark_committing_terminal(&self, msg_id: i64) {
+        let mut flags = self.active_cancels.lock().expect("active_cancels lock");
+        if let Some((_, _, committing)) = flags.get_mut(&msg_id) {
+            *committing = true;
         }
     }
 
@@ -315,13 +709,21 @@ impl RoomControl {
             .contains_key(&msg_id)
     }
 
+    pub fn is_msg_cancelled(&self, msg_id: i64) -> bool {
+        self.active_cancels
+            .lock()
+            .expect("active_cancels lock")
+            .get(&msg_id)
+            .is_some_and(|(_, flag, _)| flag.load(Ordering::SeqCst))
+    }
+
     fn get_or_register_cancel(&self, msg_id: i64, vendor: Vendor) -> Arc<AtomicBool> {
         let mut flags = self.active_cancels.lock().expect("active_cancels lock");
-        if let Some((_, existing)) = flags.get(&msg_id) {
+        if let Some((_, existing, _)) = flags.get(&msg_id) {
             return existing.clone();
         }
         let flag = Arc::new(AtomicBool::new(false));
-        flags.insert(msg_id, (vendor, flag.clone()));
+        flags.insert(msg_id, (vendor, flag.clone(), false));
         flag
     }
 
@@ -329,6 +731,10 @@ impl RoomControl {
         self.active_cancels
             .lock()
             .expect("active_cancels lock")
+            .remove(&msg_id);
+        self.active_turn_meta
+            .lock()
+            .expect("active_turn_meta lock")
             .remove(&msg_id);
     }
 
@@ -423,14 +829,17 @@ fn slice_after_context_clear(
         Some(clear_id) => msgs.into_iter().filter(|m| m.msg_id > clear_id).collect(),
         None => msgs,
     };
-    // Omit visual `/compact` divider cards from LLM prompts while preserving all history before them.
+    // Omit visual `/compact` divider cards and arbiter decision capsules from LLM prompts while
+    // preserving all history before them.
     sliced
         .into_iter()
         .filter(|m| {
             !(m.sender == RoomSender::System
                 && m.attachment
                     .as_ref()
-                    .is_some_and(|a| a.kind == "context_compact"))
+                    .is_some_and(|a| {
+                        a.kind == "context_compact" || a.kind == "arbiter_decision"
+                    }))
         })
         .collect()
 }
@@ -1167,11 +1576,209 @@ fn clear_member_session_local(member: &mut RoomMemberRecord) {
     member.turn_count = 0;
 }
 
-type ClaudeSemaphoreEntry = (Weak<EngineInner>, Arc<Semaphore>);
+/// RAII guard tracking the positive `msg_id` currently executing under a vendor's `member_lock`.
+/// Declared after `_member_guard` so LIFO drop clears `running_member_msg_ids` before unlocking.
+struct MemberRunGuard {
+    ctrl: Arc<RoomControl>,
+    vendor: Vendor,
+    msg_id: i64,
+}
 
-fn engine_claude_semaphores() -> &'static Mutex<HashMap<usize, ClaudeSemaphoreEntry>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, ClaudeSemaphoreEntry>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+impl MemberRunGuard {
+    fn new(ctrl: Arc<RoomControl>, vendor: Vendor, msg_id: i64) -> Self {
+        ctrl.set_running_member_msg_id(vendor, msg_id);
+        Self {
+            ctrl,
+            vendor,
+            msg_id,
+        }
+    }
+}
+
+impl Drop for MemberRunGuard {
+    fn drop(&mut self) {
+        self.ctrl.clear_running_member_msg_id(self.vendor, self.msg_id);
+    }
+}
+
+fn truncate_arbiter_excerpt(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// Conservative detector for explicit user-blocking replies (in addition to `contains_choice_block`)
+/// that warrant a mid-batch direct stop-loss check while sibling vendors are still running.
+/// Strips fenced code blocks, blockquotes, and inline code spans via `blank_markdown_non_prose`
+/// and ignores negated phrasing (e.g. `"没有无法继续的问题"`, `"not blocked pending"`).
+fn looks_like_explicit_blocker(md: &str) -> bool {
+    let prose = blank_markdown_non_prose(md);
+    let lower = prose.to_ascii_lowercase();
+
+    const EN_CUES: [&str; 7] = [
+        "cannot proceed",
+        "can't proceed",
+        "blocked pending",
+        "blocked on user",
+        "need your decision",
+        "please confirm before",
+        "please choose between",
+    ];
+    const EN_NEGATIONS: [&str; 8] = [
+        "no ",
+        "not ",
+        "never ",
+        "without ",
+        "doesn't ",
+        "does not ",
+        "don't ",
+        "resolved ",
+    ];
+    for cue in EN_CUES {
+        for (idx, _) in lower.match_indices(cue) {
+            let line_start = lower[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let mut win_start = idx.saturating_sub(24).max(line_start);
+            while win_start < idx && !lower.is_char_boundary(win_start) {
+                win_start += 1;
+            }
+            let prefix = &lower[win_start..idx];
+            if !EN_NEGATIONS.iter().any(|neg| prefix.contains(neg)) {
+                return true;
+            }
+        }
+    }
+
+    const ZH_CUES: [&str; 7] = [
+        "无法继续",
+        "需要先确认",
+        "请先确认",
+        "需要先决定",
+        "请先决定",
+        "等您确认",
+        "等你确认",
+    ];
+    const ZH_NEGATIONS: [&str; 9] = [
+        "没有",
+        "并非",
+        "不是",
+        "无需",
+        "不需要",
+        "不用",
+        "不存在",
+        "并未",
+        "不再",
+    ];
+    for cue in ZH_CUES {
+        for (idx, _) in prose.match_indices(cue) {
+            let line_start = prose[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let clause_prefix = &prose[line_start..idx];
+            let clause_tail: String = clause_prefix
+                .chars()
+                .rev()
+                .take_while(|&c| !matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';'))
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if !ZH_NEGATIONS.iter().any(|neg| clause_tail.contains(neg)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn entry_action_label_zh(action: EntryAction, allow_write: bool) -> &'static str {
+    match action {
+        EntryAction::Discuss => "并行讨论",
+        EntryAction::ParallelDev => "并行开发",
+        EntryAction::SequentialDev => "顺序接力",
+        EntryAction::Single => {
+            if allow_write {
+                "单人开发"
+            } else {
+                "单人只读"
+            }
+        }
+    }
+}
+
+/// Build the deterministic auto-chat handoff queue from a completed initial batch when Arbiter
+/// is disabled (or falls back).
+///
+/// `completed_in_finish_order` lists completed messages in actual completion order:
+/// - Freshness first: iterate from the freshest finished reply backward (tie-breaking by larger
+///   `msg_id`), so a fresher handoff runs ahead of a stale earlier mention.
+/// - Serial initial (`serial_initial == true`): skip peers that already answered after the speaker.
+/// - Parallel mutual-`@` anti-rework (`!serial_initial`): if sibling A finished earlier and tagged
+///   `@B`, while sibling B finished fresher in the same batch and tagged `@A`, drop the stale
+///   `A -> @B` half so `B` is not redundantly woken right after completing its own turn; `A` wakes
+///   once with full visibility of both replies and can re-tag `B` only if still needed.
+fn build_deterministic_batch_handoff_queue(
+    completed_in_finish_order: &[RoomMessageRecord],
+    serial_initial: bool,
+    stopped_through: i64,
+    enabled: &[Vendor],
+    batch_max_msg_id: i64,
+) -> VecDeque<(Vendor, i64, i64)> {
+    let mut queue: VecDeque<(Vendor, i64, i64)> = VecDeque::new();
+    let entries: Vec<(usize, &RoomMessageRecord, Vendor, Vec<Vendor>)> = completed_in_finish_order
+        .iter()
+        .enumerate()
+        .filter_map(|(finish_idx, msg)| {
+            if msg.status != RoomMessageStatus::Done || msg.msg_id <= stopped_through {
+                return None;
+            }
+            let speaker = msg.sender.as_vendor()?;
+            let mentions = resolve_auto_chat_targets(&msg.content_md, speaker, enabled);
+            Some((finish_idx, msg, speaker, mentions))
+        })
+        .collect();
+
+    let mut ordered_indices: Vec<usize> = (0..entries.len()).collect();
+    ordered_indices.sort_by(|&a, &b| {
+        let (fa, ma, _, _) = entries[a];
+        let (fb, mb, _, _) = entries[b];
+        (fb, mb.msg_id).cmp(&(fa, ma.msg_id))
+    });
+
+    for idx in ordered_indices {
+        let (finish_idx, msg, speaker, ref mentions) = entries[idx];
+        for &next_v in mentions {
+            let already_answered = serial_initial
+                && completed_in_finish_order.iter().any(|later| {
+                    later.sender.as_vendor() == Some(next_v)
+                        && later.msg_id > msg.msg_id
+                        && later.status == RoomMessageStatus::Done
+                });
+            if already_answered {
+                continue;
+            }
+            let superseded_by_fresher_mutual = !serial_initial
+                && entries.iter().any(|(other_idx, other_msg, other_speaker, other_mentions)| {
+                    *other_speaker == next_v
+                        && (*other_idx, other_msg.msg_id) > (finish_idx, msg.msg_id)
+                        && other_mentions.contains(&speaker)
+                });
+            if superseded_by_fresher_mutual {
+                continue;
+            }
+            if !queue.iter().any(|(v, _, _)| *v == next_v) {
+                queue.push_back((next_v, msg.msg_id, batch_max_msg_id));
+            }
+        }
+    }
+    queue
 }
 
 /// Drop-safe countdown barrier that synchronizes pre-turn workspace snapshots across parallel
@@ -1243,13 +1850,13 @@ impl Drop for BatchSnapshotParticipant {
 }
 
 /// Optional locks / barrier pre-acquired by `run_room_orchestration` in strict canonical order
-/// (`member_lock` -> `claude_exec_sem` -> `direct_repo_rwlock(read)`) for a parallel Read-Only
-/// batch on a shared folder so a write-preferring `RwLock` writer cannot wedge between siblings.
+/// (`member_lock` -> `restricted_exec_sem` -> `FolderAccessLock(ReadShared)`) for a parallel
+/// Read-Only batch on a shared folder so an exclusive writer cannot wedge between siblings.
 #[derive(Default)]
 struct PreAcquiredTurnResources {
     member_guard: Option<OwnedMutexGuard<()>>,
-    claude_permit: Option<OwnedSemaphorePermit>,
-    direct_read_guard: Option<Arc<OwnedRwLockReadGuard<()>>>,
+    restricted_permit: Option<OwnedSemaphorePermit>,
+    direct_read_guard: Option<Arc<FolderAccessGuard>>,
     snapshot_gate: Option<BatchSnapshotParticipant>,
 }
 
@@ -2850,7 +3457,7 @@ impl ParleyEngine {
         self.resource_lock(&format!("slot:{}:{}", repo_slug(repo_path), vendor.as_str()))
     }
 
-    pub(crate) fn direct_repo_rwlock(&self, repo_path: &Path) -> Arc<AsyncRwLock<()>> {
+    pub(crate) fn direct_repo_rwlock(&self, repo_path: &Path) -> Arc<FolderAccessLock> {
         let key = repo_slug(repo_path);
         let mut map = self
             .inner
@@ -2858,42 +3465,69 @@ impl ParleyEngine {
             .lock()
             .expect("direct_repo_rwlocks lock");
         map.entry(key)
-            .or_insert_with(|| Arc::new(AsyncRwLock::new(())))
+            .or_insert_with(|| Arc::new(FolderAccessLock::new()))
             .clone()
     }
 
-    /// Global per-engine Claude execution semaphore (`MAX_CONCURRENT_CLAUDE_EXECUTIONS` permits)
-    /// shared across all rooms, turns, jobs, and compactions so up to 3 local Claude subprocesses
-    /// run concurrently while additional requests queue cleanly.
-    pub fn claude_exec_semaphore(&self) -> Arc<Semaphore> {
-        let ptr = Arc::as_ptr(&self.inner) as usize;
-        let mut map = engine_claude_semaphores()
-            .lock()
-            .expect("claude_exec_semaphore lock");
-        if let Some((weak, sem)) = map.get(&ptr) {
-            if weak.strong_count() > 0 {
-                return sem.clone();
-            }
-        }
-        map.retain(|_, (w, _)| w.strong_count() > 0);
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLAUDE_EXECUTIONS));
-        map.insert(ptr, (Arc::downgrade(&self.inner), sem.clone()));
-        sem
-    }
-
-    /// Acquire the global Claude execution permit with cooperative cancellation support so
-    /// Stop / room deletion / shutdown never hang behind another room's in-flight turn.
-    ///
-    /// Strict cycle-free global lock order:
-    /// `member_lock` -> `claude_exec_sem` -> `slot_lock` -> `direct_repo_rwlock`.
-    /// Always acquired BEFORE `slot_lock` / `direct_repo_rwlock` (and before pre-turn snapshots),
-    /// held across any 1-shot in-turn retry, moved into `spawn_blocking` while `claude.exe` runs,
-    /// and dropped immediately after the runner loop exits.
-    async fn acquire_claude_permit(&self, cancel: &AtomicBool) -> Result<OwnedSemaphorePermit> {
+    /// Acquire an async mutex cooperatively checking `cancel` every 25ms so Stop / Delete /
+    /// Shutdown never stall behind another room's `slot_lock` or `entry_route_lock`.
+    pub(crate) async fn acquire_mutex_cancellable(
+        lock: &Arc<AsyncMutex<()>>,
+        cancel: &AtomicBool,
+    ) -> Result<OwnedMutexGuard<()>> {
         if cancel.load(Ordering::SeqCst) {
             return Err(ParleyError::Cancelled("Cancelled".to_string()));
         }
-        let sem = self.claude_exec_semaphore();
+        if let Ok(guard) = lock.clone().try_lock_owned() {
+            return Ok(guard);
+        }
+        let fut = lock.clone().lock_owned();
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                guard = &mut fut => {
+                    if cancel.load(Ordering::SeqCst) {
+                        drop(guard);
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                    return Ok(guard);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Global per-engine shared execution semaphore for `Claude` + `Codex`
+    /// (`MAX_CONCURRENT_RESTRICTED_WORKERS = 3` permits) shared across all rooms, turns, jobs,
+    /// and compactions so up to 3 local `Claude`/`Codex` worker subprocesses run concurrently
+    /// while additional requests queue cleanly. `Vendor::Agy` is unconstrained.
+    pub fn restricted_exec_semaphore(&self) -> Arc<Semaphore> {
+        self.inner.restricted_exec_sem.clone()
+    }
+
+    /// Backward-compatible alias for [`Self::restricted_exec_semaphore`].
+    pub fn claude_exec_semaphore(&self) -> Arc<Semaphore> {
+        self.restricted_exec_semaphore()
+    }
+
+    /// Acquire the global `Claude`/`Codex` worker permit with cooperative cancellation support so
+    /// Stop / room deletion / shutdown never hang behind another room's in-flight turn.
+    ///
+    /// Strict cycle-free global lock order:
+    /// `member_lock` -> `restricted_exec_sem` -> `slot_lock` -> `direct_repo_rwlock`.
+    /// Always acquired BEFORE `slot_lock` / `direct_repo_rwlock` (and before pre-turn snapshots),
+    /// held across any 1-shot in-turn retry, moved into `spawn_blocking` while the CLI runs,
+    /// and dropped immediately after the runner loop exits.
+    async fn acquire_restricted_permit(&self, cancel: &AtomicBool) -> Result<OwnedSemaphorePermit> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ParleyError::Cancelled("Cancelled".to_string()));
+        }
+        let sem = self.restricted_exec_semaphore();
         if let Ok(permit) = sem.clone().try_acquire_owned() {
             return Ok(permit);
         }
@@ -2904,7 +3538,7 @@ impl ParleyEngine {
                 biased;
                 res = &mut acquire_fut => {
                     let permit = res.map_err(|_| {
-                        ParleyError::Runner("Claude execution semaphore closed".to_string())
+                        ParleyError::Runner("Restricted execution semaphore closed".to_string())
                     })?;
                     if cancel.load(Ordering::SeqCst) {
                         drop(permit);
@@ -3054,7 +3688,13 @@ impl ParleyEngine {
                 .unwrap_or_default()
                 .to_string(),
             title_is_default,
-            collab_mode: req.collab_mode.unwrap_or_default(),
+            collab_mode: req.collab_mode.unwrap_or_else(|| {
+                if self.config_snapshot().arbiter.is_enabled() {
+                    RoomCollabMode::Auto
+                } else {
+                    RoomCollabMode::Discuss
+                }
+            }),
         };
         let room = self.inner.storage.create_room(&new_rec, &req.members)?;
 
@@ -3633,9 +4273,15 @@ impl ParleyEngine {
         self.clear_quota_pause(&room_id);
         self.clear_auto_relay_cap_pause(&room_id);
 
-        // Fast fail if any member in this room is actively running, then acquire per-member locks
-        // in canonical `Vendor::ALL` order via `try_lock_owned` so no concurrent turn can start or
-        // overwrite a reset native session while we delete messages and clear stale sessions.
+        // Fast fail if any member or arbiter routing in this room is actively running, then acquire
+        // per-member locks in canonical `Vendor::ALL` order via `try_lock_owned` so no concurrent
+        // turn can start or overwrite a reset native session while we delete messages.
+        if ctrl.has_active_entry_route() {
+            return Err(ParleyError::InvalidInput(
+                "Cannot delete messages while the arbiter is planning a turn in this room; stop it first."
+                    .to_string(),
+            ));
+        }
         let mut member_guards = Vec::new();
         for v in Vendor::ALL {
             if ctrl.has_active_vendor_run(v) {
@@ -4084,7 +4730,8 @@ impl ParleyEngine {
         let cfg = self.config_snapshot();
         if vendor == Vendor::Claude
             && !member.session_cwd.is_empty()
-            && claude_resume_would_be_cold(&member, chrono::Utc::now())
+            && member_idle_minutes(&member, chrono::Utc::now())
+                .is_some_and(|mins| mins >= CLAUDE_IDLE_COMPACT_FROM_MIN)
         {
             let session_cwd = PathBuf::from(&member.session_cwd);
             self.sync_claude_member_native_compact_boundary(
@@ -4095,11 +4742,10 @@ impl ParleyEngine {
             );
         }
 
-        // Compacting a large Claude session whose prompt cache already expired would re-read the
-        // whole context uncached; a fresh session with a room handoff costs nothing.
-        let cold = claude_resume_would_be_cold(&member, chrono::Utc::now());
-        if !force_rollover && !cold {
-            'native_compact: {
+        // All agents use native context management: unless `force_rollover == true`, always
+        // attempt native compaction first (falling back to rollover only if unsupported/failed).
+        if !force_rollover {
+            {
                 let runner = self.inner.runners[&vendor].clone();
                 let sid_c = sid.clone();
                 // Same model / effort as the member's turns: the prompt cache is per model.
@@ -4119,12 +4765,12 @@ impl ParleyEngine {
                 let epoch = ctrl.session_epoch(vendor);
 
                 // Strict cycle-free global lock order:
-                // `member_lock` (held by caller) -> `claude_exec_sem` -> `slot_lock`.
-                let (run, claude_permit, _slot_guard) = if idle_sweep {
+                // `member_lock` (held by caller) -> `restricted_exec_sem` -> `slot_lock`.
+                let (run, restricted_permit, _slot_guard) = if idle_sweep {
                     // Non-blocking acquisition for background idle sweeps so user turns, rewind,
                     // delete, update_room, and git ops are never starved behind another room.
-                    let claude_permit = if vendor == Vendor::Claude {
-                        match self.claude_exec_semaphore().try_acquire_owned() {
+                    let restricted_permit = if is_restricted_concurrency_vendor(vendor) {
+                        match self.restricted_exec_semaphore().try_acquire_owned() {
                             Ok(p) => Some(p),
                             Err(_) => {
                                 return Ok(CompactMemberResult {
@@ -4133,7 +4779,7 @@ impl ParleyEngine {
                                     mode: "busy".to_string(),
                                     previous_session_id: Some(sid),
                                     cleared_context_tokens: 0,
-                                    message: "All Claude execution slots are busy; skipped."
+                                    message: "All Claude/Codex execution slots are busy; skipped."
                                         .to_string(),
                                 });
                             }
@@ -4204,7 +4850,8 @@ impl ParleyEngine {
                             });
                         };
                         if !fresh_member.session_cwd.is_empty()
-                            && claude_resume_would_be_cold(&fresh_member, chrono::Utc::now())
+                            && member_idle_minutes(&fresh_member, chrono::Utc::now())
+                                .is_some_and(|mins| mins >= CLAUDE_IDLE_COMPACT_FROM_MIN)
                         {
                             let session_cwd = PathBuf::from(&fresh_member.session_cwd);
                             self.sync_claude_member_native_compact_boundary(
@@ -4230,14 +4877,14 @@ impl ParleyEngine {
                         }
                     }
                     let run = CompactionRun::register(ctrl.clone(), vendor);
-                    (run, claude_permit, slot_guard)
+                    (run, restricted_permit, slot_guard)
                 } else {
                     // Manual `/compact`: register `CompactionRun` first so Stop / room delete /
-                    // shutdown can cancel while waiting on the Claude semaphore or worktree slot.
+                    // shutdown can cancel while waiting on the shared semaphore or worktree slot.
                     let run = CompactionRun::register(ctrl.clone(), vendor);
                     let cancel_flag = run.flag.clone();
-                    let claude_permit = if vendor == Vendor::Claude {
-                        match self.acquire_claude_permit(&cancel_flag).await {
+                    let restricted_permit = if is_restricted_concurrency_vendor(vendor) {
+                        match self.acquire_restricted_permit(&cancel_flag).await {
                             Ok(p) => Some(p),
                             Err(ParleyError::Cancelled(_)) => {
                                 drop(run);
@@ -4277,7 +4924,7 @@ impl ParleyEngine {
                         match acquired {
                             Some(g) => Some(g),
                             None => {
-                                drop(claude_permit);
+                                drop(restricted_permit);
                                 drop(run);
                                 return Ok(CompactMemberResult {
                                     room_id: room_id.to_string(),
@@ -4293,7 +4940,7 @@ impl ParleyEngine {
                         None
                     };
                     if cancel_flag.load(Ordering::SeqCst) {
-                        drop(claude_permit);
+                        drop(restricted_permit);
                         drop(slot_guard);
                         drop(run);
                         return Ok(CompactMemberResult {
@@ -4305,37 +4952,7 @@ impl ParleyEngine {
                             message: "Compaction cancelled.".to_string(),
                         });
                     }
-                    // If the session aged into a cold cache while waiting for the semaphore/slot,
-                    // fall through to the free rollover instead of paying for an uncached compact.
-                    if vendor == Vendor::Claude {
-                        if let Some(mut fresh_member) =
-                            self.inner.storage.get_room_member(room_id, vendor)?
-                        {
-                            if fresh_member.native_session_id == sid {
-                                if !fresh_member.session_cwd.is_empty()
-                                    && claude_resume_would_be_cold(
-                                        &fresh_member,
-                                        chrono::Utc::now(),
-                                    )
-                                {
-                                    let session_cwd = PathBuf::from(&fresh_member.session_cwd);
-                                    self.sync_claude_member_native_compact_boundary(
-                                        room_id,
-                                        &self.config_snapshot(),
-                                        &session_cwd,
-                                        &mut fresh_member,
-                                    );
-                                }
-                                if claude_resume_would_be_cold(&fresh_member, chrono::Utc::now()) {
-                                    drop(claude_permit);
-                                    drop(slot_guard);
-                                    drop(run);
-                                    break 'native_compact;
-                                }
-                            }
-                        }
-                    }
-                    (run, claude_permit, slot_guard)
+                    (run, restricted_permit, slot_guard)
                 };
 
                 let ctx = CompactContext {
@@ -4349,10 +4966,10 @@ impl ParleyEngine {
                 };
                 let cancel_flag = run.flag.clone();
                 let claude_epoch = self.claude_config_epoch();
-                // Move `claude_permit` into `spawn_blocking` so an aborted async task cannot
-                // release the global Claude permit before `claude.exe` actually exits.
+                // Move `restricted_permit` into `spawn_blocking` so an aborted async task cannot
+                // release the global permit before the CLI actually exits.
                 let res = tokio::task::spawn_blocking(move || {
-                    let _permit_guard = claude_permit;
+                    let _permit_guard = restricted_permit;
                     runner.compact_session(&sid_c, &ctx)
                 })
                 .await
@@ -4811,6 +5428,147 @@ impl ParleyEngine {
         None
     }
 
+    fn append_arbiter_card_step(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+        vendor: Vendor,
+        label: &str,
+        detail: &str,
+    ) {
+        let next_step_no = self
+            .inner
+            .storage
+            .get_room_message(msg_id)
+            .ok()
+            .flatten()
+            .and_then(|m| m.steps.iter().map(|s| s.step_no).max())
+            .unwrap_or(0)
+            + 1;
+        if let Ok(step) = self
+            .inner
+            .storage
+            .append_room_step(msg_id, next_step_no, "info", label, detail)
+        {
+            self.inner.events.emit_ephemeral(
+                "room.message.step",
+                json!({
+                    "room_id": room_id,
+                    "msg_id": msg_id,
+                    "vendor": vendor.as_str(),
+                    "step": step,
+                }),
+                room_id,
+            );
+        }
+    }
+
+    fn emit_arbiter_decision(
+        &self,
+        room_id: &str,
+        payload: serde_json::Value,
+        timeline_capsule: Option<(&str, String)>,
+    ) {
+        self.inner
+            .events
+            .emit("room.arbiter.decision", payload, room_id);
+        if let Some((phase_tag, capsule_md)) = timeline_capsule {
+            if let Ok(sys_msg) = self.inner.storage.insert_room_message(&NewRoomMessage {
+                room_id: room_id.to_string(),
+                sender: RoomSender::System,
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: capsule_md,
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                auto_round: 0,
+                attachment: Some(RoomAttachment {
+                    kind: "arbiter_decision".to_string(),
+                    summary: phase_tag.to_string(),
+                    ..Default::default()
+                }),
+            }) {
+                self.inner.events.emit(
+                    "room.message.created",
+                    json!({ "room_id": room_id, "message": sys_msg }),
+                    room_id,
+                );
+            }
+        }
+    }
+
+    fn build_inflight_summaries(&self, metas: &[ActiveTurnMeta]) -> Vec<InflightTurnSummary> {
+        metas
+            .iter()
+            .map(|meta| {
+                let recent_steps: Vec<String> = self
+                    .inner
+                    .storage
+                    .get_room_message(meta.msg_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| {
+                        let start = m.steps.len().saturating_sub(5);
+                        m.steps[start..]
+                            .iter()
+                            .map(|s| s.label.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let partial_output = meta
+                    .streamed_buf
+                    .as_ref()
+                    .and_then(|b| b.lock().ok().map(|s| truncate_arbiter_excerpt(&s, 240)))
+                    .unwrap_or_default();
+                InflightTurnSummary {
+                    vendor: meta.vendor,
+                    msg_id: meta.msg_id,
+                    mode: meta.mode,
+                    elapsed_sec: meta.started_at.elapsed().as_secs(),
+                    prompt_excerpt: meta.prompt_excerpt.clone(),
+                    recent_steps,
+                    partial_output,
+                }
+            })
+            .collect()
+    }
+
+    fn build_recent_message_summaries(
+        &self,
+        msgs: &[RoomMessageRecord],
+        enabled: &[Vendor],
+    ) -> Vec<RecentMessageSummary> {
+        msgs.iter()
+            .filter(|m| {
+                !(m.sender == RoomSender::System
+                    && m.attachment.as_ref().is_some_and(|a| {
+                        a.kind == "context_compact" || a.kind == "arbiter_decision"
+                    }))
+            })
+            .map(|m| {
+                let mentions = if let Some(speaker) = m.sender.as_vendor() {
+                    resolve_auto_chat_targets(&m.content_md, speaker, enabled)
+                } else {
+                    m.mentions.clone()
+                };
+                RecentMessageSummary {
+                    msg_id: m.msg_id,
+                    sender: m.sender.as_str().to_string(),
+                    mode: m.mode,
+                    status: m.status,
+                    content_excerpt: truncate_arbiter_excerpt(&m.content_md, 300),
+                    mentions,
+                    has_choice_block: contains_choice_block(&m.content_md),
+                    changed_files: m
+                        .attachment
+                        .as_ref()
+                        .map(|a| a.changed_files.clone())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
     // --- Sending Messages & Orchestrating Multi-AI Turns ---
 
     pub async fn send_room_message(
@@ -4849,14 +5607,169 @@ impl ParleyEngine {
             ));
         }
 
-        let (targets, parsed_mentions) =
+        let (default_targets, parsed_mentions) =
             resolve_user_targets(&text, &req.targets, &enabled_members);
-        if targets.is_empty() {
+        if default_targets.is_empty() {
             return Err(ParleyError::InvalidInput(
                 "None of the mentioned or selected AI members are enabled in this room".to_string(),
             ));
         }
+
+        let ctrl = self.room_control(&room_id);
+        if ctrl.is_deleting() {
+            return Err(ParleyError::Conflict(format!(
+                "Room `{room_id}` is currently being deleted"
+            )));
+        }
+
+        let use_arbiter_entry = match req.collab_mode {
+            Some(RoomCollabMode::Auto) => true,
+            Some(
+                RoomCollabMode::Discuss
+                | RoomCollabMode::ParallelDev
+                | RoomCollabMode::SequentialDev,
+            ) => false,
+            None => room.collab_mode == RoomCollabMode::Auto && !req.allow_write,
+        };
+
+        let explicit_targets: Vec<Vendor> = if !req.targets.is_empty() {
+            req.targets
+                .iter()
+                .copied()
+                .filter(|v| enabled_members.contains(v))
+                .collect()
+        } else {
+            parsed_mentions
+                .iter()
+                .copied()
+                .filter(|v| enabled_members.contains(v))
+                .collect()
+        };
+
+        let should_auto_title = (room.title_is_default
+            || is_default_room_title(&room.title, &room.repo_path))
+            && self.inner.storage.count_room_user_messages(&room_id)? == 0;
+
+        // Async Auto entry routing: persist user_msg & return promptly so UI/IPC never block
+        // for 1-15s behind `decide_entry`, while `stop_room`/`delete_room`/`shutdown_rooms` can
+        // immediately cancel in-flight routing and concurrent sends serialize via `entry_route_lock`.
+        if use_arbiter_entry && self.inner.arbiter.is_enabled() {
+            let user_msg = self.inner.storage.insert_room_message(&NewRoomMessage {
+                room_id: room_id.clone(),
+                sender: RoomSender::User,
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: text,
+                mentions: parsed_mentions,
+                reply_to_msg_id: req.reply_to_msg_id,
+                auto_round: 0,
+                attachment: None,
+            })?;
+            self.inner.events.emit(
+                "room.message.created",
+                json!({ "room_id": room_id, "message": user_msg }),
+                &room_id,
+            );
+
+            if should_auto_title {
+                if let Some(derived) = derive_room_title_from_message(&user_msg.content_md) {
+                    if let Ok(updated_room) = self.inner.storage.update_room(
+                        &room_id,
+                        &RoomUpdateFields {
+                            title: Some(derived),
+                            title_is_default: Some(false),
+                            ..Default::default()
+                        },
+                    ) {
+                        let decorated = self.decorate_room(updated_room);
+                        self.inner.events.emit(
+                            "room.updated",
+                            json!({ "room": decorated }),
+                            &room_id,
+                        );
+                    }
+                }
+            }
+
+            let route_cancel = ctrl.register_entry_route(user_msg.msg_id);
+            ctrl.active_orchestrations.fetch_add(1, Ordering::SeqCst);
+            let arb_cfg = self.config_snapshot().arbiter.sanitized();
+            let routing_backend = match arb_cfg.mode {
+                crate::config::ArbiterMode::Off => "off".to_string(),
+                crate::config::ArbiterMode::Cli => {
+                    if arb_cfg.cli.model.trim().is_empty() {
+                        format!("cli:{}", arb_cfg.cli.vendor.as_str())
+                    } else {
+                        format!(
+                            "cli:{}:{}",
+                            arb_cfg.cli.vendor.as_str(),
+                            arb_cfg.cli.model.trim()
+                        )
+                    }
+                }
+                crate::config::ArbiterMode::Api => {
+                    let m = if arb_cfg.api.model.trim().is_empty() {
+                        arb_cfg.api.provider.default_model()
+                    } else {
+                        arb_cfg.api.model.trim()
+                    };
+                    format!("api:{}:{}", arb_cfg.api.provider.as_str(), m)
+                }
+            };
+            self.inner.events.emit(
+                "room.arbiter.decision",
+                json!({
+                    "room_id": room_id,
+                    "phase": "routing",
+                    "active": true,
+                    "user_msg_id": user_msg.msg_id,
+                    "summary": "裁判正在规划本轮调度…",
+                    "reason": "",
+                    "used_fallback": false,
+                    "backend_label": routing_backend,
+                    "latency_ms": 0,
+                }),
+                &room_id,
+            );
+
+            let eng = self.clone();
+            let ctrl_bg = ctrl.clone();
+            let room_id_bg = room_id.clone();
+            let user_msg_bg = user_msg.clone();
+            let files_bg = req.files;
+            let timeout_bg = req.timeout_sec;
+
+            let handle = tokio::spawn(async move {
+                eng.run_arbiter_entry_and_orchestration(
+                    room_id_bg,
+                    ctrl_bg,
+                    user_msg_bg,
+                    default_targets,
+                    explicit_targets,
+                    files_bg,
+                    timeout_bg,
+                    route_cancel,
+                )
+                .await;
+            });
+            ctrl.push_task(handle);
+
+            return Ok(SendRoomMessageResult {
+                room_id,
+                user_message: user_msg,
+                triggered_messages: Vec::new(),
+                targets: Vec::new(),
+                mode: RoomTurnMode::Readonly,
+            });
+        }
+
+        let targets = default_targets;
+        let initial_focus_notes: HashMap<Vendor, String> = HashMap::new();
+        let serial_override = false;
+        let effective_collab_mode: Option<RoomCollabMode> = req.collab_mode;
+
         let (mode, parallel_shared_write) = match req.collab_mode {
+            Some(RoomCollabMode::Auto) => (RoomTurnMode::Readonly, false),
             Some(RoomCollabMode::Discuss) => (RoomTurnMode::Readonly, false),
             Some(RoomCollabMode::ParallelDev) => (RoomTurnMode::Write, true),
             Some(RoomCollabMode::SequentialDev) => (RoomTurnMode::Write, false),
@@ -4870,20 +5783,9 @@ impl ParleyEngine {
             ),
         };
 
-        // Interrupt any queued auto-chat rounds from prior turns without killing an in-flight reply
-        // (users who want to kill an in-flight reply click Stop).
-        let ctrl = self.room_control(&room_id);
-        if ctrl.is_deleting() {
-            return Err(ParleyError::Conflict(format!(
-                "Room `{room_id}` is currently being deleted"
-            )));
-        }
+        // Interrupt any queued auto-chat rounds from prior turns without killing an in-flight reply.
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
         ctrl.auto_chat_round.store(0, Ordering::SeqCst);
-
-        let should_auto_title = (room.title_is_default
-            || is_default_room_title(&room.title, &room.repo_path))
-            && self.inner.storage.count_room_user_messages(&room_id)? == 0;
 
         // 1. Persist user message.
         let user_msg = self.inner.storage.insert_room_message(&NewRoomMessage {
@@ -4926,6 +5828,7 @@ impl ParleyEngine {
 
         // 2. Create queued placeholder messages for every target vendor so UI shows them immediately,
         //    and pre-register cancel handles before `tokio::spawn` so instant Stop never races.
+        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 300);
         let mut triggered_messages = Vec::new();
         for vendor in &targets {
             let placeholder = self.inner.storage.insert_room_message(&NewRoomMessage {
@@ -4948,7 +5851,9 @@ impl ParleyEngine {
             triggered_messages.push(placeholder);
         }
 
-        // 3. Spawn background room orchestrator (parallel initial turn + bounded read-only auto-chat).
+        // 3. Spawn background room orchestrator (parallel initial turn + bounded auto-chat).
+        //    Manual mode / Arbiter-Off sets `arbiter_managed = false` so `decide_stop_loss` and
+        //    `decide_handoff` never hijack explicitly configured Discuss/ParallelDev/SequentialDev turns.
         ctrl.active_orchestrations.fetch_add(1, Ordering::SeqCst);
         let eng = self.clone();
         let ctrl_bg = ctrl.clone();
@@ -4967,12 +5872,17 @@ impl ParleyEngine {
                 ctrl_bg,
                 my_generation,
                 user_msg_id,
+                user_excerpt,
                 None,
                 initial_pairs,
                 mode,
                 parallel_shared_write,
+                serial_override,
+                effective_collab_mode,
+                initial_focus_notes,
                 files_bg,
                 timeout_bg,
+                false,
             )
             .await;
         });
@@ -4985,6 +5895,414 @@ impl ParleyEngine {
             targets,
             mode,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_arbiter_entry_and_orchestration(
+        &self,
+        room_id: String,
+        ctrl: Arc<RoomControl>,
+        user_msg: RoomMessageRecord,
+        default_targets: Vec<Vendor>,
+        explicit_targets: Vec<Vendor>,
+        focus_files: Vec<String>,
+        timeout_sec: Option<u64>,
+        route_cancel: Arc<AtomicBool>,
+    ) {
+        struct EntryRouteCleanupGuard {
+            ctrl: Arc<RoomControl>,
+            user_msg_id: i64,
+            armed: bool,
+        }
+        impl EntryRouteCleanupGuard {
+            fn disarm(&mut self) {
+                if self.armed {
+                    self.armed = false;
+                    self.ctrl.unregister_entry_route(self.user_msg_id);
+                }
+            }
+        }
+        impl Drop for EntryRouteCleanupGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.armed = false;
+                    self.ctrl.unregister_entry_route(self.user_msg_id);
+                }
+            }
+        }
+
+        struct OrchestrationDropGuard {
+            engine: ParleyEngine,
+            ctrl: Arc<RoomControl>,
+            armed: bool,
+        }
+        impl Drop for OrchestrationDropGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.armed = false;
+                    self.ctrl.active_orchestrations.fetch_sub(1, Ordering::SeqCst);
+                    self.engine.notify_state_change();
+                }
+            }
+        }
+
+        let mut route_guard = EntryRouteCleanupGuard {
+            ctrl: ctrl.clone(),
+            user_msg_id: user_msg.msg_id,
+            armed: true,
+        };
+        let mut orch_guard = OrchestrationDropGuard {
+            engine: self.clone(),
+            ctrl: ctrl.clone(),
+            armed: true,
+        };
+
+        let emit_routing_cancelled = |eng: &ParleyEngine, rid: &str, uid: i64| {
+            eng.inner.events.emit(
+                "room.arbiter.decision",
+                json!({
+                    "room_id": rid,
+                    "phase": "routing_cancelled",
+                    "active": false,
+                    "user_msg_id": uid,
+                    "summary": "",
+                    "reason": "cancelled",
+                    "used_fallback": false,
+                    "backend_label": "",
+                    "latency_ms": 0,
+                }),
+                rid,
+            );
+        };
+
+        // 1. Serialize per-room entry routing cooperatively so concurrent sends never race out
+        //    of order and Stop/Delete/Shutdown immediately cancels queued routing.
+        let Ok(entry_route_guard) =
+            Self::acquire_mutex_cancellable(&ctrl.entry_route_lock, &route_cancel).await
+        else {
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        };
+
+        if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        }
+
+        let Ok(Some(room)) = self.inner.storage.get_room(&room_id) else {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        };
+        if room.archived {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        }
+        let enabled_members: Vec<Vendor> = self
+            .inner
+            .storage
+            .list_room_members(&room_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.vendor)
+            .collect();
+        if enabled_members.is_empty() {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        }
+
+        let effective_explicit: Vec<Vendor> = explicit_targets
+            .into_iter()
+            .filter(|v| enabled_members.contains(v))
+            .collect();
+
+        // 2. Snapshot actually running turns and prior messages (excluding the just-persisted user_msg).
+        let inflight_metas = ctrl.snapshot_active_turns(None);
+        let inflight_turns = self.build_inflight_summaries(&inflight_metas);
+        let recent_raw: Vec<RoomMessageRecord> = self
+            .inner
+            .storage
+            .list_room_messages(&room_id, 13, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.msg_id != user_msg.msg_id)
+            .collect();
+        let recent_messages = self.build_recent_message_summaries(&recent_raw, &enabled_members);
+        let has_repo = !room.repo_path.trim().is_empty();
+        let is_git = if has_repo {
+            fast_git_workspace_status(Path::new(&room.repo_path)).0
+        } else {
+            false
+        };
+
+        let snap = EntrySnapshot {
+            room_id: room_id.clone(),
+            room_title: room.title.clone(),
+            has_repo,
+            is_git_repo: is_git,
+            edit_mode: room.edit_mode,
+            enabled_vendors: enabled_members.clone(),
+            user_message: user_msg.content_md.clone(),
+            explicit_targets: effective_explicit.clone(),
+            inflight_turns,
+            recent_messages,
+        };
+
+        // 3. Run `decide_entry` cooperatively cancellably (dropping future triggers CancelOnDrop).
+        let decide_fut = self.inner.arbiter.decide_entry(&snap);
+        tokio::pin!(decide_fut);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                out = &mut decide_fut => break Some(out),
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(outcome) = outcome else {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        };
+        if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        }
+
+        let decision = outcome.decision;
+        let meta = outcome.meta;
+        let allow_write = decision.allows_write();
+        let eff_collab = decision.effective_collab_mode();
+
+        // Enforce non-empty `explicit_targets` as a HARD constraint so arbiter can never silently
+        // override user `@mention` or `req.targets` (e.g. UI `ask_member`).
+        let mut targets: Vec<Vendor> = if !effective_explicit.is_empty() {
+            effective_explicit.clone()
+        } else {
+            let routed: Vec<Vendor> = decision
+                .targets
+                .iter()
+                .copied()
+                .filter(|v| enabled_members.contains(v))
+                .collect();
+            if !routed.is_empty() {
+                routed
+            } else {
+                default_targets
+                    .into_iter()
+                    .filter(|v| enabled_members.contains(v))
+                    .collect()
+            }
+        };
+
+        let mut cancelled_vendors: Vec<Vendor> = Vec::new();
+        let mut cancelled_msg_ids: Vec<i64> = Vec::new();
+        for (&inflight_vendor, &inflight_act) in &decision.inflight_actions {
+            match inflight_act {
+                InflightAction::CancelAndRestart => {
+                    let mut cand_ids: BTreeSet<i64> = inflight_metas
+                        .iter()
+                        .filter(|m| m.vendor == inflight_vendor)
+                        .map(|m| m.msg_id)
+                        .collect();
+                    for mid in ctrl.active_vendor_msg_ids_before(inflight_vendor, user_msg.msg_id) {
+                        cand_ids.insert(mid);
+                    }
+                    for active_mid in cand_ids {
+                        // Atomic TOCTOU-free cancel: only cancels & records cancel step if the turn
+                        // has NOT yet started committing `Done`/`Error`. Never raises room-wide
+                        // `stopped_through` fence (which would clobber lower-ID kept siblings).
+                        if ctrl.try_cancel_active_msg_run(active_mid) {
+                            let detail = if decision.reason.is_empty() {
+                                "Arbiter cancelled superseded in-flight turn.".to_string()
+                            } else {
+                                format!("Arbiter cancel_and_restart: {}", decision.reason)
+                            };
+                            self.append_arbiter_card_step(
+                                &room_id,
+                                active_mid,
+                                inflight_vendor,
+                                "裁判中断：新指令已覆盖当前任务",
+                                &detail,
+                            );
+                            if !cancelled_vendors.contains(&inflight_vendor) {
+                                cancelled_vendors.push(inflight_vendor);
+                            }
+                            cancelled_msg_ids.push(active_mid);
+                        }
+                    }
+                }
+                InflightAction::KeepAndSkip => {
+                    // Explicit user targets are exempt from `KeepAndSkip`.
+                    if !effective_explicit.contains(&inflight_vendor) && targets.len() > 1 {
+                        targets.retain(|&v| v != inflight_vendor);
+                    }
+                }
+                InflightAction::KeepAndQueue => {}
+            }
+        }
+        if targets.is_empty() {
+            targets = if !effective_explicit.is_empty() {
+                effective_explicit.clone()
+            } else {
+                enabled_members.clone()
+            };
+        }
+
+        let initial_focus_notes = decision.focus_notes.clone();
+        let mut serial_override = false;
+        let (mode, parallel_shared_write) = match decision.action {
+            EntryAction::Discuss => (RoomTurnMode::Readonly, false),
+            EntryAction::ParallelDev => (RoomTurnMode::Write, true),
+            EntryAction::SequentialDev => {
+                serial_override = true;
+                (RoomTurnMode::Write, false)
+            }
+            EntryAction::Single => (
+                if allow_write {
+                    RoomTurnMode::Write
+                } else {
+                    RoomTurnMode::Readonly
+                },
+                false,
+            ),
+        };
+
+        if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+            drop(entry_route_guard);
+            route_guard.disarm();
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        }
+
+        // 4. Bump generation (stopping stale prior auto-chat rounds without killing kept turns),
+        //    emit `phase: "entry"`, create queued placeholders, and hand off to orchestration.
+        let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        ctrl.auto_chat_round.store(0, Ordering::SeqCst);
+
+        let target_labels = targets
+            .iter()
+            .map(|v| v.display_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let action_label = entry_action_label_zh(decision.action, allow_write);
+        let cancel_note = if !cancelled_vendors.is_empty() {
+            let cv = cancelled_vendors
+                .iter()
+                .map(|v| v.display_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("，已中断 {cv} 旧任务")
+        } else {
+            String::new()
+        };
+        let summary = if decision.reason.is_empty() {
+            format!("裁判路由：{action_label}（{target_labels}）{cancel_note}")
+        } else {
+            format!(
+                "裁判路由：{action_label}（{target_labels}）{cancel_note} — {}",
+                decision.reason
+            )
+        };
+        let focus_notes_json: serde_json::Map<String, serde_json::Value> = decision
+            .focus_notes
+            .iter()
+            .map(|(v, n)| (v.as_str().to_string(), json!(n)))
+            .collect();
+        let ev_payload = json!({
+            "room_id": room_id,
+            "phase": "entry",
+            "user_msg_id": user_msg.msg_id,
+            "summary": summary,
+            "reason": decision.reason,
+            "used_fallback": meta.used_fallback,
+            "backend_label": meta.backend_label,
+            "latency_ms": meta.latency_ms,
+            "action": decision.action.as_str(),
+            "allow_write": allow_write,
+            "targets": targets.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+            "cancel_vendors": cancelled_vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+            "cancelled_msg_ids": cancelled_msg_ids,
+            "focus_notes": focus_notes_json,
+        });
+        self.emit_arbiter_decision(&room_id, ev_payload, Some(("entry", summary)));
+
+        let mut initial_pairs: Vec<(Vendor, i64)> = Vec::new();
+        for vendor in &targets {
+            if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+                break;
+            }
+            let Ok(placeholder) = self.inner.storage.insert_room_message(&NewRoomMessage {
+                room_id: room_id.clone(),
+                sender: RoomSender::Vendor(*vendor),
+                status: RoomMessageStatus::Queued,
+                mode,
+                content_md: String::new(),
+                mentions: Vec::new(),
+                reply_to_msg_id: Some(user_msg.msg_id),
+                auto_round: 0,
+                attachment: None,
+            }) else {
+                continue;
+            };
+            let flag = ctrl.get_or_register_cancel(placeholder.msg_id, *vendor);
+            if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            self.inner.events.emit(
+                "room.message.created",
+                json!({ "room_id": room_id, "message": placeholder }),
+                &room_id,
+            );
+            initial_pairs.push((*vendor, placeholder.msg_id));
+        }
+
+        // Release routing state & `entry_route_lock` BEFORE running the batch so subsequent
+        // user messages can route cleanly while this batch executes.
+        route_guard.disarm();
+        drop(entry_route_guard);
+
+        if initial_pairs.is_empty() {
+            emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+            return;
+        }
+
+        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 300);
+        // Transfer the `active_orchestrations` count to `run_room_orchestration`.
+        orch_guard.armed = false;
+        self.run_room_orchestration(
+            room_id,
+            ctrl,
+            my_generation,
+            user_msg.msg_id,
+            user_excerpt,
+            None,
+            initial_pairs,
+            mode,
+            parallel_shared_write,
+            serial_override,
+            Some(eff_collab),
+            initial_focus_notes,
+            focus_files,
+            timeout_sec,
+            true,
+        )
+        .await;
     }
 
     /// Retry a failed, cancelled, or finished vendor reply in-place without inserting a duplicate
@@ -5047,13 +6365,6 @@ impl ParleyEngine {
                 vendor.display_name()
             )));
         }
-        // Retrying a Claude turn that hit its rate limit usually means another account (its own
-        // prompt cache) or a wait past the reset (cache expired): resuming a large session then
-        // rewrites the whole context into the cache. Start fresh with a room handoff by default.
-        // (Done below, only once the retry is known to go ahead.)
-        let rate_limited_large_claude = vendor == Vendor::Claude
-            && is_rate_limit_error(&orig.error)
-            && member.last_turn_context_tokens >= CLAUDE_IDLE_COMPACT_MIN_TOKENS;
         let mode = orig.mode;
 
         // Locate the triggering user message (walk reply chain, else latest user msg before `orig`).
@@ -5117,8 +6428,8 @@ impl ParleyEngine {
         }
         self.clear_quota_pause(&room_id);
         self.clear_auto_relay_cap_pause(&room_id);
-        // Destructive, so only now that the retry is certain to run.
-        if compact_before_retry || rate_limited_large_claude {
+        // Destructive, so only roll over when the caller explicitly asked for `compact_before_retry`.
+        if compact_before_retry {
             let _ = self.compact_room_member(&room_id, vendor, true).await?;
         }
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -5147,6 +6458,9 @@ impl ParleyEngine {
         let ctrl_bg = ctrl.clone();
         let room_id_bg = room_id.clone();
         let initial_pairs = vec![(vendor, placeholder.msg_id)];
+        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 300);
+        let retry_arbiter_managed =
+            room.collab_mode == RoomCollabMode::Auto && self.inner.arbiter.is_enabled();
 
         let handle = tokio::spawn(async move {
             eng.run_room_orchestration(
@@ -5154,12 +6468,17 @@ impl ParleyEngine {
                 ctrl_bg,
                 my_generation,
                 ceiling_id,
+                user_excerpt,
                 retry_since_msg_id,
                 initial_pairs,
                 mode,
                 false,
+                false,
+                None,
+                HashMap::new(),
                 Vec::new(),
                 None,
+                retry_arbiter_managed,
             )
             .await;
         });
@@ -5528,6 +6847,13 @@ impl ParleyEngine {
         })
     }
 
+    fn latest_done_room_msg_id(&self, room_id: &str) -> i64 {
+        self.inner
+            .storage
+            .max_done_room_msg_id(room_id)
+            .unwrap_or(0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_room_orchestration(
         &self,
@@ -5535,37 +6861,64 @@ impl ParleyEngine {
         ctrl: Arc<RoomControl>,
         my_generation: u64,
         trigger_msg_id: i64,
+        user_msg_excerpt: String,
         retry_since_msg_id: Option<i64>,
         initial_pairs: Vec<(Vendor, i64)>,
         mode: RoomTurnMode,
         parallel_shared_write: bool,
+        serial_override: bool,
+        effective_collab_mode: Option<RoomCollabMode>,
+        initial_focus_notes: HashMap<Vendor, String>,
         focus_files: Vec<String>,
         timeout_sec: Option<u64>,
+        arbiter_managed: bool,
     ) {
+        struct OrchExitGuard {
+            engine: ParleyEngine,
+            ctrl: Arc<RoomControl>,
+        }
+        impl Drop for OrchExitGuard {
+            fn drop(&mut self) {
+                self.ctrl
+                    .active_orchestrations
+                    .fetch_sub(1, Ordering::SeqCst);
+                self.engine.notify_state_change();
+            }
+        }
+        let _orch_exit_guard = OrchExitGuard {
+            engine: self.clone(),
+            ctrl: ctrl.clone(),
+        };
+
         let mut completed_initial: Vec<RoomMessageRecord> = Vec::new();
         let concurrent_shared_write = parallel_shared_write && initial_pairs.len() > 1;
-        let serial_initial = mode == RoomTurnMode::Write
-            && !parallel_shared_write
-            && self
-                .inner
-                .storage
-                .get_room(&room_id)
-                .ok()
-                .flatten()
-                .map(|r| {
-                    if r.repo_path.is_empty() || r.edit_mode == RoomEditMode::Direct {
-                        true
-                    } else {
-                        let (is_git, has_head) = fast_git_workspace_status(Path::new(&r.repo_path));
-                        !(is_git && has_head)
-                    }
-                })
-                .unwrap_or(false);
+        let serial_initial = serial_override
+            || (mode == RoomTurnMode::Write
+                && !parallel_shared_write
+                && self
+                    .inner
+                    .storage
+                    .get_room(&room_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| {
+                        if r.repo_path.is_empty() || r.edit_mode == RoomEditMode::Direct {
+                            true
+                        } else {
+                            let (is_git, has_head) =
+                                fast_git_workspace_status(Path::new(&r.repo_path));
+                            !(is_git && has_head)
+                        }
+                    })
+                    .unwrap_or(false));
 
         if serial_initial {
             let mut running_ceiling = trigger_msg_id;
-            for (vendor, msg_id) in initial_pairs {
-                if ctrl.generation.load(Ordering::SeqCst) != my_generation {
+            for (idx, (vendor, msg_id)) in initial_pairs.into_iter().enumerate() {
+                // Only skip queued `serial_initial` items when THIS message was explicitly
+                // cancelled (e.g. `stop_room`, `stop_room_member`, `CancelAndRestart`, `delete_room`),
+                // NOT when a subsequent `KeepAndQueue` send merely bumped `ctrl.generation`.
+                if ctrl.is_msg_cancelled(msg_id) || ctrl.is_deleting() {
                     ctrl.unregister_cancel(msg_id);
                     if let Ok(finished) = self.inner.storage.finish_room_message(
                         msg_id,
@@ -5583,6 +6936,10 @@ impl ParleyEngine {
                     }
                     continue;
                 }
+                if idx > 0 {
+                    running_ceiling = running_ceiling.max(self.latest_done_room_msg_id(&room_id));
+                }
+                let focus_note = initial_focus_notes.get(&vendor).map(String::as_str);
                 if let Some(done_msg) = self
                     .execute_single_room_turn(
                         &room_id,
@@ -5594,6 +6951,9 @@ impl ParleyEngine {
                         mode,
                         false,
                         0,
+                        effective_collab_mode,
+                        focus_note,
+                        &user_msg_excerpt,
                         &focus_files,
                         timeout_sec,
                         PreAcquiredTurnResources::default(),
@@ -5607,10 +6967,10 @@ impl ParleyEngine {
                 }
             }
         } else {
-            // For shared-folder Read-Only batches, acquire a single shared `Arc<OwnedRwLockReadGuard<()>>`
-            // ONCE in strict canonical lock order (`member_lock` -> `claude_exec_sem` -> `direct_repo_rwlock(read)`)
-            // before spawning the parallel siblings, so a write-preferring `RwLock` writer cannot wedge
-            // between Sibling 1 and Sibling 2 and stall `BatchSnapshotGate` for 5 seconds.
+            // For shared-folder Read-Only batches, acquire a single shared `Arc<FolderAccessGuard>`
+            // (`ReadShared`) ONCE in strict canonical lock order (`member_lock` -> `restricted_exec_sem`
+            // -> `FolderAccessLock(ReadShared)`) before spawning the parallel siblings, so an exclusive
+            // writer cannot wedge between Sibling 1 and Sibling 2 and stall `BatchSnapshotGate`.
             let mut pre_resources: HashMap<Vendor, PreAcquiredTurnResources> = HashMap::new();
             let shared_ro_folder: Option<PathBuf> =
                 if initial_pairs.len() > 1 && mode == RoomTurnMode::Readonly {
@@ -5667,26 +7027,30 @@ impl ParleyEngine {
                         eligible_members.insert(v, (guard, cancel_flag));
                     }
                 }
-                // 2. If Claude is eligible, try acquiring a global Claude permit without blocking.
-                //    If all Claude slots are busy, exclude Claude from the batch barrier/read lock
-                //    immediately so non-Claude siblings never stall 5s waiting behind other rooms.
-                let mut pre_claude_permit: Option<OwnedSemaphorePermit> = None;
-                if eligible_members.contains_key(&Vendor::Claude) {
-                    match self.claude_exec_semaphore().try_acquire_owned() {
-                        Ok(permit) => {
-                            pre_claude_permit = Some(permit);
-                        }
-                        Err(_) => {
-                            eligible_members.remove(&Vendor::Claude);
+                // 2. For every eligible restricted vendor (`Claude`, `Codex`), try acquiring a
+                //    shared worker permit without blocking in canonical `Vendor::ALL` order.
+                //    Any restricted vendor whose slot is busy is excluded from the batch barrier
+                //    immediately so unconstrained siblings (`Agy`) never stall 5s behind other rooms.
+                let mut pre_restricted_permits: HashMap<Vendor, OwnedSemaphorePermit> =
+                    HashMap::new();
+                for v in Vendor::ALL {
+                    if is_restricted_concurrency_vendor(v) && eligible_members.contains_key(&v) {
+                        match self.restricted_exec_semaphore().try_acquire_owned() {
+                            Ok(permit) => {
+                                pre_restricted_permits.insert(v, permit);
+                            }
+                            Err(_) => {
+                                eligible_members.remove(&v);
+                            }
                         }
                     }
                 }
                 // 3. Only if >= 2 siblings remain eligible, acquire ONE shared read lock + gate.
                 if eligible_members.len() >= 2 {
                     let direct_rw = self.direct_repo_rwlock(&folder_path);
-                    let read_fut = direct_rw.read_owned();
+                    let read_fut = direct_rw.acquire(FolderLockMode::ReadShared);
                     tokio::pin!(read_fut);
-                    let shared_read: Option<Arc<OwnedRwLockReadGuard<()>>> = loop {
+                    let shared_read: Option<Arc<FolderAccessGuard>> = loop {
                         tokio::select! {
                             biased;
                             guard = &mut read_fut => break Some(Arc::new(guard)),
@@ -5708,11 +7072,7 @@ impl ParleyEngine {
                                 vendor,
                                 PreAcquiredTurnResources {
                                     member_guard: Some(member_guard),
-                                    claude_permit: if vendor == Vendor::Claude {
-                                        pre_claude_permit.take()
-                                    } else {
-                                        None
-                                    },
+                                    restricted_permit: pre_restricted_permits.remove(&vendor),
                                     direct_read_guard: Some(Arc::clone(&shared_read)),
                                     snapshot_gate: Some(BatchSnapshotParticipant::new(
                                         gate.clone(),
@@ -5722,277 +7082,875 @@ impl ParleyEngine {
                         }
                         drop(shared_read);
                     } else {
-                        drop(pre_claude_permit);
+                        drop(pre_restricted_permits);
                         drop(eligible_members);
                     }
                 } else {
-                    drop(pre_claude_permit);
+                    drop(pre_restricted_permits);
                     drop(eligible_members);
                 }
             }
 
-            let mut handles = Vec::new();
+            let mut remaining_in_batch: HashMap<Vendor, i64> =
+                initial_pairs.iter().copied().collect();
+            let mut stop_loss_cancelled: HashSet<Vendor> = HashSet::new();
+            let mut join_set: JoinSet<(Vendor, i64, Option<RoomMessageRecord>)> = JoinSet::new();
             for (vendor, msg_id) in initial_pairs {
                 let eng = self.clone();
                 let rid = room_id.clone();
                 let ctrl_c = ctrl.clone();
                 let files_c = focus_files.clone();
+                let focus_c = initial_focus_notes.get(&vendor).cloned();
+                let excerpt_c = user_msg_excerpt.clone();
                 let pre = pre_resources.remove(&vendor).unwrap_or_default();
-                handles.push(tokio::spawn(async move {
-                    eng.execute_single_room_turn(
-                        &rid,
-                        &ctrl_c,
-                        vendor,
-                        msg_id,
-                        trigger_msg_id,
-                        retry_since_msg_id,
-                        mode,
-                        concurrent_shared_write,
-                        0,
-                        &files_c,
-                        timeout_sec,
-                        pre,
-                    )
-                    .await
-                }));
+                join_set.spawn(async move {
+                    let msg = eng
+                        .execute_single_room_turn(
+                            &rid,
+                            &ctrl_c,
+                            vendor,
+                            msg_id,
+                            trigger_msg_id,
+                            retry_since_msg_id,
+                            mode,
+                            concurrent_shared_write,
+                            0,
+                            effective_collab_mode,
+                            focus_c.as_deref(),
+                            &excerpt_c,
+                            &files_c,
+                            timeout_sec,
+                            pre,
+                        )
+                        .await;
+                    (vendor, msg_id, msg)
+                });
             }
             drop(pre_resources);
-            for h in handles {
-                if let Ok(Some(done_msg)) = h.await {
-                    completed_initial.push(done_msg);
+            while let Some(res) = join_set.join_next().await {
+                let Ok((finished_vendor, _finished_mid, maybe_done_msg)) = res else {
+                    continue;
+                };
+                remaining_in_batch.remove(&finished_vendor);
+                let Some(done_msg) = maybe_done_msg else {
+                    continue;
+                };
+
+                // Mid-batch direct stop-loss ("直接止损"):
+                // Only runs when this orchestration is `arbiter_managed` (Auto mode with arbiter on).
+                let has_choice = contains_choice_block(&done_msg.content_md);
+                let is_blocker = has_choice || looks_like_explicit_blocker(&done_msg.content_md);
+                if arbiter_managed
+                    && self.inner.arbiter.is_enabled()
+                    && ctrl.generation.load(Ordering::SeqCst) == my_generation
+                    && !remaining_in_batch.is_empty()
+                    && done_msg.status == RoomMessageStatus::Done
+                    && is_blocker
+                {
+                    let active_metas = ctrl.snapshot_active_turns(Some(done_msg.msg_id));
+                    let sibling_metas: Vec<ActiveTurnMeta> = active_metas
+                        .into_iter()
+                        .filter(|m| {
+                            remaining_in_batch.get(&m.vendor) == Some(&m.msg_id)
+                                && !stop_loss_cancelled.contains(&m.vendor)
+                        })
+                        .collect();
+                    if !sibling_metas.is_empty() {
+                        let inflight_siblings = self.build_inflight_summaries(&sibling_metas);
+                        let sl_snap = StopLossSnapshot {
+                            room_id: room_id.clone(),
+                            trigger_vendor: finished_vendor,
+                            trigger_msg_id: done_msg.msg_id,
+                            trigger_has_choice_block: has_choice,
+                            trigger_content_excerpt: truncate_arbiter_excerpt(
+                                &done_msg.content_md,
+                                700,
+                            ),
+                            inflight_siblings,
+                            user_message_excerpt: user_msg_excerpt.clone(),
+                        };
+                        let sl_fut = self.inner.arbiter.decide_stop_loss(&sl_snap);
+                        tokio::pin!(sl_fut);
+                        let sl_outcome = loop {
+                            tokio::select! {
+                                biased;
+                                out = &mut sl_fut => break Some(out),
+                                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                                    if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                        || ctrl.is_deleting()
+                                    {
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(sl_outcome) = sl_outcome {
+                            if ctrl.generation.load(Ordering::SeqCst) == my_generation
+                                && !ctrl.is_deleting()
+                            {
+                                let mut cancelled_vendors: Vec<Vendor> = Vec::new();
+                                let mut cancelled_msg_ids: Vec<i64> = Vec::new();
+                                for &cancel_v in &sl_outcome.decision.cancel_vendors {
+                                    if let Some(&sib_mid) = remaining_in_batch.get(&cancel_v) {
+                                        // Atomic TOCTOU-free cancel: skips any sibling already
+                                        // committing `Done` so a `Done` card never gets a bogus
+                                        // cancel step or gets dropped from `last_batch`.
+                                        if ctrl.try_cancel_active_msg_run(sib_mid)
+                                            && stop_loss_cancelled.insert(cancel_v)
+                                        {
+                                            let detail = if sl_outcome.decision.reason.is_empty() {
+                                                format!(
+                                                    "Arbiter direct stop-loss cancelled {} #{sib_mid} after {} #{} requested user decision.",
+                                                    cancel_v.display_name(),
+                                                    finished_vendor.display_name(),
+                                                    done_msg.msg_id
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Arbiter direct stop-loss: {}",
+                                                    sl_outcome.decision.reason
+                                                )
+                                            };
+                                            self.append_arbiter_card_step(
+                                                &room_id,
+                                                sib_mid,
+                                                cancel_v,
+                                                "裁判直接止损：已取消当前回合",
+                                                &detail,
+                                            );
+                                            cancelled_vendors.push(cancel_v);
+                                            cancelled_msg_ids.push(sib_mid);
+                                        }
+                                    }
+                                }
+
+                                let summary = if !cancelled_vendors.is_empty() {
+                                    let names = cancelled_vendors
+                                        .iter()
+                                        .zip(cancelled_msg_ids.iter())
+                                        .map(|(v, mid)| format!("{} #{mid}", v.display_name()))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    if sl_outcome.decision.reason.is_empty() {
+                                        format!("裁判止损：已取消 {names}")
+                                    } else {
+                                        format!(
+                                            "裁判止损：已取消 {names} — {}",
+                                            sl_outcome.decision.reason
+                                        )
+                                    }
+                                } else if sl_outcome.decision.reason.is_empty() {
+                                    "裁判止损：保留其余成员继续执行".to_string()
+                                } else {
+                                    format!("裁判止损：保留其余成员 — {}", sl_outcome.decision.reason)
+                                };
+                                let payload = json!({
+                                    "room_id": room_id,
+                                    "phase": "stop_loss",
+                                    "summary": summary,
+                                    "reason": sl_outcome.decision.reason,
+                                    "used_fallback": sl_outcome.meta.used_fallback,
+                                    "backend_label": sl_outcome.meta.backend_label,
+                                    "latency_ms": sl_outcome.meta.latency_ms,
+                                    "trigger_vendor": finished_vendor.as_str(),
+                                    "trigger_msg_id": done_msg.msg_id,
+                                    "cancel_vendors": cancelled_vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+                                    "cancelled_msg_ids": cancelled_msg_ids,
+                                });
+                                let capsule = (!cancelled_msg_ids.is_empty())
+                                    .then(|| ("stop_loss", summary.clone()));
+                                self.emit_arbiter_decision(&room_id, payload, capsule);
+                            }
+                        }
+                    }
                 }
+
+                completed_initial.push(done_msg);
             }
         }
 
-        // Bounded read-only auto-chat handoff loop.
-        // Every responder triggered by the initial parallel batch sees ALL sibling replies of
-        // that round (ceiling = batch max msg_id), and replies at or below the stop fence never
-        // chain-wake auto-chat.
-        completed_initial.sort_by_key(|m| m.msg_id);
-        let batch_max_msg_id = completed_initial
+        // Bounded auto-chat / arbiter handoff loop.
+        // Every responder sees ALL completed replies up to the latest finished message in the
+        // room, and replies at or below the stop fence never chain-wake auto-chat.
+        // Only exclude genuinely non-`Done` (e.g. `Cancelled`) siblings — NEVER exclude a sibling
+        // that committed `Done`.
+        let mut batch_max_msg_id = completed_initial
             .iter()
             .map(|m| m.msg_id)
             .max()
             .unwrap_or(trigger_msg_id)
             .max(trigger_msg_id);
-        let mut queue: VecDeque<(Vendor, i64, i64)> = VecDeque::new();
-        if let Ok(members) = self.inner.storage.list_room_members(&room_id) {
-            let enabled: Vec<Vendor> = members
-                .iter()
-                .filter(|m| m.enabled)
-                .map(|m| m.vendor)
-                .collect();
-            // Pause auto-chat when ANY reply in this batch presents an interactive choice card
-            // waiting for the user's decision, so peers don't chat past an unanswered prompt.
-            let waiting_for_user_choice = completed_initial.iter().any(|m| {
-                m.status == RoomMessageStatus::Done && contains_choice_block(&m.content_md)
-            });
-            if !waiting_for_user_choice {
-                for msg in &completed_initial {
-                    if msg.status == RoomMessageStatus::Done && msg.msg_id > ctrl.stopped_through() {
-                        if let Some(speaker) = msg.sender.as_vendor() {
-                            for next_v in resolve_auto_chat_targets(&msg.content_md, speaker, &enabled)
-                            {
-                                // In serial shared-folder turns, later members in `completed_initial`
-                                // already saw earlier members' replies; don't wake them twice.
-                                let already_answered = serial_initial
-                                    && completed_initial.iter().any(|later| {
-                                        later.sender.as_vendor() == Some(next_v)
-                                            && later.msg_id > msg.msg_id
-                                            && later.status == RoomMessageStatus::Done
-                                    });
-                                if !already_answered && !queue.iter().any(|(v, _, _)| *v == next_v) {
-                                    queue.push_back((next_v, msg.msg_id, batch_max_msg_id));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let waiting_for_user_choice = completed_initial
+            .iter()
+            .any(|m| m.status == RoomMessageStatus::Done && contains_choice_block(&m.content_md));
 
         let mut round: u8 = 0;
         let mut claude_auto_rounds: u32 = 0;
         let mut braked: Option<QuotaObservation> = None;
         let mut claude_relay_capped: Option<(u32, u32)> = None;
-        while let Some((next_vendor, reply_to_id, ceiling_id)) = queue.pop_front() {
-            if ctrl.generation.load(Ordering::SeqCst) != my_generation {
-                break;
-            }
-            let Ok(Some(room)) = self.inner.storage.get_room(&room_id) else {
-                break;
-            };
-            if !room.auto_chat_enabled
-                || (room.auto_chat_max_rounds > 0 && round >= room.auto_chat_max_rounds)
-            {
-                break;
-            }
-            let enabled: Vec<Vendor> = self
-                .inner
-                .storage
-                .list_room_members(&room_id)
-                .unwrap_or_default()
+
+        if arbiter_managed && self.inner.arbiter.is_enabled() {
+            // Arbiter-managed handoff & anti-rework loop.
+            // Hard guardrails (90% Claude 5h quota brake + `claude_auto_relay_max_rounds` cap +
+            // `room.auto_chat_max_rounds` + user choice pause + stop fence + ping-pong / soft cap
+            // when `max_rounds == 0`) remain strictly enforced in code.
+            const ARBITER_UNLIMITED_SOFT_CAP: u8 = 12;
+            let mut handoff_history: Vec<Vendor> = Vec::new();
+            let mut last_batch: Vec<RoomMessageRecord> = completed_initial
                 .into_iter()
-                .filter(|m| m.enabled)
-                .map(|m| m.vendor)
+                .filter(|m| {
+                    m.status == RoomMessageStatus::Done && m.msg_id > ctrl.stopped_through()
+                })
                 .collect();
-            if !enabled.contains(&next_vendor) {
-                continue;
+
+            if !waiting_for_user_choice && !last_batch.is_empty() {
+                loop {
+                    if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting()
+                    {
+                        break;
+                    }
+                    let Ok(Some(room)) = self.inner.storage.get_room(&room_id) else {
+                        break;
+                    };
+                    if !room.auto_chat_enabled
+                        || (room.auto_chat_max_rounds > 0 && round >= room.auto_chat_max_rounds)
+                        || (room.auto_chat_max_rounds == 0 && round >= ARBITER_UNLIMITED_SOFT_CAP)
+                        || round == u8::MAX
+                    {
+                        break;
+                    }
+                    let enabled: Vec<Vendor> = self
+                        .inner
+                        .storage
+                        .list_room_members(&room_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| m.enabled)
+                        .map(|m| m.vendor)
+                        .collect();
+                    if enabled.len() < 2 {
+                        break;
+                    }
+
+                    // Evaluate hard Claude guardrails BEFORE asking arbiter so arbiter sees
+                    // `blocked_vendors` accurately, AND re-verify before dispatching below.
+                    let mut blocked_vendors: Vec<Vendor> = Vec::new();
+                    let _ = self.sync_claude_quota_from_cache();
+                    let cur_quota = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let claude_quota_blocked = claude_quota_brake_engaged(cur_quota, now_unix);
+                    let claude_cap = self.config_snapshot().claude_auto_relay_max_rounds;
+                    let claude_cap_blocked = claude_cap > 0 && claude_auto_rounds >= claude_cap;
+                    if claude_quota_blocked || claude_cap_blocked {
+                        blocked_vendors.push(Vendor::Claude);
+                    }
+
+                    let batch_summaries =
+                        self.build_recent_message_summaries(&last_batch, &enabled);
+                    let raw_recent = self
+                        .inner
+                        .storage
+                        .list_room_messages(&room_id, 14, None)
+                        .unwrap_or_default();
+                    let recent_summaries =
+                        self.build_recent_message_summaries(&raw_recent, &enabled);
+                    let has_raw_mentions = batch_summaries.iter().any(|m| !m.mentions.is_empty());
+
+                    let handoff_snap = HandoffSnapshot {
+                        room_id: room_id.clone(),
+                        has_repo: !room.repo_path.trim().is_empty(),
+                        collab_mode: effective_collab_mode.unwrap_or(room.collab_mode),
+                        enabled_vendors: enabled.clone(),
+                        current_round: round,
+                        max_rounds: room.auto_chat_max_rounds,
+                        user_message_excerpt: user_msg_excerpt.clone(),
+                        batch_messages: batch_summaries,
+                        recent_messages: recent_summaries,
+                        blocked_vendors: blocked_vendors.clone(),
+                    };
+
+                    let handoff_fut = self.inner.arbiter.decide_handoff(&handoff_snap);
+                    tokio::pin!(handoff_fut);
+                    let outcome = loop {
+                        tokio::select! {
+                            biased;
+                            out = &mut handoff_fut => break Some(out),
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                                if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                    || ctrl.is_deleting()
+                                {
+                                    break None;
+                                }
+                            }
+                        }
+                    };
+                    let Some(outcome) = outcome else {
+                        break;
+                    };
+                    if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting()
+                    {
+                        break;
+                    }
+                    let decision = outcome.decision;
+                    let meta = outcome.meta;
+
+                    // Pick the most relevant reply_to_id for the next turn (or pause notice).
+                    let latest_batch_msg_id = last_batch
+                        .iter()
+                        .map(|m| m.msg_id)
+                        .max()
+                        .unwrap_or(batch_max_msg_id);
+
+                    let record_claude_pause = |is_quota: bool,
+                                               reply_id: i64,
+                                               braked_slot: &mut Option<QuotaObservation>,
+                                               cap_slot: &mut Option<(u32, u32)>| {
+                        if is_quota {
+                            let q = cur_quota.unwrap_or_default();
+                            *braked_slot = Some(q);
+                            *cap_slot = None;
+                            self.clear_auto_relay_cap_pause(&room_id);
+                            self.set_quota_pause(
+                                &room_id,
+                                crate::engine::QuotaPause {
+                                    util: q.five_hour_end,
+                                    resets_at: q.resets_at,
+                                    observed_at: now_unix,
+                                    write: mode == RoomTurnMode::Write,
+                                },
+                            );
+                            crate::usage_log::append_usage_event(
+                                &self.config_snapshot(),
+                                "quota_brake",
+                                json!({
+                                    "room_id": room_id,
+                                    "reply_to_msg_id": reply_id,
+                                    "skipped_vendor": "claude",
+                                    "quota_five_hour": q.five_hour_end,
+                                    "quota_resets_at": q.resets_at,
+                                }),
+                            );
+                            self.inner.events.emit(
+                                "room.auto_chat.state",
+                                json!({
+                                    "room_id": room_id,
+                                    "active": false,
+                                    "paused_reason": "claude_quota",
+                                    "five_hour": q.five_hour_end,
+                                    "resets_at": q.resets_at,
+                                    "skipped_vendor": "claude",
+                                    "reply_to_msg_id": reply_id,
+                                    "mode": mode,
+                                }),
+                                &room_id,
+                            );
+                        } else {
+                            *braked_slot = None;
+                            *cap_slot = Some((claude_auto_rounds, claude_cap));
+                            self.set_auto_relay_cap_pause(AutoRelayCapPauseState {
+                                room_id: room_id.clone(),
+                                rounds: claude_auto_rounds,
+                                cap: claude_cap,
+                                write: mode == RoomTurnMode::Write,
+                            });
+                            self.inner.events.emit(
+                                "room.auto_chat.state",
+                                json!({
+                                    "room_id": room_id,
+                                    "active": false,
+                                    "paused_reason": "claude_auto_relay_cap",
+                                    "rounds": claude_auto_rounds,
+                                    "cap": claude_cap,
+                                    "skipped_vendor": "claude",
+                                    "reply_to_msg_id": reply_id,
+                                    "mode": mode,
+                                }),
+                                &room_id,
+                            );
+                        }
+                    };
+
+                    match (decision.decision, decision.next_vendor) {
+                        (HandoffAction::Handoff, Some(next_vendor))
+                            if enabled.contains(&next_vendor) =>
+                        {
+                            // Hard guardrails re-checked in code right before dispatch.
+                            if next_vendor == Vendor::Claude {
+                                if claude_quota_blocked {
+                                    record_claude_pause(
+                                        true,
+                                        latest_batch_msg_id,
+                                        &mut braked,
+                                        &mut claude_relay_capped,
+                                    );
+                                    break;
+                                }
+                                if claude_cap_blocked {
+                                    record_claude_pause(
+                                        false,
+                                        latest_batch_msg_id,
+                                        &mut braked,
+                                        &mut claude_relay_capped,
+                                    );
+                                    break;
+                                }
+                            }
+
+                            // When `auto_chat_max_rounds == 0` (unlimited), guard against
+                            // alternating-pair ping-pong (`A-B-A-B-A`) or 3x consecutive self-loop (`A-A-A`).
+                            if room.auto_chat_max_rounds == 0 {
+                                let n = handoff_history.len();
+                                let is_self_loop = n >= 2
+                                    && handoff_history[n - 1] == next_vendor
+                                    && handoff_history[n - 2] == next_vendor;
+                                let is_ping_pong = n >= 4
+                                    && next_vendor != handoff_history[n - 1]
+                                    && handoff_history[n - 4] == next_vendor
+                                    && handoff_history[n - 3] == handoff_history[n - 1]
+                                    && handoff_history[n - 2] == next_vendor;
+                                if is_self_loop || is_ping_pong {
+                                    let summary = "裁判收尾：检测到循环接力，已自动停止".to_string();
+                                    self.emit_arbiter_decision(
+                                        &room_id,
+                                        json!({
+                                            "room_id": room_id,
+                                            "phase": "handoff",
+                                            "summary": summary,
+                                            "reason": "ping_pong_guard",
+                                            "used_fallback": meta.used_fallback,
+                                            "backend_label": meta.backend_label,
+                                            "latency_ms": meta.latency_ms,
+                                            "decision": "done",
+                                            "next_vendor": serde_json::Value::Null,
+                                            "focus_note": "",
+                                            "round": round,
+                                        }),
+                                        Some(("handoff", summary)),
+                                    );
+                                    break;
+                                }
+                            }
+                            handoff_history.push(next_vendor);
+
+                            let reply_to_id = last_batch
+                                .iter()
+                                .rev()
+                                .find(|m| {
+                                    m.sender.as_vendor().is_some_and(|sp| {
+                                        resolve_auto_chat_targets(&m.content_md, sp, &enabled)
+                                            .contains(&next_vendor)
+                                    })
+                                })
+                                .map(|m| m.msg_id)
+                                .unwrap_or(latest_batch_msg_id);
+
+                            round = round.saturating_add(1);
+                            if next_vendor == Vendor::Claude {
+                                braked = None;
+                                claude_relay_capped = None;
+                                self.clear_auto_relay_cap_pause(&room_id);
+                                self.clear_quota_pause(&room_id);
+                                claude_auto_rounds = claude_auto_rounds.saturating_add(1);
+                            }
+
+                            let summary = if decision.reason.is_empty() {
+                                format!("裁判交接：转交 {}", next_vendor.display_name())
+                            } else {
+                                format!(
+                                    "裁判交接：转交 {} — {}",
+                                    next_vendor.display_name(),
+                                    decision.reason
+                                )
+                            };
+                            self.emit_arbiter_decision(
+                                &room_id,
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "handoff",
+                                    "summary": summary,
+                                    "reason": decision.reason,
+                                    "used_fallback": meta.used_fallback,
+                                    "backend_label": meta.backend_label,
+                                    "latency_ms": meta.latency_ms,
+                                    "decision": "handoff",
+                                    "next_vendor": next_vendor.as_str(),
+                                    "focus_note": decision.focus_note,
+                                    "round": round,
+                                }),
+                                Some(("handoff", summary.clone())),
+                            );
+
+                            ctrl.auto_chat_round.store(round, Ordering::SeqCst);
+                            self.inner.events.emit(
+                                "room.auto_chat.state",
+                                json!({
+                                    "room_id": room_id,
+                                    "active": true,
+                                    "round": round,
+                                    "max_rounds": room.auto_chat_max_rounds,
+                                    "next_vendor": next_vendor.as_str(),
+                                }),
+                                &room_id,
+                            );
+
+                            // Always refresh ceiling_id to include the latest finished room message.
+                            let effective_ceiling = batch_max_msg_id
+                                .max(reply_to_id)
+                                .max(self.latest_done_room_msg_id(&room_id));
+                            let auto_mode = mode;
+                            let Ok(placeholder) =
+                                self.inner.storage.insert_room_message(&NewRoomMessage {
+                                    room_id: room_id.clone(),
+                                    sender: RoomSender::Vendor(next_vendor),
+                                    status: RoomMessageStatus::Queued,
+                                    mode: auto_mode,
+                                    content_md: String::new(),
+                                    mentions: Vec::new(),
+                                    reply_to_msg_id: Some(reply_to_id),
+                                    auto_round: round,
+                                    attachment: None,
+                                })
+                            else {
+                                break;
+                            };
+                            ctrl.get_or_register_cancel(placeholder.msg_id, next_vendor);
+                            self.inner.events.emit(
+                                "room.message.created",
+                                json!({ "room_id": room_id, "message": placeholder }),
+                                &room_id,
+                            );
+
+                            let focus_opt = (!decision.focus_note.trim().is_empty())
+                                .then_some(decision.focus_note.as_str());
+                            let turn_excerpt = if decision.focus_note.trim().is_empty() {
+                                user_msg_excerpt.as_str()
+                            } else {
+                                decision.focus_note.as_str()
+                            };
+                            let Some(done_msg) = self
+                                .execute_single_room_turn(
+                                    &room_id,
+                                    &ctrl,
+                                    next_vendor,
+                                    placeholder.msg_id,
+                                    effective_ceiling,
+                                    None,
+                                    auto_mode,
+                                    false,
+                                    round,
+                                    effective_collab_mode,
+                                    focus_opt,
+                                    turn_excerpt,
+                                    &[],
+                                    timeout_sec,
+                                    PreAcquiredTurnResources::default(),
+                                )
+                                .await
+                            else {
+                                break;
+                            };
+
+                            if done_msg.status != RoomMessageStatus::Done {
+                                break;
+                            }
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || done_msg.msg_id <= ctrl.stopped_through()
+                            {
+                                break;
+                            }
+                            batch_max_msg_id = batch_max_msg_id.max(done_msg.msg_id);
+                            if contains_choice_block(&done_msg.content_md) {
+                                break;
+                            }
+                            last_batch = vec![done_msg];
+                        }
+                        _ => {
+                            // Trigger quota/cap pause strictly when the arbiter actually chose a
+                            // blocked Claude target (`decision.blocked_target == Some(Vendor::Claude)`),
+                            // avoiding both false-negatives (no literal `@Claude`) and false-positives
+                            // (arbiter legitimately choosing `Done`/`AskUser` when `@Claude` was in text).
+                            if decision.blocked_target == Some(Vendor::Claude) {
+                                if claude_quota_blocked {
+                                    record_claude_pause(
+                                        true,
+                                        latest_batch_msg_id,
+                                        &mut braked,
+                                        &mut claude_relay_capped,
+                                    );
+                                    break;
+                                } else if claude_cap_blocked {
+                                    record_claude_pause(
+                                        false,
+                                        latest_batch_msg_id,
+                                        &mut braked,
+                                        &mut claude_relay_capped,
+                                    );
+                                    break;
+                                }
+                            }
+                            let action_str = decision.decision.as_str();
+                            let summary = match decision.decision {
+                                HandoffAction::AskUser => {
+                                    if decision.reason.is_empty() {
+                                        "裁判等待用户确认".to_string()
+                                    } else {
+                                        format!("裁判等待用户确认 — {}", decision.reason)
+                                    }
+                                }
+                                _ => {
+                                    if decision.reason.is_empty() {
+                                        "裁判收尾：无需继续互聊".to_string()
+                                    } else {
+                                        format!("裁判收尾：{}", decision.reason)
+                                    }
+                                }
+                            };
+                            let show_capsule = has_raw_mentions
+                                || decision.decision == HandoffAction::AskUser;
+                            self.emit_arbiter_decision(
+                                &room_id,
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "handoff",
+                                    "summary": summary,
+                                    "reason": decision.reason,
+                                    "used_fallback": meta.used_fallback,
+                                    "backend_label": meta.backend_label,
+                                    "latency_ms": meta.latency_ms,
+                                    "decision": action_str,
+                                    "next_vendor": serde_json::Value::Null,
+                                    "focus_note": "",
+                                    "round": round,
+                                }),
+                                show_capsule.then(|| ("handoff", summary.clone())),
+                            );
+                            break;
+                        }
+                    }
+                }
             }
-            if next_vendor == Vendor::Claude {
-                let _ = self.sync_claude_quota_from_cache();
-                let q = *self.inner.claude_quota.lock().expect("claude_quota lock");
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if claude_quota_brake_engaged(q, now_unix) {
-                    let q = q.unwrap_or_default();
-                    braked = Some(q);
+        } else {
+            // Deterministic auto-chat handoff loop (Arbiter is Off or manual collab_mode).
+            let mut queue: VecDeque<(Vendor, i64, i64)> = VecDeque::new();
+            if let Ok(members) = self.inner.storage.list_room_members(&room_id) {
+                let enabled: Vec<Vendor> = members
+                    .iter()
+                    .filter(|m| m.enabled)
+                    .map(|m| m.vendor)
+                    .collect();
+                if !waiting_for_user_choice {
+                    let surviving_initial: Vec<RoomMessageRecord> = completed_initial
+                        .iter()
+                        .filter(|m| m.status == RoomMessageStatus::Done)
+                        .cloned()
+                        .collect();
+                    queue = build_deterministic_batch_handoff_queue(
+                        &surviving_initial,
+                        serial_initial,
+                        ctrl.stopped_through(),
+                        &enabled,
+                        batch_max_msg_id,
+                    );
+                }
+            }
+
+            while let Some((next_vendor, reply_to_id, ceiling_id)) = queue.pop_front() {
+                if ctrl.generation.load(Ordering::SeqCst) != my_generation {
+                    break;
+                }
+                let Ok(Some(room)) = self.inner.storage.get_room(&room_id) else {
+                    break;
+                };
+                if !room.auto_chat_enabled
+                    || (room.auto_chat_max_rounds > 0 && round >= room.auto_chat_max_rounds)
+                    || round == u8::MAX
+                {
+                    break;
+                }
+                let enabled: Vec<Vendor> = self
+                    .inner
+                    .storage
+                    .list_room_members(&room_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| m.enabled)
+                    .map(|m| m.vendor)
+                    .collect();
+                if !enabled.contains(&next_vendor) {
+                    continue;
+                }
+                if next_vendor == Vendor::Claude {
+                    let _ = self.sync_claude_quota_from_cache();
+                    let q = *self.inner.claude_quota.lock().expect("claude_quota lock");
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if claude_quota_brake_engaged(q, now_unix) {
+                        let q = q.unwrap_or_default();
+                        braked = Some(q);
+                        claude_relay_capped = None;
+                        self.clear_auto_relay_cap_pause(&room_id);
+                        self.set_quota_pause(
+                            &room_id,
+                            crate::engine::QuotaPause {
+                                util: q.five_hour_end,
+                                resets_at: q.resets_at,
+                                observed_at: now_unix,
+                                write: mode == RoomTurnMode::Write,
+                            },
+                        );
+                        crate::usage_log::append_usage_event(
+                            &self.config_snapshot(),
+                            "quota_brake",
+                            json!({
+                                "room_id": room_id,
+                                "reply_to_msg_id": reply_to_id,
+                                "skipped_vendor": "claude",
+                                "quota_five_hour": q.five_hour_end,
+                                "quota_resets_at": q.resets_at,
+                            }),
+                        );
+                        self.inner.events.emit(
+                            "room.auto_chat.state",
+                            json!({
+                                "room_id": room_id,
+                                "active": false,
+                                "paused_reason": "claude_quota",
+                                "five_hour": q.five_hour_end,
+                                "resets_at": q.resets_at,
+                                "skipped_vendor": "claude",
+                                "reply_to_msg_id": reply_to_id,
+                                "mode": mode,
+                            }),
+                            &room_id,
+                        );
+                        // Only Claude's quota is at stake: other members queued in this relay go on.
+                        continue;
+                    }
+                    let claude_cap = self.config_snapshot().claude_auto_relay_max_rounds;
+                    if claude_cap > 0 && claude_auto_rounds >= claude_cap {
+                        braked = None;
+                        claude_relay_capped = Some((claude_auto_rounds, claude_cap));
+                        self.set_auto_relay_cap_pause(AutoRelayCapPauseState {
+                            room_id: room_id.clone(),
+                            rounds: claude_auto_rounds,
+                            cap: claude_cap,
+                            write: mode == RoomTurnMode::Write,
+                        });
+                        self.inner.events.emit(
+                            "room.auto_chat.state",
+                            json!({
+                                "room_id": room_id,
+                                "active": false,
+                                "paused_reason": "claude_auto_relay_cap",
+                                "rounds": claude_auto_rounds,
+                                "cap": claude_cap,
+                                "skipped_vendor": "claude",
+                                "reply_to_msg_id": reply_to_id,
+                                "mode": mode,
+                            }),
+                            &room_id,
+                        );
+                        // Only Claude's per-chain auto-relay cap is hit: other queued peers may continue.
+                        continue;
+                    }
+                }
+
+                round = round.saturating_add(1);
+                if next_vendor == Vendor::Claude {
+                    braked = None;
                     claude_relay_capped = None;
                     self.clear_auto_relay_cap_pause(&room_id);
-                    self.set_quota_pause(
-                        &room_id,
-                        crate::engine::QuotaPause {
-                            util: q.five_hour_end,
-                            resets_at: q.resets_at,
-                            observed_at: now_unix,
-                            write: mode == RoomTurnMode::Write,
-                        },
-                    );
-                    crate::usage_log::append_usage_event(
-                        &self.config_snapshot(),
-                        "quota_brake",
-                        json!({
-                            "room_id": room_id,
-                            "reply_to_msg_id": reply_to_id,
-                            "skipped_vendor": "claude",
-                            "quota_five_hour": q.five_hour_end,
-                            "quota_resets_at": q.resets_at,
-                        }),
-                    );
-                    self.inner.events.emit(
-                        "room.auto_chat.state",
-                        json!({
-                            "room_id": room_id,
-                            "active": false,
-                            "paused_reason": "claude_quota",
-                            "five_hour": q.five_hour_end,
-                            "resets_at": q.resets_at,
-                            "skipped_vendor": "claude",
-                            "reply_to_msg_id": reply_to_id,
-                            "mode": mode,
-                        }),
-                        &room_id,
-                    );
-                    // Only Claude's quota is at stake: other members queued in this relay go on.
-                    continue;
+                    self.clear_quota_pause(&room_id);
+                    claude_auto_rounds = claude_auto_rounds.saturating_add(1);
                 }
-                let claude_cap = self.config_snapshot().claude_auto_relay_max_rounds;
-                if claude_cap > 0 && claude_auto_rounds >= claude_cap {
-                    braked = None;
-                    claude_relay_capped = Some((claude_auto_rounds, claude_cap));
-                    self.set_auto_relay_cap_pause(AutoRelayCapPauseState {
-                        room_id: room_id.clone(),
-                        rounds: claude_auto_rounds,
-                        cap: claude_cap,
-                        write: mode == RoomTurnMode::Write,
-                    });
-                    self.inner.events.emit(
-                        "room.auto_chat.state",
-                        json!({
-                            "room_id": room_id,
-                            "active": false,
-                            "paused_reason": "claude_auto_relay_cap",
-                            "rounds": claude_auto_rounds,
-                            "cap": claude_cap,
-                            "skipped_vendor": "claude",
-                            "reply_to_msg_id": reply_to_id,
-                            "mode": mode,
-                        }),
-                        &room_id,
-                    );
-                    // Only Claude's per-chain auto-relay cap is hit: other queued peers may continue.
-                    continue;
-                }
-            }
-
-            round = round.saturating_add(1);
-            if next_vendor == Vendor::Claude {
-                braked = None;
-                claude_relay_capped = None;
-                self.clear_auto_relay_cap_pause(&room_id);
-                self.clear_quota_pause(&room_id);
-                claude_auto_rounds = claude_auto_rounds.saturating_add(1);
-            }
-            ctrl.auto_chat_round.store(round, Ordering::SeqCst);
-            self.inner.events.emit(
-                "room.auto_chat.state",
-                json!({
-                    "room_id": room_id,
-                    "active": true,
-                    "round": round,
-                    "max_rounds": room.auto_chat_max_rounds,
-                    "next_vendor": next_vendor.as_str(),
-                }),
-                &room_id,
-            );
-
-            let auto_mode = mode;
-            let Ok(placeholder) = self.inner.storage.insert_room_message(&NewRoomMessage {
-                room_id: room_id.clone(),
-                sender: RoomSender::Vendor(next_vendor),
-                status: RoomMessageStatus::Queued,
-                mode: auto_mode,
-                content_md: String::new(),
-                mentions: Vec::new(),
-                reply_to_msg_id: Some(reply_to_id),
-                auto_round: round,
-                attachment: None,
-            }) else {
-                break;
-            };
-            self.inner.events.emit(
-                "room.message.created",
-                json!({ "room_id": room_id, "message": placeholder }),
-                &room_id,
-            );
-
-            let Some(done_msg) = self
-                .execute_single_room_turn(
+                ctrl.auto_chat_round.store(round, Ordering::SeqCst);
+                self.inner.events.emit(
+                    "room.auto_chat.state",
+                    json!({
+                        "room_id": room_id,
+                        "active": true,
+                        "round": round,
+                        "max_rounds": room.auto_chat_max_rounds,
+                        "next_vendor": next_vendor.as_str(),
+                    }),
                     &room_id,
-                    &ctrl,
-                    next_vendor,
-                    placeholder.msg_id,
-                    ceiling_id.max(reply_to_id),
-                    None,
-                    auto_mode,
-                    false,
-                    round,
-                    &[],
-                    timeout_sec,
-                    PreAcquiredTurnResources::default(),
-                )
-                .await
-            else {
-                break;
-            };
+                );
 
-            if done_msg.status != RoomMessageStatus::Done {
-                break;
-            }
-            if ctrl.generation.load(Ordering::SeqCst) != my_generation
-                || done_msg.msg_id <= ctrl.stopped_through()
-            {
-                break;
-            }
-            if contains_choice_block(&done_msg.content_md) {
-                // Stop auto-chat cleanly once a peer asks the user to pick options.
-                break;
-            }
-            for handoff in resolve_auto_chat_targets(&done_msg.content_md, next_vendor, &enabled) {
-                if !queue.iter().any(|(v, _, _)| *v == handoff) {
-                    queue.push_back((handoff, done_msg.msg_id, done_msg.msg_id.max(ceiling_id)));
+                // Refresh ceiling_id to include EVERY completed reply in the room so queued members
+                // never miss a sibling's reply that finished while they waited (Bug 3 fix).
+                let effective_ceiling = ceiling_id
+                    .max(reply_to_id)
+                    .max(self.latest_done_room_msg_id(&room_id));
+                let auto_mode = mode;
+                let Ok(placeholder) = self.inner.storage.insert_room_message(&NewRoomMessage {
+                    room_id: room_id.clone(),
+                    sender: RoomSender::Vendor(next_vendor),
+                    status: RoomMessageStatus::Queued,
+                    mode: auto_mode,
+                    content_md: String::new(),
+                    mentions: Vec::new(),
+                    reply_to_msg_id: Some(reply_to_id),
+                    auto_round: round,
+                    attachment: None,
+                }) else {
+                    break;
+                };
+                ctrl.get_or_register_cancel(placeholder.msg_id, next_vendor);
+                self.inner.events.emit(
+                    "room.message.created",
+                    json!({ "room_id": room_id, "message": placeholder }),
+                    &room_id,
+                );
+
+                let Some(done_msg) = self
+                    .execute_single_room_turn(
+                        &room_id,
+                        &ctrl,
+                        next_vendor,
+                        placeholder.msg_id,
+                        effective_ceiling,
+                        None,
+                        auto_mode,
+                        false,
+                        round,
+                        effective_collab_mode,
+                        None,
+                        &user_msg_excerpt,
+                        &[],
+                        timeout_sec,
+                        PreAcquiredTurnResources::default(),
+                    )
+                    .await
+                else {
+                    break;
+                };
+
+                if done_msg.status != RoomMessageStatus::Done {
+                    break;
+                }
+                if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                    || done_msg.msg_id <= ctrl.stopped_through()
+                {
+                    break;
+                }
+                if contains_choice_block(&done_msg.content_md) {
+                    // Stop auto-chat cleanly once a peer asks the user to pick options.
+                    break;
+                }
+                let next_ceiling = done_msg.msg_id.max(effective_ceiling);
+                for handoff in resolve_auto_chat_targets(&done_msg.content_md, next_vendor, &enabled)
+                {
+                    if let Some(existing) = queue.iter_mut().find(|(v, _, _)| *v == handoff) {
+                        existing.1 = done_msg.msg_id;
+                        existing.2 = existing.2.max(next_ceiling);
+                    } else {
+                        queue.push_back((handoff, done_msg.msg_id, next_ceiling));
+                    }
                 }
             }
         }
@@ -6037,9 +7995,6 @@ impl ParleyEngine {
             };
             self.inner.events.emit("room.auto_chat.state", ev, &room_id);
         }
-
-        ctrl.active_orchestrations.fetch_sub(1, Ordering::SeqCst);
-        self.notify_state_change();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6054,6 +8009,9 @@ impl ParleyEngine {
         mode: RoomTurnMode,
         parallel_shared_write: bool,
         auto_round: u8,
+        effective_collab_mode: Option<RoomCollabMode>,
+        arbiter_focus_note: Option<&str>,
+        turn_prompt_excerpt: &str,
         focus_files: &[String],
         timeout_sec: Option<u64>,
         pre: PreAcquiredTurnResources,
@@ -6070,6 +8028,9 @@ impl ParleyEngine {
                 mode,
                 parallel_shared_write,
                 auto_round,
+                effective_collab_mode,
+                arbiter_focus_note,
+                turn_prompt_excerpt,
                 focus_files,
                 timeout_sec,
                 cancel_flag.clone(),
@@ -6120,27 +8081,133 @@ impl ParleyEngine {
         mode: RoomTurnMode,
         parallel_shared_write: bool,
         auto_round: u8,
+        effective_collab_mode: Option<RoomCollabMode>,
+        arbiter_focus_note: Option<&str>,
+        turn_prompt_excerpt: &str,
         focus_files: &[String],
         timeout_sec: Option<u64>,
         cancel_flag: Arc<AtomicBool>,
         mut pre: PreAcquiredTurnResources,
     ) -> Result<RoomMessageRecord> {
         // Strict cycle-free global lock order:
-        // `member_lock` -> `claude_exec_sem` -> `slot_lock` -> `direct_repo_rwlock`.
+        // `member_lock` -> `restricted_exec_sem` -> `slot_lock` -> `direct_repo_rwlock`.
+        let ctrl = self.room_control(room_id);
+        let step_counter = Arc::new(AtomicU64::new(0));
         let _member_guard = match pre.member_guard.take() {
             Some(g) => g,
             None => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                }
                 let member_lock =
                     self.resource_lock(&format!("room:{room_id}:{}", vendor.as_str()));
-                member_lock.lock_owned().await
+                match member_lock.clone().try_lock_owned() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let prev_id = ctrl
+                            .running_member_msg_id(vendor)
+                            .filter(|&id| id != msg_id)
+                            .or_else(|| ctrl.earliest_other_vendor_msg_id(vendor, msg_id));
+                        let (wait_label, wait_detail) = match prev_id {
+                            Some(pid) => (
+                                format!("等待 {} 完成上一轮 #{}...", vendor.display_name(), pid),
+                                format!(
+                                    "Waiting for {} to finish previous turn #{pid}...",
+                                    vendor.display_name()
+                                ),
+                            ),
+                            None => (
+                                format!("等待 {} 完成上一轮...", vendor.display_name()),
+                                format!(
+                                    "Waiting for {} to finish previous turn...",
+                                    vendor.display_name()
+                                ),
+                            ),
+                        };
+                        let wait_started = Instant::now();
+                        let wait_step = self.push_info_step(
+                            room_id,
+                            msg_id,
+                            vendor,
+                            &step_counter,
+                            &wait_label,
+                            &wait_detail,
+                        );
+                        let lock_fut = member_lock.lock_owned();
+                        tokio::pin!(lock_fut);
+                        let acquired = loop {
+                            tokio::select! {
+                                biased;
+                                g = &mut lock_fut => break Some(g),
+                                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        match acquired {
+                            Some(g) if !cancel_flag.load(Ordering::SeqCst) => {
+                                if let Some(step) = wait_step {
+                                    let waited_s = wait_started.elapsed().as_secs_f64();
+                                    let (done_label, done_detail) = if waited_s >= 0.1 {
+                                        (
+                                            format!("上一轮已完成，开始执行（等待 {waited_s:.1}s）"),
+                                            format!(
+                                                "Previous turn finished after {waited_s:.1}s; starting turn."
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "上一轮已完成，开始执行".to_string(),
+                                            "Previous turn finished; starting turn.".to_string(),
+                                        )
+                                    };
+                                    self.update_info_step(
+                                        room_id,
+                                        msg_id,
+                                        vendor,
+                                        step.id,
+                                        &done_label,
+                                        &done_detail,
+                                    );
+                                }
+                                g
+                            }
+                            maybe_g => {
+                                drop(maybe_g);
+                                if let Some(step) = wait_step {
+                                    self.update_info_step(
+                                        room_id,
+                                        msg_id,
+                                        vendor,
+                                        step.id,
+                                        "排队已取消",
+                                        "Cancelled while waiting for previous turn to finish.",
+                                    );
+                                }
+                                return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                            }
+                        }
+                    }
+                }
             }
         };
-        let ctrl = self.room_control(room_id);
+        let _running_guard = MemberRunGuard::new(ctrl.clone(), vendor, msg_id);
         let start_epoch = ctrl.session_epoch(vendor);
 
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(ParleyError::Cancelled("Cancelled".to_string()));
         }
+
+        // Register `active_turn_meta` only once this turn actually enters execution (never up
+        // front for unstarted `serial_initial` / member-locked queued placeholders).
+        ctrl.register_active_turn_meta(
+            msg_id,
+            vendor,
+            mode,
+            truncate_arbiter_excerpt(turn_prompt_excerpt, 180),
+        );
 
         let Some(mut room) = self.inner.storage.get_room(room_id)? else {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
@@ -6190,90 +8257,98 @@ impl ParleyEngine {
             String::new()
         };
 
-        // Acquire a global Claude execution permit BEFORE `slot_lock` / `direct_repo_rwlock` and
-        // BEFORE capturing pre-turn workspace snapshots so a Claude turn queued behind other rooms
-        // never starves non-Claude siblings / git ops on this repo and never snapshots stale state.
-        let step_counter = Arc::new(AtomicU64::new(0));
-        let mut claude_permit: Option<OwnedSemaphorePermit> = if vendor == Vendor::Claude {
-            if let Some(p) = pre.claude_permit.take() {
-                Some(p)
-            } else {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Err(ParleyError::Cancelled("Cancelled".to_string()));
-                }
-                match self.claude_exec_semaphore().try_acquire_owned() {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        // Drop any active batch participant / shared read guard before waiting on
-                        // other rooms' Claude turns so siblings never stall 5s on the barrier.
-                        pre.snapshot_gate = None;
-                        pre.direct_read_guard = None;
-                        let limit = MAX_CONCURRENT_CLAUDE_EXECUTIONS;
-                        let wait_started = Instant::now();
-                        let wait_step = self.push_info_step(
-                            room_id,
-                            msg_id,
-                            vendor,
-                            &step_counter,
-                            &format!("排队等待空闲 Claude 槽位（当前 {limit}/{limit} 并发中）..."),
-                            &format!(
-                                "Waiting for an available Claude slot ({limit}/{limit} busy)..."
-                            ),
-                        );
-                        match self.acquire_claude_permit(&cancel_flag).await {
-                            Ok(permit) => {
-                                if let Some(step) = wait_step {
-                                    let waited_s = wait_started.elapsed().as_secs_f64();
-                                    let (done_label, done_detail) = if waited_s >= 0.1 {
-                                        (
-                                            format!("已获得 Claude 槽位（排队 {waited_s:.1}s）"),
-                                            format!(
-                                                "Acquired Claude slot after {waited_s:.1}s; starting turn."
-                                            ),
-                                        )
-                                    } else {
-                                        (
-                                            "已获得 Claude 槽位".to_string(),
-                                            "Acquired Claude slot; starting turn.".to_string(),
-                                        )
-                                    };
-                                    self.update_info_step(
-                                        room_id,
-                                        msg_id,
-                                        vendor,
-                                        step.id,
-                                        &done_label,
-                                        &done_detail,
-                                    );
+        // Acquire a shared `Claude`/`Codex` worker permit BEFORE `slot_lock` / `direct_repo_rwlock`
+        // and BEFORE capturing pre-turn workspace snapshots so a turn queued behind other rooms
+        // never starves unconstrained siblings (`Agy`) / git ops on this repo and never snapshots
+        // stale state. `Vendor::Agy` is never gated by this semaphore.
+        let mut restricted_permit: Option<OwnedSemaphorePermit> =
+            if is_restricted_concurrency_vendor(vendor) {
+                if let Some(p) = pre.restricted_permit.take() {
+                    Some(p)
+                } else {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(ParleyError::Cancelled("Cancelled".to_string()));
+                    }
+                    match self.restricted_exec_semaphore().try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            // Drop any active batch participant / shared read guard before waiting on
+                            // other rooms' Claude/Codex turns so siblings never stall 5s on the barrier.
+                            pre.snapshot_gate = None;
+                            pre.direct_read_guard = None;
+                            let limit = MAX_CONCURRENT_RESTRICTED_WORKERS;
+                            let wait_started = Instant::now();
+                            let wait_step = self.push_info_step(
+                                room_id,
+                                msg_id,
+                                vendor,
+                                &step_counter,
+                                &format!(
+                                    "排队等待空闲 Claude/Codex 槽位（当前 {limit}/{limit} 并发中）..."
+                                ),
+                                &format!(
+                                    "Waiting for an available Claude/Codex slot ({limit}/{limit} busy)..."
+                                ),
+                            );
+                            match self.acquire_restricted_permit(&cancel_flag).await {
+                                Ok(permit) => {
+                                    if let Some(step) = wait_step {
+                                        let waited_s = wait_started.elapsed().as_secs_f64();
+                                        let (done_label, done_detail) = if waited_s >= 0.1 {
+                                            (
+                                                format!(
+                                                    "已获得 Claude/Codex 槽位（排队 {waited_s:.1}s）"
+                                                ),
+                                                format!(
+                                                    "Acquired Claude/Codex slot after {waited_s:.1}s; starting turn."
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                "已获得 Claude/Codex 槽位".to_string(),
+                                                "Acquired Claude/Codex slot; starting turn."
+                                                    .to_string(),
+                                            )
+                                        };
+                                        self.update_info_step(
+                                            room_id,
+                                            msg_id,
+                                            vendor,
+                                            step.id,
+                                            &done_label,
+                                            &done_detail,
+                                        );
+                                    }
+                                    Some(permit)
                                 }
-                                Some(permit)
-                            }
-                            Err(err) => {
-                                if let Some(step) = wait_step {
-                                    self.update_info_step(
-                                        room_id,
-                                        msg_id,
-                                        vendor,
-                                        step.id,
-                                        "排队已取消",
-                                        "Cancelled while waiting for an available Claude slot.",
-                                    );
+                                Err(err) => {
+                                    if let Some(step) = wait_step {
+                                        self.update_info_step(
+                                            room_id,
+                                            msg_id,
+                                            vendor,
+                                            step.id,
+                                            "排队已取消",
+                                            "Cancelled while waiting for an available Claude/Codex slot.",
+                                        );
+                                    }
+                                    return Err(err);
                                 }
-                                return Err(err);
                             }
                         }
                     }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         // Acquire the fine-grained workspace/repository lock according to room mode BEFORE
         // loading `.parley.toml` trust state so we never read a partially written or raced config.
+        // Both `slot_lock` and `FolderAccessLock` acquisitions poll `cancel_flag` every 25ms so
+        // Stop / Delete / Shutdown never stall holding `member_lock` + `restricted_exec_sem`.
         let _slot_guard = if effective_isolated_git {
             let slot_lock = self.slot_resource_lock(&repo_path, vendor);
-            Some(slot_lock.lock_owned().await)
+            Some(Self::acquire_mutex_cancellable(&slot_lock, &cancel_flag).await?)
         } else {
             None
         };
@@ -6284,30 +8359,38 @@ impl ParleyEngine {
         };
         let shared_parallel_edit =
             parallel_shared_write && !effective_isolated_git && mode == RoomTurnMode::Write;
-        let _direct_read_guard: Option<Arc<OwnedRwLockReadGuard<()>>> = match (&direct_rw, mode) {
+        let _folder_access_guard: Option<Arc<FolderAccessGuard>> = match (&direct_rw, mode) {
             (Some(rw), RoomTurnMode::Readonly) => {
                 if let Some(shared) = pre.direct_read_guard.take() {
                     Some(shared)
                 } else {
-                    Some(Arc::new(rw.clone().read_owned().await))
+                    Some(Arc::new(
+                        rw.acquire_cancellable(FolderLockMode::ReadShared, &cancel_flag)
+                            .await?,
+                    ))
                 }
             }
             (Some(rw), RoomTurnMode::Write) if shared_parallel_edit => {
-                // Parallel development on a shared folder: allow multiple AI writers concurrently
-                // while still blocking exclusive ops (revert / rewind / git abort).
+                // ParallelDev writers share `ParallelWriteShared` with each other while mutually
+                // excluding `ReadShared` (preventing baseline/revert file deletion & false
+                // `readonly_violation`) and `ExclusiveWrite` (serial write / merge / revert).
                 pre.direct_read_guard = None;
-                Some(Arc::new(rw.clone().read_owned().await))
+                Some(Arc::new(
+                    rw.acquire_cancellable(FolderLockMode::ParallelWriteShared, &cancel_flag)
+                        .await?,
+                ))
+            }
+            (Some(rw), RoomTurnMode::Write) => {
+                pre.direct_read_guard = None;
+                Some(Arc::new(
+                    rw.acquire_cancellable(FolderLockMode::ExclusiveWrite, &cancel_flag)
+                        .await?,
+                ))
             }
             _ => {
                 pre.direct_read_guard = None;
                 None
             }
-        };
-        let _direct_write_guard = match (&direct_rw, mode) {
-            (Some(rw), RoomTurnMode::Write) if !shared_parallel_edit => {
-                Some(rw.clone().write_owned().await)
-            }
-            _ => None,
         };
 
         if cancel_flag.load(Ordering::SeqCst) {
@@ -6607,7 +8690,8 @@ impl ParleyEngine {
 
             if vendor == Vendor::Claude && !member.native_session_id.is_empty() {
                 let threshold = cfg.claude_autocompact_tokens;
-                if claude_resume_would_be_cold(&member, chrono::Utc::now())
+                if member_idle_minutes(&member, chrono::Utc::now())
+                    .is_some_and(|mins| mins >= CLAUDE_IDLE_COMPACT_FROM_MIN)
                     || (threshold > 0 && member.last_turn_context_tokens >= threshold)
                 {
                     self.sync_claude_member_native_compact_boundary(
@@ -6665,46 +8749,6 @@ impl ParleyEngine {
                 }
             }
 
-            // A large Claude session idle past its prompt-cache lifetime (Parley was closed while
-            // it would have been compacted, or the user simply came back later): resuming it
-            // would rewrite the whole context into the cache, which cost one 413k-token resume
-            // about a fifth of a Pro five-hour window. Start fresh with a room handoff instead.
-            if claude_resume_would_be_cold(&member, chrono::Utc::now()) {
-                let old_sid = member.native_session_id.clone();
-                let old_ctx = member.last_turn_context_tokens;
-                let idle = member_idle_minutes(&member, chrono::Utc::now()).unwrap_or(0);
-                let _ = self
-                    .cleanup_native_session(vendor, &old_sid, &member.session_cwd)
-                    .await;
-                self.inner.storage.clear_room_member_session(room_id, vendor)?;
-                clear_member_session_local(&mut member);
-                handoff_reason = Some(HandoffReason::CacheExpired);
-                crate::usage_log::append_usage_event(
-                    &cfg,
-                    "rollover",
-                    json!({
-                        "room_id": room_id,
-                        "msg_id": msg_id,
-                        "vendor": vendor.as_str(),
-                        "reason": "cache_expired",
-                        "context_before": old_ctx,
-                        "idle_minutes": idle,
-                    }),
-                );
-                self.push_info_step(
-                    room_id,
-                    msg_id,
-                    vendor,
-                    &step_counter,
-                    "Fresh session (cache expired)",
-                    &format!(
-                        "{} sat idle {idle} min with {old_ctx} tokens of context; its prompt cache had expired, so this turn starts a fresh session with a room handoff instead of rewriting that context.",
-                        vendor.display_name()
-                    ),
-                );
-                rollover_info = Some((old_sid, old_ctx, "cache_expired"));
-            }
-
             if member.native_session_id.is_empty() && handoff_reason.is_none() {
                 handoff_reason = ctrl.take_pending_handoff(vendor);
             }
@@ -6712,6 +8756,16 @@ impl ParleyEngine {
             let effective_last_seen = retry_since_msg_id
                 .map(|r| r.min(member.last_seen_msg_id))
                 .unwrap_or(member.last_seen_msg_id);
+
+            // Capture lowest active (`queued`/`streaming`) sibling msg_id BEFORE reading `all_prior`
+            // so `last_seen_msg_id` never advances past an earlier still-running sibling (which is
+            // excluded from `list_room_delta_messages` until it finishes `Done`).
+            let min_inflight_at_read = self
+                .inner
+                .storage
+                .min_active_room_msg_id(room_id, Some(msg_id), Some(vendor.as_str()))
+                .ok()
+                .flatten();
 
             // Room history up to the ceiling: incremental delta source, reply-to diff lookup, and
             // recovery handoff source (Parley's own SQLite transcript is the source of truth).
@@ -6743,6 +8797,7 @@ impl ParleyEngine {
             }
             let saw_delta = Arc::new(AtomicBool::new(false));
             let streamed_buf = Arc::new(Mutex::new(String::new()));
+            ctrl.attach_turn_stream_buf(msg_id, streamed_buf.clone());
             let active_thinking: Arc<Mutex<Option<ActiveThinkingStep>>> =
                 Arc::new(Mutex::new(None));
 
@@ -6950,8 +9005,12 @@ impl ParleyEngine {
                     Vec::new()
                 };
                 let prev_fp = RoomStateFingerprint::from_json(&member.last_state_fingerprint);
+                let mut prompt_room = room.clone();
+                if let Some(cm) = effective_collab_mode {
+                    prompt_room.collab_mode = cm;
+                }
                 let built = build_room_turn_prompt_v2(&RoomTurnPromptV2Input {
-                    room: &room,
+                    room: &prompt_room,
                     vendor,
                     enabled_members: &enabled_members,
                     branch_name: &branch_name,
@@ -6969,6 +9028,7 @@ impl ParleyEngine {
                     latest_diff: latest_diff.as_deref(),
                     spill_dir: Some(spill_dir.as_path()),
                     focus_files,
+                    arbiter_focus_note,
                 });
                 // Freeze L1 system prompt per native session so `--append-system-prompt` stays
                 // byte-identical across resumed turns even if room metadata/members change mid-session.
@@ -7018,10 +9078,10 @@ impl ParleyEngine {
                 };
 
                 let runner = self.inner.runners[&vendor].clone();
-                // Move the global Claude permit into `spawn_blocking` so an aborted async task
-                // cannot release the permit before `claude.exe` exits, and return it to the loop
+                // Move the shared worker permit into `spawn_blocking` so an aborted async task
+                // cannot release the permit before the CLI exits, and return it to the loop
                 // so any 1-shot in-turn retry keeps the permit without re-acquiring under workspace locks.
-                let permit_for_blocking = claude_permit.take();
+                let permit_for_blocking = restricted_permit.take();
                 let run_outcome = tokio::task::spawn_blocking(move || {
                     let _permit_guard = permit_for_blocking;
                     let res = runner.run_turn(&t_req);
@@ -7040,7 +9100,7 @@ impl ParleyEngine {
 
                 let (run_res, returned_permit) = run_outcome
                     .map_err(|e| ParleyError::Runner(format!("room runner join error: {e}")))?;
-                claude_permit = returned_permit;
+                restricted_permit = returned_permit;
                 let res = run_res?;
 
                 let can_retry = is_resume
@@ -7140,9 +9200,9 @@ impl ParleyEngine {
                 }
                 break (res, built.next_state_fingerprint, effective_system_prompt);
             };
-            // Release global Claude permit immediately after the runner loop finishes,
+            // Release shared Claude/Codex permit immediately after the runner loop finishes,
             // before post-turn git diff/commit/safety/revert operations run.
-            let _ = claude_permit.take();
+            let _ = restricted_permit.take();
 
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let interrupted = cancelled || t_res.timed_out;
@@ -9101,10 +11161,16 @@ impl ParleyEngine {
             };
 
             let status = if cancelled {
+                ctrl.mark_committing_terminal(msg_id);
                 RoomMessageStatus::Cancelled
             } else if t_res.ok && !t_res.timed_out {
-                RoomMessageStatus::Done
+                if ctrl.try_begin_commit_done(msg_id) {
+                    RoomMessageStatus::Done
+                } else {
+                    RoomMessageStatus::Cancelled
+                }
             } else {
+                ctrl.mark_committing_terminal(msg_id);
                 RoomMessageStatus::Error
             };
 
@@ -9274,10 +11340,15 @@ impl ParleyEngine {
                     } else {
                         None
                     },
-                    // The member saw everything up to `ceiling_msg_id`; lower-id sibling replies that
-                    // finished concurrently are delivered as deltas on its next resumed turn.
+                    // Clamp `last_seen_msg_id` advancement to `min_inflight_at_read - 1` whenever
+                    // any lower-ID sibling message was still `Queued`/`Streaming` at read time, so
+                    // out-of-order completion never renders an earlier sibling permanently invisible.
                     last_seen_msg_id: if done && !stale_epoch {
-                        Some(member.last_seen_msg_id.max(ceiling_msg_id))
+                        let clamped_seen_ceiling = match min_inflight_at_read {
+                            Some(min_id) if min_id <= ceiling_msg_id => min_id.saturating_sub(1),
+                            _ => ceiling_msg_id,
+                        };
+                        Some(member.last_seen_msg_id.max(clamped_seen_ceiling))
                     } else {
                         None
                     },
@@ -9559,7 +11630,7 @@ impl ParleyEngine {
         let slot_lock = self.slot_resource_lock(&rp, vendor);
         let _slot_guard = slot_lock.lock().await;
         let direct_rw = self.direct_repo_rwlock(&rp);
-        let _direct_write_guard = direct_rw.write().await;
+        let _direct_write_guard = direct_rw.acquire(FolderLockMode::ExclusiveWrite).await;
 
         // Re-read after acquiring locks so concurrent merge/discard cannot race.
         let Some(msg) = self.inner.storage.get_room_message(msg_id)? else {
@@ -9742,7 +11813,11 @@ impl ParleyEngine {
         let _direct_write_guard = if matches!(action, UnblockAction::ApplyPatch)
             && att_pre.edit_mode == RoomEditMode::Direct
         {
-            Some(self.direct_repo_rwlock(&rp).write_owned().await)
+            Some(
+                self.direct_repo_rwlock(&rp)
+                    .acquire(FolderLockMode::ExclusiveWrite)
+                    .await,
+            )
         } else {
             None
         };
@@ -10213,7 +12288,7 @@ impl ParleyEngine {
         let manifest: DirectRevertManifest = serde_json::from_str(&raw)?;
         let rp = PathBuf::from(&manifest.repo_path);
         let rw = self.direct_repo_rwlock(&rp);
-        let _guard = rw.write().await;
+        let _guard = rw.acquire(FolderLockMode::ExclusiveWrite).await;
 
         // Re-read after acquiring write lock so duplicate concurrent reverts stay idempotent.
         let Some(msg) = self.inner.storage.get_room_message(msg_id)? else {
@@ -10615,7 +12690,7 @@ impl ParleyEngine {
 
         let repo_path = normalize_path(Path::new(&room.repo_path));
         let rw = self.direct_repo_rwlock(&repo_path);
-        let _guard = rw.write().await;
+        let _guard = rw.acquire(FolderLockMode::ExclusiveWrite).await;
 
         let rp_c = repo_path.clone();
         let op_kind = tokio::task::spawn_blocking(move || abort_paused_git_op(&rp_c))
@@ -10847,8 +12922,8 @@ mod direct_commit_helper_tests {
 
     #[tokio::test]
     async fn batch_snapshot_gate_shared_read_guard_avoids_writer_stall() {
-        let rw = Arc::new(AsyncRwLock::new(()));
-        let shared_read = Arc::new(rw.clone().read_owned().await);
+        let rw = Arc::new(FolderAccessLock::new());
+        let shared_read = Arc::new(rw.acquire(FolderLockMode::ReadShared).await);
         let gate = BatchSnapshotGate::new(2);
         let p1 = BatchSnapshotParticipant::new(gate.clone());
         let p2 = BatchSnapshotParticipant::new(gate.clone());
@@ -10867,7 +12942,7 @@ mod direct_commit_helper_tests {
             p1.arrive_and_wait(&c1, Duration::from_secs(5)).await;
         });
 
-        // Wait until Sibling 1 enters the gate, then queue a write-preferring RwLock writer
+        // Wait until Sibling 1 enters the gate, then queue an exclusive writer
         // BEFORE Sibling 2 arrives. Because Sibling 2 already holds a clone of `shared_read`,
         // the writer cannot wedge between Sibling 1 and Sibling 2.
         s1_arrived.notified().await;
@@ -10877,7 +12952,7 @@ mod direct_commit_helper_tests {
         let wd = writer_done.clone();
         let hw = tokio::spawn(async move {
             wq.notify_one();
-            let _w = rw_w.write_owned().await;
+            let _w = rw_w.acquire(FolderLockMode::ExclusiveWrite).await;
             wd.store(true, Ordering::SeqCst);
         });
         writer_queued.notified().await;
@@ -10911,5 +12986,122 @@ mod direct_commit_helper_tests {
             .expect("writer must proceed once both siblings release shared read guard")
             .unwrap();
         assert!(writer_done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn folder_access_lock_separates_readers_parallel_writers_and_exclusive_cancellably() {
+        let lock = Arc::new(FolderAccessLock::new());
+
+        // 1. Multiple ReadShared holders coexist concurrently.
+        let r1 = lock.try_acquire(FolderLockMode::ReadShared).expect("r1");
+        let r2 = lock.try_acquire(FolderLockMode::ReadShared).expect("r2");
+        // ReadShared mutually excludes ParallelWriteShared AND ExclusiveWrite!
+        assert!(
+            lock.try_acquire(FolderLockMode::ParallelWriteShared).is_none(),
+            "ParallelWriteShared must NOT share FolderAccessLock with ReadShared"
+        );
+        assert!(
+            lock.try_acquire(FolderLockMode::ExclusiveWrite).is_none(),
+            "ExclusiveWrite must NOT share FolderAccessLock with ReadShared"
+        );
+        drop(r1);
+        drop(r2);
+
+        // 2. Multiple ParallelWriteShared holders coexist concurrently.
+        let pw1 = lock
+            .try_acquire(FolderLockMode::ParallelWriteShared)
+            .expect("pw1");
+        let pw2 = lock
+            .try_acquire(FolderLockMode::ParallelWriteShared)
+            .expect("pw2");
+        // ParallelWriteShared mutually excludes ReadShared AND ExclusiveWrite!
+        assert!(
+            lock.try_acquire(FolderLockMode::ReadShared).is_none(),
+            "ReadShared must NOT share FolderAccessLock with ParallelWriteShared"
+        );
+        assert!(
+            lock.try_acquire(FolderLockMode::ExclusiveWrite).is_none(),
+            "ExclusiveWrite must NOT share FolderAccessLock with ParallelWriteShared"
+        );
+
+        // 3. Cancellable wait for ReadShared while ParallelWriteShared is held exits promptly
+        //    on cancel without wedging subsequent acquisitions.
+        let cancel_ro = Arc::new(AtomicBool::new(false));
+        let cancel_ro_bg = cancel_ro.clone();
+        let lock_ro = lock.clone();
+        let h_ro = tokio::spawn(async move {
+            lock_ro
+                .acquire_cancellable(FolderLockMode::ReadShared, &cancel_ro_bg)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_ro.store(true, Ordering::SeqCst);
+        let ro_res = tokio::time::timeout(Duration::from_millis(500), h_ro)
+            .await
+            .expect("cancelled ReadShared wait must abort promptly")
+            .unwrap();
+        assert!(matches!(ro_res, Err(ParleyError::Cancelled(_))));
+
+        // 4. Cancelling a waiting ExclusiveWrite cleans up `waiting_exclusive` so new
+        //    ParallelWriteShared / ReadShared acquires are NOT starved or wedged.
+        let cancel_ex = Arc::new(AtomicBool::new(false));
+        let cancel_ex_bg = cancel_ex.clone();
+        let lock_ex = lock.clone();
+        let h_ex = tokio::spawn(async move {
+            lock_ex
+                .acquire_cancellable(FolderLockMode::ExclusiveWrite, &cancel_ex_bg)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_ex.store(true, Ordering::SeqCst);
+        let ex_res = tokio::time::timeout(Duration::from_millis(500), h_ex)
+            .await
+            .expect("cancelled ExclusiveWrite wait must abort promptly")
+            .unwrap();
+        assert!(matches!(ex_res, Err(ParleyError::Cancelled(_))));
+
+        // Third ParallelWriteShared must succeed immediately once cancelled exclusive waiter drops.
+        let pw3 = lock
+            .try_acquire(FolderLockMode::ParallelWriteShared)
+            .expect("cancelled ExclusiveWrite waiter must not starve ParallelWriteShared");
+        drop(pw1);
+        drop(pw2);
+        drop(pw3);
+
+        // 5. Once all parallel writers exit, ReadShared and ExclusiveWrite acquire cleanly.
+        let r3 = lock.acquire(FolderLockMode::ReadShared).await;
+        drop(r3);
+        let ex = lock.acquire(FolderLockMode::ExclusiveWrite).await;
+        assert!(lock.try_acquire(FolderLockMode::ReadShared).is_none());
+        assert!(lock.try_acquire(FolderLockMode::ParallelWriteShared).is_none());
+        drop(ex);
+    }
+
+    #[test]
+    fn looks_like_explicit_blocker_ignores_code_blocks_quotes_and_negations() {
+        // Quoted/fenced/inline-code occurrences must NOT trigger spurious stop-loss calls.
+        assert!(!looks_like_explicit_blocker(
+            "Found error string in source:\n```rust\npanic!(\"cannot proceed: missing key\");\n```"
+        ));
+        assert!(!looks_like_explicit_blocker(
+            "> 旧日志提到：无法继续\n\n现在已经修复完毕。"
+        ));
+        assert!(!looks_like_explicit_blocker(
+            "Updated the `cannot proceed` and `无法继续` log messages."
+        ));
+        // Negated prose must NOT trigger stop-loss.
+        assert!(!looks_like_explicit_blocker(
+            "已经检查完所有依赖，没有无法继续的问题，可直接合并。"
+        ));
+        assert!(!looks_like_explicit_blocker(
+            "Everything is clear; we are not blocked pending user input and不再需要先确认。"
+        ));
+        // Genuine prose blockers MUST still trigger stop-loss.
+        assert!(looks_like_explicit_blocker(
+            "Blocked pending schema choice; cannot proceed until you pick option A or B."
+        ));
+        assert!(looks_like_explicit_blocker(
+            "遇到生产库迁移风险，无法继续，请先确认是否允许破坏性变更。"
+        ));
     }
 }

@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::arbiter::{ArbiterService, ArbiterTestRequest, ArbiterTestResult};
 use crate::claude_sync::{
     ensure_claude_statusline_script, sync_claude_env_block, write_claude_runtime_settings_full,
     ClaudeManagedSettingsExtras,
@@ -41,9 +42,14 @@ use crate::models::{
 };
 use crate::rooms::context::prune_spill_dir;
 use crate::rooms::models::{RoomGcReport, RoomGcRequest};
-use crate::rooms::orchestrator::{delete_branches_detaching_slots, RoomControl};
+use crate::rooms::orchestrator::{
+    delete_branches_detaching_slots, FolderAccessLock, FolderLockMode, RoomControl,
+};
 use crate::runners::agy::{cleanup_agy_leftover_files, resolve_agy_cli_home, AgyRunner};
 use crate::runners::claude::ClaudeRunner;
+use crate::runners::claude_pty::{
+    ClaudePtyArbiterTransport, ClaudePtyPoolOptions, MAX_WORKER_PTY_SESSIONS,
+};
 use crate::runners::codex::CodexRunner;
 use crate::runners::{TurnRequest, TurnResult, VendorRunner};
 use crate::safety::{stage_scan_and_commit, SafetyVerdict};
@@ -356,8 +362,16 @@ pub(crate) struct EngineInner {
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
     pub(crate) vendor_locks: HashMap<Vendor, Arc<AsyncMutex<()>>>,
+    /// Shared per-engine worker concurrency semaphore for `Claude` + `Codex`
+    /// (`MAX_CONCURRENT_RESTRICTED_WORKERS = 3`). `Vendor::Agy` is unconstrained.
+    pub(crate) restricted_exec_sem: Arc<tokio::sync::Semaphore>,
+    /// Room collaboration arbiter service (with its own dedicated 1-permit CLI gate, keeping
+    /// total local `Claude + Codex` concurrency strictly `3 workers + 1 arbiter <= 4`).
+    pub(crate) arbiter: ArbiterService,
+    /// Dedicated lightweight zero-tool interactive ConPTY transport for Claude CLI arbiter.
+    pub(crate) claude_arbiter_transport: Arc<ClaudePtyArbiterTransport>,
     pub(crate) resource_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    pub(crate) direct_repo_rwlocks: Mutex<HashMap<String, Arc<AsyncRwLock<()>>>>,
+    pub(crate) direct_repo_rwlocks: Mutex<HashMap<String, Arc<FolderAccessLock>>>,
     pub(crate) room_controls: Mutex<HashMap<String, Arc<RoomControl>>>,
     pub(crate) cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(crate) bg_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
@@ -420,7 +434,13 @@ impl ParleyEngine {
         let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
         runners.insert(
             Vendor::Claude,
-            Arc::new(ClaudeRunner::with_shared_config(shared_config.clone())),
+            Arc::new(ClaudeRunner::with_shared_config_and_pty_options(
+                shared_config.clone(),
+                ClaudePtyPoolOptions {
+                    max_live_sessions: MAX_WORKER_PTY_SESSIONS,
+                    ..Default::default()
+                },
+            )),
         );
         runners.insert(
             Vendor::Codex,
@@ -464,6 +484,13 @@ impl ParleyEngine {
             vendor_locks.insert(v, Arc::new(AsyncMutex::new(())));
         }
 
+        let claude_arbiter_transport =
+            Arc::new(ClaudePtyArbiterTransport::new(shared_config.clone()));
+        let arbiter = ArbiterService::new(
+            shared_config.clone(),
+            Some(claude_arbiter_transport.clone()),
+        );
+
         let engine = Self {
             inner: Arc::new(EngineInner {
                 _instance_lock: instance_lock,
@@ -476,6 +503,11 @@ impl ParleyEngine {
                 terminals,
                 runners,
                 vendor_locks,
+                restricted_exec_sem: Arc::new(tokio::sync::Semaphore::new(
+                    crate::rooms::orchestrator::MAX_CONCURRENT_RESTRICTED_WORKERS,
+                )),
+                arbiter,
+                claude_arbiter_transport,
                 resource_locks: Mutex::new(HashMap::new()),
                 direct_repo_rwlocks: Mutex::new(HashMap::new()),
                 room_controls: Mutex::new(HashMap::new()),
@@ -549,13 +581,29 @@ impl ParleyEngine {
             }
         }
         let runners: Vec<Arc<dyn VendorRunner>> = self.inner.runners.values().cloned().collect();
+        let arbiter_pty = self.inner.claude_arbiter_transport.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            arbiter_pty.shutdown();
             for runner in runners {
                 runner.shutdown();
             }
         })
         .await;
         self.inner.terminals.kill_all();
+    }
+
+    /// Access the engine's room collaboration arbiter service (dedicated 1-permit CLI gate +
+    /// external API client; tests may attach a mock transport via `set_mock_transport`).
+    pub fn arbiter(&self) -> &ArbiterService {
+        &self.inner.arbiter
+    }
+
+    /// Test arbiter connectivity against the saved arbiter config or an unsaved Settings draft.
+    pub async fn test_arbiter_connection(
+        &self,
+        req: Option<ArbiterTestRequest>,
+    ) -> ArbiterTestResult {
+        self.inner.arbiter.test_connection(req).await
     }
 
     /// Current monotonic Claude configuration epoch (bumped when `isolate_claude_home` or
@@ -1011,21 +1059,21 @@ impl ParleyEngine {
         self.inner.state_notify.notify_waiters();
     }
 
-    /// Acquire a global per-engine Claude execution permit from `claude_exec_semaphore()`
-    /// (shared across rooms and delegate/consult/review jobs) with cooperative cancellation
-    /// support. Returns `Ok(None)` immediately for non-Claude vendors.
-    async fn acquire_job_claude_permit(
+    /// Acquire a global per-engine restricted-vendor (`Claude` + `Codex`) execution permit from
+    /// `restricted_exec_semaphore()` (shared across rooms and delegate/consult/review jobs) with
+    /// cooperative cancellation support. Returns `Ok(None)` immediately for `Vendor::Agy`.
+    async fn acquire_job_restricted_permit(
         &self,
         vendor: Vendor,
         cancel: &AtomicBool,
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-        if vendor != Vendor::Claude {
+        if !crate::rooms::orchestrator::is_restricted_concurrency_vendor(vendor) {
             return Ok(None);
         }
         if cancel.load(Ordering::SeqCst) {
             return Err(ParleyError::Cancelled("Cancelled".to_string()));
         }
-        let sem = self.claude_exec_semaphore();
+        let sem = self.restricted_exec_semaphore();
         if let Ok(permit) = sem.clone().try_acquire_owned() {
             return Ok(Some(permit));
         }
@@ -1036,7 +1084,7 @@ impl ParleyEngine {
                 biased;
                 res = &mut acquire_fut => {
                     let permit = res.map_err(|_| {
-                        ParleyError::Runner("Claude execution semaphore closed".to_string())
+                        ParleyError::Runner("Restricted execution semaphore closed".to_string())
                     })?;
                     if cancel.load(Ordering::SeqCst) {
                         drop(permit);
@@ -1374,7 +1422,11 @@ impl ParleyEngine {
             }
             if let Some(ratio) = req.agy_auto_rollover_ratio {
                 if ratio.is_finite() {
-                    next.agy_auto_rollover_ratio = ratio.clamp(0.30, 0.95);
+                    next.agy_auto_rollover_ratio = if ratio <= 0.0 {
+                        0.0
+                    } else {
+                        ratio.clamp(0.30, 0.95)
+                    };
                 }
             }
             if let Some(max_rows) = req.events_max_rows {
@@ -1414,6 +1466,9 @@ impl ParleyEngine {
             }
             if let Some(relay_cap) = req.claude_auto_relay_max_rounds {
                 next.claude_auto_relay_max_rounds = relay_cap.min(20);
+            }
+            if let Some(arb_upd) = req.arbiter {
+                next.apply_arbiter_update(arb_upd)?;
             }
             // Persist before swapping in-memory state so disk-write failures never leave
             // unsaved settings active in memory/UI.
@@ -2387,8 +2442,8 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
-            // Strict global lock hierarchy: vendor_locks -> claude_exec_sem -> slot_lock.
-            // Acquiring the global Claude semaphore BEFORE `slot_lock` and `prepare_branch_for_turn`
+            // Strict global lock hierarchy: vendor_locks -> restricted_exec_sem -> slot_lock.
+            // Acquiring the shared Claude/Codex semaphore BEFORE `slot_lock` and `prepare_branch_for_turn`
             // prevents cross-repo starvation and avoids AB-BA deadlocks with room turns.
             let vlock = self.inner.vendor_locks[&vendor].clone();
             let _guard = vlock.lock().await;
@@ -2398,7 +2453,10 @@ impl ParleyEngine {
                 return Ok(());
             }
 
-            let claude_permit = match self.acquire_job_claude_permit(vendor, &cancel_flag).await {
+            let restricted_permit = match self
+                .acquire_job_restricted_permit(vendor, &cancel_flag)
+                .await
+            {
                 Ok(permit) => permit,
                 Err(ParleyError::Cancelled(_)) => {
                     let cur = self.inner.storage.get_job(&job_id)?;
@@ -2410,7 +2468,18 @@ impl ParleyEngine {
             };
 
             let slot_lock = self.slot_resource_lock(&repo_path, vendor);
-            let _slot_guard = slot_lock.lock().await;
+            let _slot_guard = match Self::acquire_mutex_cancellable(&slot_lock, &cancel_flag).await
+            {
+                Ok(g) => g,
+                Err(ParleyError::Cancelled(_)) => {
+                    drop(restricted_permit);
+                    let cur = self.inner.storage.get_job(&job_id)?;
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = self.cancelled_before_start(&job_id, cur.as_ref(), &cancel_flag);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
 
             let job_opt = self.inner.storage.get_job(&job_id)?;
             if self.cancelled_before_start(&job_id, job_opt.as_ref(), &cancel_flag) {
@@ -2573,7 +2642,7 @@ impl ParleyEngine {
             let runner = self.inner.runners[&vendor].clone();
             let claude_epoch = self.claude_config_epoch();
             let t_res = tokio::task::spawn_blocking(move || {
-                let _claude_permit = claude_permit;
+                let _restricted_permit = restricted_permit;
                 runner.run_turn(&t_req)
             })
             .await
@@ -2972,8 +3041,8 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
-            // Strict global lock hierarchy: vendor_locks -> claude_exec_sem -> workspace snapshot/locks.
-            // Acquiring the global Claude semaphore BEFORE marking the job running and capturing
+            // Strict global lock hierarchy: vendor_locks -> restricted_exec_sem -> workspace snapshot/locks.
+            // Acquiring the shared Claude/Codex semaphore BEFORE marking the job running and capturing
             // `ReadonlySnapshot` ensures queued consults stay `queued` until a slot opens and
             // capture a fresh post-queue working-tree baseline.
             let vlock = self.inner.vendor_locks[&vendor].clone();
@@ -2984,7 +3053,10 @@ impl ParleyEngine {
                 return Ok(());
             }
 
-            let claude_permit = match self.acquire_job_claude_permit(vendor, &cancel_flag).await {
+            let restricted_permit = match self
+                .acquire_job_restricted_permit(vendor, &cancel_flag)
+                .await
+            {
                 Ok(permit) => permit,
                 Err(ParleyError::Cancelled(_)) => {
                     let cur = self.inner.storage.get_job(&job_id)?;
@@ -3078,7 +3150,7 @@ impl ParleyEngine {
             let runner = self.inner.runners[&vendor].clone();
             let claude_epoch = self.claude_config_epoch();
             let t_res = if cancel_flag.load(Ordering::SeqCst) {
-                drop(claude_permit);
+                drop(restricted_permit);
                 Ok(TurnResult {
                     ok: false,
                     exit_code: -1,
@@ -3087,7 +3159,7 @@ impl ParleyEngine {
                 })
             } else {
                 tokio::task::spawn_blocking(move || {
-                    let _claude_permit = claude_permit;
+                    let _restricted_permit = restricted_permit;
                     runner.run_turn(&t_req)
                 })
                 .await
@@ -3222,8 +3294,8 @@ impl ParleyEngine {
             .insert(job_id.clone(), cancel_flag.clone());
 
         let result: Result<()> = async {
-            // Strict global lock hierarchy: vendor_locks -> claude_exec_sem -> workspace snapshot/locks.
-            // Acquiring the global Claude semaphore BEFORE marking the job running, computing the
+            // Strict global lock hierarchy: vendor_locks -> restricted_exec_sem -> workspace snapshot/locks.
+            // Acquiring the shared Claude/Codex semaphore BEFORE marking the job running, computing the
             // diff, and capturing `ReadonlySnapshot` keeps queued reviews in `queued` status until
             // a slot opens and prevents stale pre-queue snapshots.
             let vlock = self.inner.vendor_locks[&reviewer].clone();
@@ -3234,7 +3306,10 @@ impl ParleyEngine {
                 return Ok(());
             }
 
-            let claude_permit = match self.acquire_job_claude_permit(reviewer, &cancel_flag).await {
+            let restricted_permit = match self
+                .acquire_job_restricted_permit(reviewer, &cancel_flag)
+                .await
+            {
                 Ok(permit) => permit,
                 Err(ParleyError::Cancelled(_)) => {
                     let cur = self.inner.storage.get_job(&job_id)?;
@@ -3348,7 +3423,7 @@ impl ParleyEngine {
             let runner = self.inner.runners[&reviewer].clone();
             let claude_epoch = self.claude_config_epoch();
             let t_res = if cancel_flag.load(Ordering::SeqCst) {
-                drop(claude_permit);
+                drop(restricted_permit);
                 Ok(TurnResult {
                     ok: false,
                     exit_code: -1,
@@ -3357,7 +3432,7 @@ impl ParleyEngine {
                 })
             } else {
                 tokio::task::spawn_blocking(move || {
-                    let _claude_permit = claude_permit;
+                    let _restricted_permit = restricted_permit;
                     runner.run_turn(&t_req)
                 })
                 .await
@@ -3609,7 +3684,7 @@ impl ParleyEngine {
         // strict global lock ordering.
         let mut res = {
             let direct_rw = self.direct_repo_rwlock(&rp);
-            let _direct_write_guard = direct_rw.write().await;
+            let _direct_write_guard = direct_rw.acquire(FolderLockMode::ExclusiveWrite).await;
             let rp_c = rp.clone();
             tokio::task::spawn_blocking(move || {
                 eng.inner

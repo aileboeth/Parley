@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString, Window};
-use parley_core::{RoomEditMode, UpdateRoomRequest, Vendor};
+use parley_core::{RoomCollabMode, RoomEditMode, UpdateRoomRequest, Vendor};
 
 use crate::host::ParleyHost;
 
@@ -454,10 +454,131 @@ impl Workbench {
             }
             s
         };
-        let settings_card = drawer_card()
-            .child(drawer_section_title(l.t("群聊设置", "Chat settings")))
+        let collab_mode = room.collab_mode;
+        let arbiter_on = Self::engine(cx).config_snapshot().arbiter.is_enabled();
+        let set_drawer_collab = |m: RoomCollabMode| {
+            move |wb: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if wb.room.as_ref().map(|r| r.room.collab_mode) == Some(m) {
+                    return;
+                }
+                if let Some(rv_mut) = wb.room.as_mut() {
+                    rv_mut.room.collab_mode = m;
+                }
+                wb.patch_room(
+                    UpdateRoomRequest {
+                        collab_mode: Some(m),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+        };
+        let collab_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .child(l.t("协作模式", "Collaboration mode")),
+                    )
+                    .child(div().flex_1())
+                    .when(collab_mode == RoomCollabMode::Auto && !arbiter_on, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c(theme::p().FAINT))
+                                .child(l.t("裁判未开启", "Arbiter off")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(
+                        small_btn("drawer-collab-auto", collab_mode != RoomCollabMode::Auto)
+                            .when(collab_mode == RoomCollabMode::Auto && arbiter_on, |d| {
+                                d.bg(c(theme::p().BLUE_TINT))
+                                    .border_color(c(theme::p().FOCUS_BORDER))
+                                    .text_color(c(theme::p().BLUE_INK))
+                            })
+                            .when(collab_mode == RoomCollabMode::Auto && !arbiter_on, |d| {
+                                d.bg(c(theme::p().SEGMENT_BG))
+                                    .border_color(c(theme::p().BORDER_SOFT))
+                                    .text_color(c(theme::p().MUTED))
+                            })
+                            .when(!archived, |d| {
+                                d.on_click(cx.listener(set_drawer_collab(RoomCollabMode::Auto)))
+                            })
+                            .child(icon(
+                                "brain",
+                                11.5,
+                                if collab_mode == RoomCollabMode::Auto {
+                                    if arbiter_on {
+                                        theme::p().BLUE_INK
+                                    } else {
+                                        theme::p().MUTED
+                                    }
+                                } else {
+                                    theme::p().ICON
+                                },
+                            ))
+                            .child(l.t("自动", "Auto")),
+                    )
+                    .child(
+                        small_btn("drawer-collab-discuss", collab_mode != RoomCollabMode::Discuss)
+                            .when(collab_mode == RoomCollabMode::Discuss, |d| {
+                                d.bg(c(theme::p().BLUE_TINT))
+                                    .border_color(c(theme::p().FOCUS_BORDER))
+                                    .text_color(c(theme::p().BLUE_INK))
+                            })
+                            .when(!archived, |d| {
+                                d.on_click(cx.listener(set_drawer_collab(RoomCollabMode::Discuss)))
+                            })
+                            .child(l.t("讨论", "Discuss")),
+                    )
+                    .child(
+                        small_btn("drawer-collab-parallel", collab_mode != RoomCollabMode::ParallelDev)
+                            .when(collab_mode == RoomCollabMode::ParallelDev, |d| {
+                                d.bg(c(theme::p().GREEN_TINT))
+                                    .border_color(c(theme::p().GREEN_LINE))
+                                    .text_color(c(theme::p().GREEN_INK))
+                            })
+                            .when(!archived, |d| {
+                                d.on_click(cx.listener(set_drawer_collab(RoomCollabMode::ParallelDev)))
+                            })
+                            .child(l.t("并行", "Parallel")),
+                    )
+                    .child(
+                        small_btn("drawer-collab-seq", collab_mode != RoomCollabMode::SequentialDev)
+                            .when(collab_mode == RoomCollabMode::SequentialDev, |d| {
+                                d.bg(c(theme::p().AMBER_TINT))
+                                    .border_color(c(theme::p().AMBER_LINE))
+                                    .text_color(c(theme::p().AMBER_INK))
+                            })
+                            .when(!archived, |d| {
+                                d.on_click(cx.listener(set_drawer_collab(RoomCollabMode::SequentialDev)))
+                            })
+                            .child(l.t("接力", "Relay")),
+                    ),
+            );
+
+        let settings_card = drawer_card()
+            .child(drawer_section_title(l.t("群聊设置", "Chat settings")))
+            .child(collab_row)
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
                     .id("drawer-auto-chat")
                     .flex()
                     .items_center()

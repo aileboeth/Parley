@@ -730,6 +730,9 @@ pub fn build_state_delta(
 
     if prev.collab_mode != current.collab_mode {
         match current.collab_mode {
+            crate::rooms::models::RoomCollabMode::Auto => {
+                changes.push("Collaboration mode: AUTO (arbiter-managed routing)".to_string());
+            }
             crate::rooms::models::RoomCollabMode::Discuss => {
                 changes.push("Collaboration mode: PARALLEL DISCUSS (blind read-only brainstorm; propose independently without editing files)".to_string());
             }
@@ -837,6 +840,9 @@ pub struct RoomTurnPromptV2Input<'a> {
     pub latest_diff: Option<&'a str>,
     pub spill_dir: Option<&'a Path>,
     pub focus_files: &'a [String],
+    /// Optional concise focus guidance from the collaboration arbiter, injected cleanly in the
+    /// L2 turn delta without mutating the frozen L1 system prompt.
+    pub arbiter_focus_note: Option<&'a str>,
 }
 
 /// Output of `build_room_turn_prompt_v2`.
@@ -897,6 +903,14 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
             ""
         };
         sections.push(format!("[Follow-up turn {round_str}{suffix}]"));
+    }
+
+    if let Some(note) = input
+        .arbiter_focus_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(format!("[Arbiter focus: {note}]"));
     }
 
     if !input.focus_files.is_empty() {
@@ -1412,6 +1426,7 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
             latest_diff: None,
             spill_dir: None,
             focus_files: &[],
+            arbiter_focus_note: None,
         });
         assert!(t1.user_prompt.contains("Reply in the user's language."));
         assert!(!t1.user_prompt.contains("[Workspace state update:"));
@@ -1434,6 +1449,7 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
             latest_diff: None,
             spill_dir: None,
             focus_files: &[],
+            arbiter_focus_note: None,
         });
         assert!(!t2.user_prompt.contains("Reply in the user's language."));
         assert!(!t2.user_prompt.contains("[Workspace state update:"));
@@ -1457,9 +1473,13 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
             latest_diff: None,
             spill_dir: None,
             focus_files: &[],
+            arbiter_focus_note: Some("Review lock ordering only; do not re-edit parser.rs."),
         });
         assert!(t3
             .user_prompt
             .contains("[Workspace state update: Write permission ENABLED for this turn]"));
+        assert!(t3
+            .user_prompt
+            .contains("[Arbiter focus: Review lock ordering only; do not re-edit parser.rs.]"));
     }
 }

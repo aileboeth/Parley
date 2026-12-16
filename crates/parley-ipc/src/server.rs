@@ -10,11 +10,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use parley_core::{
-    ConsultRequest, CreateRoomRequest, DelegateRequest, DeleteRoomMessageRequest, ForkRoomRequest,
-    GlobalSettingsUpdate, JobFilter, MergeRequest, ParleyEngine, ParleyError, ReadRoomFileRequest,
-    RepoConfig, ReviewRequest, RoomGcRequest, RoomMergeRequest, RoomSearchRequest, RoomWaitRequest,
-    SendRoomMessageRequest, UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor,
-    WaitRequest,
+    ArbiterTestRequest, ConsultRequest, CreateRoomRequest, DelegateRequest,
+    DeleteRoomMessageRequest, ForkRoomRequest, GlobalSettingsUpdate, JobFilter, MergeRequest,
+    ParleyEngine, ParleyError, ReadRoomFileRequest, RepoConfig, ReviewRequest, RoomGcRequest,
+    RoomMergeRequest, RoomSearchRequest, RoomWaitRequest, SendRoomMessageRequest, UnblockAction,
+    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitRequest,
 };
 
 use crate::protocol::{IpcError, IpcEventFrame, IpcRequest, IpcResponse, IpcResult};
@@ -347,10 +347,20 @@ async fn dispatch_request(
             let repo_path = params.get("repo_path").and_then(Value::as_str);
             Ok(serde_json::to_value(engine.stats(repo_path)?)?)
         }
-        "settings.get" => Ok(serde_json::to_value(engine.settings())?),
-        "settings.update" => {
+        "settings.get" | "config.get" => Ok(serde_json::to_value(engine.settings())?),
+        "settings.update" | "config.update" => {
             let req: GlobalSettingsUpdate = serde_json::from_value(params)?;
             Ok(serde_json::to_value(engine.update_settings(req)?)?)
+        }
+        "arbiter.test" => {
+            let req = if params.is_null() || params.as_object().is_some_and(|m| m.is_empty()) {
+                None
+            } else {
+                Some(serde_json::from_value::<ArbiterTestRequest>(params)?)
+            };
+            Ok(serde_json::to_value(
+                engine.test_arbiter_connection(req).await,
+            )?)
         }
         "system.gc" | "storage.gc" => {
             let req: RoomGcRequest = if params.is_null() {

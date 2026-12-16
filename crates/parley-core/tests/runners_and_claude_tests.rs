@@ -888,7 +888,7 @@ fn codex_shadow_home_sync_isolates_sessions_and_parley_config_defaults() {
     assert_eq!(cfg.agy_context_window_tokens, 512_000);
     assert_eq!(cfg.claude_autocompact_tokens, 0);
     assert!(cfg.claude_inherit_user_mcp_and_skills);
-    assert!((cfg.agy_auto_rollover_ratio - 0.85).abs() < 1e-5);
+    assert!((cfg.agy_auto_rollover_ratio - 0.0).abs() < 1e-5);
     assert_eq!(cfg.events_max_rows, 20_000);
     assert_eq!(cfg.spill_ttl_days, 14);
 

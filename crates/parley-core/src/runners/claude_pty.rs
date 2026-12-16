@@ -55,6 +55,11 @@ pub const DEFAULT_PTY_ROWS: u16 = 36;
 /// Maximum number of live interactive Claude Code processes kept warm simultaneously.
 pub const MAX_LIVE_PTY_SESSIONS: usize = 4;
 
+/// Maximum number of warm interactive Claude Code worker sessions in the engine's worker pool,
+/// reserving 1 slot for the dedicated [`ClaudePtyArbiterTransport`] so total live Claude PTY
+/// sessions stay strictly `<= MAX_LIVE_PTY_SESSIONS` (`3 workers + 1 arbiter <= 4`).
+pub const MAX_WORKER_PTY_SESSIONS: usize = 3;
+
 /// Evict idle interactive sessions after 65 minutes (deliberately past Claude's native 54-minute
 /// auto-compaction window so warm prompt caches compact natively before process teardown).
 pub const DEFAULT_PTY_IDLE_EVICT_SEC: u64 = 65 * 60;
@@ -84,6 +89,10 @@ pub const PTY_PASTE_DIRECTIVE_PREFIX: &str =
 /// interactive question popups are blocked in EVERY mode, including `full_access`).
 pub const PTY_GUARD_MATCHER: &str =
     "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|AskUserQuestion|mcp__.*";
+
+/// `PreToolUse` hook matcher for zero-tool interactive arbiter PTY sessions: intercepts and
+/// denies every tool call fail-closed in `PtyHookMode::DenyAll`.
+pub const PTY_DENY_ALL_GUARD_MATCHER: &str = ".*";
 
 const PTY_SCROLLBACK_LINES: usize = 1_000;
 const PTY_RAW_TAIL_MAX_BYTES: usize = 64 * 1024;
@@ -119,10 +128,12 @@ pub struct ClaudePtySnapshot {
 }
 
 /// Dynamic tool permission mode written to `<parley_home>/hooks/pty-mode-<sid>.json`
-/// before every turn and reset to `Readonly` immediately after turn completion.
+/// before every turn and reset to `Readonly` (or `DenyAll` for zero-tool sessions) immediately
+/// after turn completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PtyHookMode {
+    DenyAll,
     Readonly,
     EditsOnly,
     SafeWrite,
@@ -132,6 +143,7 @@ pub enum PtyHookMode {
 impl PtyHookMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            PtyHookMode::DenyAll => "deny_all",
             PtyHookMode::Readonly => "readonly",
             PtyHookMode::EditsOnly => "edits_only",
             PtyHookMode::SafeWrite => "safe_write",
@@ -140,7 +152,9 @@ impl PtyHookMode {
     }
 
     pub fn from_turn_request(req: &TurnRequest, write_perm: ClaudeWritePermission) -> Self {
-        if req.readonly || req.disable_all_tools {
+        if req.disable_all_tools {
+            PtyHookMode::DenyAll
+        } else if req.readonly {
             PtyHookMode::Readonly
         } else {
             match write_perm {
@@ -245,7 +259,7 @@ process.stdin.on('end', () => {
         const st = JSON.parse(txt);
         if (st && typeof st === 'object' && !Array.isArray(st)) {
           const m = String(st.mode || '').trim().toLowerCase();
-          if (m === 'readonly' || m === 'edits_only' || m === 'safe_write' || m === 'full_access') {
+          if (m === 'deny_all' || m === 'readonly' || m === 'edits_only' || m === 'safe_write' || m === 'full_access') {
             mode = m;
           }
           if (Array.isArray(st.extra_allowed_cmds)) {
@@ -259,6 +273,11 @@ process.stdin.on('end', () => {
       mode = 'readonly';
       extraAllowed = [];
     }
+  }
+
+  if (mode === 'deny_all') {
+    deny(`Parley zero-tool arbiter mode: tool "${tool}" is disabled.`);
+    return;
   }
 
   if (mode === 'full_access') {
@@ -479,7 +498,7 @@ if state_path:
             st = json.load(f)
         if isinstance(st, dict):
             m = str(st.get("mode") or "").strip().lower()
-            if m in {"readonly", "edits_only", "safe_write", "full_access"}:
+            if m in {"deny_all", "readonly", "edits_only", "safe_write", "full_access"}:
                 mode = m
             raw_extra = st.get("extra_allowed_cmds")
             if isinstance(raw_extra, list):
@@ -487,6 +506,9 @@ if state_path:
     except Exception:
         mode = "readonly"
         extra_allowed = []
+
+if mode == "deny_all":
+    deny(f'Parley zero-tool arbiter mode: tool "{tool}" is disabled.')
 
 if mode == "full_access":
     sys.exit(0)
@@ -671,7 +693,7 @@ if (-not [string]::IsNullOrWhiteSpace($StatePath) -and (Test-Path -LiteralPath $
       $st = $txt | ConvertFrom-Json
       if (IsJsonObject $st) {
         $m = ([string]$st.mode).Trim().ToLowerInvariant()
-        if ($m -in @("readonly", "edits_only", "safe_write", "full_access")) { $mode = $m }
+        if ($m -in @("deny_all", "readonly", "edits_only", "safe_write", "full_access")) { $mode = $m }
         if ($null -ne $st.extra_allowed_cmds) {
           $extraAllowed = @($st.extra_allowed_cmds | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne "" })
         }
@@ -681,6 +703,10 @@ if (-not [string]::IsNullOrWhiteSpace($StatePath) -and (Test-Path -LiteralPath $
     $mode = "readonly"
     $extraAllowed = @()
   }
+}
+
+if ($mode -eq "deny_all") {
+  Deny "Parley zero-tool arbiter mode: tool `"$tool`" is disabled."
 }
 
 if ($mode -eq "full_access") { exit 0 }
@@ -825,6 +851,88 @@ pub fn pty_mode_guard_py() -> String {
 pub fn pty_mode_guard_ps1() -> String {
     render_guard(PTY_MODE_GUARD_PS1, '"', false)
 }
+
+/// Static fail-closed `PreToolUse` guard for zero-tool (`disable_all_tools = true`) sessions.
+/// Unconditionally denies every tool call with zero filesystem dependencies so transient state-file
+/// read errors (e.g. Windows AV/sharing locks) can NEVER fail open to `readonly`.
+pub const PTY_DENY_ALL_GUARD_JS: &str = r#"// Managed by Parley: unconditional fail-closed PreToolUse guard for zero-tool PTY sessions.
+'use strict';
+
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { raw += chunk; });
+process.stdin.on('end', () => {
+  let tool = '';
+  try {
+    const clean = raw.replace(/^\uFEFF/, '').trim();
+    if (clean) {
+      const parsed = JSON.parse(clean);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.tool_name === 'string') {
+        tool = parsed.tool_name;
+      }
+    }
+  } catch (_) {}
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `Parley zero-tool arbiter mode: tool "${tool}" is disabled.`,
+    },
+  }) + '\n');
+  process.exit(0);
+});
+"#;
+
+pub const PTY_DENY_ALL_GUARD_PY: &str = r#"# Managed by Parley: unconditional fail-closed PreToolUse guard for zero-tool PTY sessions.
+import json, sys
+
+tool = ""
+try:
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace").lstrip("\ufeff").strip()
+    if raw:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("tool_name"), str):
+            tool = parsed["tool_name"]
+except Exception:
+    pass
+
+sys.stdout.buffer.write((json.dumps({
+    "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": f'Parley zero-tool arbiter mode: tool "{tool}" is disabled.',
+    }
+}, ensure_ascii=False) + "\n").encode("utf-8"))
+sys.stdout.buffer.flush()
+sys.exit(0)
+"#;
+
+pub const PTY_DENY_ALL_GUARD_PS1: &str = r#"# Managed by Parley: unconditional fail-closed PreToolUse guard for zero-tool PTY sessions.
+param([string]$StatePath = "")
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$tool = ""
+try {
+  $raw = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8).ReadToEnd()
+  if (-not [string]::IsNullOrWhiteSpace($raw)) {
+    $p = $raw.TrimStart([char]0xFEFF).Trim() | ConvertFrom-Json
+    if ($null -ne $p -and ($p.tool_name -is [string])) {
+      $tool = [string]$p.tool_name
+    }
+  }
+} catch {}
+$obj = @{
+  hookSpecificOutput = @{
+    hookEventName = "PreToolUse"
+    permissionDecision = "deny"
+    permissionDecisionReason = "Parley zero-tool arbiter mode: tool `"$tool`" is disabled."
+  }
+}
+$json = ($obj | ConvertTo-Json -Compress -Depth 4)
+$sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
+$sw.WriteLine($json)
+$sw.Flush()
+exit 0
+"#;
 
 // ---------------------------------------------------------------------------
 // Managed Stop hook scripts (Node / Python / PowerShell)
@@ -1044,12 +1152,13 @@ mod pty_win_job {
     use portable_pty::Child;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAndIoAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        OpenProcess, WaitForSingleObject, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
     /// Owns a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (no `BREAKAWAY_OK`).
@@ -1135,6 +1244,24 @@ mod pty_win_job {
             };
             unsafe { TerminateJobObject(HANDLE(raw_job as *mut c_void), exit_code).is_ok() }
         }
+
+        pub fn active_processes(&self) -> Option<u32> {
+            if !self.assigned {
+                return None;
+            }
+            let raw_job = self.raw_handle?;
+            let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    Some(HANDLE(raw_job as *mut c_void)),
+                    JobObjectBasicAndIoAccountingInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    None,
+                )
+            };
+            ok.is_ok().then_some(info.BasicInfo.ActiveProcesses)
+        }
     }
 
     impl Drop for PtyJobObject {
@@ -1146,11 +1273,20 @@ mod pty_win_job {
             }
         }
     }
+    pub fn wait_child_handle_exit(child: &dyn Child, timeout_ms: u32) {
+        if let Some(proc_raw) = child.as_raw_handle() {
+            unsafe {
+                let _ = WaitForSingleObject(HANDLE(proc_raw), timeout_ms);
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod pty_win_job {
     use portable_pty::Child;
+
+    pub fn wait_child_handle_exit(_child: &dyn Child, _timeout_ms: u32) {}
 
     pub struct PtyJobObject;
     impl PtyJobObject {
@@ -1162,6 +1298,9 @@ mod pty_win_job {
         }
         pub fn terminate(&self, _exit_code: u32) -> bool {
             false
+        }
+        pub fn active_processes(&self) -> Option<u32> {
+            None
         }
     }
 }
@@ -2857,11 +2996,29 @@ impl LivePtySession {
             screen.alive = false;
             screen.updated_at = utc_now_iso();
         }
+        if let Ok(child) = self.child.lock() {
+            pty_win_job::wait_child_handle_exit(&**child, 2000);
+        }
         if let Ok(mut w) = self.writer.lock() {
             w.take();
         }
         if let Ok(mut m) = self.master.lock() {
             m.take();
+        }
+        // Wait for all descendant processes in the Win32 Job Object (e.g. `node.exe` launched
+        // via `cmd.exe /c claude.cmd`) to finish kernel teardown so no CWD directory handle
+        // lingers when ephemeral scratch directories are immediately removed on Windows.
+        let job_drain_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < job_drain_deadline {
+            let remaining = self
+                .job
+                .lock()
+                .ok()
+                .and_then(|j| j.active_processes());
+            match remaining {
+                None | Some(0) => break,
+                Some(_) => thread::sleep(Duration::from_millis(15)),
+            }
         }
         // Release this instance's shared-file refcount strictly AFTER child exit so an exiting
         // session can never delete shared `session_id` files belonging to a respawned sibling.
@@ -2938,8 +3095,49 @@ impl Drop for ModeResetGuard {
                     .live_instances
                     .lock()
                     .expect("pty live_instances lock");
-                let _ = write_mode_state(&self.session.mode_state_path, PtyHookMode::Readonly, &[]);
+                let reset_mode = if self.session.launch_cfg.disable_all_tools {
+                    PtyHookMode::DenyAll
+                } else {
+                    PtyHookMode::Readonly
+                };
+                let _ = write_mode_state(&self.session.mode_state_path, reset_mode, &[]);
             }
+        }
+    }
+}
+
+/// RAII counter for in-flight `spawn_and_register_session` calls so concurrent pool misses
+/// account for each other during LRU eviction (`map.len() + in_flight_spawns <= max_cap`).
+struct SpawnReservationGuard {
+    pool: Arc<PoolInner>,
+    active: bool,
+}
+
+impl SpawnReservationGuard {
+    fn reserve(pool: &Arc<PoolInner>) -> Self {
+        let _map = pool.sessions.lock().expect("pty pool lock");
+        pool.in_flight_spawns.fetch_add(1, Ordering::AcqRel);
+        Self {
+            pool: pool.clone(),
+            active: true,
+        }
+    }
+
+    /// Release the reservation while the caller ALREADY holds `self.pool.sessions`.
+    fn release_under_lock(&mut self) {
+        if self.active {
+            self.active = false;
+            self.pool.in_flight_spawns.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for SpawnReservationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _map = self.pool.sessions.lock().expect("pty pool lock");
+            self.pool.in_flight_spawns.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -2947,6 +3145,9 @@ impl Drop for ModeResetGuard {
 struct PoolInner {
     options: ClaudePtyPoolOptions,
     sessions: Mutex<HashMap<String, Arc<LivePtySession>>>,
+    /// Number of concurrent spawns currently reserved/in-flight; ALWAYS mutated while holding
+    /// `sessions` so `map.len() + in_flight_spawns` is observed atomically under `sessions`.
+    in_flight_spawns: AtomicUsize,
     /// Per-`session_id` live instance refcount (leaf lock: NEVER acquires `sessions`,
     /// `turn_mutex`, `screen`, or `child` while held). Shared per-`session_id` hook/settings
     /// files are initialized on `0 -> 1` and deleted on `1 -> 0` strictly after child exit.
@@ -3066,13 +3267,16 @@ impl PoolInner {
         }
     }
 
-    fn evict_lru_for_capacity(&self) {
+    fn evict_lru_to_capacity(&self) {
         self.reap_idle_sessions();
         let max_cap = self.options.max_live_sessions.max(1);
         loop {
             let victim: Option<Arc<LivePtySession>> = {
                 let mut map = self.sessions.lock().expect("pty pool lock");
-                if map.len() < max_cap {
+                let total = map
+                    .len()
+                    .saturating_add(self.in_flight_spawns.load(Ordering::Acquire));
+                if total <= max_cap {
                     None
                 } else {
                     let oldest_key = map
@@ -3132,6 +3336,13 @@ impl PoolInner {
             sess.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
         }
     }
+
+    fn force_shutdown_all(&self) {
+        let to_close = self.begin_shutdown_all();
+        for sess in to_close {
+            sess.force_terminate();
+        }
+    }
 }
 
 /// Thread-safe pool of warm interactive Claude Code ConPTY sessions keyed by `session_id`.
@@ -3156,6 +3367,7 @@ impl ClaudePtyPool {
         let inner = Arc::new(PoolInner {
             options: options.clone(),
             sessions: Mutex::new(HashMap::new()),
+            in_flight_spawns: AtomicUsize::new(0),
             live_instances: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         });
@@ -3270,6 +3482,12 @@ impl ClaudePtyPool {
         self.inner.shutdown_all();
     }
 
+    /// Force-terminate every live interactive Claude session in the pool without waiting for `/exit`
+    /// (used for ephemeral zero-tool arbiter sessions whose transcripts are discarded immediately).
+    pub fn force_shutdown_all(&self) {
+        self.inner.force_shutdown_all();
+    }
+
     /// Execute one interactive Claude turn inside a pooled ConPTY session.
     pub fn run_turn(&self, cfg: &ParleyConfig, req: &TurnRequest) -> Result<TurnResult> {
         let turn_started = Instant::now();
@@ -3312,7 +3530,14 @@ impl ClaudePtyPool {
         if cfg.isolate_claude_home {
             sync_claude_env_block(&claude_home, None);
         }
-        let _ = ensure_claude_folder_trusted_for_mode(&claude_home, cfg.isolate_claude_home, &req.cwd);
+        if let Err(err) =
+            ensure_claude_folder_trusted_for_mode(&claude_home, cfg.isolate_claude_home, &req.cwd)
+        {
+            eprintln!(
+                "[parley][claude_pty] warning: failed to pre-trust folder `{}`: {err}",
+                req.cwd.display()
+            );
+        }
 
         let user_claude_dir = if !cfg.isolate_claude_home {
             resolve_source_claude_dir(&claude_home)
@@ -3522,7 +3747,6 @@ impl ClaudePtyPool {
                 }
             }
 
-            let _active_guard = active_guard;
             let _mode_guard = ModeResetGuard {
                 pool: self.inner.clone(),
                 session: session.clone(),
@@ -3764,24 +3988,31 @@ impl ClaudePtyPool {
                     }
                 }
 
-                // Cancellation check: graceful Esc -> Ctrl+C -> terminate & evict.
+                // Cancellation check: ephemeral arbiter turns force-terminate directly (skipping
+                // 5s Esc -> Ctrl+C graceful cancel); warm worker turns try graceful cancel first.
                 if req
                     .cancel
                     .as_ref()
                     .is_some_and(|c| c.load(Ordering::SeqCst))
                 {
-                    let survived = self.graceful_cancel_turn(
-                        &session,
-                        &mut tailer,
-                        &mut acc,
-                        &session_id,
-                        pre_stop,
-                        &mut emit_line,
-                    );
-                    if !survived {
+                    if req.ephemeral_session {
                         self.inner.remove_session_if_same(&session_id, &session);
                         session.force_terminate();
                         session_evicted = true;
+                    } else {
+                        let survived = self.graceful_cancel_turn(
+                            &session,
+                            &mut tailer,
+                            &mut acc,
+                            &session_id,
+                            pre_stop,
+                            &mut emit_line,
+                        );
+                        if !survived {
+                            self.inner.remove_session_if_same(&session_id, &session);
+                            session.force_terminate();
+                            session_evicted = true;
+                        }
                     }
                     break LoopExit::Cancelled;
                 }
@@ -3817,36 +4048,48 @@ impl ClaudePtyPool {
                 // Hard & idle timeout checks.
                 if let Some(limit) = hard_limit {
                     if turn_started.elapsed() >= limit {
-                        let survived = self.graceful_cancel_turn(
-                            &session,
-                            &mut tailer,
-                            &mut acc,
-                            &session_id,
-                            pre_stop,
-                            &mut emit_line,
-                        );
-                        if !survived {
+                        if req.ephemeral_session {
                             self.inner.remove_session_if_same(&session_id, &session);
                             session.force_terminate();
                             session_evicted = true;
+                        } else {
+                            let survived = self.graceful_cancel_turn(
+                                &session,
+                                &mut tailer,
+                                &mut acc,
+                                &session_id,
+                                pre_stop,
+                                &mut emit_line,
+                            );
+                            if !survived {
+                                self.inner.remove_session_if_same(&session_id, &session);
+                                session.force_terminate();
+                                session_evicted = true;
+                            }
                         }
                         break LoopExit::TimedOut { idle: false };
                     }
                 }
                 if let Some(limit) = idle_limit {
                     if last_activity.elapsed() >= limit {
-                        let survived = self.graceful_cancel_turn(
-                            &session,
-                            &mut tailer,
-                            &mut acc,
-                            &session_id,
-                            pre_stop,
-                            &mut emit_line,
-                        );
-                        if !survived {
+                        if req.ephemeral_session {
                             self.inner.remove_session_if_same(&session_id, &session);
                             session.force_terminate();
                             session_evicted = true;
+                        } else {
+                            let survived = self.graceful_cancel_turn(
+                                &session,
+                                &mut tailer,
+                                &mut acc,
+                                &session_id,
+                                pre_stop,
+                                &mut emit_line,
+                            );
+                            if !survived {
+                                self.inner.remove_session_if_same(&session_id, &session);
+                                session.force_terminate();
+                                session_evicted = true;
+                            }
                         }
                         break LoopExit::TimedOut { idle: true };
                     }
@@ -4269,7 +4512,6 @@ impl ClaudePtyPool {
                 }
             }
 
-            let _active_guard = active_guard;
             let _mode_guard = ModeResetGuard {
                 pool: self.inner.clone(),
                 session: session.clone(),
@@ -4548,7 +4790,11 @@ impl ClaudePtyPool {
         active_claude_dir: PathBuf,
         turn_started: Instant,
     ) -> Result<std::result::Result<(Arc<LivePtySession>, ActiveUserGuard, bool), TurnResult>> {
-        self.inner.evict_lru_for_capacity();
+        // Reserve an in-flight spawn slot under `pool.sessions` BEFORE evicting & spawning so
+        // concurrent misses account for each other (`map.len() + in_flight_spawns <= max_cap`)
+        // and never exceed `MAX_WORKER_PTY_SESSIONS` (3 workers + 1 arbiter <= 4).
+        let mut spawn_reservation = SpawnReservationGuard::reserve(&self.inner);
+        self.inner.evict_lru_to_capacity();
         let spawn_gen = self.inner.generation.load(Ordering::Acquire);
 
         let sess = self.spawn_session(
@@ -4582,7 +4828,7 @@ impl ClaudePtyPool {
         let outcome = {
             let mut map = self.inner.sessions.lock().expect("pty pool lock");
             let cur_gen = self.inner.generation.load(Ordering::Acquire);
-            if sess.generation < cur_gen {
+            let res = if sess.generation < cur_gen {
                 // `shutdown_all()` ran while spawning: keep out of pool and retire cleanly
                 // as soon as this turn finishes.
                 sess.retire_after_turn.store(true, Ordering::Release);
@@ -4614,7 +4860,10 @@ impl ClaudePtyPool {
             } else {
                 map.insert(session_id.to_string(), sess.clone());
                 RegisterOutcome::UseSpawned(None)
-            }
+            };
+            // Atomically transfer the in-flight reservation into `map` under the same lock.
+            spawn_reservation.release_under_lock();
+            res
         };
         match outcome {
             RegisterOutcome::UseSpawned(idle_displaced) => {
@@ -4623,6 +4872,8 @@ impl ClaudePtyPool {
                     // closing `old` preserves all shared `session_id` files automatically.
                     old.close_gracefully(Duration::from_millis(GRACEFUL_EXIT_WAIT_MS));
                 }
+                // Post-insert LRU eviction in case another session became idle while we spawned.
+                self.inner.evict_lru_to_capacity();
                 Ok(Ok((sess, sess_guard, false)))
             }
             RegisterOutcome::ReuseConcurrent(existing, existing_guard) => {
@@ -4764,17 +5015,32 @@ impl ClaudePtyPool {
             armed: true,
         };
 
-        let pre_tool_use_cmd = if !req.disable_all_tools {
-            Some(ensure_pty_script_cmd(
+        if req.disable_all_tools {
+            write_mode_state(&mode_state_path, PtyHookMode::DenyAll, &[])?;
+        }
+        let pre_tool_use_cmd = Some(if req.disable_all_tools {
+            ensure_pty_script_cmd(
+                &hooks_dir,
+                "claude-pty-deny-all-guard",
+                PTY_DENY_ALL_GUARD_JS,
+                PTY_DENY_ALL_GUARD_PY,
+                PTY_DENY_ALL_GUARD_PS1,
+                &mode_state_path,
+            )?
+        } else {
+            ensure_pty_script_cmd(
                 &hooks_dir,
                 "claude-pty-mode-guard",
                 &pty_mode_guard_js(),
                 &pty_mode_guard_py(),
                 &pty_mode_guard_ps1(),
                 &mode_state_path,
-            )?)
+            )?
+        });
+        let pre_tool_use_matcher = if req.disable_all_tools {
+            PTY_DENY_ALL_GUARD_MATCHER
         } else {
-            None
+            PTY_GUARD_MATCHER
         };
         let stop_hook_cmd = ensure_pty_script_cmd(
             &hooks_dir,
@@ -4803,7 +5069,7 @@ impl ClaudePtyPool {
             user_settings_override,
             pre_tool_use_cmd
                 .as_deref()
-                .map(|cmd| (PTY_GUARD_MATCHER, cmd)),
+                .map(|cmd| (pre_tool_use_matcher, cmd)),
             inherit_native_mcp_skills,
             ClaudeManagedSettingsExtras {
                 status_line_command: statusline_cmd.as_deref(),
@@ -5088,7 +5354,13 @@ impl ClaudePtyPool {
         req: &TurnRequest,
         turn_started: Instant,
     ) -> Option<TurnResult> {
-        let deadline = Instant::now() + self.inner.options.startup_timeout;
+        let mut deadline = Instant::now() + self.inner.options.startup_timeout;
+        if req.ephemeral_session && req.timeout_sec.is_finite() && req.timeout_sec > 0.0 {
+            let turn_deadline = turn_started + Duration::from_secs_f64(req.timeout_sec);
+            if turn_deadline < deadline {
+                deadline = turn_deadline;
+            }
+        }
         let extra_marker = self.inner.options.extra_ready_marker.as_deref();
         let mut ready_seen_at: Option<Instant> = None;
 
@@ -5513,4 +5785,182 @@ fn merge_turn_quota(
         }
     }
     best
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Zero-Tool Interactive ConPTY Claude Arbiter Transport
+// ---------------------------------------------------------------------------
+
+/// Sanitize and cap an arbiter prompt so [`plan_pty_prompt_delivery`] ALWAYS uses direct
+/// Bracketed Paste and never falls back to a spill-file `Read` (since all tools are denied).
+fn sanitize_arbiter_prompt_for_pty(prompt: &str) -> String {
+    let mut cleaned = String::with_capacity(prompt.len().min(MAX_PTY_BRACKETED_PASTE_BYTES));
+    let max_bytes = MAX_PTY_BRACKETED_PASTE_BYTES.saturating_sub(128);
+    for ch in prompt.chars() {
+        let mapped = if ch == '\r' {
+            continue;
+        } else if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            ' '
+        } else {
+            ch
+        };
+        if cleaned.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "ping".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Interactive ConPTY transport implementing [`crate::arbiter::ClaudeArbiterTransport`].
+///
+/// Safety & concurrency guarantees:
+/// - Launches unmodified interactive `claude.exe` inside Windows ConPTY (NEVER `claude -p`).
+/// - Strictly zero-tool via `disable_all_tools = true`: `--tools ""`, `--setting-sources ""`,
+///   strict empty `--mcp-config`, AND fail-closed `PreToolUse` matcher `".*"` (`deny_all` mode).
+/// - Uses its own dedicated 1-session [`ClaudePtyPool`] (`max_live_sessions = 1`), completely
+///   isolated from the engine's 3-slot worker [`ClaudePtyPool`] so total pooled Claude sessions
+///   stay strictly `<= 4` (`3 workers + 1 arbiter`) and worker LRU eviction can NEVER evict an
+///   in-use arbiter session.
+/// - Closes the ephemeral arbiter ConPTY session and removes its `.jsonl` transcript before
+///   returning so `req.scratch_dir` has zero open directory handles on Windows.
+pub struct ClaudePtyArbiterTransport {
+    config: Arc<std::sync::RwLock<ParleyConfig>>,
+    pool: Arc<ClaudePtyPool>,
+}
+
+impl ClaudePtyArbiterTransport {
+    pub fn new(config: Arc<std::sync::RwLock<ParleyConfig>>) -> Self {
+        Self::with_pool_options(
+            config,
+            ClaudePtyPoolOptions {
+                max_live_sessions: 1,
+                idle_evict_after: Duration::from_secs(15 * 60),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_pool_options(
+        config: Arc<std::sync::RwLock<ParleyConfig>>,
+        mut options: ClaudePtyPoolOptions,
+    ) -> Self {
+        options.max_live_sessions = 1;
+        Self {
+            config,
+            pool: Arc::new(ClaudePtyPool::with_options(options)),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.pool.shutdown_all();
+    }
+
+    pub fn active_snapshots(&self) -> Vec<ClaudePtySnapshot> {
+        self.pool.active_snapshots()
+    }
+}
+
+impl crate::arbiter::ClaudeArbiterTransport for ClaudePtyArbiterTransport {
+    fn run_arbiter_turn<'a>(
+        &'a self,
+        req: crate::arbiter::ClaudeArbiterRequest,
+    ) -> crate::arbiter::ArbiterFuture<'a, Result<String>> {
+        let cfg_lock = self.config.clone();
+        let pool = self.pool.clone();
+        Box::pin(async move {
+            let cfg = cfg_lock
+                .read()
+                .expect("arbiter claude config read lock")
+                .clone();
+            let cancel = req
+                .cancel
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            struct CancelOnDrop(Arc<AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _cancel_guard = CancelOnDrop(cancel.clone());
+
+            let timeout_sec = req.timeout.as_secs_f64().clamp(1.0, 60.0);
+            let sanitized_prompt = sanitize_arbiter_prompt_for_pty(&req.user_prompt);
+            let scratch_dir = req.scratch_dir.clone();
+            let turn_req = TurnRequest {
+                job_id: format!("arbiter_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                turn_no: 1,
+                kind: crate::models::JobKind::Consult,
+                vendor: Vendor::Claude,
+                cwd: scratch_dir.clone(),
+                prompt: sanitized_prompt,
+                log_path: PathBuf::new(),
+                port: cfg.port_for_vendor(Vendor::Claude.as_str()),
+                timeout_sec,
+                session_id: String::new(),
+                ephemeral: true,
+                readonly: true,
+                schema: None,
+                model: req.model,
+                effort: req.effort,
+                extra_allowed_cmds: Vec::new(),
+                skip_git_repo_check: true,
+                stream_partial_text: false,
+                disable_all_tools: true,
+                system_prompt: Some(req.system_prompt),
+                ephemeral_session: true,
+                cancel: Some(cancel),
+                on_stdout_line: None,
+            };
+
+            let res = tokio::task::spawn_blocking(move || {
+                let outcome = pool.run_turn(&cfg, &turn_req);
+                // Force-terminate this dedicated 1-slot ephemeral arbiter pool immediately
+                // (skipping 3s `/exit` wait) so completed replies are never discarded during
+                // teardown and zero Windows ConPTY CWD handles linger on `scratch_dir`.
+                pool.force_shutdown_all();
+                if let Ok(ref turn) = outcome {
+                    if !turn.session_id.is_empty() {
+                        let claude_home = cfg.claude_home();
+                        let active_dir =
+                            resolve_active_claude_dir(&claude_home, cfg.isolate_claude_home)
+                                .unwrap_or(claude_home);
+                        if let Some(jsonl) =
+                            find_session_jsonl_path(&active_dir, &scratch_dir, &turn.session_id)
+                        {
+                            let parent_dir = jsonl.parent().map(Path::to_path_buf);
+                            let _ = std::fs::remove_file(&jsonl);
+                            // Remove empty ephemeral project slug dir if we removed its only file.
+                            if let Some(dir) = parent_dir {
+                                let _ = std::fs::remove_dir(dir);
+                            }
+                        }
+                    }
+                }
+                outcome
+            })
+            .await
+            .map_err(|e| ParleyError::Runner(format!("Claude arbiter PTY join error: {e}")))??;
+
+            if !res.ok {
+                let err = if res.error.trim().is_empty() {
+                    format!("Claude interactive arbiter failed (exit {})", res.exit_code)
+                } else {
+                    res.error
+                };
+                return Err(ParleyError::Runner(err));
+            }
+            if res.raw_text.trim().is_empty() {
+                return Err(ParleyError::Runner(
+                    "Claude interactive arbiter returned empty response".to_string(),
+                ));
+            }
+            Ok(res.raw_text)
+        })
+    }
 }

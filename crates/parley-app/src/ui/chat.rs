@@ -396,7 +396,8 @@ impl Workbench {
         let room_id = room.room_id.clone();
         let replying = self.replying_in(&room_id);
         let auto = self.auto.get(&room_id).cloned();
-        let running = !replying.is_empty() || auto.is_some();
+        let routing = self.is_room_arbiter_routing(&room_id);
+        let running = !replying.is_empty() || auto.is_some() || routing;
 
         let renaming_header = self
             .renaming_room
@@ -608,12 +609,31 @@ impl Workbench {
                     .child(live_dot())
                     .child(reply_label),
             );
+        } else if routing {
+            let routing_full = l.t("裁判正在规划本轮调度…", "Arbiter is planning this turn…");
+            let routing_label = if narrow {
+                l.t("调度中…", "Routing…")
+            } else {
+                l.t("裁判调度中…", "Arbiter routing…")
+            };
+            bar = bar.child(
+                div()
+                    .id("arbiter-routing-indicator")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .mr(px(2.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().BLUE_INK))
+                    .tooltip(tip(routing_full))
+                    .child(live_dot())
+                    .child(routing_label),
+            );
         }
 
         // Members: click opens Quick Member Popover (toggle enable, pick model/effort, compact/reset).
         let cfg_snap = Self::engine(cx).config_snapshot();
-        let agy_warn_at = ((cfg_snap.agy_context_window_tokens as f64)
-            * ((cfg_snap.agy_auto_rollover_ratio as f64) * 0.85).clamp(0.40, 0.90)) as u64;
         let open_popover_vendor = self.member_popover.as_ref().map(|p| p.vendor);
         let mut members = div().flex().flex_none().items_center().gap(px(4.));
         for v in Vendor::ALL {
@@ -622,10 +642,12 @@ impl Workbench {
             let busy = replying.contains(&v);
             let pop_on = open_popover_vendor == Some(v);
             let cat = self.model_catalog_for(v);
-            let ctx_high = enabled
-                && m.last_turn_context_tokens > 0
-                && ((v == Vendor::Agy && agy_warn_at > 0 && m.last_turn_context_tokens >= agy_warn_at)
-                    || m.last_turn_context_tokens >= 120_000);
+            let (ui_model, _) = match cat {
+                Some(c) => parley_core::split_saved_model_effort(c, &m.model, &m.effort),
+                None => (m.model.trim().to_string(), m.effort.trim().to_string()),
+            };
+            let warn_at = member_context_warn_at(v, &ui_model, cat, &cfg_snap);
+            let ctx_high = enabled && warn_at > 0 && m.last_turn_context_tokens >= warn_at;
             let mut details = Vec::new();
             let model_disp = if !m.model.trim().is_empty() {
                 m.model.trim().to_string()
@@ -796,44 +818,30 @@ impl Workbench {
         let signed_out = diag.map(|d| d.available && d.auth_initialized == Some(false)).unwrap_or(false);
         let has_session = !m.native_session_id.is_empty();
 
-        // Context bar ratio: compare against active auto-compact / rollover threshold when enabled
-        // so high-context bloat is clearly surfaced before token burn snowballs.
+        // Context bar ratio: compare against active auto-compact / rollover threshold when enabled,
+        // otherwise against the model's full native context window.
         let cfg_snap = Self::engine(cx).config_snapshot();
         let active_limit = match v {
             Vendor::Claude if cfg_snap.claude_autocompact_tokens >= 100_000 => {
                 Some(cfg_snap.claude_autocompact_tokens)
             }
-            Vendor::Agy => {
+            Vendor::Agy if cfg_snap.agy_auto_rollover_ratio > 0.0 => {
                 let t = ((cfg_snap.agy_context_window_tokens as f64)
                     * (cfg_snap.agy_auto_rollover_ratio as f64)) as u64;
                 (t > 0).then_some(t)
             }
             _ => None,
         };
-        let model_window = find_model_option(cat.as_ref(), &ui_model)
-            .and_then(|o| o.context_window)
-            .or_else(|| {
-                cat.as_ref()
-                    .and_then(|c| c.models.iter().find(|o| o.is_default))
-                    .and_then(|o| o.context_window)
-            })
-            .unwrap_or(match v {
-                Vendor::Claude => 1_000_000,
-                Vendor::Agy => cfg_snap.agy_context_window_tokens,
-                Vendor::Codex => 272_000,
-            });
+        let model_window = member_native_window(v, &ui_model, cat.as_ref(), &cfg_snap);
         // A cap above the model's own window (500k on a 200k model) can't be reached.
-        let ctx_window = active_limit.map_or(model_window, |limit| limit.min(model_window));
-        let stale_mins = member_stale_cache_minutes(m);
+        let ctx_window = active_limit.map_or(model_window, |limit| limit.min(model_window.max(1)));
         let ctx_ratio = if ctx_window > 0 && m.last_turn_context_tokens > 0 {
             Some((m.last_turn_context_tokens as f32 / ctx_window as f32).clamp(0.02, 1.0))
         } else {
             None
         };
-        // Same amber point as the composer pill (200k for Claude unless a stricter cap is set).
-        let ctx_warn = v == Vendor::Claude
-            && m.last_turn_context_tokens
-                >= claude_context_warn_at(cfg_snap.claude_autocompact_tokens, model_window);
+        let warn_at = member_context_warn_at(v, &ui_model, cat.as_ref(), &cfg_snap);
+        let ctx_warn = warn_at > 0 && m.last_turn_context_tokens >= warn_at;
 
         let mut card = div()
             .id("member-popover")
@@ -1290,35 +1298,8 @@ impl Workbench {
                                             .h_full()
                                             .w(relative(ratio))
                                             .rounded(px(2.))
-                                            .bg(c(if ratio > 0.75 || ctx_warn { theme::p().AMBER_INK } else { theme::p().BLUE })),
+                                            .bg(c(if ratio >= 0.75 || ctx_warn { theme::p().AMBER_INK } else { theme::p().BLUE })),
                                     ),
-                            )
-                        })
-                        .when_some(stale_mins, |d, mins| {
-                            d.child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(theme::p().R_CONTROL))
-                                    .bg(c(theme::p().AMBER_TINT))
-                                    .border_1()
-                                    .border_color(c(theme::p().AMBER_LINE))
-                                    .text_size(px(theme::p().TEXT_XS))
-                                    .text_color(c(theme::p().AMBER_INK))
-                                    .child(match (l, v) {
-                                        (Lang::Zh, Vendor::Claude) => format!(
-                                            "距上次发言已 {mins} 分钟（缓存已过期）。下一轮会自动换新会话并带上群聊摘要，不会白交冷建缓存费。"
-                                        ),
-                                        (Lang::En, Vendor::Claude) => format!(
-                                            "Idle for {mins}m (prompt cache expired). The next turn starts a fresh session with a room summary, so no cold cache-rebuild cost."
-                                        ),
-                                        (Lang::Zh, _) => format!(
-                                            "距上次发言已 {mins} 分钟（缓存大概率已过期），建议先点「压缩会话」或输入 /compact，避免白交冷建缓存费。"
-                                        ),
-                                        (Lang::En, _) => format!(
-                                            "Idle for {mins}m (prompt cache likely expired). Compact or run /compact before continuing to avoid cold cache-rebuild cost."
-                                        ),
-                                    }),
                             )
                         })
                     })
@@ -1389,7 +1370,7 @@ impl Workbench {
         }
     }
 
-    /// Floating three-phase collaboration mode selector anchored above the composer toolbar.
+    /// Floating four-mode collaboration selector anchored above the composer toolbar.
     fn render_collab_mode_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.collab_popover_open {
             return None;
@@ -1397,10 +1378,28 @@ impl Workbench {
         let rv = self.room.as_ref()?;
         let l = self.lang;
         let current = rv.room.collab_mode;
+        let arbiter_on = Self::engine(cx).config_snapshot().arbiter.is_enabled();
         let supports_iso =
             rv.room.supports_isolated_git() && rv.room.edit_mode == parley_core::RoomEditMode::Isolated;
 
-        let options: [(RoomCollabMode, &'static str, &str, &str, u32); 3] = [
+        let options: [(RoomCollabMode, &'static str, &str, &str, u32); 4] = [
+            (
+                RoomCollabMode::Auto,
+                "brain",
+                l.t("自动（裁判）", "Auto (Arbiter)"),
+                if arbiter_on {
+                    l.t(
+                        "由裁判自动判别每轮用讨论、并行开发、顺序接力或单点回复，支持直接止损与防重复返工。",
+                        "Arbiter picks discuss, parallel dev, sequential relay, or single target each turn, with direct stop-loss and anti-rework.",
+                    )
+                } else {
+                    l.t(
+                        "当前裁判未开启（将按默认并行讨论运行）；可在「设置 → 代理与登录」开启本机 CLI 或外部 API 裁判。",
+                        "Arbiter is currently off (falls back to parallel discuss); enable CLI or API arbiter in Settings → Agents & login.",
+                    )
+                },
+                if arbiter_on { theme::p().BLUE_INK } else { theme::p().MUTED },
+            ),
             (
                 RoomCollabMode::Discuss,
                 "messages",
@@ -1647,7 +1646,11 @@ impl Workbench {
                             reply_to_msg_id: None,
                             files: Vec::new(),
                             timeout_sec: None,
-                            collab_mode: None,
+                            collab_mode: Some(if pause.write {
+                                RoomCollabMode::SequentialDev
+                            } else {
+                                RoomCollabMode::Discuss
+                            }),
                         };
                         wb.dispatch(req, None, cx);
                         cx.notify();
@@ -1736,7 +1739,11 @@ impl Workbench {
                             reply_to_msg_id: None,
                             files: Vec::new(),
                             timeout_sec: None,
-                            collab_mode: None,
+                            collab_mode: Some(if pause.write {
+                                RoomCollabMode::SequentialDev
+                            } else {
+                                RoomCollabMode::Discuss
+                            }),
                         };
                         wb.dispatch(req, None, cx);
                         cx.notify();
@@ -2247,6 +2254,41 @@ impl Workbench {
                                 .child(label),
                         )
                         .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)))
+                        .into_any_element();
+                }
+                if att.kind == "arbiter_decision" {
+                    let (capsule_text, full_tip, is_stop_loss) =
+                        format_arbiter_capsule(&att.summary, &rec.content_md, l);
+                    let (bg, line, fg) = if is_stop_loss {
+                        (theme::p().AMBER_TINT, theme::p().AMBER_LINE, theme::p().AMBER_INK)
+                    } else {
+                        (theme::p().SUBTLE, theme::p().BORDER_SOFT, theme::p().MUTED)
+                    };
+                    return div()
+                        .id(("msg", id as usize))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .id(("arbiter-capsule", id as usize))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .max_w(px(660.))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(theme::p().R_CONTROL + 4.))
+                                .bg(c(bg))
+                                .border_1()
+                                .border_color(c(line))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(fg))
+                                .tooltip(tip(full_tip))
+                                .child(icon("brain", 12., fg))
+                                .child(div().min_w(px(0.)).truncate().child(capsule_text)),
+                        )
                         .into_any_element();
                 }
                 if att.kind == "fork_summary" {
@@ -2993,9 +3035,32 @@ impl Workbench {
                     .child(l.t("提及", "Mention")),
             );
 
-        // Three-phase collaboration mode selector pill (`并行讨论` / `并行开发` / `顺序接力`).
+        // Collaboration mode selector pill (`自动（裁判）` / `并行讨论` / `并行开发` / `顺序接力`).
+        let cfg_snap = Self::engine(cx).config_snapshot();
+        let arbiter_on = cfg_snap.arbiter.is_enabled();
         let collab_mode = rv.room.collab_mode;
         let (cm_icon, cm_label, cm_bg, cm_fg, cm_tip) = match collab_mode {
+            RoomCollabMode::Auto => (
+                "brain",
+                if arbiter_on {
+                    l.t("自动（裁判）", "Auto")
+                } else {
+                    l.t("自动（裁判未开）", "Auto (off)")
+                },
+                if arbiter_on { theme::p().BLUE_TINT } else { theme::p().SEGMENT_BG },
+                if arbiter_on { theme::p().BLUE_INK } else { theme::p().MUTED },
+                if arbiter_on {
+                    l.t(
+                        "自动（裁判）：由裁判按轮次自动选择调度模式与目标成员，随时可手动切换覆盖。",
+                        "Auto (Arbiter): arbiter routes each turn automatically. Click to override manually.",
+                    )
+                } else {
+                    l.t(
+                        "自动（裁判未开启）：当前按并行讨论运行；可在设置里启用裁判，或点击手动切换模式。",
+                        "Auto (Arbiter off): falls back to parallel discuss until enabled in Settings. Click to switch.",
+                    )
+                },
+            ),
             RoomCollabMode::Discuss => (
                 "messages",
                 l.t("并行讨论", "Discuss"),
@@ -3047,7 +3112,6 @@ impl Workbench {
         );
 
         // Per-enabled-member interactive Model · Effort · Context quick switcher pills.
-        let cfg_snap = Self::engine(cx).config_snapshot();
         let open_bottom_vendor = self
             .member_popover
             .as_ref()
@@ -3070,40 +3134,13 @@ impl Workbench {
                 Some(e) if !e.is_empty() => format!("{short_model} · {e}"),
                 _ => short_model,
             };
-            let native_window = find_model_option(cat, &ui_model)
-                .and_then(|o| o.context_window)
-                .or_else(|| {
-                    cat.and_then(|c| c.models.iter().find(|o| o.is_default))
-                        .and_then(|o| o.context_window)
-                })
-                .unwrap_or(match v {
-                    Vendor::Claude => 1_000_000,
-                    Vendor::Agy => cfg_snap.agy_context_window_tokens,
-                    Vendor::Codex => 272_000,
-                });
-            let warn_at = match v {
-                Vendor::Claude => {
-                    claude_context_warn_at(cfg_snap.claude_autocompact_tokens, native_window)
-                }
-                Vendor::Agy => ((cfg_snap.agy_context_window_tokens as f64)
-                    * (cfg_snap.agy_auto_rollover_ratio as f64)
-                    * 0.75) as u64,
-                Vendor::Codex => (native_window as f64 * 0.75) as u64,
-            };
+            let warn_at = member_context_warn_at(v, &ui_model, cat, &cfg_snap);
             let ctx_toks = m.last_turn_context_tokens;
-            let stale_mins = member_stale_cache_minutes(m);
-            let ctx_high = (warn_at > 0 && ctx_toks >= warn_at) || stale_mins.is_some();
+            let ctx_high = warn_at > 0 && ctx_toks >= warn_at;
             let active_pop = open_bottom_vendor == Some(v);
             let tip_text = match l {
                 Lang::Zh => {
-                    if let Some(mins) = stale_mins {
-                        format!(
-                            "{} · {pill_text} · 上下文 {}（{}）",
-                            format::member_name(v),
-                            format::tokens(ctx_toks as i64),
-                            stale_cache_note(v, mins, l)
-                        )
-                    } else if ctx_toks > 0 {
+                    if ctx_toks > 0 {
                         format!(
                             "{} · {pill_text} · 当前上下文 {}（点击切换模型、强度或一键压缩）",
                             format::member_name(v),
@@ -3117,14 +3154,7 @@ impl Workbench {
                     }
                 }
                 Lang::En => {
-                    if let Some(mins) = stale_mins {
-                        format!(
-                            "{} · {pill_text} · context {} ({})",
-                            format::member_name(v),
-                            format::tokens(ctx_toks as i64),
-                            stale_cache_note(v, mins, l)
-                        )
-                    } else if ctx_toks > 0 {
+                    if ctx_toks > 0 {
                         format!(
                             "{} · {pill_text} · context {} (click to switch model/effort or compact)",
                             format::member_name(v),
@@ -3228,7 +3258,43 @@ impl Workbench {
             || trimmed_low == "/compact"
             || trimmed_low.starts_with("/compact ");
         let dirty = self.repo_dirty.get(&rv.room.repo_path).copied().unwrap_or(0);
-        let status_strip = if uses_isolated && dirty > 0 {
+        let room_active = self.active.values().any(|(r, _)| r == &rv.room.room_id);
+        let room_routing = self.is_room_arbiter_routing(&rv.room.room_id);
+        let status_strip = if room_routing {
+            let note = self
+                .last_arbiter_note
+                .get(&rv.room.room_id)
+                .filter(|n| n.phase == "routing");
+            let line = l.t("裁判正在规划本轮调度…", "Arbiter is planning this turn…");
+            let mut full_tip = line.to_string();
+            if let Some(n) = note {
+                if !n.backend_label.trim().is_empty() {
+                    full_tip.push('\n');
+                    full_tip.push_str(n.backend_label.trim());
+                }
+            }
+            Some(
+                div()
+                    .id("arbiter-routing-hint")
+                    .mx(px(10.))
+                    .mb(px(6.))
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(theme::p().BLUE_TINT))
+                    .border_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().BLUE_INK))
+                    .tooltip(tip(full_tip))
+                    .child(live_dot())
+                    .child(icon("brain", 12., theme::p().BLUE_INK))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(line)),
+            )
+        } else if uses_isolated && dirty > 0 {
             Some(
                 div()
                     .id("dirty-hint")
@@ -3256,6 +3322,55 @@ impl Workbench {
                         Lang::En => format!("{dirty} uncommitted changes won't be visible on isolated branches"),
                     })),
             )
+        } else if room_active {
+            self.last_arbiter_note.get(&rv.room.room_id).map(|note| {
+                let text_src = if !note.summary.trim().is_empty() {
+                    note.summary.as_str()
+                } else {
+                    note.reason.as_str()
+                };
+                let (line, mut full_tip, is_sl) =
+                    format_arbiter_capsule(&note.phase, text_src, l);
+                if !note.reason.trim().is_empty() && note.reason.trim() != full_tip.trim() {
+                    full_tip.push('\n');
+                    full_tip.push_str(note.reason.trim());
+                }
+                if !note.backend_label.trim().is_empty() {
+                    full_tip.push_str(&format!(
+                        "\n{} · {} ms{}",
+                        note.backend_label,
+                        note.latency_ms,
+                        if note.used_fallback {
+                            l.t("（已安全回退）", " (fallback)")
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                let (bg, border, fg) = if is_sl {
+                    (theme::p().AMBER_TINT, theme::p().AMBER_LINE, theme::p().AMBER_INK)
+                } else {
+                    (theme::p().SUBTLE, theme::p().BORDER_SOFT, theme::p().MUTED)
+                };
+                div()
+                    .id("arbiter-live-hint")
+                    .mx(px(10.))
+                    .mb(px(6.))
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .bg(c(bg))
+                    .border_1()
+                    .border_color(c(border))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(fg))
+                    .tooltip(tip(full_tip))
+                    .child(icon("brain", 12., fg))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(line))
+            })
         } else {
             None
         };
@@ -3930,22 +4045,20 @@ fn vr() -> Div {
 fn activity_pill(m: &ChatMsg, l: Lang) -> impl IntoElement {
     let rec = &m.rec;
     let n = rec.steps.len();
-    let (glyph_name, label, detail): (&'static str, SharedString, Option<String>) = match rec.steps.last() {
-        None if rec.status == RoomMessageStatus::Queued => ("queued", l.t("排队中", "Queued").into(), None),
-        None => ("running", l.t("思考中…", "Thinking…").into(), None),
-        Some(s) => match s.kind.as_str() {
-            "thinking" => ("running", l.t("思考中", "Thinking").into(), Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty())),
-            "command" => ("running", l.t("运行", "Run").into(), Some(format::one_line(&s.label, 80))),
-            "tool" => ("running", s.label.clone().into(), Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty())),
-            _ => ("running", format::one_line(&s.label, 60).into(), None),
-        },
-    };
-    let mono = matches!(rec.steps.last().map(|s| s.kind.as_str()), Some("command") | Some("tool"));
-    div()
+    let (glyph_name, label, detail, is_waiting, full_tip) =
+        format_activity_pill_content(rec.status, &rec.steps, l);
+    let mono = matches!(
+        rec.steps.last().map(|s| s.kind.as_str()),
+        Some("command") | Some("tool")
+    );
+    let show_step_count = n > 0 && !(is_waiting && n == 1);
+    let mut pill = div()
+        .id(("activity-pill", rec.msg_id as usize))
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(28.))
+        .min_h(px(28.))
+        .py(px(4.))
         .mt(px(6.))
         .mb(px(2.))
         .px(px(10.))
@@ -3953,12 +4066,29 @@ fn activity_pill(m: &ChatMsg, l: Lang) -> impl IntoElement {
         .self_start()
         .rounded(px(theme::p().R_CONTROL))
         .border_1()
-        .border_color(c(theme::p().BORDER_CHIP))
-        .bg(c(theme::p().SUBTLE))
+        .border_color(c(if is_waiting {
+            theme::p().AMBER_LINE
+        } else {
+            theme::p().BORDER_CHIP
+        }))
+        .bg(c(if is_waiting {
+            theme::p().AMBER_TINT
+        } else {
+            theme::p().SUBTLE
+        }))
         .text_size(px(12.5))
-        .text_color(c(theme::p().TEXT_2))
+        .text_color(c(if is_waiting {
+            theme::p().AMBER_INK
+        } else {
+            theme::p().TEXT_2
+        }))
         .child(glyph(glyph_name, 14.))
-        .child(div().flex_none().child(label))
+        .child(
+            div()
+                .when(is_waiting, |d| d.min_w(px(0.)).truncate())
+                .when(!is_waiting, |d| d.flex_none())
+                .child(label),
+        )
         .when_some(detail, |d, text| {
             d.child(
                 div()
@@ -3969,12 +4099,16 @@ fn activity_pill(m: &ChatMsg, l: Lang) -> impl IntoElement {
                     .child(text),
             )
         })
-        .when(n > 0, |d| {
+        .when(show_step_count, |d| {
             d.child(div().flex_none().text_color(c(theme::p().FAINT)).child(match l {
                 Lang::Zh => format!("· 第 {n} 步"),
                 Lang::En => format!("· step {n}"),
             }))
-        })
+        });
+    if let Some(tip_text) = full_tip {
+        pill = pill.tooltip(tip(tip_text));
+    }
+    pill
 }
 
 fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
@@ -4178,21 +4312,6 @@ fn is_rate_limit_error(error: &str) -> bool {
         || error.contains("限额")
 }
 
-/// Pill tooltip note for a member idle past its prompt-cache lifetime. Claude rolls over to a fresh
-/// session with a room summary by itself (engine), the others still benefit from a manual compact.
-fn stale_cache_note(v: Vendor, mins: i64, l: Lang) -> String {
-    match (l, v) {
-        (Lang::Zh, Vendor::Claude) => format!(
-            "已空闲 {mins} 分钟，缓存已过期：下一轮会自动换新会话并带上群聊摘要，不会重写整个上下文"
-        ),
-        (Lang::En, Vendor::Claude) => format!(
-            "idle {mins}m, cache expired — the next turn starts a fresh session with a room summary instead of rewriting the context"
-        ),
-        (Lang::Zh, _) => format!("已空闲 {mins} 分钟，缓存大概率过期，建议先点此压缩或输入 /compact"),
-        (Lang::En, _) => format!("idle {mins}m, prompt cache likely expired — click to compact or run /compact"),
-    }
-}
-
 /// Local wall-clock time (`HH:MM`) of a quota window reset given as unix seconds.
 fn quota_reset_clock(resets_at: u64) -> Option<String> {
     if resets_at == 0 {
@@ -4213,43 +4332,201 @@ fn format_auto_relay_cap_banner_text(rounds: u32, cap: u32, l: Lang) -> String {
     }
 }
 
-/// Claude context size at which the context pill / bar turn amber at the latest: every tool call
-/// re-reads the whole context, so cost climbs long before the 1M window fills.
-const CLAUDE_CONTEXT_WARN_TOKENS: u64 = 200_000;
-
-/// Amber point for Claude's context: 200k, or 75% of a stricter auto-compact cap / window. A
-/// stricter cap never warns later than the default (300k / 500k caps used to warn at 225k / 375k).
+/// Amber point for Claude's context: 75% of the native model window when `autocompact_tokens == 0`,
+/// or 75% of `min(autocompact_tokens, native_window)` when the user explicitly sets a cap (`>= 100k`).
 fn claude_context_warn_at(autocompact_tokens: u64, native_window: u64) -> u64 {
-    // A cap above the model's own window (e.g. 500k on a 200k model) can't be reached.
     let limit = if autocompact_tokens >= 100_000 {
         autocompact_tokens.min(native_window.max(1))
     } else {
         native_window
     };
-    CLAUDE_CONTEXT_WARN_TOKENS.min((limit as f64 * 0.75) as u64)
+    (limit as f64 * 0.75) as u64
 }
 
-/// Returns how many minutes a member's large native session has been idle once it crosses
-/// 60 minutes (when prompt caches like Anthropic's 1h ephemeral cache expire). "Large" is the
-/// engine's own threshold for Claude (`CLAUDE_IDLE_COMPACT_MIN_TOKENS`, where it rolls over by
-/// itself) and 150k for the other members.
-fn member_stale_cache_minutes(m: &parley_core::RoomMemberRecord) -> Option<i64> {
-    let large = if m.vendor == Vendor::Claude {
-        parley_core::rooms::orchestrator::CLAUDE_IDLE_COMPACT_MIN_TOKENS
+/// Amber point for Antigravity's context: 75% of the native model window when `auto_rollover_ratio == 0`,
+/// or 75% of `min(rollover_tokens, native_window)` when an explicit rollover ratio is configured.
+fn agy_context_warn_at(
+    auto_rollover_ratio: f32,
+    agy_window_tokens: u64,
+    native_window: u64,
+) -> u64 {
+    let limit = if auto_rollover_ratio > 0.0 {
+        let rollover = ((agy_window_tokens as f64) * (auto_rollover_ratio as f64)) as u64;
+        if rollover > 0 {
+            rollover.min(native_window.max(1))
+        } else {
+            native_window
+        }
     } else {
-        150_000
+        native_window
     };
-    if m.native_session_id.is_empty() || m.last_turn_context_tokens < large {
-        return None;
+    (limit as f64 * 0.75) as u64
+}
+
+fn member_native_window(
+    v: Vendor,
+    ui_model: &str,
+    cat: Option<&VendorModelCatalog>,
+    cfg_snap: &parley_core::ParleyConfig,
+) -> u64 {
+    find_model_option(cat, ui_model)
+        .and_then(|o| o.context_window)
+        .or_else(|| {
+            cat.and_then(|c| c.models.iter().find(|o| o.is_default))
+                .and_then(|o| o.context_window)
+        })
+        .unwrap_or(match v {
+            Vendor::Claude => 1_000_000,
+            Vendor::Agy => cfg_snap.agy_context_window_tokens,
+            Vendor::Codex => 272_000,
+        })
+}
+
+fn member_context_warn_at(
+    v: Vendor,
+    ui_model: &str,
+    cat: Option<&VendorModelCatalog>,
+    cfg_snap: &parley_core::ParleyConfig,
+) -> u64 {
+    let native_window = member_native_window(v, ui_model, cat, cfg_snap);
+    match v {
+        Vendor::Claude => {
+            claude_context_warn_at(cfg_snap.claude_autocompact_tokens, native_window)
+        }
+        Vendor::Agy => agy_context_warn_at(
+            cfg_snap.agy_auto_rollover_ratio,
+            cfg_snap.agy_context_window_tokens,
+            native_window,
+        ),
+        Vendor::Codex => (native_window as f64 * 0.75) as u64,
     }
-    let ts_raw = m
-        .last_active_at
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(m.updated_at.as_str());
-    let parsed = chrono::DateTime::parse_from_rfc3339(ts_raw.trim()).ok()?;
-    let mins = (chrono::Utc::now() - parsed.with_timezone(&chrono::Utc)).num_minutes();
-    (mins >= 60).then_some(mins)
+}
+
+/// Returns true when a step represents a queued/waiting state (e.g. waiting on a previous turn
+/// or waiting on the Claude/Codex concurrency slot) rather than active execution.
+pub(crate) fn is_waiting_queue_step(step: &RoomStepRecord) -> bool {
+    if step.kind != "info" {
+        return false;
+    }
+    let label = step.label.trim();
+    let detail_low = step.detail.trim().to_ascii_lowercase();
+    label.starts_with("等待")
+        || label.starts_with("排队等待")
+        || label.starts_with("排队中")
+        || detail_low.starts_with("waiting ")
+        || detail_low.starts_with("queued")
+}
+
+/// Build `(glyph_name, label, detail, is_waiting, tooltip)` for an active message's activity pill.
+fn format_activity_pill_content(
+    status: RoomMessageStatus,
+    steps: &[RoomStepRecord],
+    l: Lang,
+) -> (&'static str, String, Option<String>, bool, Option<String>) {
+    match steps.last() {
+        None if status == RoomMessageStatus::Queued => (
+            "queued",
+            l.t("排队中，等待前序任务完成…", "Queued, waiting for earlier turn…").to_string(),
+            None,
+            true,
+            None,
+        ),
+        None => ("running", l.t("思考中…", "Thinking…").to_string(), None, false, None),
+        Some(s) => match s.kind.as_str() {
+            "thinking" => (
+                "running",
+                l.t("思考中", "Thinking").to_string(),
+                Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty()),
+                false,
+                None,
+            ),
+            "command" => (
+                "running",
+                l.t("运行", "Run").to_string(),
+                Some(format::one_line(&s.label, 80)),
+                false,
+                None,
+            ),
+            "tool" => (
+                "running",
+                s.label.clone(),
+                Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty()),
+                false,
+                None,
+            ),
+            "info" => {
+                let waiting = status == RoomMessageStatus::Queued || is_waiting_queue_step(s);
+                let label_trim = s.label.trim();
+                let detail_trim = s.detail.trim();
+                // Orchestrator commonly puts Zh in `label` and En in `detail` for orchestrator info steps.
+                let primary = if l == Lang::En
+                    && !detail_trim.is_empty()
+                    && !label_trim.is_ascii()
+                    && (detail_trim.is_ascii() || detail_trim.starts_with("Arbiter "))
+                {
+                    detail_trim
+                } else if !label_trim.is_empty() {
+                    label_trim
+                } else {
+                    detail_trim
+                };
+                let full_tip = (!primary.is_empty()).then(|| primary.to_string());
+                let glyph_name = if waiting { "queued" } else { "running" };
+                let max_len = if waiting { 110 } else { 80 };
+                (
+                    glyph_name,
+                    format::one_line(primary, max_len),
+                    None,
+                    waiting,
+                    full_tip,
+                )
+            }
+            _ => ("running", format::one_line(&s.label, 80), None, false, None),
+        },
+    }
+}
+
+/// Format a timeline `arbiter_decision` system message into `(display_line, tooltip, is_stop_loss)`.
+pub(crate) fn format_arbiter_capsule(summary: &str, content: &str, l: Lang) -> (String, String, bool) {
+    let sum = summary.trim();
+    let body = content.trim();
+    let is_stop_loss = sum.eq_ignore_ascii_case("stop_loss")
+        || sum.contains("止损")
+        || body.contains("止损")
+        || body.to_ascii_lowercase().contains("stop-loss")
+        || body.to_ascii_lowercase().contains("stop_loss");
+
+    let phase_prefix = match (sum, l) {
+        ("routing", Lang::Zh) => Some("裁判 · 调度"),
+        ("routing", Lang::En) => Some("Arbiter · Routing"),
+        ("entry", Lang::Zh) => Some("裁判 · 调度"),
+        ("entry", Lang::En) => Some("Arbiter · Route"),
+        ("stop_loss", Lang::Zh) => Some("裁判 · 止损"),
+        ("stop_loss", Lang::En) => Some("Arbiter · Stop-loss"),
+        ("handoff", Lang::Zh) => Some("裁判 · 接力"),
+        ("handoff", Lang::En) => Some("Arbiter · Handoff"),
+        _ => None,
+    };
+
+    let raw_main = if !body.is_empty() { body } else { sum };
+    let already_prefixed = raw_main.starts_with("裁判") || raw_main.starts_with("Arbiter");
+    let display = if already_prefixed {
+        format::one_line(raw_main, 120)
+    } else if let Some(prefix) = phase_prefix {
+        format!("{prefix} · {}", format::one_line(raw_main, 100))
+    } else {
+        format!(
+            "{} · {}",
+            l.t("裁判", "Arbiter"),
+            format::one_line(raw_main, 104)
+        )
+    };
+    let tooltip = if !body.is_empty() {
+        body.to_string()
+    } else {
+        display.clone()
+    };
+    (display, tooltip, is_stop_loss)
 }
 
 fn composer_short_model_label(
@@ -4423,5 +4700,91 @@ mod tests {
         assert!(en.contains("3/3"));
         assert!(en.contains("guardrail"));
         assert!(en.contains("Continue"));
+    }
+
+    #[test]
+    fn claude_context_warn_at_uses_75_pct_of_native_window_or_explicit_cap() {
+        // Default native mode (0): 75% of native model window, no hardcoded 200k cap.
+        assert_eq!(claude_context_warn_at(0, 1_000_000), 750_000);
+        assert_eq!(claude_context_warn_at(0, 200_000), 150_000);
+        // Explicit smaller cap (>= 100k): 75% of min(limit, native_window).
+        assert_eq!(claude_context_warn_at(300_000, 1_000_000), 225_000);
+        assert_eq!(claude_context_warn_at(500_000, 1_000_000), 375_000);
+        assert_eq!(claude_context_warn_at(500_000, 200_000), 150_000);
+    }
+
+    #[test]
+    fn agy_context_warn_at_defaults_to_native_75_pct_when_rollover_disabled() {
+        assert_eq!(agy_context_warn_at(0.0, 1_000_000, 1_000_000), 750_000);
+        assert_eq!(agy_context_warn_at(0.8, 1_000_000, 1_000_000), 600_000);
+        assert_eq!(agy_context_warn_at(0.8, 1_000_000, 200_000), 150_000);
+    }
+
+    #[test]
+    fn queued_waiting_step_surfaces_text_and_keeps_queued_glyph() {
+        let wait_step = RoomStepRecord {
+            id: 1,
+            msg_id: 30,
+            step_no: 1,
+            kind: "info".into(),
+            label: "等待 Antigravity 完成上一轮 #29...".into(),
+            detail: "Waiting for Antigravity to finish previous turn #29...".into(),
+            ts: String::new(),
+        };
+        assert!(is_waiting_queue_step(&wait_step));
+        let (glyph_zh, label_zh, _, waiting_zh, _) =
+            format_activity_pill_content(RoomMessageStatus::Queued, &[wait_step.clone()], Lang::Zh);
+        assert_eq!(glyph_zh, "queued");
+        assert!(waiting_zh);
+        assert!(label_zh.contains("#29"));
+
+        let (glyph_en, label_en, _, waiting_en, _) =
+            format_activity_pill_content(RoomMessageStatus::Queued, &[wait_step], Lang::En);
+        assert_eq!(glyph_en, "queued");
+        assert!(waiting_en);
+        assert!(label_en.contains("Waiting for Antigravity"));
+
+        let done_step = RoomStepRecord {
+            id: 1,
+            msg_id: 30,
+            step_no: 1,
+            kind: "info".into(),
+            label: "已获得 Claude/Codex 槽位".into(),
+            detail: "Acquired Claude/Codex slot; starting turn.".into(),
+            ts: String::new(),
+        };
+        assert!(!is_waiting_queue_step(&done_step));
+        let (done_glyph_zh, done_lbl_zh, _, done_wait_zh, _) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[done_step.clone()], Lang::Zh);
+        assert_eq!(done_glyph_zh, "running");
+        assert!(!done_wait_zh);
+        assert!(done_lbl_zh.contains("已获得"));
+
+        let (done_glyph_en, done_lbl_en, _, done_wait_en, _) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[done_step], Lang::En);
+        assert_eq!(done_glyph_en, "running");
+        assert!(!done_wait_en);
+        assert!(done_lbl_en.contains("Acquired Claude/Codex slot"));
+    }
+
+    #[test]
+    fn arbiter_capsule_formats_entry_stop_loss_and_handoff() {
+        let (line, tip, sl) = format_arbiter_capsule("entry", "并行讨论 · Claude + Codex", Lang::Zh);
+        assert!(line.starts_with("裁判 · 调度"));
+        assert!(line.contains("并行讨论"));
+        assert_eq!(tip, "并行讨论 · Claude + Codex");
+        assert!(!sl);
+
+        let (line_sl, _, is_sl) =
+            format_arbiter_capsule("stop_loss", "已终止 Antigravity（Claude 已给出决策选项）", Lang::Zh);
+        assert!(line_sl.starts_with("裁判 · 止损"));
+        assert!(is_sl);
+
+        let (line_prefixed, _, _) =
+            format_arbiter_capsule("handoff", "裁判 · 已收口，无需重复返工", Lang::Zh);
+        assert_eq!(line_prefixed, "裁判 · 已收口，无需重复返工");
+
+        let (line_en, _, _) = format_arbiter_capsule("handoff", "Done, no rework needed", Lang::En);
+        assert!(line_en.starts_with("Arbiter · Handoff"));
     }
 }

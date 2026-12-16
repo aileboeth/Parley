@@ -732,6 +732,37 @@ impl Storage {
         Ok(max_id)
     }
 
+    pub fn max_done_room_msg_id(&self, room_id: &str) -> Result<i64> {
+        let conn = self.conn_lock();
+        let max_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(msg_id), 0) FROM room_messages WHERE room_id = ?1 AND status = 'done'",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        Ok(max_id)
+    }
+
+    /// Lowest `msg_id` among currently active (`queued` / `streaming`) messages in `room_id`,
+    /// optionally excluding one `msg_id` and/or one `sender_type` (e.g. a vendor's own turns).
+    pub fn min_active_room_msg_id(
+        &self,
+        room_id: &str,
+        exclude_msg_id: Option<i64>,
+        exclude_sender: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn_lock();
+        let min_id: Option<i64> = conn.query_row(
+            "SELECT MIN(msg_id) FROM room_messages \
+             WHERE room_id = ?1 \
+               AND status IN ('queued', 'streaming') \
+               AND (?2 IS NULL OR msg_id != ?2) \
+               AND (?3 IS NULL OR sender_type != ?3)",
+            params![room_id, exclude_msg_id, exclude_sender],
+            |r| r.get(0),
+        )?;
+        Ok(min_id)
+    }
+
     // --- Room Messages & Steps ---
 
     pub fn insert_room_message(&self, msg: &NewRoomMessage) -> Result<RoomMessageRecord> {

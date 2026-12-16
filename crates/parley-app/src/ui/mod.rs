@@ -37,7 +37,8 @@ use parley_core::{
     config::ClaudeExecutionMode, AutoRelayCapPauseState, DeleteMessageScope,
     DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview,
     ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest, RepoDetail,
-    RoomFilePreview, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus, RoomRecord,
+    RoomCollabMode, RoomFilePreview, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
+    RoomRecord,
     RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, RoomWorkspaceHealth,
     SendRoomMessageRequest, StructuredDiff, UpdateDownloadProgress, UpdateRoomMemberRequest,
     UpdateRoomRequest, UsageSnapshot, Vendor, VendorModelCatalog,
@@ -278,6 +279,16 @@ pub struct AutoState {
     pub next_vendor: Option<Vendor>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ArbiterLiveNote {
+    pub phase: String,
+    pub summary: String,
+    pub reason: String,
+    pub backend_label: String,
+    pub latency_ms: u64,
+    pub used_fallback: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Completion {
     Member(Vendor),
@@ -385,6 +396,12 @@ pub struct Workbench {
     pub(crate) show_archived: bool,
     pub(crate) room: Option<RoomView>,
     pub(crate) auto: HashMap<String, AutoState>,
+    /// Latest live `room.arbiter.decision` metadata per room (supplementing persisted timeline capsules).
+    pub(crate) last_arbiter_note: HashMap<String, ArbiterLiveNote>,
+    /// Rooms currently running async `decide_entry` routing (`room_id -> active user_msg_id`).
+    pub(crate) arbiter_routing: HashMap<String, Option<i64>>,
+    /// In-flight `send_room_message` calls expected to enter async arbiter routing (count per room).
+    pub(crate) pending_arbiter_sends: HashMap<String, usize>,
     /// Rooms whose auto-relay paused because Claude's five-hour quota passed the brake.
     pub(crate) quota_paused: HashMap<String, parley_core::engine::QuotaPause>,
     /// Rooms whose auto-relay paused because Claude hit its unattended auto-relay round cap.
@@ -563,6 +580,9 @@ impl Workbench {
             show_archived: false,
             room: None,
             auto: HashMap::new(),
+            last_arbiter_note: HashMap::new(),
+            arbiter_routing: HashMap::new(),
+            pending_arbiter_sends: HashMap::new(),
             // Restored from the engine, so a window rebuilt from the tray still shows them.
             quota_paused: Self::engine(cx).quota_pauses(),
             auto_relay_cap_paused: Self::engine(cx).auto_relay_cap_pauses(),
@@ -892,6 +912,7 @@ impl Workbench {
         self.room_menu = None;
         self.member_popover = None;
         self.settings.tab = tab;
+        self.sync_arbiter_inputs_from_engine(cx);
         self.modal = Some(Modal::Settings);
         self.load_doctor(cx);
         window.focus(&self.focus_handle, cx);
@@ -1379,6 +1400,8 @@ impl Workbench {
         self.reload_rooms(cx);
         self.active.clear();
         self.auto.clear();
+        self.arbiter_routing.clear();
+        self.last_arbiter_note.clear();
         self.live_buffers.clear();
         self.pending_deltas.clear();
         self.stopping_rooms.clear();
@@ -1934,12 +1957,16 @@ impl Workbench {
                 if let Some(rv) = self.room.as_mut() {
                     if let Some(ix) = rv.index_of(id) {
                         let m = &mut rv.msgs[ix];
+                        let is_waiting = chat::is_waiting_queue_step(&step);
                         if let Some(existing) = m.rec.steps.iter_mut().find(|s| s.id == step.id) {
                             *existing = step;
                         } else {
                             m.rec.steps.push(step);
                         }
-                        if m.rec.status == RoomMessageStatus::Queued {
+                        if is_waiting && m.live.is_empty() && m.rec.status.is_active() {
+                            m.rec.status = RoomMessageStatus::Queued;
+                            self.streaming_started_at.remove(&id);
+                        } else if m.rec.status == RoomMessageStatus::Queued && !is_waiting {
                             m.rec.status = RoomMessageStatus::Streaming;
                             self.streaming_started_at.entry(id).or_insert_with(Instant::now);
                         }
@@ -1952,6 +1979,9 @@ impl Workbench {
             }
             "room.message.created" | "room.message.finished" | "room.message.updated" => {
                 let Some(rec) = p.get("message").cloned().and_then(|m| serde_json::from_value::<RoomMessageRecord>(m).ok()) else { return };
+                if kind == "room.message.created" && rec.sender == RoomSender::User {
+                    self.last_arbiter_note.remove(&room_id);
+                }
                 if kind == "room.message.created"
                     && (rec.sender == RoomSender::User
                         || rec
@@ -1998,6 +2028,18 @@ impl Workbench {
                             rv.upsert(rec);
                         }
                     }
+                    // Remeasure any pending interactive choice cards so their active-peer notice
+                    // updates cleanly when a sibling starts or finishes a turn.
+                    let pending_ids: Vec<i64> = self
+                        .pending_choice_cards()
+                        .into_iter()
+                        .map(|(mid, _, _)| mid)
+                        .collect();
+                    for mid in pending_ids {
+                        if mid != id {
+                            self.remeasure_msg(mid);
+                        }
+                    }
                 }
                 if kind != "room.message.updated" {
                     self.reload_rooms(cx);
@@ -2006,6 +2048,11 @@ impl Workbench {
                     }
                 }
                 if kind == "room.message.finished" {
+                    if !self.active.values().any(|(r, _)| r == &room_id)
+                        && !self.is_room_arbiter_routing(&room_id)
+                    {
+                        self.last_arbiter_note.remove(&room_id);
+                    }
                     self.reload_jobs(cx);
                     match finished_vendor {
                         Some(Vendor::Claude) => {
@@ -2058,6 +2105,7 @@ impl Workbench {
             }
             "room.messages.deleted" => {
                 self.auto_relay_cap_paused.remove(&room_id);
+                self.last_arbiter_note.remove(&room_id);
                 let ids: Vec<i64> = p
                     .get("deleted_msg_ids")
                     .and_then(Value::as_array)
@@ -2135,6 +2183,33 @@ impl Workbench {
                     }
                 }
             }
+            "room.arbiter.decision" => {
+                if !room_id.is_empty() {
+                    let user_msg_id = p.get("user_msg_id").and_then(Value::as_i64);
+                    let note = ArbiterLiveNote {
+                        phase: p.get("phase").and_then(Value::as_str).unwrap_or("").to_string(),
+                        summary: p.get("summary").and_then(Value::as_str).unwrap_or("").to_string(),
+                        reason: p.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+                        backend_label: p.get("backend_label").and_then(Value::as_str).unwrap_or("").to_string(),
+                        latency_ms: p.get("latency_ms").and_then(Value::as_u64).unwrap_or(0),
+                        used_fallback: p.get("used_fallback").and_then(Value::as_bool).unwrap_or(false),
+                    };
+                    let routing_transition = matches!(
+                        note.phase.as_str(),
+                        "routing" | "routing_cancelled" | "entry"
+                    );
+                    apply_arbiter_decision_event(
+                        &mut self.arbiter_routing,
+                        &mut self.last_arbiter_note,
+                        &room_id,
+                        user_msg_id,
+                        note,
+                    );
+                    if here || routing_transition {
+                        cx.notify();
+                    }
+                }
+            }
             "room.auto_chat.state" => {
                 let active = p.get("active").and_then(Value::as_bool).unwrap_or(false);
                 if active {
@@ -2171,6 +2246,11 @@ impl Workbench {
                         self.auto_relay_cap_paused.remove(&room_id);
                     }
                     self.auto.remove(&room_id);
+                    if !self.active.values().any(|(r, _)| r == &room_id)
+                        && !self.is_room_arbiter_routing(&room_id)
+                    {
+                        self.last_arbiter_note.remove(&room_id);
+                    }
                 }
             }
             "room.claude_quota" | "claude.quota" => {
@@ -2275,6 +2355,9 @@ impl Workbench {
                 self.pending_deltas.retain(|_, (r, _)| *r != room_id);
                 self.stopping_rooms.remove(&room_id);
                 self.auto.remove(&room_id);
+                self.arbiter_routing.remove(&room_id);
+                self.pending_arbiter_sends.remove(&room_id);
+                self.last_arbiter_note.remove(&room_id);
                 self.quota_paused.remove(&room_id);
                 self.auto_relay_cap_paused.remove(&room_id);
                 self.drafts.remove(&room_id);
@@ -2446,7 +2529,7 @@ impl Workbench {
             let mut items: Vec<Completion> = Vec::new();
             let candidates = [
                 ("/compact", l.t("压缩全部成员上下文（能原地压缩的原地压，否则换新会话带摘要）", "Compact every member's context (in place where possible, else a fresh session with a summary)")),
-                ("/compact @Claude", l.t("仅压缩 Claude 上下文（缓存还在时原地压缩，过期了换新会话带摘要）", "Compact only Claude's context (in place while its cache is warm, else a fresh session)")),
+                ("/compact @Claude", l.t("仅压缩 Claude 上下文（交互终端下优先原生原地压缩）", "Compact only Claude's context (native in-place compaction in ConPTY)")),
                 ("/compact @Codex", l.t("仅压缩 Codex 上下文并保留摘要", "Compact only Codex's context")),
                 ("/compact @Antigravity", l.t("仅压缩 Antigravity 上下文并保留摘要", "Compact only Antigravity's context")),
                 ("/clear", l.t("清空全部成员上下文，开启全新会话", "Clear context for all members")),
@@ -2839,6 +2922,11 @@ impl Workbench {
         let engine = Self::engine(cx);
         let room_id = req.room_id.clone();
         self.auto_relay_cap_paused.remove(&room_id);
+        let track_routing = self.request_uses_arbiter_routing(&req, cx);
+        if track_routing {
+            *self.pending_arbiter_sends.entry(room_id.clone()).or_insert(0) += 1;
+            cx.notify();
+        }
         let del_req = DeleteRoomMessageRequest {
             room_id: edit.room_id.clone(),
             msg_id: edit.msg_id,
@@ -2858,11 +2946,118 @@ impl Workbench {
                     Err(e) => Ok((Err(e.to_string()), true)),
                 }
             },
-            move |wb, outer, cx| match outer {
-                Ok((Ok(result), _)) => {
+            move |wb, outer, cx| {
+                if track_routing {
+                    wb.dec_pending_arbiter_send(&room_id);
+                }
+                match outer {
+                    Ok((Ok(result), _)) => {
+                        if wb.current_room_id() == Some(room_id.as_str()) {
+                            if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
+                                wb.load_room(room_id.clone(), false, cx);
+                            } else if let Some(rv) = wb.room.as_mut() {
+                                rv.upsert(result.user_message);
+                                for m in result.triggered_messages {
+                                    if rv.index_of(m.msg_id).is_none() {
+                                        rv.upsert(m);
+                                    }
+                                }
+                                rv.list.scroll_to_end();
+                            }
+                            if !edit.saved_draft.trim().is_empty()
+                                && wb.composer.read(cx).text().is_empty()
+                            {
+                                wb.applying_history = true;
+                                wb.composer.update(cx, |t, cx| {
+                                    t.set_text(edit.saved_draft, cx);
+                                    t.set_history_active(false);
+                                });
+                                wb.applying_history = false;
+                            }
+                        } else if !edit.saved_draft.trim().is_empty() {
+                            wb.drafts.entry(room_id).or_insert(edit.saved_draft);
+                        }
+                    }
+                    Ok((Err(e), deleted_old)) => {
+                        wb.notify_user(Tone::Danger, e);
+                        let (text, allow_write, attach_files) = restore;
+                        if wb.composer.read(cx).text().is_empty()
+                            && wb.current_room_id() == Some(room_id.as_str())
+                        {
+                            wb.composer.update(cx, |t, cx| t.set_text(text, cx));
+                            wb.allow_write = allow_write;
+                            wb.attach_files = attach_files;
+                            if !deleted_old {
+                                wb.pending_edit = Some(edit);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        wb.notify_user(Tone::Danger, e);
+                        let (text, allow_write, attach_files) = restore;
+                        if wb.composer.read(cx).text().is_empty()
+                            && wb.current_room_id() == Some(room_id.as_str())
+                        {
+                            wb.composer.update(cx, |t, cx| t.set_text(text, cx));
+                            wb.allow_write = allow_write;
+                            wb.attach_files = attach_files;
+                            wb.pending_edit = Some(edit);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn is_room_arbiter_routing(&self, room_id: &str) -> bool {
+        self.arbiter_routing.contains_key(room_id)
+            || self.pending_arbiter_sends.get(room_id).copied().unwrap_or(0) > 0
+    }
+
+    fn request_uses_arbiter_routing(&self, req: &SendRoomMessageRequest, cx: &App) -> bool {
+        let will_route = match req.collab_mode {
+            Some(RoomCollabMode::Auto) => true,
+            Some(_) => false,
+            None => {
+                !req.allow_write
+                    && self.room.as_ref().is_some_and(|rv| {
+                        rv.room.room_id == req.room_id && rv.room.collab_mode == RoomCollabMode::Auto
+                    })
+            }
+        };
+        will_route && Self::engine(cx).config_snapshot().arbiter.is_enabled()
+    }
+
+    fn dec_pending_arbiter_send(&mut self, room_id: &str) {
+        if let Some(count) = self.pending_arbiter_sends.get_mut(room_id) {
+            if *count <= 1 {
+                self.pending_arbiter_sends.remove(room_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<(String, bool, Vec<String>)>, cx: &mut Context<Self>) {
+        let engine = Self::engine(cx);
+        let room_id = req.room_id.clone();
+        // Any message the user sends in the room answers a quota or auto-relay cap pause.
+        self.quota_paused.remove(&room_id);
+        self.auto_relay_cap_paused.remove(&room_id);
+        let track_routing = self.request_uses_arbiter_routing(&req, cx);
+        if track_routing {
+            *self.pending_arbiter_sends.entry(room_id.clone()).or_insert(0) += 1;
+            cx.notify();
+        }
+        self.run_async(cx, async move { engine.send_room_message(req).await }, move |wb, res, cx| {
+            if track_routing {
+                wb.dec_pending_arbiter_send(&room_id);
+            }
+            match res {
+                Ok(result) => {
                     if wb.current_room_id() == Some(room_id.as_str()) {
                         if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
-                            wb.load_room(room_id.clone(), false, cx);
+                            wb.load_room(room_id, false, cx);
                         } else if let Some(rv) = wb.room.as_mut() {
                             rv.upsert(result.user_message);
                             for m in result.triggered_messages {
@@ -2872,79 +3067,16 @@ impl Workbench {
                             }
                             rv.list.scroll_to_end();
                         }
-                        if !edit.saved_draft.trim().is_empty()
-                            && wb.composer.read(cx).text().is_empty()
-                        {
-                            wb.applying_history = true;
-                            wb.composer.update(cx, |t, cx| {
-                                t.set_text(edit.saved_draft, cx);
-                                t.set_history_active(false);
-                            });
-                            wb.applying_history = false;
-                        }
-                    } else if !edit.saved_draft.trim().is_empty() {
-                        wb.drafts.entry(room_id).or_insert(edit.saved_draft);
-                    }
-                }
-                Ok((Err(e), deleted_old)) => {
-                    wb.notify_user(Tone::Danger, e);
-                    let (text, allow_write, attach_files) = restore;
-                    if wb.composer.read(cx).text().is_empty()
-                        && wb.current_room_id() == Some(room_id.as_str())
-                    {
-                        wb.composer.update(cx, |t, cx| t.set_text(text, cx));
-                        wb.allow_write = allow_write;
-                        wb.attach_files = attach_files;
-                        if !deleted_old {
-                            wb.pending_edit = Some(edit);
-                        }
                     }
                 }
                 Err(e) => {
                     wb.notify_user(Tone::Danger, e);
-                    let (text, allow_write, attach_files) = restore;
-                    if wb.composer.read(cx).text().is_empty()
-                        && wb.current_room_id() == Some(room_id.as_str())
-                    {
-                        wb.composer.update(cx, |t, cx| t.set_text(text, cx));
-                        wb.allow_write = allow_write;
-                        wb.attach_files = attach_files;
-                        wb.pending_edit = Some(edit);
-                    }
-                }
-            },
-        );
-    }
-
-    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<(String, bool, Vec<String>)>, cx: &mut Context<Self>) {
-        let engine = Self::engine(cx);
-        let room_id = req.room_id.clone();
-        // Any message the user sends in the room answers a quota or auto-relay cap pause.
-        self.quota_paused.remove(&room_id);
-        self.auto_relay_cap_paused.remove(&room_id);
-        self.run_async(cx, async move { engine.send_room_message(req).await }, move |wb, res, cx| match res {
-            Ok(result) => {
-                if wb.current_room_id() == Some(room_id.as_str()) {
-                    if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
-                        wb.load_room(room_id, false, cx);
-                    } else if let Some(rv) = wb.room.as_mut() {
-                        rv.upsert(result.user_message);
-                        for m in result.triggered_messages {
-                            if rv.index_of(m.msg_id).is_none() {
-                                rv.upsert(m);
-                            }
+                    if let Some((text, allow_write, attach_files)) = restore {
+                        if wb.composer.read(cx).text().is_empty() && wb.current_room_id() == Some(room_id.as_str()) {
+                            wb.composer.update(cx, |t, cx| t.set_text(text, cx));
+                            wb.allow_write = allow_write;
+                            wb.attach_files = attach_files;
                         }
-                        rv.list.scroll_to_end();
-                    }
-                }
-            }
-            Err(e) => {
-                wb.notify_user(Tone::Danger, e);
-                if let Some((text, allow_write, attach_files)) = restore {
-                    if wb.composer.read(cx).text().is_empty() && wb.current_room_id() == Some(room_id.as_str()) {
-                        wb.composer.update(cx, |t, cx| t.set_text(text, cx));
-                        wb.allow_write = allow_write;
-                        wb.attach_files = attach_files;
                     }
                 }
             }
@@ -2986,7 +3118,11 @@ impl Workbench {
             reply_to_msg_id: Some(msg_id),
             files: Vec::new(),
             timeout_sec: None,
-            collab_mode: None,
+            collab_mode: Some(if implement {
+                RoomCollabMode::SequentialDev
+            } else {
+                RoomCollabMode::Discuss
+            }),
         };
         if !rv.has_newer {
             rv.list.set_follow_mode(FollowMode::Tail);
@@ -3033,7 +3169,9 @@ impl Workbench {
         }
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let l = self.lang;
-        if self.active.values().any(|(r, _)| r == &room_id) {
+        if self.active.values().any(|(r, _)| r == &room_id)
+            || self.is_room_arbiter_routing(&room_id)
+        {
             self.notify_user(
                 Tone::Warn,
                 l.t(
@@ -3160,7 +3298,9 @@ impl Workbench {
         let Some(ix) = rv.index_of(msg_id) else { return };
         let room_id = rv.room.room_id.clone();
 
-        if self.active.values().any(|(r, _)| r == &room_id) {
+        if self.active.values().any(|(r, _)| r == &room_id)
+            || self.is_room_arbiter_routing(&room_id)
+        {
             self.notify_user(
                 Tone::Warn,
                 l.t(
@@ -3261,6 +3401,7 @@ impl Workbench {
         let engine = Self::engine(cx);
         self.quota_paused.remove(&room_id);
         self.auto_relay_cap_paused.remove(&room_id);
+        self.last_arbiter_note.remove(&room_id);
         self.busy.insert((msg_id, "retry"));
         self.run_async(
             cx,
@@ -3956,13 +4097,59 @@ impl Render for Workbench {
     }
 }
 
+fn apply_arbiter_decision_event(
+    arbiter_routing: &mut HashMap<String, Option<i64>>,
+    last_arbiter_note: &mut HashMap<String, ArbiterLiveNote>,
+    room_id: &str,
+    user_msg_id: Option<i64>,
+    note: ArbiterLiveNote,
+) {
+    match note.phase.as_str() {
+        "routing" => {
+            arbiter_routing.insert(room_id.to_string(), user_msg_id);
+            last_arbiter_note.insert(room_id.to_string(), note);
+        }
+        "routing_cancelled" => {
+            let matches_current = match (arbiter_routing.get(room_id), user_msg_id) {
+                (Some(Some(cur)), Some(ev_id)) => *cur == ev_id,
+                (Some(_), _) => true,
+                (None, _) => false,
+            };
+            if matches_current {
+                arbiter_routing.remove(room_id);
+                if last_arbiter_note
+                    .get(room_id)
+                    .is_some_and(|n| n.phase == "routing")
+                {
+                    last_arbiter_note.remove(room_id);
+                }
+            }
+        }
+        "entry" => {
+            let clear_routing = match (arbiter_routing.get(room_id), user_msg_id) {
+                (Some(Some(cur)), Some(ev_id)) => ev_id >= *cur,
+                (Some(_), _) => true,
+                (None, _) => false,
+            };
+            if clear_routing {
+                arbiter_routing.remove(room_id);
+            }
+            last_arbiter_note.insert(room_id.to_string(), note);
+        }
+        _ => {
+            last_arbiter_note.insert(room_id.to_string(), note);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_claude_quota_event_to_pauses, apply_usage_result, format_completion_notification,
-        mention_token, merge_model_catalog_snapshot, merge_vendor_catalog_if_fresher,
-        notice_renders_in_timeline, should_poll_claude_pty_on_tick, slash_token,
-        sync_auto_relay_cap_from_engine, sync_quota_pause_from_engine, Load,
+        apply_arbiter_decision_event, apply_claude_quota_event_to_pauses, apply_usage_result,
+        format_completion_notification, mention_token, merge_model_catalog_snapshot,
+        merge_vendor_catalog_if_fresher, notice_renders_in_timeline,
+        should_poll_claude_pty_on_tick, slash_token, sync_auto_relay_cap_from_engine,
+        sync_quota_pause_from_engine, ArbiterLiveNote, Load,
     };
     use crate::ui::Lang;
     use parley_core::{
@@ -4224,5 +4411,41 @@ mod tests {
             ClaudeExecutionMode::HeadlessPrint,
             1
         ));
+    }
+
+    #[test]
+    fn arbiter_routing_decision_lifecycle_handles_cancel_and_superseded_sends() {
+        let mk = |phase: &str, summary: &str| ArbiterLiveNote {
+            phase: phase.to_string(),
+            summary: summary.to_string(),
+            reason: String::new(),
+            backend_label: "cli:agy".to_string(),
+            latency_ms: 0,
+            used_fallback: false,
+        };
+        let mut routing: HashMap<String, Option<i64>> = HashMap::new();
+        let mut notes: HashMap<String, ArbiterLiveNote> = HashMap::new();
+
+        // 1. Start routing for msg 10.
+        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(10), mk("routing", "裁判正在规划本轮调度…"));
+        assert_eq!(routing.get("rm_1"), Some(&Some(10)));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+
+        // 2. Superseded by newer send msg 11; stale routing_cancelled for msg 10 must NOT clear msg 11.
+        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(11), mk("routing", "裁判正在规划本轮调度…"));
+        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(10), mk("routing_cancelled", ""));
+        assert_eq!(routing.get("rm_1"), Some(&Some(11)));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+
+        // 3. Matching routing_cancelled for msg 11 clears routing & live routing note.
+        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(11), mk("routing_cancelled", ""));
+        assert!(!routing.contains_key("rm_1"));
+        assert!(!notes.contains_key("rm_1"));
+
+        // 4. Normal flow: routing (#12) -> entry (#12) clears routing and keeps entry note.
+        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(12), mk("routing", "裁判正在规划本轮调度…"));
+        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(12), mk("entry", "并行讨论"));
+        assert!(!routing.contains_key("rm_1"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("entry"));
     }
 }

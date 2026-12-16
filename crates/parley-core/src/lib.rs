@@ -4,6 +4,7 @@
 //! Win32 Job Object process trees, official Claude/Codex/Antigravity CLI runners,
 //! `agy usage` quota telemetry, structured unified diffs, and ConPTY pseudo-terminals.
 
+pub mod arbiter;
 pub mod claude_sync;
 pub mod codex_sync;
 pub mod config;
@@ -24,7 +25,12 @@ pub mod usage;
 pub mod usage_log;
 pub mod win_job;
 
-pub use config::{default_parley_home, normalize_path, repo_slug, ParleyConfig, RepoConfig};
+pub use arbiter::*;
+pub use config::{
+    default_parley_home, normalize_path, repo_slug, ArbiterApiConfig, ArbiterApiConfigUpdate,
+    ArbiterApiProvider, ArbiterCliConfig, ArbiterCliConfigUpdate, ArbiterConfig,
+    ArbiterConfigUpdate, ArbiterConfigView, ArbiterMode, ParleyConfig, RepoConfig,
+};
 pub use engine::{ParleyEngine, ENGINE_VERSION};
 pub use error::{ParleyError, Result};
 pub use events::{parse_live_log_line, parse_room_stream_line, EventBus, RoomStreamChunk};

@@ -9,7 +9,7 @@ use sha1::{Digest, Sha1};
 
 use crate::claude_sync::atomic_write_file;
 use crate::error::{ParleyError, Result};
-use crate::models::{ClaudeWritePermission, RoutingRule, SettingsSnapshot};
+use crate::models::{ClaudeWritePermission, RoutingRule, SettingsSnapshot, Vendor};
 
 pub fn system_default_parley_home() -> PathBuf {
     #[cfg(windows)]
@@ -782,8 +782,16 @@ pub fn default_agy_context_window_tokens() -> u64 {
     512_000
 }
 
+/// Current global `config.toml` schema version persisted under `[runtime]`.
+///
+/// - `< 2` (unversioned legacy): defaulted `agy_auto_rollover_ratio` to `0.85`; on load,
+///   legacy `0.85` (within `1e-3`) is migrated to `0.0` (native context management).
+/// - `2`: `agy_auto_rollover_ratio = 0.0` is the default; explicit values (including `0.85`)
+///   in version `>= 2` files are preserved verbatim.
+pub const CURRENT_GLOBAL_CONFIG_VERSION: u32 = 2;
+
 pub fn default_agy_auto_rollover_ratio() -> f32 {
-    0.85
+    0.0
 }
 
 /// Default Claude Code auto-compact window in tokens (`0` = native `auto` full window;
@@ -864,6 +872,423 @@ pub fn default_auto_check_updates() -> bool {
     true
 }
 
+/// Default arbiter decision timeout in seconds (clamped `3..=60`).
+pub fn default_arbiter_timeout_sec() -> u64 {
+    15
+}
+
+/// Backend mode for the room collaboration arbiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArbiterMode {
+    /// Manual collaboration mode (no automatic arbiter calls).
+    #[default]
+    Off,
+    /// Local official CLI backend (dedicated 1-permit arbiter gate).
+    Cli,
+    /// External HTTP API backend (OpenAI-compatible, Gemini, or Anthropic).
+    Api,
+}
+
+impl ArbiterMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArbiterMode::Off => "off",
+            ArbiterMode::Cli => "cli",
+            ArbiterMode::Api => "api",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cli" | "local" | "local_cli" => ArbiterMode::Cli,
+            "api" | "external" | "external_api" | "http" => ArbiterMode::Api,
+            _ => ArbiterMode::Off,
+        }
+    }
+}
+
+impl std::fmt::Display for ArbiterMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ArbiterMode {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "manual" | "none" => Ok(ArbiterMode::Off),
+            "cli" | "local" | "local_cli" => Ok(ArbiterMode::Cli),
+            "api" | "external" | "external_api" | "http" => Ok(ArbiterMode::Api),
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown arbiter mode `{other}` (expected: off, cli, api)"
+            ))),
+        }
+    }
+}
+
+/// Local official CLI configuration for `ArbiterMode::Cli`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterCliConfig {
+    pub vendor: Vendor,
+    pub model: String,
+    pub effort: String,
+}
+
+impl ArbiterCliConfig {
+    /// Fast, low-latency default model & effort preset for a given CLI vendor.
+    pub fn default_for_vendor(vendor: Vendor) -> Self {
+        match vendor {
+            Vendor::Claude => Self {
+                vendor,
+                model: "haiku".to_string(),
+                effort: "low".to_string(),
+            },
+            Vendor::Codex => Self {
+                vendor,
+                model: "gpt-6-luna".to_string(),
+                effort: "low".to_string(),
+            },
+            Vendor::Agy => Self {
+                vendor,
+                model: "gemini-4-carbon-low".to_string(),
+                effort: String::new(),
+            },
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.model = self.model.trim().to_string();
+        self.effort = self.effort.trim().to_string();
+        self
+    }
+}
+
+impl Default for ArbiterCliConfig {
+    fn default() -> Self {
+        Self::default_for_vendor(Vendor::Agy)
+    }
+}
+
+/// Supported external HTTP API providers for `ArbiterMode::Api`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArbiterApiProvider {
+    #[default]
+    #[serde(rename = "openai_compat")]
+    OpenAiCompat,
+    Gemini,
+    Anthropic,
+}
+
+impl ArbiterApiProvider {
+    pub const ALL: [ArbiterApiProvider; 3] = [
+        ArbiterApiProvider::OpenAiCompat,
+        ArbiterApiProvider::Gemini,
+        ArbiterApiProvider::Anthropic,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArbiterApiProvider::OpenAiCompat => "openai_compat",
+            ArbiterApiProvider::Gemini => "gemini",
+            ArbiterApiProvider::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            ArbiterApiProvider::OpenAiCompat => "https://api.openai.com/v1",
+            ArbiterApiProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            ArbiterApiProvider::Anthropic => "https://api.anthropic.com/v1",
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            ArbiterApiProvider::OpenAiCompat => "gpt-4o-mini",
+            ArbiterApiProvider::Gemini => "gemini-2.5-flash",
+            ArbiterApiProvider::Anthropic => "claude-haiku-4-5",
+        }
+    }
+
+    fn matches_other_default_base_url(url: &str, provider: ArbiterApiProvider) -> bool {
+        let clean = url.trim().trim_end_matches('/');
+        Self::ALL.iter().any(|&other| {
+            other != provider && other.default_base_url().eq_ignore_ascii_case(clean)
+        })
+    }
+
+    fn matches_other_default_model(model: &str, provider: ArbiterApiProvider) -> bool {
+        let clean = model.trim();
+        Self::ALL
+            .iter()
+            .any(|&other| other != provider && other.default_model().eq_ignore_ascii_case(clean))
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gemini" | "google" => ArbiterApiProvider::Gemini,
+            "anthropic" | "claude" => ArbiterApiProvider::Anthropic,
+            _ => ArbiterApiProvider::OpenAiCompat,
+        }
+    }
+}
+
+impl std::fmt::Display for ArbiterApiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ArbiterApiProvider {
+    type Err = ParleyError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openai_compat" | "openai-compat" | "open_ai_compat" | "openai" => {
+                Ok(ArbiterApiProvider::OpenAiCompat)
+            }
+            "gemini" | "google" => Ok(ArbiterApiProvider::Gemini),
+            "anthropic" | "claude" => Ok(ArbiterApiProvider::Anthropic),
+            other => Err(ParleyError::InvalidInput(format!(
+                "Unknown arbiter API provider `{other}` (expected: openai_compat, gemini, anthropic)"
+            ))),
+        }
+    }
+}
+
+/// Non-secret external API configuration persisted in `config.toml`.
+///
+/// The API key is NEVER stored here — it lives exclusively in Windows DPAPI-encrypted
+/// `<PARLEY_HOME>/data/arbiter-secret.dpapi`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterApiConfig {
+    pub provider: ArbiterApiProvider,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl ArbiterApiConfig {
+    pub fn default_for_provider(provider: ArbiterApiProvider) -> Self {
+        Self {
+            provider,
+            base_url: provider.default_base_url().to_string(),
+            model: provider.default_model().to_string(),
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.base_url = self
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.model = self.model.trim().to_string();
+        self
+    }
+}
+
+impl Default for ArbiterApiConfig {
+    fn default() -> Self {
+        Self::default_for_provider(ArbiterApiProvider::OpenAiCompat)
+    }
+}
+
+/// Full non-secret arbiter configuration persisted in `<PARLEY_HOME>/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterConfig {
+    pub mode: ArbiterMode,
+    pub cli: ArbiterCliConfig,
+    pub api: ArbiterApiConfig,
+    /// Per-decision timeout in seconds (clamped `3..=60`, default `15`).
+    #[serde(default = "default_arbiter_timeout_sec")]
+    pub timeout_sec: u64,
+}
+
+impl Default for ArbiterConfig {
+    fn default() -> Self {
+        Self {
+            mode: ArbiterMode::Off,
+            cli: ArbiterCliConfig::default(),
+            api: ArbiterApiConfig::default(),
+            timeout_sec: default_arbiter_timeout_sec(),
+        }
+    }
+}
+
+impl ArbiterConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.mode != ArbiterMode::Off
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.cli = self.cli.sanitized();
+        self.api = self.api.sanitized();
+        self.timeout_sec = self.timeout_sec.clamp(3, 60);
+        self
+    }
+
+    /// Apply partial CLI fields, resetting to `ArbiterCliConfig::default_for_vendor(v)`
+    /// whenever `vendor` changes before applying any explicit `model`/`effort` overrides.
+    pub(crate) fn apply_cli_fields(
+        &mut self,
+        vendor: Option<Vendor>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if let Some(v) = vendor {
+            if v != self.cli.vendor {
+                self.cli = ArbiterCliConfig::default_for_vendor(v);
+            }
+        }
+        if let Some(m) = model {
+            self.cli.model = m.trim().to_string();
+        }
+        if let Some(e) = effort {
+            self.cli.effort = e.trim().to_string();
+        }
+    }
+
+    /// Apply partial API fields, resetting to `ArbiterApiConfig::default_for_provider(p)`
+    /// whenever `provider` changes and `base_url`/`model` are omitted or match a built-in
+    /// default of another provider.
+    pub(crate) fn apply_api_fields(
+        &mut self,
+        provider: Option<ArbiterApiProvider>,
+        base_url: Option<&str>,
+        model: Option<&str>,
+    ) {
+        let mut provider_changed = false;
+        if let Some(p) = provider {
+            if p != self.api.provider {
+                provider_changed = true;
+                self.api = ArbiterApiConfig::default_for_provider(p);
+            }
+        }
+        if let Some(url) = base_url {
+            let clean = url.trim().trim_end_matches('/');
+            if provider_changed {
+                if !clean.is_empty()
+                    && !ArbiterApiProvider::matches_other_default_base_url(clean, self.api.provider)
+                {
+                    self.api.base_url = clean.to_string();
+                }
+            } else {
+                self.api.base_url = clean.to_string();
+            }
+        }
+        if let Some(m) = model {
+            let clean = m.trim();
+            if provider_changed {
+                if !clean.is_empty()
+                    && !ArbiterApiProvider::matches_other_default_model(clean, self.api.provider)
+                {
+                    self.api.model = clean.to_string();
+                }
+            } else {
+                self.api.model = clean.to_string();
+            }
+        }
+    }
+
+    pub fn to_view(&self, parley_home: &Path) -> ArbiterConfigView {
+        let clean = self.clone().sanitized();
+        ArbiterConfigView {
+            mode: clean.mode,
+            cli: clean.cli,
+            api: clean.api,
+            timeout_sec: clean.timeout_sec,
+            has_api_key: crate::arbiter::has_arbiter_api_key(parley_home),
+        }
+    }
+}
+
+/// Safe read-only arbiter configuration snapshot exposed via `SettingsSnapshot` and IPC.
+/// Never carries a plaintext API key — exposes `has_api_key` only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterConfigView {
+    pub mode: ArbiterMode,
+    pub cli: ArbiterCliConfig,
+    pub api: ArbiterApiConfig,
+    #[serde(default = "default_arbiter_timeout_sec")]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub has_api_key: bool,
+}
+
+impl Default for ArbiterConfigView {
+    fn default() -> Self {
+        Self {
+            mode: ArbiterMode::Off,
+            cli: ArbiterCliConfig::default(),
+            api: ArbiterApiConfig::default(),
+            timeout_sec: default_arbiter_timeout_sec(),
+            has_api_key: false,
+        }
+    }
+}
+
+/// Partial update for `ArbiterCliConfig`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterCliConfigUpdate {
+    pub vendor: Option<Vendor>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Partial update for `ArbiterApiConfig`.
+///
+/// `api_key` handling:
+/// - `None`: leave stored DPAPI secret untouched.
+/// - `Some("")` (or whitespace-only): clear/delete stored DPAPI secret.
+/// - `Some(nonempty)`: encrypt with Windows DPAPI and save atomically.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterApiConfigUpdate {
+    pub provider: Option<ArbiterApiProvider>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for ArbiterApiConfigUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArbiterApiConfigUpdate")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|k| {
+                    if k.trim().is_empty() {
+                        "<clear>"
+                    } else {
+                        "<redacted>"
+                    }
+                }),
+            )
+            .finish()
+    }
+}
+
+/// Partial update for `ArbiterConfig` inside `GlobalSettingsUpdate`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArbiterConfigUpdate {
+    pub mode: Option<ArbiterMode>,
+    pub cli: Option<ArbiterCliConfigUpdate>,
+    pub api: Option<ArbiterApiConfigUpdate>,
+    pub timeout_sec: Option<u64>,
+}
+
 /// Global Parley runtime configuration rooted at `PARLEY_HOME`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -921,6 +1346,9 @@ pub struct ParleyConfig {
     /// Maximum unattended auto-relay turns handed to Claude per chain (`0` = unlimited, clamped `0..=20`, default `0`).
     #[serde(default = "default_claude_auto_relay_max_rounds")]
     pub claude_auto_relay_max_rounds: u32,
+    /// Room collaboration arbiter configuration (no plaintext secrets).
+    #[serde(default)]
+    pub arbiter: ArbiterConfig,
 }
 
 pub fn default_direct_auto_undo_commits() -> bool {
@@ -969,6 +1397,7 @@ impl Default for ParleyConfig {
             claude_inherit_user_mcp_and_skills: default_claude_inherit_user_mcp_and_skills(),
             claude_execution_mode: default_claude_execution_mode(),
             claude_auto_relay_max_rounds: default_claude_auto_relay_max_rounds(),
+            arbiter: ArbiterConfig::default(),
         }
     }
 }
@@ -981,6 +1410,8 @@ struct GlobalConfigFile {
     desktop: Option<DesktopConfigSection>,
     runtime: Option<RuntimeConfigSection>,
     rooms: Option<RoomsConfigSection>,
+    arbiter: Option<ArbiterConfigFileSection>,
+    config_version: Option<u32>,
     isolate_codex_home: Option<bool>,
     isolate_claude_home: Option<bool>,
     agy_context_window_tokens: Option<u64>,
@@ -1012,12 +1443,35 @@ struct DesktopConfigSection {
 
 #[derive(Debug, Default, Deserialize)]
 struct RuntimeConfigSection {
+    config_version: Option<u32>,
     isolate_codex_home: Option<bool>,
     isolate_claude_home: Option<bool>,
     agy_context_window_tokens: Option<u64>,
     agy_auto_rollover_ratio: Option<f32>,
     events_max_rows: Option<usize>,
     spill_ttl_days: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ArbiterConfigFileSection {
+    mode: Option<String>,
+    timeout_sec: Option<u64>,
+    cli: Option<ArbiterCliConfigFileSection>,
+    api: Option<ArbiterApiConfigFileSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ArbiterCliConfigFileSection {
+    vendor: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ArbiterApiConfigFileSection {
+    provider: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
 }
 
 impl ParleyConfig {
@@ -1076,6 +1530,10 @@ impl ParleyConfig {
 
     pub fn updates_dir(&self) -> PathBuf {
         self.data_dir().join("updates")
+    }
+
+    pub fn arbiter_cwd(&self) -> PathBuf {
+        self.data_dir().join("arbiter-cwd")
     }
 
     pub fn schemas_dir(&self) -> PathBuf {
@@ -1197,6 +1655,12 @@ impl ParleyConfig {
         {
             self.agy_context_window_tokens = v.clamp(16_000, 2_000_000);
         }
+        let config_version = parsed
+            .runtime
+            .as_ref()
+            .and_then(|r| r.config_version)
+            .or(parsed.config_version)
+            .unwrap_or(1);
         if let Some(v) = parsed
             .runtime
             .as_ref()
@@ -1204,7 +1668,12 @@ impl ParleyConfig {
             .or(parsed.agy_auto_rollover_ratio)
         {
             if v.is_finite() {
-                self.agy_auto_rollover_ratio = v.clamp(0.30, 0.95);
+                if config_version < CURRENT_GLOBAL_CONFIG_VERSION && (v - 0.85).abs() <= 1e-3 {
+                    // Migrate legacy pre-v2 default (0.85) to native context management (0.0).
+                    self.agy_auto_rollover_ratio = 0.0;
+                } else {
+                    self.agy_auto_rollover_ratio = if v <= 0.0 { 0.0 } else { v.clamp(0.30, 0.95) };
+                }
             }
         }
         if let Some(v) = parsed
@@ -1252,6 +1721,73 @@ impl ParleyConfig {
                 self.claude_auto_relay_max_rounds = v.min(20);
             }
         }
+        if let Some(arb) = parsed.arbiter.as_ref() {
+            if let Some(ref mode_s) = arb.mode {
+                self.arbiter.mode = ArbiterMode::from_str_lossy(mode_s);
+            }
+            if let Some(t) = arb.timeout_sec {
+                self.arbiter.timeout_sec = t.clamp(3, 60);
+            }
+            if let Some(ref cli) = arb.cli {
+                let parsed_vendor = cli
+                    .vendor
+                    .as_deref()
+                    .and_then(|s| s.parse::<Vendor>().ok());
+                self.arbiter.apply_cli_fields(
+                    parsed_vendor,
+                    cli.model.as_deref(),
+                    cli.effort.as_deref(),
+                );
+            }
+            if let Some(ref api) = arb.api {
+                let parsed_provider = api
+                    .provider
+                    .as_deref()
+                    .map(ArbiterApiProvider::from_str_lossy);
+                self.arbiter.apply_api_fields(
+                    parsed_provider,
+                    api.base_url.as_deref(),
+                    api.model.as_deref(),
+                );
+            }
+            self.arbiter = self.arbiter.clone().sanitized();
+        }
+    }
+
+    /// Apply a partial [`ArbiterConfigUpdate`] to `self.arbiter` and persist or clear the
+    /// DPAPI-encrypted API key under `<parley_home>/data/arbiter-secret.dpapi` when provided.
+    pub fn apply_arbiter_update(&mut self, upd: ArbiterConfigUpdate) -> Result<()> {
+        if let Some(mode) = upd.mode {
+            self.arbiter.mode = mode;
+        }
+        if let Some(t) = upd.timeout_sec {
+            self.arbiter.timeout_sec = t.clamp(3, 60);
+        }
+        if let Some(cli) = upd.cli {
+            self.arbiter.apply_cli_fields(
+                cli.vendor,
+                cli.model.as_deref(),
+                cli.effort.as_deref(),
+            );
+        }
+        let mut pending_api_key: Option<String> = None;
+        if let Some(api) = upd.api {
+            self.arbiter.apply_api_fields(
+                api.provider,
+                api.base_url.as_deref(),
+                api.model.as_deref(),
+            );
+            pending_api_key = api.api_key;
+        }
+        self.arbiter = self.arbiter.clone().sanitized();
+        if let Some(raw_key) = pending_api_key {
+            if raw_key.trim().is_empty() {
+                let _ = crate::arbiter::clear_arbiter_api_key(&self.parley_home)?;
+            } else {
+                crate::arbiter::save_arbiter_api_key(&self.parley_home, &raw_key)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save_global_overrides(&self) -> Result<PathBuf> {
@@ -1266,6 +1802,9 @@ impl ParleyConfig {
         lines.push(String::new());
 
         lines.push("[runtime]".to_string());
+        lines.push(format!(
+            "config_version = {CURRENT_GLOBAL_CONFIG_VERSION}"
+        ));
         lines.push(format!("isolate_codex_home = {}", self.isolate_codex_home));
         lines.push(format!("isolate_claude_home = {}", self.isolate_claude_home));
         lines.push(format!(
@@ -1321,6 +1860,27 @@ impl ParleyConfig {
             "claude_auto_relay_max_rounds = {}",
             self.claude_auto_relay_max_rounds.min(20)
         ));
+        lines.push(String::new());
+
+        let arb = self.arbiter.clone().sanitized();
+        lines.push("[arbiter]".to_string());
+        lines.push(format!("mode = {}", toml_str(arb.mode.as_str())));
+        lines.push(format!("timeout_sec = {}", arb.timeout_sec));
+        lines.push(String::new());
+
+        lines.push("[arbiter.cli]".to_string());
+        lines.push(format!("vendor = {}", toml_str(arb.cli.vendor.as_str())));
+        lines.push(format!("model = {}", toml_str(&arb.cli.model)));
+        lines.push(format!("effort = {}", toml_str(&arb.cli.effort)));
+        lines.push(String::new());
+
+        lines.push("[arbiter.api]".to_string());
+        lines.push(format!(
+            "provider = {}",
+            toml_str(arb.api.provider.as_str())
+        ));
+        lines.push(format!("base_url = {}", toml_str(&arb.api.base_url)));
+        lines.push(format!("model = {}", toml_str(&arb.api.model)));
         lines.push(String::new());
 
         lines.push("[vendor_ports]".to_string());
@@ -1379,6 +1939,7 @@ impl ParleyConfig {
             claude_inherit_user_mcp_and_skills: self.claude_inherit_user_mcp_and_skills,
             claude_execution_mode: self.claude_execution_mode,
             claude_auto_relay_max_rounds: self.claude_auto_relay_max_rounds,
+            arbiter: self.arbiter.to_view(&self.parley_home),
         }
     }
 

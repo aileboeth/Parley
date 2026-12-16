@@ -2131,3 +2131,183 @@ async fn consult_and_review_acquire_claude_permit_before_snapshot_and_cancel_cle
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn codex_jobs_share_restricted_semaphore_while_agy_jobs_run_unconstrained_and_zero_agy_ratio_persists() {
+    struct CountingRunner {
+        vendor: Vendor,
+        runs: Arc<AtomicUsize>,
+    }
+
+    impl VendorRunner for CountingRunner {
+        fn vendor(&self) -> Vendor {
+            self.vendor
+        }
+        fn detect(&self) -> VendorDiagnostic {
+            VendorDiagnostic {
+                vendor: self.vendor,
+                available: true,
+                binary: format!("mock-{}.exe", self.vendor),
+                hint: String::new(),
+                claude_home: None,
+                auth_initialized: Some(true),
+                login_command: None,
+                uses_user_config_toml: None,
+                configured_model: None,
+                model_provider: None,
+                model_reasoning_effort: None,
+                isolated_from_ide: Some(true),
+                auth_method: None,
+                plan_tier: None,
+            }
+        }
+        fn run_turn(&self, _req: &TurnRequest) -> parley_core::Result<TurnResult> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnResult {
+                ok: true,
+                exit_code: 0,
+                raw_text: format!("{} ok", self.vendor),
+                structured: Some(json!({
+                    "stance": "approve",
+                    "proposal": "ok",
+                    "risks": [],
+                    "files_checked": ["hello.txt"]
+                })),
+                duration_sec: 0.01,
+                ..Default::default()
+            })
+        }
+        fn cleanup_session(&self, sid: &str, _wp: Option<&Path>) -> CleanupResult {
+            CleanupResult {
+                cleaned: true,
+                reason: String::new(),
+                session_id: sid.to_string(),
+                removed: Vec::new(),
+                errors: Vec::new(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let codex_runs = Arc::new(AtomicUsize::new(0));
+    let agy_runs = Arc::new(AtomicUsize::new(0));
+    let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
+    runners.insert(
+        Vendor::Claude,
+        Arc::new(CountingRunner {
+            vendor: Vendor::Claude,
+            runs: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    runners.insert(
+        Vendor::Codex,
+        Arc::new(CountingRunner {
+            vendor: Vendor::Codex,
+            runs: codex_runs.clone(),
+        }),
+    );
+    runners.insert(
+        Vendor::Agy,
+        Arc::new(CountingRunner {
+            vendor: Vendor::Agy,
+            runs: agy_runs.clone(),
+        }),
+    );
+
+    let engine =
+        ParleyEngine::with_runners(ParleyConfig::new(tmp.path().join("parley-home")), runners)
+            .unwrap();
+
+    // 1. Default `agy_auto_rollover_ratio` is 0.0 (native) and `update_settings` preserves 0.0
+    //    while still clamping positive values into 0.30..=0.95.
+    assert_eq!(engine.config_snapshot().agy_auto_rollover_ratio, 0.0);
+    let snap_pos = engine
+        .update_settings(parley_core::models::GlobalSettingsUpdate {
+            agy_auto_rollover_ratio: Some(0.75),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!((snap_pos.agy_auto_rollover_ratio - 0.75).abs() < 1e-5);
+    let snap_zero = engine
+        .update_settings(parley_core::models::GlobalSettingsUpdate {
+            agy_auto_rollover_ratio: Some(0.0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(snap_zero.agy_auto_rollover_ratio, 0.0);
+
+    // 2. Saturate all 3 shared Claude+Codex permits -> Codex consult MUST wait, while Agy
+    //    consult completes immediately without blocking!
+    let total_permits =
+        parley_core::rooms::orchestrator::MAX_CONCURRENT_RESTRICTED_WORKERS as u32;
+    let held = engine
+        .restricted_exec_semaphore()
+        .try_acquire_many_owned(total_permits)
+        .unwrap();
+
+    let codex_sub = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Codex],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "Codex waits behind shared 3-worker semaphore".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+    let agy_sub = engine
+        .submit_consult(ConsultRequest {
+            vendors: vec![Vendor::Agy],
+            repo_path: repo.to_string_lossy().to_string(),
+            question: "Agy runs unconstrained".to_string(),
+            user_verbatim: String::new(),
+            files: Vec::new(),
+            model_overrides: Default::default(),
+            timeout_sec: Some(30),
+        })
+        .await
+        .unwrap();
+
+    let agy_wait = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: agy_sub.job_ids.clone(),
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(agy_wait.jobs[0].status, JobStatus::Completed);
+    assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        codex_runs.load(Ordering::SeqCst),
+        0,
+        "Codex consult must wait while all 3 Claude+Codex permits are held"
+    );
+    assert_eq!(
+        engine.get_job_detail(&codex_sub.job_ids[0], 5).unwrap().job.status,
+        JobStatus::Queued
+    );
+
+    drop(held);
+    let codex_wait = engine
+        .wait_for_jobs(WaitRequest {
+            job_ids: codex_sub.job_ids.clone(),
+            mode: WaitMode::All,
+            timeout_sec: 10.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(codex_wait.jobs[0].status, JobStatus::Completed);
+    assert_eq!(codex_runs.load(Ordering::SeqCst), 1);
+
+    engine.shutdown().await;
+}

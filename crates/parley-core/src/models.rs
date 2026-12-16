@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::RepoConfig;
+use crate::config::{ArbiterConfigUpdate, ArbiterConfigView, RepoConfig};
 use crate::error::ParleyError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -305,6 +305,8 @@ pub struct SettingsSnapshot {
     pub claude_execution_mode: crate::config::ClaudeExecutionMode,
     #[serde(default = "crate::config::default_claude_auto_relay_max_rounds")]
     pub claude_auto_relay_max_rounds: u32,
+    #[serde(default)]
+    pub arbiter: ArbiterConfigView,
 }
 
 fn default_agy_window() -> u64 {
@@ -316,7 +318,7 @@ fn default_claude_autocompact_tokens() -> u64 {
 }
 
 fn default_agy_ratio() -> f32 {
-    0.85
+    0.0
 }
 
 fn default_events_cap() -> usize {
@@ -372,6 +374,8 @@ pub struct GlobalSettingsUpdate {
     pub claude_execution_mode: Option<crate::config::ClaudeExecutionMode>,
     #[serde(default)]
     pub claude_auto_relay_max_rounds: Option<u32>,
+    #[serde(default)]
+    pub arbiter: Option<ArbiterConfigUpdate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

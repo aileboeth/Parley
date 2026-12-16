@@ -5,19 +5,26 @@
 
 use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use parley_core::{
-    config::ClaudeExecutionMode, detect_install_kind, open_external_url, CatalogSource,
+    config::ClaudeExecutionMode, detect_install_kind, open_external_url, ArbiterApiConfig,
+    ArbiterApiConfigUpdate, ArbiterApiProvider, ArbiterCliConfig, ArbiterCliConfigUpdate,
+    ArbiterConfigUpdate, ArbiterMode, ArbiterTestRequest, ArbiterTestResult, CatalogSource,
     ClaudeWritePermission, GlobalSettingsUpdate, InstallKind, RoomGcReport, RoomGcRequest,
     StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor, VendorQuotaSnapshot,
     ENGINE_VERSION, RELEASES_URL, REPO_URL,
 };
 
+use super::chat::small_btn;
 use super::components::{
     brand, button, button_disabled, button_icon, callout, check_box, chip, glyph, grow, icon,
-    segment, segmented, BtnKind, Tone,
+    segment, segmented, tip, BtnKind, Tone,
 };
 // Settings render as the body of the Settings dialog (see room_modal.rs).
 use super::format;
 use super::i18n::Lang;
+use super::room_modal::{
+    effort_button_label, model_button_label, resolve_member_model_effort,
+    sanitize_effort_for_model, supported_efforts_for_model,
+};
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, c, ThemeKind};
 use super::{Load, Workbench};
@@ -91,21 +98,38 @@ impl UpdatePhase {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArbiterCliDropdown {
+    Model,
+    Effort,
+}
+
 pub struct SettingsState {
     pub tab: SettingsTab,
     pub hotkey: Entity<TextInput>,
     pub hotkey_status: Option<(bool, SharedString)>,
+    pub arbiter_api_base_url: Entity<TextInput>,
+    pub arbiter_api_model: Entity<TextInput>,
+    pub arbiter_api_key: Entity<TextInput>,
+    pub arbiter_cli_dropdown: Option<ArbiterCliDropdown>,
+    pub arbiter_testing: bool,
+    pub arbiter_test_seq: u64,
+    pub arbiter_test_result: Option<ArbiterTestResult>,
+    pub arbiter_saving: bool,
+    pub arbiter_save_seq: u64,
     pub gc_busy: bool,
     pub gc_report: Option<RoomGcReport>,
     pub install_kind: InstallKind,
     pub update: UpdatePhase,
     pub pending_data_home: Option<String>,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl SettingsState {
     pub fn new(_window: &mut Window, cx: &mut Context<Workbench>, lang: Lang) -> Self {
-        let current = cx.global::<ParleyHost>().engine.settings().global_hotkey;
+        let initial = cx.global::<ParleyHost>().engine.settings();
+        let current = initial.global_hotkey;
+        let arb = initial.arbiter;
         let hotkey = cx.new(|cx| {
             let mut t = TextInput::single(
                 cx,
@@ -115,7 +139,31 @@ impl SettingsState {
             t.set_text(current, cx);
             t
         });
-        let sub = cx.subscribe(&hotkey, |wb, input, ev: &InputEvent, cx| match ev {
+        let init_base = if arb.api.base_url.trim().is_empty() {
+            arb.api.provider.default_base_url().to_string()
+        } else {
+            arb.api.base_url.clone()
+        };
+        let init_model = if arb.api.model.trim().is_empty() {
+            arb.api.provider.default_model().to_string()
+        } else {
+            arb.api.model.clone()
+        };
+        let arbiter_api_base_url = cx.new(|cx| {
+            let mut t = TextInput::single(cx, arb.api.provider.default_base_url().to_string()).mono();
+            t.set_text(init_base, cx);
+            t
+        });
+        let arbiter_api_model = cx.new(|cx| {
+            let mut t = TextInput::single(cx, arb.api.provider.default_model().to_string()).mono();
+            t.set_text(init_model, cx);
+            t
+        });
+        let key_ph = arbiter_api_key_placeholder(arb.has_api_key, lang);
+        let arbiter_api_key = cx.new(|cx| TextInput::single(cx, key_ph).mono().masked());
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe(&hotkey, |wb, input, ev: &InputEvent, cx| match ev {
             InputEvent::Submit => {
                 let spec = input.read(cx).text().trim().to_string();
                 wb.apply_hotkey(spec, cx);
@@ -124,18 +172,36 @@ impl SettingsState {
                 wb.try_close_modal(cx);
             }
             _ => {}
-        });
+        }));
+        for api_input in [&arbiter_api_base_url, &arbiter_api_model, &arbiter_api_key] {
+            subs.push(cx.subscribe(api_input, |wb, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit => wb.save_arbiter_api_settings(cx),
+                InputEvent::Cancel => {
+                    wb.try_close_modal(cx);
+                }
+                _ => {}
+            }));
+        }
         Self {
             tab: SettingsTab::General,
             hotkey,
             hotkey_status: None,
+            arbiter_api_base_url,
+            arbiter_api_model,
+            arbiter_api_key,
+            arbiter_cli_dropdown: None,
+            arbiter_testing: false,
+            arbiter_test_seq: 0,
+            arbiter_test_result: None,
+            arbiter_saving: false,
+            arbiter_save_seq: 0,
             gc_busy: false,
             gc_report: None,
             install_kind: detect_install_kind(),
             update: UpdatePhase::Idle,
             pending_data_home: parley_core::config::read_parley_home_marker()
                 .map(|p| p.to_string_lossy().to_string()),
-            _sub: sub,
+            _subs: subs,
         }
     }
 }
@@ -199,6 +265,387 @@ impl Workbench {
             self.notify_user(Tone::Danger, e);
             cx.notify();
         }
+    }
+
+    /// Sync Arbiter API text inputs & placeholders with latest persisted engine settings.
+    pub(crate) fn sync_arbiter_inputs_from_engine(&mut self, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let arb = Self::engine(cx).settings().arbiter;
+        let base_val = if arb.api.base_url.trim().is_empty() {
+            arb.api.provider.default_base_url().to_string()
+        } else {
+            arb.api.base_url.clone()
+        };
+        let model_val = if arb.api.model.trim().is_empty() {
+            arb.api.provider.default_model().to_string()
+        } else {
+            arb.api.model.clone()
+        };
+        let base_ph = arb.api.provider.default_base_url().to_string();
+        let model_ph = arb.api.provider.default_model().to_string();
+        let key_ph = arbiter_api_key_placeholder(arb.has_api_key, l);
+        self.settings.arbiter_api_base_url.update(cx, |t, cx| {
+            t.set_placeholder(base_ph, cx);
+            t.set_text(base_val, cx);
+        });
+        self.settings.arbiter_api_model.update(cx, |t, cx| {
+            t.set_placeholder(model_ph, cx);
+            t.set_text(model_val, cx);
+        });
+        self.settings.arbiter_api_key.update(cx, |t, cx| {
+            t.set_text("", cx);
+            t.set_placeholder(key_ph, cx);
+        });
+        self.settings.arbiter_cli_dropdown = None;
+    }
+
+    fn invalidate_arbiter_test(&mut self) {
+        self.settings.arbiter_test_seq = self.settings.arbiter_test_seq.wrapping_add(1);
+        self.settings.arbiter_testing = false;
+        self.settings.arbiter_test_result = None;
+    }
+
+    /// Serialize arbiter configuration writes so concurrent clicks on Mode / Vendor / Model /
+    /// Provider / Save / Clear cannot race out of order or read stale engine state.
+    fn update_arbiter_settings(
+        &mut self,
+        update: GlobalSettingsUpdate,
+        on_done: impl FnOnce(
+                &mut Self,
+                Result<parley_core::SettingsSnapshot, String>,
+                &mut Context<Self>,
+            ) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        self.settings.arbiter_save_seq = self.settings.arbiter_save_seq.wrapping_add(1);
+        let seq = self.settings.arbiter_save_seq;
+        self.settings.arbiter_saving = true;
+        self.run_blocking(
+            cx,
+            move |eng| eng.update_settings(update),
+            move |wb, res, cx| {
+                if wb.settings.arbiter_save_seq == seq {
+                    wb.settings.arbiter_saving = false;
+                }
+                on_done(wb, res, cx);
+            },
+        );
+        cx.notify();
+    }
+
+    fn set_arbiter_mode(&mut self, mode: ArbiterMode, cx: &mut Context<Self>) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        self.settings.arbiter_cli_dropdown = None;
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            GlobalSettingsUpdate {
+                arbiter: Some(ArbiterConfigUpdate {
+                    mode: Some(mode),
+                    cli: None,
+                    api: None,
+                    timeout_sec: None,
+                }),
+                ..Default::default()
+            },
+            |wb, res, _| {
+                if let Err(e) = res {
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn set_arbiter_cli_vendor(&mut self, vendor: Vendor, cx: &mut Context<Self>) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        let def = ArbiterCliConfig::default_for_vendor(vendor);
+        self.settings.arbiter_cli_dropdown = None;
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            GlobalSettingsUpdate {
+                arbiter: Some(ArbiterConfigUpdate {
+                    mode: Some(ArbiterMode::Cli),
+                    cli: Some(ArbiterCliConfigUpdate {
+                        vendor: Some(def.vendor),
+                        model: Some(def.model),
+                        effort: Some(def.effort),
+                    }),
+                    api: None,
+                    timeout_sec: None,
+                }),
+                ..Default::default()
+            },
+            |wb, res, _| {
+                if let Err(e) = res {
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn set_arbiter_cli_model_effort(
+        &mut self,
+        model: String,
+        effort: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        self.settings.arbiter_cli_dropdown = None;
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            GlobalSettingsUpdate {
+                arbiter: Some(ArbiterConfigUpdate {
+                    mode: None,
+                    cli: Some(ArbiterCliConfigUpdate {
+                        vendor: None,
+                        model: Some(model),
+                        effort: Some(effort),
+                    }),
+                    api: None,
+                    timeout_sec: None,
+                }),
+                ..Default::default()
+            },
+            |wb, res, _| {
+                if let Err(e) = res {
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn set_arbiter_api_provider(&mut self, provider: ArbiterApiProvider, cx: &mut Context<Self>) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        let cur_base = self.settings.arbiter_api_base_url.read(cx).text().trim().to_string();
+        let cur_model = self.settings.arbiter_api_model.read(cx).text().trim().to_string();
+        let is_known_default_base = cur_base.is_empty()
+            || [
+                ArbiterApiProvider::OpenAiCompat,
+                ArbiterApiProvider::Gemini,
+                ArbiterApiProvider::Anthropic,
+            ]
+            .iter()
+            .any(|p| p.default_base_url().eq_ignore_ascii_case(&cur_base));
+        let is_known_default_model = cur_model.is_empty()
+            || [
+                ArbiterApiProvider::OpenAiCompat,
+                ArbiterApiProvider::Gemini,
+                ArbiterApiProvider::Anthropic,
+            ]
+            .iter()
+            .any(|p| p.default_model().eq_ignore_ascii_case(&cur_model));
+        let next_base = if is_known_default_base {
+            provider.default_base_url().to_string()
+        } else {
+            cur_base
+        };
+        let next_model = if is_known_default_model {
+            provider.default_model().to_string()
+        } else {
+            cur_model
+        };
+        let base_ph = provider.default_base_url().to_string();
+        let model_ph = provider.default_model().to_string();
+        let next_base_ui = next_base.clone();
+        let next_model_ui = next_model.clone();
+        self.settings.arbiter_api_base_url.update(cx, |t, cx| {
+            t.set_placeholder(base_ph, cx);
+            t.set_text(next_base_ui, cx);
+        });
+        self.settings.arbiter_api_model.update(cx, |t, cx| {
+            t.set_placeholder(model_ph, cx);
+            t.set_text(next_model_ui, cx);
+        });
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            GlobalSettingsUpdate {
+                arbiter: Some(ArbiterConfigUpdate {
+                    mode: Some(ArbiterMode::Api),
+                    cli: None,
+                    api: Some(ArbiterApiConfigUpdate {
+                        provider: Some(provider),
+                        base_url: Some(next_base),
+                        model: Some(next_model),
+                        api_key: None,
+                    }),
+                    timeout_sec: None,
+                }),
+                ..Default::default()
+            },
+            |wb, res, _| {
+                if let Err(e) = res {
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn save_arbiter_api_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        let l = self.lang;
+        let base_url = self.settings.arbiter_api_base_url.read(cx).text().trim().to_string();
+        let model = self.settings.arbiter_api_model.read(cx).text().trim().to_string();
+        let raw_key = self.settings.arbiter_api_key.read(cx).text().trim().to_string();
+        let had_new_key = !raw_key.is_empty();
+        let submitted_key = raw_key.clone();
+        let key_update = had_new_key.then_some(raw_key);
+        let upd = GlobalSettingsUpdate {
+            arbiter: Some(ArbiterConfigUpdate {
+                mode: Some(ArbiterMode::Api),
+                cli: None,
+                api: Some(ArbiterApiConfigUpdate {
+                    provider: None,
+                    base_url: Some(base_url),
+                    model: Some(model),
+                    api_key: key_update,
+                }),
+                timeout_sec: None,
+            }),
+            ..Default::default()
+        };
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            upd,
+            move |wb, res, cx| match res {
+                Ok(snap) => {
+                    let key_ph = arbiter_api_key_placeholder(snap.arbiter.has_api_key, l);
+                    wb.settings.arbiter_api_key.update(cx, |t, cx| {
+                        t.set_placeholder(key_ph, cx);
+                        if should_clear_api_key_after_save(had_new_key, t.text(), &submitted_key) {
+                            t.set_text("", cx);
+                        }
+                    });
+                    wb.notify_user_auto(
+                        Tone::Success,
+                        if had_new_key {
+                            l.t(
+                                "外部 API 裁判配置已保存，API Key 已通过 Windows DPAPI 加密存储。",
+                                "External API arbiter saved; API key encrypted with Windows DPAPI.",
+                            )
+                        } else {
+                            l.t("外部 API 裁判配置已保存。", "External API arbiter settings saved.")
+                        },
+                        cx,
+                    );
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            },
+            cx,
+        );
+    }
+
+    fn clear_arbiter_api_key(&mut self, cx: &mut Context<Self>) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        let l = self.lang;
+        let submitted_key = self.settings.arbiter_api_key.read(cx).text().trim().to_string();
+        let upd = GlobalSettingsUpdate {
+            arbiter: Some(ArbiterConfigUpdate {
+                mode: None,
+                cli: None,
+                api: Some(ArbiterApiConfigUpdate {
+                    provider: None,
+                    base_url: None,
+                    model: None,
+                    api_key: Some(String::new()),
+                }),
+                timeout_sec: None,
+            }),
+            ..Default::default()
+        };
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            upd,
+            move |wb, res, cx| match res {
+                Ok(snap) => {
+                    let key_ph = arbiter_api_key_placeholder(snap.arbiter.has_api_key, l);
+                    wb.settings.arbiter_api_key.update(cx, |t, cx| {
+                        t.set_placeholder(key_ph, cx);
+                        if t.text().trim() == submitted_key {
+                            t.set_text("", cx);
+                        }
+                    });
+                    wb.invalidate_arbiter_test();
+                    wb.notify_user_auto(
+                        Tone::Neutral,
+                        l.t("已清除本地加密保存的裁判 API Key。", "Cleared saved arbiter API key."),
+                        cx,
+                    );
+                }
+                Err(e) => wb.notify_user(Tone::Danger, e),
+            },
+            cx,
+        );
+    }
+
+    fn test_arbiter_connection(&mut self, cx: &mut Context<Self>) {
+        if self.settings.arbiter_testing || self.settings.arbiter_saving {
+            return;
+        }
+        let current = Self::engine(cx).settings().arbiter;
+        let req = match current.mode {
+            ArbiterMode::Api => {
+                let base_url = self.settings.arbiter_api_base_url.read(cx).text().trim().to_string();
+                let model = self.settings.arbiter_api_model.read(cx).text().trim().to_string();
+                let raw_key = self.settings.arbiter_api_key.read(cx).text().trim().to_string();
+                Some(ArbiterTestRequest {
+                    mode: Some(ArbiterMode::Api),
+                    cli: None,
+                    api: Some(ArbiterApiConfig {
+                        provider: current.api.provider,
+                        base_url,
+                        model,
+                    }),
+                    api_key: (!raw_key.is_empty()).then_some(raw_key),
+                    timeout_sec: Some(current.timeout_sec),
+                })
+            }
+            ArbiterMode::Cli => Some(ArbiterTestRequest {
+                mode: Some(ArbiterMode::Cli),
+                cli: Some(current.cli),
+                api: None,
+                api_key: None,
+                timeout_sec: Some(current.timeout_sec),
+            }),
+            ArbiterMode::Off => return,
+        };
+        self.settings.arbiter_test_seq = self.settings.arbiter_test_seq.wrapping_add(1);
+        let seq = self.settings.arbiter_test_seq;
+        self.settings.arbiter_testing = true;
+        self.settings.arbiter_test_result = None;
+        let engine = Self::engine(cx);
+        self.run_async(
+            cx,
+            async move { Ok(engine.test_arbiter_connection(req).await) },
+            move |wb, res, _| {
+                if wb.settings.arbiter_test_seq != seq {
+                    return;
+                }
+                wb.settings.arbiter_testing = false;
+                match res {
+                    Ok(result) => wb.settings.arbiter_test_result = Some(result),
+                    Err(e) => wb.notify_user(Tone::Danger, e),
+                }
+            },
+        );
+        cx.notify();
     }
 
     /// Persist a `GlobalSettingsUpdate` off the UI thread so `config.toml` disk writes never stall GPUI.
@@ -1116,12 +1563,14 @@ impl Workbench {
                     )),
             );
 
+        let arbiter_card = self.render_arbiter_settings_card(cx);
+
         div()
             .w_full()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(24.))
             .child(section(
                 l.t("三家代理与模型检测", "Vendors & model discovery"),
                 Some(l.t(
@@ -1130,6 +1579,515 @@ impl Workbench {
                 )),
                 div().flex().flex_col().gap(px(12.)).child(vendors).child(actions),
             ))
+            .child(section(
+                l.t("智能裁判（自动调度与直接止损）", "Smart Arbiter (Auto routing & stop-loss)"),
+                Some(l.t(
+                    "开启后，新建群聊默认使用「自动（裁判）」模式：按消息意图判别讨论/开发/接力、必要时直接止损多余并发成员，并避免自动互聊重复返工；你随时可在聊天框左下角手动切换覆盖。",
+                    "When enabled, new rooms default to Auto (Arbiter): routes discuss/dev/relay automatically, triggers direct stop-loss when a peer raises choices, and avoids duplicate handoffs. Override manually anytime in chat.",
+                )),
+                arbiter_card,
+            ))
+    }
+
+    fn render_arbiter_settings_card(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let l = self.lang;
+        let arb = Self::engine(cx).settings().arbiter;
+        let mode = arb.mode;
+        let testing = self.settings.arbiter_testing;
+        let saving = self.settings.arbiter_saving;
+        let test_res = self.settings.arbiter_test_result.clone();
+
+        let mut body = div()
+            .w_full()
+            .min_w(px(0.))
+            .p(px(14.))
+            .rounded(px(theme::p().R_CARD))
+            .border_1()
+            .border_color(c(theme::p().BORDER))
+            .bg(c(theme::p().SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div().flex().flex_wrap().items_center().gap(px(8.)).child(
+                    segmented()
+                        .child(
+                            segment(
+                                "arb-mode-off",
+                                l.t("关闭（手动模式）", "Off (Manual)"),
+                                mode == ArbiterMode::Off,
+                            )
+                            .on_click(cx.listener(|wb, _, _, cx| wb.set_arbiter_mode(ArbiterMode::Off, cx))),
+                        )
+                        .child(
+                            segment(
+                                "arb-mode-cli",
+                                l.t("本机 Agent CLI", "Local Agent CLI"),
+                                mode == ArbiterMode::Cli,
+                            )
+                            .on_click(cx.listener(|wb, _, _, cx| wb.set_arbiter_mode(ArbiterMode::Cli, cx))),
+                        )
+                        .child(
+                            segment(
+                                "arb-mode-api",
+                                l.t("外部 API", "External API"),
+                                mode == ArbiterMode::Api,
+                            )
+                            .on_click(cx.listener(|wb, _, _, cx| wb.set_arbiter_mode(ArbiterMode::Api, cx))),
+                        ),
+                ),
+            );
+
+        match mode {
+            ArbiterMode::Off => {
+                body = body.child(
+                    div()
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().TEXT_2))
+                        .child(l.t(
+                            "关闭后不运行裁判进程，也不发任何外部请求；群聊按你手动选定的并行讨论 / 并行开发 / 顺序接力运行。",
+                            "No arbiter process or API request runs while off; rooms follow whichever mode you select manually in the composer.",
+                        )),
+                );
+            }
+            ArbiterMode::Cli => {
+                let cli_vendor = arb.cli.vendor;
+                let cat = self.model_catalog_for(cli_vendor).cloned();
+                let (ui_model, ui_effort) = match cat.as_ref() {
+                    Some(c) => parley_core::split_saved_model_effort(c, &arb.cli.model, &arb.cli.effort),
+                    None => (arb.cli.model.trim().to_string(), arb.cli.effort.trim().to_string()),
+                };
+                let model_lbl = model_button_label(cat.as_ref(), &ui_model, l);
+                let supported_efforts = supported_efforts_for_model(cat.as_ref(), &ui_model, false);
+                let effort_lbl = effort_button_label(cat.as_ref(), &ui_model, &ui_effort, l);
+                let open_dd = self.settings.arbiter_cli_dropdown;
+                let fast_def = ArbiterCliConfig::default_for_vendor(cli_vendor);
+
+                let vendor_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t("裁判代理", "Arbiter CLI")),
+                    )
+                    .child(
+                        segmented()
+                            .child(
+                                segment("arb-cli-claude", "Claude", cli_vendor == Vendor::Claude)
+                                    .on_click(cx.listener(|wb, _, _, cx| wb.set_arbiter_cli_vendor(Vendor::Claude, cx))),
+                            )
+                            .child(
+                                segment("arb-cli-codex", "Codex", cli_vendor == Vendor::Codex)
+                                    .on_click(cx.listener(|wb, _, _, cx| wb.set_arbiter_cli_vendor(Vendor::Codex, cx))),
+                            )
+                            .child(
+                                segment("arb-cli-agy", "Antigravity", cli_vendor == Vendor::Agy)
+                                    .on_click(cx.listener(|wb, _, _, cx| wb.set_arbiter_cli_vendor(Vendor::Agy, cx))),
+                            ),
+                    );
+
+                let mut picker_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t("轻量模型", "Fast model")),
+                    )
+                    .child(
+                        small_btn("arb-cli-model-btn", false)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .bg(c(theme::p().BG))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.settings.arbiter_cli_dropdown =
+                                    if wb.settings.arbiter_cli_dropdown == Some(ArbiterCliDropdown::Model) {
+                                        None
+                                    } else {
+                                        Some(ArbiterCliDropdown::Model)
+                                    };
+                                cx.notify();
+                            }))
+                            .child(brand(cli_vendor, 13.))
+                            .child(model_lbl)
+                            .child(icon("chevron-down", 11., theme::p().FAINT)),
+                    );
+
+                if !supported_efforts.is_empty() {
+                    picker_row = picker_row.child(
+                        small_btn("arb-cli-effort-btn", false)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .bg(c(theme::p().BG))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.settings.arbiter_cli_dropdown =
+                                    if wb.settings.arbiter_cli_dropdown == Some(ArbiterCliDropdown::Effort) {
+                                        None
+                                    } else {
+                                        Some(ArbiterCliDropdown::Effort)
+                                    };
+                                cx.notify();
+                            }))
+                            .child(l.t("强度：", "Effort: "))
+                            .child(effort_lbl)
+                            .child(icon("chevron-down", 11., theme::p().FAINT)),
+                    );
+                }
+
+                picker_row = picker_row.child(
+                    small_btn("arb-cli-reset-def", true)
+                        .h(px(26.))
+                        .tooltip(tip(match l {
+                            Lang::Zh => format!("恢复推荐轻量默认：{} {}", fast_def.model, fast_def.effort),
+                            Lang::En => format!("Reset to fast default: {} {}", fast_def.model, fast_def.effort),
+                        }))
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.set_arbiter_cli_vendor(cli_vendor, cx);
+                        }))
+                        .child(l.t("恢复推荐默认", "Fast default")),
+                );
+
+                body = body.child(vendor_row).child(picker_row);
+
+                // Inline model dropdown from cached catalog
+                if open_dd == Some(ArbiterCliDropdown::Model) {
+                    let mut list = div()
+                        .id("arb-cli-model-drop")
+                        .ml(px(104.))
+                        .p(px(4.))
+                        .max_h(px(200.))
+                        .overflow_y_scroll()
+                        .rounded(px(theme::p().R_CONTROL))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_CONTROL))
+                        .bg(c(theme::p().CARD_BG))
+                        .shadow_sm()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.));
+                    if let Some(c_ref) = cat.as_ref() {
+                        for (ix, opt) in c_ref.models.iter().enumerate() {
+                            let opt_id = opt.id.clone();
+                            let opt_lbl = opt.label.clone();
+                            let is_sel = opt_id.eq_ignore_ascii_case(&ui_model);
+                            let next_eff = sanitize_effort_for_model(
+                                Some(c_ref),
+                                &opt_id,
+                                &ui_effort,
+                                false,
+                            );
+                            let (resolved_model, resolved_effort) =
+                                resolve_member_model_effort(Some(c_ref), &opt_id, &next_eff, false, "");
+                            list = list.child(
+                                div()
+                                    .id(("arb-mopt", ix))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .when(is_sel, |d| d.bg(c(theme::p().SELECTED)))
+                                    .when(!is_sel, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        wb.set_arbiter_cli_model_effort(
+                                            resolved_model.clone(),
+                                            resolved_effort.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(div().flex_1().text_size(px(theme::p().TEXT_SM)).child(opt_lbl))
+                                    .child(
+                                        div()
+                                            .font_family(theme::p().FONT_MONO)
+                                            .text_size(px(theme::p().TEXT_XS))
+                                            .text_color(c(theme::p().FAINT))
+                                            .child(opt.id.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                    body = body.child(list);
+                } else if open_dd == Some(ArbiterCliDropdown::Effort) {
+                    let mut list = div()
+                        .id("arb-cli-effort-drop")
+                        .ml(px(104.))
+                        .p(px(4.))
+                        .rounded(px(theme::p().R_CONTROL))
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_CONTROL))
+                        .bg(c(theme::p().CARD_BG))
+                        .shadow_sm()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.));
+                    for (ix, eff) in supported_efforts.into_iter().enumerate() {
+                        let is_sel = eff.eq_ignore_ascii_case(&ui_effort);
+                        let (resolved_model, resolved_effort) =
+                            resolve_member_model_effort(cat.as_ref(), &ui_model, &eff, false, "");
+                        list = list.child(
+                            small_btn(("arb-eopt", ix), !is_sel)
+                                .when(is_sel, |d| d.bg(c(theme::p().SELECTED)))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.set_arbiter_cli_model_effort(
+                                        resolved_model.clone(),
+                                        resolved_effort.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(eff),
+                        );
+                    }
+                    body = body.child(list);
+                }
+
+                body = body
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(theme::p().R_CONTROL))
+                            .bg(c(theme::p().BG))
+                            .border_1()
+                            .border_color(c(theme::p().BORDER_SOFT))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .child(arbiter_cli_concurrency_note(l)),
+                    )
+                    .child(
+                        div().flex().items_center().gap(px(8.)).child(if testing {
+                            button_disabled("arb-test-cli", l.t("正在测试…", "Testing…"))
+                        } else if saving {
+                            button_disabled("arb-test-cli", l.t("保存中…", "Saving…"))
+                        } else {
+                            button_icon(
+                                "arb-test-cli",
+                                "flask",
+                                l.t("测试本机 CLI 裁判", "Test CLI arbiter"),
+                                BtnKind::Secondary,
+                            )
+                            .on_click(cx.listener(|wb, _, _, cx| wb.test_arbiter_connection(cx)))
+                        }),
+                    );
+            }
+            ArbiterMode::Api => {
+                let provider = arb.api.provider;
+                let has_key = arb.has_api_key;
+                let provider_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child(l.t("接口协议", "Provider")),
+                    )
+                    .child(
+                        segmented()
+                            .child(
+                                segment(
+                                    "arb-prov-openai",
+                                    l.t("OpenAI 兼容", "OpenAI-compat"),
+                                    provider == ArbiterApiProvider::OpenAiCompat,
+                                )
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.set_arbiter_api_provider(ArbiterApiProvider::OpenAiCompat, cx);
+                                })),
+                            )
+                            .child(
+                                segment(
+                                    "arb-prov-gemini",
+                                    "Gemini",
+                                    provider == ArbiterApiProvider::Gemini,
+                                )
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.set_arbiter_api_provider(ArbiterApiProvider::Gemini, cx);
+                                })),
+                            )
+                            .child(
+                                segment(
+                                    "arb-prov-anthropic",
+                                    "Anthropic",
+                                    provider == ArbiterApiProvider::Anthropic,
+                                )
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.set_arbiter_api_provider(ArbiterApiProvider::Anthropic, cx);
+                                })),
+                            ),
+                    );
+
+                let base_url_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child("Base URL"),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).child(self.settings.arbiter_api_base_url.clone()));
+
+                let model_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child("Model"),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).child(self.settings.arbiter_api_model.clone()));
+
+                let mut key_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_size(px(theme::p().TEXT_SM))
+                            .text_color(c(theme::p().TEXT_2))
+                            .child("API Key"),
+                    )
+                    .child(div().flex_1().min_w(px(180.)).child(self.settings.arbiter_api_key.clone()));
+
+                if has_key {
+                    key_row = key_row
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .bg(c(theme::p().GREEN_TINT))
+                                .border_1()
+                                .border_color(c(theme::p().GREEN_LINE))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().GREEN_INK))
+                                .child(icon("lock", 11., theme::p().GREEN_INK))
+                                .child(l.t("已加密保存（DPAPI）", "Saved (DPAPI)")),
+                        )
+                        .child(
+                            small_btn("arb-clear-key", true)
+                                .text_color(c(if saving { theme::p().FAINT } else { theme::p().RED_TEXT }))
+                                .when(!saving, |d| {
+                                    d.on_click(cx.listener(|wb, _, _, cx| wb.clear_arbiter_api_key(cx)))
+                                })
+                                .child(l.t("清除 Key", "Clear key")),
+                        );
+                }
+
+                let action_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(if saving {
+                        button_disabled("arb-api-save", l.t("保存中…", "Saving…"))
+                    } else {
+                        button("arb-api-save", l.t("保存配置", "Save"), BtnKind::Primary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.save_arbiter_api_settings(cx)))
+                    })
+                    .child(if testing {
+                        button_disabled("arb-test-api", l.t("正在测试…", "Testing…"))
+                    } else if saving {
+                        button_disabled("arb-test-api", l.t("测试连接", "Test connection"))
+                    } else {
+                        button_icon(
+                            "arb-test-api",
+                            "flask",
+                            l.t("测试连接", "Test connection"),
+                            BtnKind::Secondary,
+                        )
+                        .on_click(cx.listener(|wb, _, _, cx| wb.test_arbiter_connection(cx)))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().FAINT))
+                            .child(l.t(
+                                "密钥仅通过 Windows DPAPI 本机加密存储，绝不写入 config.toml 或日志。",
+                                "Keys are encrypted locally with Windows DPAPI and never written to config.toml or logs.",
+                            )),
+                    );
+
+                body = body
+                    .child(provider_row)
+                    .child(base_url_row)
+                    .child(model_row)
+                    .child(key_row)
+                    .child(action_row);
+            }
+        }
+
+        if mode != ArbiterMode::Off {
+            if let Some(res) = test_res {
+                let tone = if res.ok { Tone::Success } else { Tone::Danger };
+                let header = if res.ok {
+                    match l {
+                        Lang::Zh => format!("连接成功 · {}（{} ms）", res.backend_label, res.latency_ms),
+                        Lang::En => format!("Connected · {} ({} ms)", res.backend_label, res.latency_ms),
+                    }
+                } else {
+                    match l {
+                        Lang::Zh => format!("测试失败 · {}（{} ms）", res.backend_label, res.latency_ms),
+                        Lang::En => format!("Test failed · {} ({} ms)", res.backend_label, res.latency_ms),
+                    }
+                };
+                body = body.child(callout(
+                    tone,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(theme::p().TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(header),
+                        )
+                        .when(!res.message.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(theme::p().TEXT_XS))
+                                    .text_color(c(theme::p().TEXT_2))
+                                    .child(res.message.clone()),
+                            )
+                        }),
+                ));
+            }
+        }
+
+        body
     }
 
     fn render_settings_permissions(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1522,8 +2480,8 @@ impl Workbench {
                             .text_size(px(theme::p().TEXT_SM))
                             .text_color(c(theme::p().TEXT_2))
                             .child(l.t(
-                                "默认沿用 Claude 原生满血窗口（1M / auto）并支持在输入框随时 /compact 手动压缩；如需省流量也可选择固定阈值自动换挡。",
-                                "Uses Claude's full native window (1M / auto) by default, with on-demand /compact in chat; pick a lower cap only if you prefer aggressive auto-compaction.",
+                                "Claude、Codex 与 Antigravity 默认均沿用各自原生上下文管理（无闲置强制换会话，支持在输入框随时 /compact 手动压缩）；如需让 Claude 提前自动压缩，可在此选择固定阈值。",
+                                "Claude, Codex, and Antigravity all default to native context management (no idle forced rollovers; use /compact in chat anytime). Pick a lower cap here only if you want Claude to auto-compact earlier.",
                             )),
                     )
             });
@@ -2190,6 +3148,35 @@ fn claude_write_permission_desc(perm: ClaudeWritePermission, l: Lang) -> &'stati
     }
 }
 
+fn arbiter_api_key_placeholder(has_api_key: bool, l: Lang) -> &'static str {
+    if has_api_key {
+        l.t(
+            "已加密保存，输入新 Key 可覆盖",
+            "Saved (DPAPI); type a new key to replace",
+        )
+    } else {
+        l.t(
+            "输入 API Key（Windows DPAPI 加密保存）",
+            "Enter API key (encrypted with Windows DPAPI)",
+        )
+    }
+}
+
+fn arbiter_cli_concurrency_note(l: Lang) -> &'static str {
+    l.t(
+        "并发配额：Claude + Codex 共享「3 工作 + 1 裁判 ≤ 4」并发槽位（死锁安全，Claude 裁判采用零工具 ConPTY 会话）；Antigravity 不受此并发限制。",
+        "Concurrency: Claude + Codex share a 3 worker + 1 arbiter (<= 4) limit (deadlock-free; Claude arbiter uses a zero-tool ConPTY session). Antigravity is unrestricted.",
+    )
+}
+
+fn should_clear_api_key_after_save(
+    had_new_key: bool,
+    current_input_text: &str,
+    submitted_key: &str,
+) -> bool {
+    had_new_key && current_input_text.trim() == submitted_key
+}
+
 fn custom_idle_timeout_hint(sec: u64, l: Lang) -> Option<String> {
     if IDLE_TIMEOUT_PRESETS.contains(&sec) {
         return None;
@@ -2372,5 +3359,69 @@ mod tests {
             custom_claude_auto_relay_hint(7, Lang::En).as_deref(),
             Some("Custom: 7 rounds (from config.toml)")
         );
+    }
+
+    #[test]
+    fn arbiter_settings_helpers_are_bilingual_and_mention_dpapi_and_concurrency() {
+        assert!(arbiter_api_key_placeholder(true, Lang::Zh).contains("已加密保存"));
+        assert!(arbiter_api_key_placeholder(false, Lang::Zh).contains("DPAPI"));
+        assert!(arbiter_api_key_placeholder(true, Lang::En).contains("DPAPI"));
+        assert!(arbiter_cli_concurrency_note(Lang::Zh).contains("3 工作 + 1 裁判"));
+        assert!(arbiter_cli_concurrency_note(Lang::Zh).contains("Antigravity"));
+        assert!(arbiter_cli_concurrency_note(Lang::En).contains("3 worker + 1 arbiter"));
+        assert!(arbiter_cli_concurrency_note(Lang::En).contains("Antigravity"));
+    }
+
+    #[test]
+    fn arbiter_cli_folded_effort_selection_resolves_without_conflicting_effort() {
+        let mut effort_ids = std::collections::BTreeMap::new();
+        effort_ids.insert("low".to_string(), "gemini-4-neon-low".to_string());
+        effort_ids.insert("high".to_string(), "gemini-4-neon-high".to_string());
+        effort_ids.insert("xhigh".to_string(), "gemini-4-neon-xhigh".to_string());
+        let cat = parley_core::VendorModelCatalog {
+            vendor: Vendor::Agy,
+            source: CatalogSource::Fallback,
+            fetched_at: String::new(),
+            default_model: "gemini-4-neon-high".to_string(),
+            default_effort: String::new(),
+            error: String::new(),
+            models: vec![parley_core::VendorModelOption {
+                id: "gemini-4-neon-high".to_string(),
+                label: "Gemini 4 Neon".to_string(),
+                resolved_id: None,
+                description: String::new(),
+                efforts: vec!["low".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".to_string()),
+                is_default: true,
+                overflow: false,
+                effort_model_ids: effort_ids,
+                context_window: Some(1_000_000),
+            }],
+        };
+
+        // Effort dropdown picking "xhigh" folds into model ID with empty effort.
+        let (m, e) = resolve_member_model_effort(Some(&cat), "gemini-4-neon-high", "xhigh", false, "");
+        assert_eq!(m, "gemini-4-neon-xhigh");
+        assert_eq!(e, "");
+
+        // Re-splitting the saved pair recovers ui_model + ui_effort = "xhigh".
+        let (ui_m, ui_e) = parley_core::split_saved_model_effort(&cat, &m, &e);
+        assert_eq!(ui_m, "gemini-4-neon-high");
+        assert_eq!(ui_e, "xhigh");
+
+        // Model dropdown picking folded model while current ui_effort is "low" folds to "-low".
+        let next_eff = sanitize_effort_for_model(Some(&cat), "gemini-4-neon-high", "low", false);
+        let (m2, e2) = resolve_member_model_effort(Some(&cat), "gemini-4-neon-high", &next_eff, false, "");
+        assert_eq!(m2, "gemini-4-neon-low");
+        assert_eq!(e2, "");
+    }
+
+    #[test]
+    fn arbiter_api_key_clear_guard_preserves_in_progress_retype() {
+        assert!(should_clear_api_key_after_save(true, "sk-123", "sk-123"));
+        assert!(should_clear_api_key_after_save(true, "  sk-123  ", "sk-123"));
+        assert!(!should_clear_api_key_after_save(true, "sk-new-draft", "sk-123"));
+        assert!(!should_clear_api_key_after_save(false, "", ""));
+        assert!(!should_clear_api_key_after_save(false, "sk-new", ""));
     }
 }

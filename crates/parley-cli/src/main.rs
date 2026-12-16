@@ -14,14 +14,15 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use parley_core::{
-    default_parley_home, normalize_path, updater, CompactMemberResult, ConsultRequest,
-    CreateRoomRequest, DelegateRequest, DeleteMessageScope, DeleteRoomMessageRequest,
-    ForkRoomRequest, GlobalSettingsUpdate, JobFilter, JobKind, JobRecord, MergeRequest,
-    ModelCatalogSnapshot, ParleyConfig, ParleyEngine, ParleyError, ReadRoomFileRequest,
-    ReviewRequest, RoomDetail, RoomEditMode, RoomFilePreview, RoomGcReport, RoomGcRequest,
-    RoomMemberRecord, RoomMergeRequest, RoomRecord, RoomSearchRequest, RoomSearchResult,
-    RoomWaitRequest, RoomWorkspaceHealth, SendRoomMessageRequest, SlotRecoveryResult,
-    UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
+    default_parley_home, normalize_path, updater, ArbiterApiProvider, ArbiterMode,
+    ArbiterTestRequest, CompactMemberResult, ConsultRequest, CreateRoomRequest, DelegateRequest,
+    DeleteMessageScope, DeleteRoomMessageRequest, ForkRoomRequest, GlobalSettingsUpdate, JobFilter,
+    JobKind, JobRecord, MergeRequest, ModelCatalogSnapshot, ParleyConfig, ParleyEngine,
+    ParleyError, ReadRoomFileRequest, ReviewRequest, RoomCollabMode, RoomDetail, RoomEditMode,
+    RoomFilePreview, RoomGcReport, RoomGcRequest, RoomMemberRecord, RoomMergeRequest, RoomRecord,
+    RoomSearchRequest, RoomSearchResult, RoomWaitRequest, RoomWorkspaceHealth,
+    SendRoomMessageRequest, SlotRecoveryResult, UnblockAction, UpdateRoomMemberRequest,
+    UpdateRoomRequest, Vendor, WaitMode, WaitRequest,
 };
 use parley_ipc::{normalize_pipe_name, pipe_name_for_home, IpcClient};
 
@@ -62,7 +63,7 @@ enum Commands {
         refresh: bool,
     },
 
-    /// Inspect or update global Parley settings (e.g. Claude execution mode & auto-relay cap)
+    /// Inspect or update global Parley settings (including Claude options and Smart Arbiter config)
     Settings {
         /// Set Claude execution mode (`interactive_pty` or `headless_print`)
         #[arg(long)]
@@ -76,6 +77,36 @@ enum Commands {
         /// Set whether Claude inherits user MCP servers, skills & plugins
         #[arg(long)]
         claude_inherit_user_mcp_and_skills: Option<bool>,
+        /// Set Smart Arbiter backend mode (`off`, `cli`, or `api`)
+        #[arg(long)]
+        arbiter_mode: Option<String>,
+        /// Set Local CLI arbiter vendor (`claude`, `codex`, or `agy`)
+        #[arg(long)]
+        arbiter_cli_vendor: Option<String>,
+        /// Set Local CLI arbiter model ID
+        #[arg(long)]
+        arbiter_cli_model: Option<String>,
+        /// Set Local CLI arbiter reasoning effort
+        #[arg(long)]
+        arbiter_cli_effort: Option<String>,
+        /// Set External API arbiter provider (`openai_compat`, `gemini`, or `anthropic`)
+        #[arg(long)]
+        arbiter_api_provider: Option<String>,
+        /// Set External API arbiter base URL
+        #[arg(long)]
+        arbiter_api_base_url: Option<String>,
+        /// Set External API arbiter model ID
+        #[arg(long)]
+        arbiter_api_model: Option<String>,
+        /// Save External API arbiter key via Windows DPAPI (pass "" to clear)
+        #[arg(long)]
+        arbiter_api_key: Option<String>,
+        /// Set Smart Arbiter decision timeout in seconds (`3..=60`)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(3..=60))]
+        arbiter_timeout_sec: Option<u64>,
+        /// Test the configured Smart Arbiter connection (`arbiter.test`)
+        #[arg(long)]
+        arbiter_test: bool,
     },
 
     /// List or refresh detected models & reasoning-effort capabilities across Claude, Codex, and Antigravity
@@ -298,6 +329,9 @@ enum RoomCommands {
         /// Optional room-specific system instructions appended to the L1 protocol
         #[arg(long)]
         system_prompt: Option<String>,
+        /// Collaboration mode (`auto`, `discuss`, `parallel_dev`, `sequential_dev`)
+        #[arg(long)]
+        collab_mode: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -312,6 +346,9 @@ enum RoomCommands {
         /// isolated | direct
         #[arg(long)]
         edit_mode: Option<String>,
+        /// auto | discuss | parallel_dev | sequential_dev
+        #[arg(long)]
+        collab_mode: Option<String>,
         #[arg(long)]
         auto_chat: Option<bool>,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=6))]
@@ -375,6 +412,9 @@ enum RoomCommands {
         /// Reply to an existing message ID
         #[arg(long)]
         reply_to: Option<i64>,
+        /// Override collaboration mode for this turn (`auto`, `discuss`, `parallel_dev`, `sequential_dev`)
+        #[arg(long)]
+        collab_mode: Option<String>,
         #[arg(long)]
         timeout: Option<u64>,
         #[arg(long)]
@@ -670,17 +710,26 @@ fn dispatch_standalone<'a>(
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
         }
-        "settings.get" => {
+        "settings.get" | "config.get" => {
             let res = serde_json::to_value(engine.settings()).map_err(json_err);
             Box::pin(std::future::ready(res))
         }
-        "settings.update" => {
+        "settings.update" | "config.update" => {
             let res = serde_json::from_value::<GlobalSettingsUpdate>(params)
                 .map_err(json_err)
                 .and_then(|req| engine.update_settings(req).map_err(map_err))
                 .and_then(|v| serde_json::to_value(v).map_err(json_err));
             Box::pin(std::future::ready(res))
         }
+        "arbiter.test" => Box::pin(async move {
+            let req = if params.is_null() || params.as_object().is_some_and(|m| m.is_empty()) {
+                None
+            } else {
+                Some(serde_json::from_value::<ArbiterTestRequest>(params).map_err(json_err)?)
+            };
+            let res = engine.test_arbiter_connection(req).await;
+            serde_json::to_value(res).map_err(json_err)
+        }),
         "models.list" => {
             let res = serde_json::to_value(engine.model_catalog()).map_err(json_err);
             Box::pin(std::future::ready(res))
@@ -1596,6 +1645,16 @@ fn run<'a>(
             claude_auto_relay_max_rounds,
             claude_autocompact_tokens,
             claude_inherit_user_mcp_and_skills,
+            arbiter_mode,
+            arbiter_cli_vendor,
+            arbiter_cli_model,
+            arbiter_cli_effort,
+            arbiter_api_provider,
+            arbiter_api_base_url,
+            arbiter_api_model,
+            arbiter_api_key,
+            arbiter_timeout_sec,
+            arbiter_test,
         } => {
             let mut patch = serde_json::Map::new();
             if let Some(raw_mode) = claude_execution_mode {
@@ -1617,11 +1676,69 @@ fn run<'a>(
                     json!(inherit),
                 );
             }
-            let res = if patch.is_empty() {
-                backend.call("settings.get", Value::Null).await?
-            } else {
-                backend.call("settings.update", Value::Object(patch)).await?
-            };
+            let mut arb_patch = serde_json::Map::new();
+            if let Some(raw) = arbiter_mode {
+                let parsed = parse_arbiter_mode_arg(&raw)?;
+                arb_patch.insert(
+                    "mode".to_string(),
+                    serde_json::to_value(parsed).map_err(|e| e.to_string())?,
+                );
+            }
+            let mut cli_patch = serde_json::Map::new();
+            if let Some(raw_v) = arbiter_cli_vendor {
+                let parsed = Vendor::from_str(&raw_v).map_err(|e| e.to_string())?;
+                cli_patch.insert("vendor".to_string(), json!(parsed.as_str()));
+            }
+            if let Some(m) = arbiter_cli_model {
+                cli_patch.insert("model".to_string(), json!(m));
+            }
+            if let Some(e) = arbiter_cli_effort {
+                cli_patch.insert("effort".to_string(), json!(e));
+            }
+            if !cli_patch.is_empty() {
+                arb_patch.insert("cli".to_string(), Value::Object(cli_patch));
+            }
+            let mut api_patch = serde_json::Map::new();
+            if let Some(raw_p) = arbiter_api_provider {
+                let parsed = parse_arbiter_api_provider_arg(&raw_p)?;
+                api_patch.insert(
+                    "provider".to_string(),
+                    serde_json::to_value(parsed).map_err(|e| e.to_string())?,
+                );
+            }
+            if let Some(url) = arbiter_api_base_url {
+                api_patch.insert("base_url".to_string(), json!(url));
+            }
+            if let Some(m) = arbiter_api_model {
+                api_patch.insert("model".to_string(), json!(m));
+            }
+            if let Some(k) = arbiter_api_key {
+                api_patch.insert("api_key".to_string(), json!(k));
+            }
+            if !api_patch.is_empty() {
+                arb_patch.insert("api".to_string(), Value::Object(api_patch));
+            }
+            if let Some(sec) = arbiter_timeout_sec {
+                arb_patch.insert("timeout_sec".to_string(), json!(sec));
+            }
+            if !arb_patch.is_empty() {
+                patch.insert("arbiter".to_string(), Value::Object(arb_patch));
+            }
+
+            if !patch.is_empty() {
+                let res = backend.call("settings.update", Value::Object(patch)).await?;
+                if !arbiter_test {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    return Ok(0);
+                }
+            }
+            if arbiter_test {
+                let test_res = backend.call("arbiter.test", Value::Null).await?;
+                println!("{}", serde_json::to_string_pretty(&test_res).unwrap());
+                let ok = test_res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                return Ok(if ok { 0 } else { 1 });
+            }
+            let res = backend.call("settings.get", Value::Null).await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(0)
         }
@@ -2160,9 +2277,14 @@ fn run_room_command<'a>(
             max_rounds,
             members,
             system_prompt,
+            collab_mode,
             json: as_json,
         } => {
             let edit_mode = RoomEditMode::from_str(&mode).map_err(|e| e.to_string())?;
+            let parsed_collab_mode = match collab_mode {
+                Some(m) => Some(RoomCollabMode::from_str(&m).map_err(|e| e.to_string())?),
+                None => None,
+            };
             let member_list: Vec<Vendor> = members
                 .split(',')
                 .map(str::trim)
@@ -2181,7 +2303,7 @@ fn run_room_command<'a>(
                 auto_chat_max_rounds: Some(max_rounds),
                 write_lock_sticky: false,
                 custom_system_prompt: system_prompt,
-                collab_mode: None,
+                collab_mode: parsed_collab_mode,
             };
             let res = backend
                 .call("rooms.create", serde_json::to_value(&req).unwrap())
@@ -2192,10 +2314,11 @@ fn run_room_command<'a>(
                 let detail: RoomDetail =
                     serde_json::from_value(res).map_err(|e| e.to_string())?;
                 println!(
-                    "room_id={} title={} mode={} repo={}",
+                    "room_id={} title={} mode={} collab={} repo={}",
                     detail.room.room_id,
                     detail.room.title,
                     detail.room.edit_mode,
+                    detail.room.collab_mode.as_str(),
                     if detail.room.repo_path.is_empty() {
                         "(pure-chat)"
                     } else {
@@ -2210,6 +2333,7 @@ fn run_room_command<'a>(
             title,
             repo,
             edit_mode,
+            collab_mode,
             auto_chat,
             auto_chat_max_rounds,
             write_lock_sticky,
@@ -2219,6 +2343,10 @@ fn run_room_command<'a>(
         } => {
             let parsed_edit_mode = match edit_mode {
                 Some(m) => Some(RoomEditMode::from_str(&m).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let parsed_collab_mode = match collab_mode {
+                Some(m) => Some(RoomCollabMode::from_str(&m).map_err(|e| e.to_string())?),
                 None => None,
             };
             let repo_path = repo.map(|r| {
@@ -2241,7 +2369,7 @@ fn run_room_command<'a>(
                 write_lock_sticky,
                 archived,
                 custom_system_prompt: system_prompt,
-                collab_mode: None,
+                collab_mode: parsed_collab_mode,
             };
             let mut payload = serde_json::to_value(&req).unwrap();
             payload["room_id"] = json!(room_id);
@@ -2251,10 +2379,11 @@ fn run_room_command<'a>(
             } else {
                 let room: RoomRecord = serde_json::from_value(res).map_err(|e| e.to_string())?;
                 println!(
-                    "room_id={} title={} mode={} archived={} auto_chat={} (max {}) sticky={} repo={}",
+                    "room_id={} title={} mode={} collab={} archived={} auto_chat={} (max {}) sticky={} repo={}",
                     room.room_id,
                     room.title,
                     room.edit_mode,
+                    room.collab_mode.as_str(),
                     room.archived,
                     room.auto_chat_enabled,
                     room.auto_chat_max_rounds,
@@ -2394,10 +2523,15 @@ fn run_room_command<'a>(
             targets,
             files,
             reply_to,
+            collab_mode,
             timeout,
             json: as_json,
         } => {
             let text = read_prompt_text(prompt.as_deref(), file.as_deref(), stdin)?;
+            let parsed_collab_mode = match collab_mode {
+                Some(m) => Some(RoomCollabMode::from_str(&m).map_err(|e| e.to_string())?),
+                None => None,
+            };
             let parsed_targets: Vec<Vendor> = targets
                 .split(',')
                 .map(str::trim)
@@ -2417,11 +2551,11 @@ fn run_room_command<'a>(
                 room_id: room_id.clone(),
                 text,
                 targets: parsed_targets,
-                allow_write: write,
+                allow_write: write || parsed_collab_mode.is_some_and(|m| m.allows_write()),
                 reply_to_msg_id: reply_to,
                 files: parsed_files,
                 timeout_sec: timeout,
-                collab_mode: None,
+                collab_mode: parsed_collab_mode,
             };
             let res = backend
                 .call("rooms.send", serde_json::to_value(&req).unwrap())
@@ -3040,6 +3174,28 @@ fn parse_claude_execution_mode_arg(
     }
 }
 
+fn parse_arbiter_mode_arg(raw: &str) -> Result<ArbiterMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "manual" | "none" => Ok(ArbiterMode::Off),
+        "cli" | "local" | "local_cli" => Ok(ArbiterMode::Cli),
+        "api" | "external" | "external_api" => Ok(ArbiterMode::Api),
+        other => Err(format!(
+            "Invalid --arbiter-mode `{other}` (expected: off, cli, or api)"
+        )),
+    }
+}
+
+fn parse_arbiter_api_provider_arg(raw: &str) -> Result<ArbiterApiProvider, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai_compat" | "openai-compat" | "openai" => Ok(ArbiterApiProvider::OpenAiCompat),
+        "gemini" | "google" => Ok(ArbiterApiProvider::Gemini),
+        "anthropic" | "claude" => Ok(ArbiterApiProvider::Anthropic),
+        other => Err(format!(
+            "Invalid --arbiter-api-provider `{other}` (expected: openai_compat, gemini, or anthropic)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3132,6 +3288,7 @@ mod tests {
                         title,
                         repo,
                         edit_mode,
+                        collab_mode,
                         auto_chat,
                         auto_chat_max_rounds,
                         write_lock_sticky,
@@ -3144,6 +3301,7 @@ mod tests {
                 assert_eq!(title.as_deref(), Some("Renamed"));
                 assert_eq!(repo.as_deref(), Some(""));
                 assert_eq!(edit_mode.as_deref(), Some("direct"));
+                assert_eq!(collab_mode, None);
                 assert_eq!(auto_chat, Some(true));
                 assert_eq!(auto_chat_max_rounds, Some(6));
                 assert_eq!(write_lock_sticky, Some(false));
@@ -3671,7 +3829,128 @@ mod tests {
                 claude_auto_relay_max_rounds: None,
                 claude_autocompact_tokens: None,
                 claude_inherit_user_mcp_and_skills: None,
+                arbiter_mode: None,
+                arbiter_test: false,
+                ..
             }
+        ));
+
+        let arb = parse(&[
+            "parley",
+            "settings",
+            "--arbiter-mode",
+            "cli",
+            "--arbiter-cli-vendor",
+            "claude",
+            "--arbiter-cli-model",
+            "haiku",
+            "--arbiter-cli-effort",
+            "low",
+            "--arbiter-timeout-sec",
+            "15",
+            "--arbiter-test",
+        ])
+        .unwrap();
+        assert!(matches!(
+            arb.command,
+            Commands::Settings {
+                arbiter_mode: Some(ref m),
+                arbiter_cli_vendor: Some(ref v),
+                arbiter_cli_model: Some(ref model),
+                arbiter_cli_effort: Some(ref eff),
+                arbiter_timeout_sec: Some(15),
+                arbiter_test: true,
+                ..
+            } if m == "cli" && v == "claude" && model == "haiku" && eff == "low"
+        ));
+        assert_eq!(parse_arbiter_mode_arg("off").unwrap(), ArbiterMode::Off);
+        assert_eq!(parse_arbiter_mode_arg("cli").unwrap(), ArbiterMode::Cli);
+        assert_eq!(parse_arbiter_mode_arg("api").unwrap(), ArbiterMode::Api);
+        assert!(parse_arbiter_mode_arg("bogus").is_err());
+        assert_eq!(
+            parse_arbiter_api_provider_arg("openai_compat").unwrap(),
+            ArbiterApiProvider::OpenAiCompat
+        );
+        assert_eq!(
+            parse_arbiter_api_provider_arg("gemini").unwrap(),
+            ArbiterApiProvider::Gemini
+        );
+        assert_eq!(
+            parse_arbiter_api_provider_arg("anthropic").unwrap(),
+            ArbiterApiProvider::Anthropic
+        );
+        assert!(parse_arbiter_api_provider_arg("unknown").is_err());
+
+        // Switching CLI vendor or API provider without specifying model/base_url leaves those
+        // fields `None` so backend `apply_arbiter_update` resets stale defaults cleanly.
+        let cli_switch = parse(&[
+            "parley",
+            "settings",
+            "--arbiter-mode",
+            "cli",
+            "--arbiter-cli-vendor",
+            "claude",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_switch.command,
+            Commands::Settings {
+                arbiter_mode: Some(ref m),
+                arbiter_cli_vendor: Some(ref v),
+                arbiter_cli_model: None,
+                arbiter_cli_effort: None,
+                ..
+            } if m == "cli" && v == "claude"
+        ));
+        let api_switch = parse(&[
+            "parley",
+            "settings",
+            "--arbiter-mode",
+            "api",
+            "--arbiter-api-provider",
+            "gemini",
+        ])
+        .unwrap();
+        assert!(matches!(
+            api_switch.command,
+            Commands::Settings {
+                arbiter_mode: Some(ref m),
+                arbiter_api_provider: Some(ref p),
+                arbiter_api_base_url: None,
+                arbiter_api_model: None,
+                ..
+            } if m == "api" && p == "gemini"
+        ));
+
+        let auto_create =
+            parse(&["parley", "room", "create", "--collab-mode", "auto"]).unwrap();
+        assert!(matches!(
+            auto_create.command,
+            Commands::Room {
+                action: RoomCommands::Create {
+                    collab_mode: Some(ref m),
+                    ..
+                }
+            } if m == "auto"
+        ));
+        let auto_send = parse(&[
+            "parley",
+            "room",
+            "send",
+            "rm_1",
+            "--collab-mode",
+            "auto",
+            "hello",
+        ])
+        .unwrap();
+        assert!(matches!(
+            auto_send.command,
+            Commands::Room {
+                action: RoomCommands::Send {
+                    collab_mode: Some(ref m),
+                    ..
+                }
+            } if m == "auto"
         ));
 
         let upd = parse(&[

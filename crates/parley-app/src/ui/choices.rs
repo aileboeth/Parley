@@ -7,11 +7,11 @@
 //!   every agent's choices together in ONE structured message (preserving any extra composer notes).
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
-use parley_core::{RoomSender, SendRoomMessageRequest, Vendor};
+use parley_core::{RoomMessageStatus, RoomSender, SendRoomMessageRequest, Vendor};
 use serde_json::Value;
 
 use super::chat::{small_btn, small_solid};
-use super::components::{brand, icon, tip};
+use super::components::{brand, icon, live_dot, tip};
 use super::format;
 use super::i18n::Lang;
 use super::theme::{self, c};
@@ -281,6 +281,44 @@ impl Workbench {
                     .map(|m| m.rec.msg_id)
             })
             .unwrap_or(0)
+    }
+
+    /// Members in the active room that still have a `Streaming` or `Queued` message.
+    /// Deduplicated in `Vendor::ALL` order; if a vendor has both `Streaming` and `Queued`,
+    /// `Streaming` takes precedence.
+    pub(crate) fn active_room_members_status(
+        &self,
+        exclude_vendor: Option<Vendor>,
+    ) -> Vec<(Vendor, RoomMessageStatus)> {
+        let Some(rv) = self.room.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for v in Vendor::ALL {
+            if exclude_vendor == Some(v) {
+                continue;
+            }
+            let mut best: Option<RoomMessageStatus> = None;
+            for m in &rv.msgs {
+                if m.vendor() != Some(v) {
+                    continue;
+                }
+                match m.rec.status {
+                    RoomMessageStatus::Streaming => {
+                        best = Some(RoomMessageStatus::Streaming);
+                        break;
+                    }
+                    RoomMessageStatus::Queued => {
+                        best = Some(RoomMessageStatus::Queued);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(st) = best {
+                out.push((v, st));
+            }
+        }
+        out
     }
 
     /// Pending unanswered choice cards in the latest round of the active room.
@@ -712,6 +750,24 @@ impl Workbench {
                 card = card.child(body);
 
                 if interactive {
+                    let active_others = self.active_room_members_status(Some(vendor));
+                    if let Some(notice) = format_active_peers_choice_notice(&active_others, l) {
+                        card = card.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(c(theme::p().AMBER_TINT))
+                                .border_t_1()
+                                .border_color(c(theme::p().AMBER_LINE))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().AMBER_INK))
+                                .child(live_dot())
+                                .child(notice),
+                        );
+                    }
                     let mut footer = div()
                         .px(px(12.))
                         .py(px(8.))
@@ -838,6 +894,9 @@ impl Workbench {
             );
         }
 
+        let active_peers = self.active_room_members_status(None);
+        let active_notice = format_active_peers_choice_notice(&active_peers, l);
+
         Some(
             div()
                 .id("multi-choice-bar")
@@ -849,33 +908,99 @@ impl Workbench {
                 .border_1()
                 .border_color(c(theme::p().FOCUS_BORDER))
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(badges)
+                .flex_col()
+                .gap(px(6.))
                 .child(
-                    small_btn("multi-choice-skip", true)
-                        .on_click(cx.listener(move |wb, _, _, cx| {
-                            wb.dismiss_choice_cards(all_ids_skip.clone(), cx);
-                        }))
-                        .child(l.t("全部忽略", "Dismiss all")),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(badges)
+                        .child(
+                            small_btn("multi-choice-skip", true)
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.dismiss_choice_cards(all_ids_skip.clone(), cx);
+                                }))
+                                .child(l.t("全部忽略", "Dismiss all")),
+                        )
+                        .child(if total_answered > 0 {
+                            small_solid("multi-choice-submit-all", false)
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.submit_choice_cards(all_ids.clone(), cx);
+                                }))
+                                .child(icon("check", 12., theme::p().ON_INK))
+                                .child(l.t("全部提交", "Submit all"))
+                                .into_any_element()
+                        } else {
+                            small_btn("multi-choice-submit-disabled", false)
+                                .opacity(0.6)
+                                .child(l.t("点选上方卡片后提交", "Pick options above"))
+                                .into_any_element()
+                        }),
                 )
-                .child(if total_answered > 0 {
-                    small_solid("multi-choice-submit-all", false)
-                        .on_click(cx.listener(move |wb, _, _, cx| {
-                            wb.submit_choice_cards(all_ids.clone(), cx);
-                        }))
-                        .child(icon("check", 12., theme::p().ON_INK))
-                        .child(l.t("全部提交", "Submit all"))
-                        .into_any_element()
-                } else {
-                    small_btn("multi-choice-submit-disabled", false)
-                        .opacity(0.6)
-                        .child(l.t("点选上方卡片后提交", "Pick options above"))
-                        .into_any_element()
+                .when_some(active_notice, |d, notice| {
+                    d.child(
+                        div()
+                            .pt(px(5.))
+                            .border_t_1()
+                            .border_color(c(theme::p().BORDER_SOFT))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().AMBER_INK))
+                            .child(live_dot())
+                            .child(notice),
+                    )
                 })
                 .into_any_element(),
         )
+    }
+}
+
+/// Format a subtle notice when a choice card / bar is visible while other members in the same room
+/// are still `Streaming` or `Queued`.
+pub(crate) fn format_active_peers_choice_notice(
+    active: &[(Vendor, RoomMessageStatus)],
+    l: Lang,
+) -> Option<String> {
+    if active.is_empty() {
+        return None;
+    }
+    let streaming: Vec<&'static str> = active
+        .iter()
+        .filter(|(_, st)| *st == RoomMessageStatus::Streaming)
+        .map(|(v, _)| format::member_name(*v))
+        .collect();
+    let queued: Vec<&'static str> = active
+        .iter()
+        .filter(|(_, st)| *st == RoomMessageStatus::Queued)
+        .map(|(v, _)| format::member_name(*v))
+        .collect();
+    let sep = if l == Lang::Zh { "、" } else { ", " };
+    match (streaming.is_empty(), queued.is_empty(), l) {
+        (false, true, Lang::Zh) => Some(format!("{} 仍在执行上一轮…", streaming.join(sep))),
+        (false, true, Lang::En) => {
+            let verb = if streaming.len() == 1 { "is" } else { "are" };
+            Some(format!("{} {verb} still running the previous turn…", streaming.join(sep)))
+        }
+        (true, false, Lang::Zh) => Some(format!("{} 仍在排队等待执行…", queued.join(sep))),
+        (true, false, Lang::En) => {
+            let verb = if queued.len() == 1 { "is" } else { "are" };
+            Some(format!("{} {verb} still queued…", queued.join(sep)))
+        }
+        (false, false, Lang::Zh) => Some(format!(
+            "{} 仍在执行上一轮，{} 仍在排队…",
+            streaming.join(sep),
+            queued.join(sep)
+        )),
+        (false, false, Lang::En) => Some(format!(
+            "{} still running, {} queued…",
+            streaming.join(sep),
+            queued.join(sep)
+        )),
+        (true, true, _) => None,
     }
 }
 
@@ -905,5 +1030,38 @@ mod tests {
         let (clean, ext) = extract_choices_from_markdown(md);
         assert_eq!(clean, "思考完成，请确认：");
         assert_eq!(ext, Some(ChoiceExtract::Streaming));
+    }
+
+    #[test]
+    fn active_peers_choice_notice_formats_streaming_and_queued_bilingually() {
+        assert_eq!(format_active_peers_choice_notice(&[], Lang::Zh), None);
+
+        let one = vec![(Vendor::Agy, RoomMessageStatus::Streaming)];
+        assert_eq!(
+            format_active_peers_choice_notice(&one, Lang::Zh).as_deref(),
+            Some("Antigravity 仍在执行上一轮…")
+        );
+        assert!(format_active_peers_choice_notice(&one, Lang::En)
+            .unwrap()
+            .contains("Antigravity is still running"));
+
+        let queued_only = vec![(Vendor::Codex, RoomMessageStatus::Queued)];
+        assert!(format_active_peers_choice_notice(&queued_only, Lang::Zh)
+            .unwrap()
+            .contains("Codex 仍在排队"));
+        assert!(format_active_peers_choice_notice(&queued_only, Lang::En)
+            .unwrap()
+            .contains("Codex is still queued"));
+
+        let mixed = vec![
+            (Vendor::Agy, RoomMessageStatus::Streaming),
+            (Vendor::Codex, RoomMessageStatus::Queued),
+        ];
+        let mixed_zh = format_active_peers_choice_notice(&mixed, Lang::Zh).unwrap();
+        assert!(mixed_zh.contains("Antigravity"));
+        assert!(mixed_zh.contains("Codex"));
+        let mixed_en = format_active_peers_choice_notice(&mixed, Lang::En).unwrap();
+        assert!(mixed_en.contains("Antigravity"));
+        assert!(mixed_en.contains("Codex"));
     }
 }

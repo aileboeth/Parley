@@ -1161,3 +1161,271 @@ async fn named_pipe_ipc_claude_execution_mode_and_auto_relay_cap_roundtrip() {
     server.shutdown().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn named_pipe_ipc_arbiter_config_dpapi_secret_test_and_auto_collab_mode() {
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // 1. config.get exposes native context default (agy_auto_rollover_ratio == 0.0) and arbiter view.
+    let initial = client.call("config.get", Value::Null).await.unwrap();
+    assert_eq!(initial["agy_auto_rollover_ratio"].as_f64().unwrap(), 0.0);
+    assert_eq!(initial["arbiter"]["mode"], "off");
+    assert_eq!(initial["arbiter"]["has_api_key"], false);
+    assert!(initial["arbiter"].get("api_key").is_none());
+
+    // 2. arbiter.test when Off returns a clean structured result without crashing or hitting network.
+    let test_off = client.call("arbiter.test", Value::Null).await.unwrap();
+    assert_eq!(test_off["ok"], false);
+    assert_eq!(test_off["mode"], "off");
+
+    // 3. config.update configures External API with secret key — never returned in plaintext or config.toml.
+    let secret = "sk-ipc-dpapi-secret-999";
+    let upd_api = client
+        .call(
+            "config.update",
+            json!({
+                "arbiter": {
+                    "mode": "api",
+                    "api": {
+                        "provider": "openai_compat",
+                        "base_url": "https://api.example.invalid/v1",
+                        "model": "gpt-4o-mini",
+                        "api_key": secret
+                    },
+                    "timeout_sec": 12
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let upd_api_str = serde_json::to_string(&upd_api).unwrap();
+    assert!(!upd_api_str.contains(secret), "IPC config.update must never echo plaintext api_key");
+    assert!(upd_api["arbiter"].get("api_key").is_none());
+    assert_eq!(upd_api["arbiter"]["mode"], "api");
+    assert_eq!(upd_api["arbiter"]["has_api_key"], true);
+    assert_eq!(upd_api["arbiter"]["api"]["model"], "gpt-4o-mini");
+    assert_eq!(upd_api["arbiter"]["timeout_sec"], 12);
+
+    let cfg_get = client.call("config.get", Value::Null).await.unwrap();
+    let cfg_get_str = serde_json::to_string(&cfg_get).unwrap();
+    assert!(!cfg_get_str.contains(secret), "IPC config.get must never return plaintext api_key");
+    assert!(cfg_get["arbiter"].get("api_key").is_none());
+    assert_eq!(cfg_get["arbiter"]["has_api_key"], true);
+
+    let cfg_toml = std::fs::read_to_string(parley_home.join("config.toml")).unwrap_or_default();
+    assert!(!cfg_toml.contains(secret), "config.toml must never store plaintext api_key");
+
+    // 4. With arbiter enabled, rooms.create defaults to `auto` collab_mode; explicit override works too.
+    let room_auto = client
+        .call(
+            "rooms.create",
+            json!({
+                "title": "Auto Default Room",
+                "members": ["claude", "codex"]
+            }),
+        )
+        .await
+        .unwrap();
+    let auto_rid = room_auto["room"]["room_id"].as_str().unwrap().to_string();
+    assert_eq!(room_auto["room"]["collab_mode"], "auto");
+
+    let room_discuss = client
+        .call(
+            "rooms.update",
+            json!({
+                "room_id": auto_rid,
+                "collab_mode": "discuss"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(room_discuss["collab_mode"], "discuss");
+
+    let room_back_auto = client
+        .call(
+            "rooms.update",
+            json!({
+                "room_id": auto_rid,
+                "collab_mode": "auto"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(room_back_auto["collab_mode"], "auto");
+
+    // 5. Clear API key with empty string & switch to Local CLI arbiter.
+    let cleared = client
+        .call(
+            "config.update",
+            json!({
+                "arbiter": {
+                    "mode": "cli",
+                    "cli": {
+                        "vendor": "claude",
+                        "model": "haiku",
+                        "effort": "low"
+                    },
+                    "api": {
+                        "api_key": ""
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared["arbiter"]["mode"], "cli");
+    assert_eq!(cleared["arbiter"]["cli"]["vendor"], "claude");
+    assert_eq!(cleared["arbiter"]["cli"]["model"], "haiku");
+    assert_eq!(cleared["arbiter"]["cli"]["effort"], "low");
+    assert_eq!(cleared["arbiter"]["has_api_key"], false);
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_pipe_ipc_arbiter_vendor_and_provider_switch_resets_stale_defaults() {
+    use parley_core::{ArbiterApiProvider, ArbiterCliConfig, Vendor};
+
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    // 1. Switching CLI vendor without specifying model/effort resets to the target vendor's defaults
+    //    (never leaving Agy's `gemini-4-carbon-low` active on Claude, or Claude's `haiku` on Codex).
+    let claude_def = ArbiterCliConfig::default_for_vendor(Vendor::Claude);
+    let to_claude = client
+        .call(
+            "settings.update",
+            json!({
+                "arbiter": {
+                    "mode": "cli",
+                    "cli": { "vendor": "claude" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_claude["arbiter"]["cli"]["vendor"], "claude");
+    assert_eq!(to_claude["arbiter"]["cli"]["model"], claude_def.model);
+    assert_eq!(to_claude["arbiter"]["cli"]["effort"], claude_def.effort);
+
+    let codex_def = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+    let to_codex = client
+        .call(
+            "settings.update",
+            json!({
+                "arbiter": {
+                    "cli": { "vendor": "codex" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_codex["arbiter"]["cli"]["vendor"], "codex");
+    assert_eq!(to_codex["arbiter"]["cli"]["model"], codex_def.model);
+    assert_eq!(to_codex["arbiter"]["cli"]["effort"], codex_def.effort);
+
+    // Explicit model/effort overrides still apply when switching vendor.
+    let to_claude_explicit = client
+        .call(
+            "settings.update",
+            json!({
+                "arbiter": {
+                    "cli": { "vendor": "claude", "model": "sonnet", "effort": "medium" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_claude_explicit["arbiter"]["cli"]["vendor"], "claude");
+    assert_eq!(to_claude_explicit["arbiter"]["cli"]["model"], "sonnet");
+    assert_eq!(to_claude_explicit["arbiter"]["cli"]["effort"], "medium");
+
+    // 2. Switching External API provider without base_url/model resets stale OpenAI defaults
+    //    to the target provider's built-in endpoint and model.
+    let to_gemini = client
+        .call(
+            "settings.update",
+            json!({
+                "arbiter": {
+                    "mode": "api",
+                    "api": { "provider": "gemini" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_gemini["arbiter"]["api"]["provider"], "gemini");
+    assert_eq!(
+        to_gemini["arbiter"]["api"]["base_url"],
+        ArbiterApiProvider::Gemini.default_base_url()
+    );
+    assert_eq!(
+        to_gemini["arbiter"]["api"]["model"],
+        ArbiterApiProvider::Gemini.default_model()
+    );
+
+    let to_anthropic = client
+        .call(
+            "settings.update",
+            json!({
+                "arbiter": {
+                    "api": { "provider": "anthropic" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_anthropic["arbiter"]["api"]["provider"], "anthropic");
+    assert_eq!(
+        to_anthropic["arbiter"]["api"]["base_url"],
+        ArbiterApiProvider::Anthropic.default_base_url()
+    );
+    assert_eq!(
+        to_anthropic["arbiter"]["api"]["model"],
+        ArbiterApiProvider::Anthropic.default_model()
+    );
+
+    // Explicit custom endpoint/model still win on provider switch.
+    let to_custom = client
+        .call(
+            "settings.update",
+            json!({
+                "arbiter": {
+                    "api": {
+                        "provider": "openai_compat",
+                        "base_url": "https://proxy.example.invalid/v1",
+                        "model": "custom-arbiter-1"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_custom["arbiter"]["api"]["provider"], "openai_compat");
+    assert_eq!(
+        to_custom["arbiter"]["api"]["base_url"],
+        "https://proxy.example.invalid/v1"
+    );
+    assert_eq!(to_custom["arbiter"]["api"]["model"], "custom-arbiter-1");
+
+    // Verify config.toml persistence on reload.
+    let reloaded = ParleyConfig::new(parley_home);
+    assert_eq!(reloaded.arbiter.cli.vendor, Vendor::Claude);
+    assert_eq!(reloaded.arbiter.cli.model, "sonnet");
+    assert_eq!(reloaded.arbiter.api.provider, ArbiterApiProvider::OpenAiCompat);
+    assert_eq!(reloaded.arbiter.api.base_url, "https://proxy.example.invalid/v1");
+    assert_eq!(reloaded.arbiter.api.model, "custom-arbiter-1");
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}

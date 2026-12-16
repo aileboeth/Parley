@@ -3518,3 +3518,450 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
 
     runner.shutdown();
 }
+
+#[tokio::test]
+async fn claude_pty_arbiter_transport_uses_interactive_conpty_deny_all_guard_and_cleans_up_handles() {
+    use parley_core::arbiter::{ClaudeArbiterRequest, ClaudeArbiterTransport};
+    use parley_core::runners::claude_pty::{
+        ClaudePtyArbiterTransport, MAX_WORKER_PTY_SESSIONS, PTY_DENY_ALL_GUARD_MATCHER,
+    };
+
+    assert_eq!(MAX_WORKER_PTY_SESSIONS, 3);
+    assert_eq!(MAX_WORKER_PTY_SESSIONS + 1, MAX_LIVE_PTY_SESSIONS);
+
+    let tmp = TempDir::new().unwrap();
+    let scratch = tmp.path().join("arbiter_scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mock_cmd = write_mock_cli(tmp.path());
+    let cfg = make_pty_config(tmp.path());
+    let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+
+    let transport = ClaudePtyArbiterTransport::with_pool_options(
+        shared_cfg,
+        ClaudePtyPoolOptions {
+            binary_override: Some(mock_cmd),
+            startup_timeout: Duration::from_secs(10),
+            max_live_sessions: 99, // must clamp internally to 1!
+            ..Default::default()
+        },
+    );
+
+    let reply = transport
+        .run_arbiter_turn(ClaudeArbiterRequest {
+            system_prompt: "You are a zero-tool JSON arbiter.".to_string(),
+            user_prompt: "SCENARIO:CHECK_HOOKS".to_string(),
+            model: "haiku".to_string(),
+            effort: "low".to_string(),
+            timeout: Duration::from_secs(15),
+            scratch_dir: scratch.clone(),
+            cancel: None,
+        })
+        .await
+        .expect("interactive ConPTY Claude arbiter turn must succeed");
+
+    // 1. Verify interactive ConPTY (NEVER `-p`), `--setting-sources ""`, `--tools ""`,
+    //    AND fail-closed deny-all PreToolUse guard (`deny_all` mode denies EVERY tool).
+    let hook_report: Value = serde_json::from_str(reply.trim())
+        .unwrap_or_else(|e| panic!("expected JSON hook report from mock PTY ({e}): {reply}"));
+    for tool_key in [
+        "edit",
+        "ask_user",
+        "mcp_store",
+        "mcp_search",
+        "bash_rm",
+        "bash_cargo",
+        "bash_push",
+    ] {
+        assert_eq!(
+            hook_report[tool_key]["decision"], "deny",
+            "zero-tool Claude arbiter MUST deny `{tool_key}` in deny_all mode: {hook_report}"
+        );
+    }
+
+    // Inspect mock trace file written under isolated claude_home to confirm zero `-p` flag &
+    // exact zero-tool CLI flags + `PTY_DENY_ALL_GUARD_MATCHER`.
+    let trace_file = std::fs::read_dir(cfg.claude_home())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("mock-trace-") && n.ends_with(".jsonl"))
+        })
+        .expect("mock trace file must exist");
+    let traces: Vec<Value> = std::fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let boot = traces
+        .iter()
+        .find(|v| v["event"] == "startup")
+        .expect("startup trace");
+    let argv: Vec<String> = boot["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !argv.iter().any(|a| a == "-p" || a == "--print"),
+        "Claude arbiter MUST NEVER invoke headless `-p`: {argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()),
+        "Claude arbiter must pass `--tools \"\"`: {argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w[0] == "--setting-sources" && w[1].is_empty()),
+        "Claude arbiter must pass `--setting-sources \"\"`: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "--strict-mcp-config"),
+        "Claude arbiter must pass `--strict-mcp-config`: {argv:?}"
+    );
+    assert_eq!(PTY_DENY_ALL_GUARD_MATCHER, ".*");
+
+    // 2. Pool must be empty after ephemeral arbiter turn AND `scratch` must be removable
+    //    immediately on Windows (proving zero leaked ConPTY process handles!).
+    assert!(
+        transport.active_snapshots().is_empty(),
+        "ephemeral arbiter ConPTY session must close cleanly after turn"
+    );
+    std::fs::remove_dir_all(&scratch)
+        .expect("scratch_dir must be cleanly removable on Windows with no lingering ConPTY CWD handle");
+
+    // 3. Early-exit / failed turn (e.g. startup blocking dialog -> `Ok(TurnResult)` with empty
+    //    `session_id` or error) must ALSO unconditionally shut down the 1-slot arbiter pool so
+    //    no Windows ConPTY CWD handle lingers on `scratch_fail`.
+    let scratch_fail = tmp.path().join("arbiter_scratch_fail");
+    std::fs::create_dir_all(&scratch_fail).unwrap();
+    std::fs::write(scratch_fail.join(".mock-dialog"), "trust").unwrap();
+    let fail_res = transport
+        .run_arbiter_turn(ClaudeArbiterRequest {
+            system_prompt: "You are a zero-tool JSON arbiter.".to_string(),
+            user_prompt: "SCENARIO:CHECK_HOOKS".to_string(),
+            model: "haiku".to_string(),
+            effort: "low".to_string(),
+            timeout: Duration::from_secs(10),
+            scratch_dir: scratch_fail.clone(),
+            cancel: None,
+        })
+        .await;
+    assert!(
+        fail_res.is_err(),
+        "blocking startup dialog must fail arbiter turn cleanly: {fail_res:?}"
+    );
+    assert!(
+        transport.active_snapshots().is_empty(),
+        "ephemeral arbiter ConPTY pool must be empty after early-exit / failed turn"
+    );
+    std::fs::remove_dir_all(&scratch_fail).expect(
+        "failed arbiter scratch_dir must be cleanly removable on Windows with no lingering ConPTY CWD handle",
+    );
+    transport.shutdown();
+}
+
+#[test]
+fn claude_pty_pool_concurrent_spawns_enforce_max_cap_under_toctou() {
+    use parley_core::runners::claude_pty::ClaudePtyPool;
+    use std::sync::Barrier;
+
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("ws_cap");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mock_cmd = write_mock_cli(tmp.path());
+    let cfg = make_pty_config(tmp.path());
+
+    let pool = Arc::new(ClaudePtyPool::with_options(ClaudePtyPoolOptions {
+        binary_override: Some(mock_cmd),
+        max_live_sessions: 3,
+        startup_timeout: Duration::from_secs(12),
+        ..Default::default()
+    }));
+
+    // Seed 2 warm idle sessions (`map.len() == 2 < 3`).
+    let mut idle_sids = Vec::new();
+    for i in 0..2 {
+        let res = pool
+            .run_turn(
+                &cfg,
+                &make_turn_req(
+                    &workspace,
+                    tmp.path().join(format!("idle_{i}.jsonl")),
+                    "",
+                    &format!("warm idle {i}"),
+                ),
+            )
+            .unwrap();
+        assert!(res.ok, "idle seed {i} failed: {}", res.error);
+        idle_sids.push(res.session_id);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(pool.active_snapshots().len(), 2);
+
+    // Launch 3 concurrent new-session turns simultaneously (all 3 miss the pool while 2 idle
+    // sessions exist). `in_flight_spawns` + post-insert LRU eviction must evict BOTH idle
+    // sessions and strictly enforce `<= 3` live sessions in the pool (never 5!).
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for i in 0..3 {
+        let p = pool.clone();
+        let c = cfg.clone();
+        let ws = workspace.clone();
+        let log = tmp.path().join(format!("conc_{i}.jsonl"));
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let res = p
+                .run_turn(&c, &make_turn_req(&ws, log, "", &format!("concurrent {i}")))
+                .unwrap();
+            assert!(res.ok, "concurrent spawn {i} failed: {}", res.error);
+            res.session_id
+        }));
+    }
+
+    let new_sids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let snaps = pool.active_snapshots();
+    assert!(
+        snaps.len() <= 3,
+        "concurrent spawns must NEVER exceed max_live_sessions=3 (got {}: {:?})",
+        snaps.len(),
+        snaps.iter().map(|s| &s.session_id).collect::<Vec<_>>()
+    );
+    for old_sid in &idle_sids {
+        assert!(
+            !snaps.iter().any(|s| &s.session_id == old_sid),
+            "idle session `{old_sid}` should have been evicted by 3 concurrent misses"
+        );
+    }
+    for sid in &new_sids {
+        assert!(
+            snaps.iter().any(|s| &s.session_id == sid),
+            "new concurrent session `{sid}` should be live in pool"
+        );
+    }
+    pool.shutdown_all();
+}
+
+#[test]
+fn claude_pty_deny_all_static_guards_fail_closed_without_state_file() {
+    use parley_core::runners::claude_pty::{
+        PTY_DENY_ALL_GUARD_JS, PTY_DENY_ALL_GUARD_PS1, PTY_DENY_ALL_GUARD_PY,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let missing_state = tmp.path().join("does-not-exist-mode.json");
+    let payloads = [
+        r#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#,
+        r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#,
+        r#"{"tool_name":"mcp__memory__search","tool_input":{}}"#,
+        "{malformed-json",
+    ];
+
+    let assert_deny = |runtime: &str, out: &std::process::Output, stdin: &str| {
+        assert!(
+            out.status.success(),
+            "{runtime} deny-all guard failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!("{runtime} deny-all guard did not output JSON ({e}): stdout={stdout:?}")
+        });
+        assert_eq!(
+            parsed["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{runtime} deny-all guard MUST fail closed even without state file (stdin={stdin}): {parsed}"
+        );
+    };
+
+    // 1. Node.js
+    if let Ok(node_bin) = which::which("node") {
+        let script = tmp.path().join("deny-all.js");
+        std::fs::write(&script, PTY_DENY_ALL_GUARD_JS).unwrap();
+        for stdin in payloads {
+            let mut child = std::process::Command::new(&node_bin)
+                .arg(&script)
+                .arg(&missing_state)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(stdin.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert_deny("node", &out, stdin);
+        }
+    }
+
+    // 2. Python
+    if let Some(py_bin) = ["python3", "python"].into_iter().find_map(|b| {
+        which::which(b).ok().filter(|p| {
+            !p.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("windowsapps")
+        })
+    }) {
+        let script = tmp.path().join("deny-all.py");
+        std::fs::write(&script, PTY_DENY_ALL_GUARD_PY).unwrap();
+        for stdin in payloads {
+            let mut child = std::process::Command::new(&py_bin)
+                .arg(&script)
+                .arg(&missing_state)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(stdin.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert_deny("python", &out, stdin);
+        }
+    }
+
+    // 3. Windows PowerShell
+    #[cfg(windows)]
+    {
+        let script = tmp.path().join("deny-all.ps1");
+        std::fs::write(&script, PTY_DENY_ALL_GUARD_PS1).unwrap();
+        for stdin in payloads {
+            let mut child = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script)
+                .arg(&missing_state)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(stdin.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert_deny("powershell", &out, stdin);
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_pty_arbiter_transport_caps_startup_timeout_and_skips_graceful_cancel() {
+    use parley_core::arbiter::{ClaudeArbiterRequest, ClaudeArbiterTransport};
+    use parley_core::runners::claude_pty::ClaudePtyArbiterTransport;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_pty_config(tmp.path());
+    let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+
+    // Part A: External `req.cancel` on a hanging ephemeral arbiter turn skips 5s Esc+Ctrl+C
+    // graceful cancel and force-terminates directly (< 2.5s), removing empty project slug dirs.
+    let mock_cmd = write_mock_cli(tmp.path());
+    let scratch_cancel = tmp.path().join("arbiter_cancel");
+    std::fs::create_dir_all(&scratch_cancel).unwrap();
+    let transport_a = ClaudePtyArbiterTransport::with_pool_options(
+        shared_cfg.clone(),
+        ClaudePtyPoolOptions {
+            binary_override: Some(mock_cmd),
+            startup_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    );
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cf_bg = cancel_flag.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cf_bg.store(true, Ordering::SeqCst);
+    });
+    let cancel_started = Instant::now();
+    let cancel_res = transport_a
+        .run_arbiter_turn(ClaudeArbiterRequest {
+            system_prompt: "arbiter".to_string(),
+            user_prompt: "SCENARIO:HANG_FOREVER".to_string(),
+            model: "haiku".to_string(),
+            effort: "low".to_string(),
+            timeout: Duration::from_secs(15),
+            scratch_dir: scratch_cancel.clone(),
+            cancel: Some(cancel_flag),
+        })
+        .await;
+    assert!(cancel_res.is_err(), "cancelled arbiter turn must fail");
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(4),
+        "ephemeral arbiter cancel must skip 5s Esc+Ctrl+C graceful cancel (elapsed={:?})",
+        cancel_started.elapsed()
+    );
+    std::fs::remove_dir_all(&scratch_cancel).expect("scratch_cancel removable after force-kill");
+    transport_a.shutdown();
+
+    // Part B: `startup_timeout` (25s default) is capped by `req.timeout` (2s) so an arbiter
+    // process that never reaches prompt-ready fails within ~2s instead of 25s.
+    let hang_boot_script = tmp.path().join("mock_hang_boot.js");
+    std::fs::write(
+        &hang_boot_script,
+        "process.stdout.write('booting without prompt...\\r\\n'); setInterval(() => {}, 1000);\n",
+    )
+    .unwrap();
+    let node_bin = which::which("node").expect("node must exist on PATH for mock CLI");
+    let scratch_boot = tmp.path().join("arbiter_boot_timeout");
+    std::fs::create_dir_all(&scratch_boot).unwrap();
+    let transport_b = ClaudePtyArbiterTransport::with_pool_options(
+        shared_cfg,
+        ClaudePtyPoolOptions {
+            binary_override: Some(vec![
+                node_bin.to_string_lossy().to_string(),
+                hang_boot_script.to_string_lossy().to_string(),
+            ]),
+            startup_timeout: Duration::from_secs(25),
+            ..Default::default()
+        },
+    );
+    let boot_started = Instant::now();
+    let boot_res = transport_b
+        .run_arbiter_turn(ClaudeArbiterRequest {
+            system_prompt: "arbiter".to_string(),
+            user_prompt: "hello".to_string(),
+            model: "haiku".to_string(),
+            effort: "low".to_string(),
+            timeout: Duration::from_secs(2),
+            scratch_dir: scratch_boot.clone(),
+            cancel: None,
+        })
+        .await;
+    assert!(boot_res.is_err(), "hung boot must time out");
+    assert!(
+        boot_started.elapsed() < Duration::from_secs(6),
+        "arbiter startup_timeout must be capped by req.timeout=2s, not 25s (elapsed={:?})",
+        boot_started.elapsed()
+    );
+    std::fs::remove_dir_all(&scratch_boot).expect("scratch_boot removable after timeout");
+    transport_b.shutdown();
+}
