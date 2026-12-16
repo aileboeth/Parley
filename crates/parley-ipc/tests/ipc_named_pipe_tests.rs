@@ -1022,6 +1022,7 @@ async fn named_pipe_ipc_wave1b_models_pagination_message_delete_stop_and_file_an
                 reply_to_msg_id: reply_to,
                 auto_round: 0,
                 attachment: None,
+                images: Vec::new(),
             })
             .unwrap();
         msg_ids.push(m.msg_id);
@@ -1426,6 +1427,57 @@ async fn named_pipe_ipc_arbiter_vendor_and_provider_switch_resets_stale_defaults
     assert_eq!(reloaded.arbiter.api.provider, ArbiterApiProvider::OpenAiCompat);
     assert_eq!(reloaded.arbiter.api.base_url, "https://proxy.example.invalid/v1");
     assert_eq!(reloaded.arbiter.api.model, "custom-arbiter-1");
+
+    server.shutdown().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_pipe_ipc_skills_list_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let parley_home = tmp.path().join("parley-home");
+    let repo_dir = tmp.path().join("skills-repo");
+    std::fs::create_dir_all(repo_dir.join(".claude").join("skills").join("ipc-demo")).unwrap();
+    std::fs::write(
+        repo_dir
+            .join(".claude")
+            .join("skills")
+            .join("ipc-demo")
+            .join("SKILL.md"),
+        "---\nname: ipc-demo\ndescription: IPC demo project skill\n---\nDo IPC demo\n",
+    )
+    .unwrap();
+
+    let engine = ParleyEngine::open(ParleyConfig::new(parley_home.clone())).unwrap();
+    let pipe = pipe_name_for_home(&parley_home);
+    let server = start_named_pipe_server(engine.clone(), pipe.clone()).unwrap();
+    let client = IpcClient::new(pipe);
+
+    let created = client
+        .call(
+            "rooms.create",
+            json!({
+                "title": "IPC Skills Room",
+                "repo_path": repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .unwrap();
+    let rid = created["room"]["room_id"].as_str().unwrap().to_string();
+
+    for method in ["skills.list", "rooms.skills.list"] {
+        let res = client
+            .call(method, json!({ "room_id": rid, "refresh": true }))
+            .await
+            .unwrap();
+        let skills = res["skills"].as_array().expect("skills array");
+        assert!(
+            skills
+                .iter()
+                .any(|s| s["name"] == "ipc-demo" && s["is_project_local"] == true),
+            "{method} response missing project-local ipc-demo skill: {res}"
+        );
+    }
 
     server.shutdown().await;
     engine.shutdown().await;

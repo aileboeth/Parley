@@ -4,14 +4,16 @@
 //! removable file chips, and the diff / file preview / terminal drawers.
 
 use gpui::{
-    div, list, point, prelude::*, px, relative, AnimationExt, AnyElement, BoxShadow,
-    ClipboardItem, Context, Div, ElementId, Focusable, FollowMode, FontWeight, MouseButton,
-    SharedString, SpringAnimation, SpringConfig, Stateful, Window,
+    div, img, list, point, prelude::*, px, relative, AnimationExt, AnyElement, BoxShadow,
+    ClipboardItem, Context, Div, ElementId, ExternalPaths, Focusable, FollowMode, FontWeight,
+    MouseButton, ObjectFit, SharedString, SpringAnimation, SpringConfig, Stateful, StyledText,
+    Window,
 };
 use parley_core::{
-    BrokenSlotInfo, DeleteMessageScope, PausedGitOp, RoomCollabMode, RoomMessageStatus, RoomSender,
-    RoomStepRecord, RoomWorkspaceHealth, SendRoomMessageRequest, SlotRecoveryResult,
-    UpdateRoomRequest, Vendor, VendorModelCatalog, VendorModelOption,
+    BrokenSlotInfo, DeleteMessageScope, PausedGitOp, RoomCollabMode, RoomImageAttachment,
+    RoomMessageStatus, RoomSender, RoomStepRecord, RoomWorkspaceHealth, SendRoomMessageRequest,
+    SlotRecoveryResult, UpdateRoomRequest, Vendor, VendorModelCatalog, VendorModelOption,
+    MAX_IMAGES_PER_MESSAGE,
 };
 
 use super::components::{
@@ -26,10 +28,13 @@ use super::room_modal::{
     model_button_label, resolve_member_model_effort, sanitize_effort_for_model,
     supported_efforts_for_model,
 };
+use super::selectable_text::{BlockKey, ChatSelectionHost, SelectableText};
 use super::settings::{default_login_cmd, SettingsTab};
 use super::terminal;
 use super::theme::{self, c};
-use super::{AutoState, ChatMsg, Completion, Load, RenameTarget, RoomView, Workbench};
+use super::{
+    AutoState, ChatMsg, Completion, ImagePreviewItem, Load, RenameTarget, RoomView, Workbench,
+};
 
 /// Width of the message column.
 pub(crate) const COL: f32 = 780.;
@@ -123,6 +128,7 @@ fn step_icon(kind: &str) -> &'static str {
         "thinking" => "brain",
         "tool" => "wrench",
         "command" => "term",
+        "skill" => "package",
         _ => "list",
     }
 }
@@ -161,12 +167,32 @@ impl Workbench {
     pub(crate) fn render_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut stage = div().flex_1().min_w(px(0.)).h_full().relative().flex().flex_col();
         if self.room.is_some() {
+            let archived = self.room.as_ref().is_some_and(|rv| rv.room.archived);
             let mut chat_col = div()
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
                 .flex()
-                .flex_col();
+                .flex_col()
+                .when(!archived, |d| {
+                    d.drag_over::<ExternalPaths>(|style, paths, _, _| {
+                        if paths
+                            .paths()
+                            .iter()
+                            .any(|p| parley_core::is_supported_image_extension(p))
+                        {
+                            style
+                                .border_2()
+                                .border_color(c(theme::p().FOCUS_BORDER))
+                                .bg(c(theme::p().BLUE_TINT))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(|wb, paths: &ExternalPaths, _, cx| {
+                        wb.stage_local_image_paths(paths.paths().to_vec(), cx);
+                    }))
+                });
             if let Some(banner) = self.render_workspace_health_banner(cx) {
                 chat_col = chat_col.child(banner);
             }
@@ -1625,6 +1651,7 @@ impl Workbench {
                             allow_write: pause.write,
                             reply_to_msg_id: None,
                             files: Vec::new(),
+                            images: Vec::new(),
                             timeout_sec: None,
                             collab_mode: Some(if pause.write {
                                 RoomCollabMode::SequentialDev
@@ -1718,6 +1745,7 @@ impl Workbench {
                             allow_write: pause.write,
                             reply_to_msg_id: None,
                             files: Vec::new(),
+                            images: Vec::new(),
                             timeout_sec: None,
                             collab_mode: Some(if pause.write {
                                 RoomCollabMode::SequentialDev
@@ -1982,12 +2010,16 @@ impl Workbench {
             .flex_1()
             .min_h(px(0.))
             .relative()
-            .child(list(state.clone(), cx.processor(|wb, ix: usize, window, cx| wb.render_item(ix, window, cx))).size_full())
+            .child(ChatSelectionHost::new(
+                self.chat_selection.clone(),
+                list(state.clone(), cx.processor(|wb, ix: usize, window, cx| wb.render_item(ix, window, cx))).size_full(),
+            ))
             .when(away, |d| {
                 d.child(
                     div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
                         div()
                             .id("jump-latest")
+                            .occlude()
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -2200,7 +2232,9 @@ impl Workbench {
         let vendor = m.vendor();
         let active = rec.status.is_active();
         let highlighted = self.highlighted_msg.map(|(mid, _)| mid) == Some(id);
-        let md_callbacks = self.markdown_callbacks(cx);
+        let md_callbacks = self
+            .markdown_callbacks(cx)
+            .with_selection(self.chat_selection.clone(), id);
 
         // Compact visual dividers for `/clear` and discarded changes, and collapsible system
         // cards for `fork_summary`.
@@ -2446,19 +2480,22 @@ impl Workbench {
                             .child(if deleting { l.t("删除中…", "Deleting…") } else { l.t("确认删除本轮", "Delete turn") }),
                     );
             } else {
+                let has_copy_text = !copy_text.trim().is_empty();
                 user_acts = user_acts
-                    .child(
-                        small_btn("copy-own", true)
-                            .h(px(22.))
-                            .px(px(6.))
-                            .tooltip(tip(l.t("复制", "Copy")))
-                            .on_click(cx.listener(move |wb, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                                wb.mark_copied(copy_key.clone(), cx);
-                            }))
-                            .child(icon(if copied { "check" } else { "copy" }, 12., if copied { theme::p().GREEN_INK } else { theme::p().ICON }))
-                            .when(copied, |d| d.child(l.t("已复制", "Copied"))),
-                    )
+                    .when(has_copy_text, |d| {
+                        d.child(
+                            small_btn("copy-own", true)
+                                .h(px(22.))
+                                .px(px(6.))
+                                .tooltip(tip(l.t("复制", "Copy")))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                    wb.mark_copied(copy_key.clone(), cx);
+                                }))
+                                .child(icon(if copied { "check" } else { "copy" }, 12., if copied { theme::p().GREEN_INK } else { theme::p().ICON }))
+                                .when(copied, |d| d.child(l.t("已复制", "Copied"))),
+                        )
+                    })
                     .when(!archived && !turn_active, |d| {
                         d.child(
                             small_btn("edit-resend", true)
@@ -2512,7 +2549,9 @@ impl Workbench {
                 .child(div().flex_none().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(meta))
                 .child(div().flex_none().text_size(px(theme::p().TEXT_MD)).font_weight(FontWeight::SEMIBOLD).child(l.t("你", "You")));
 
-            let bubble = div()
+            let has_images = !rec.images.is_empty();
+            let has_text = !m.text().trim().is_empty();
+            let mut bubble = div()
                 .flex()
                 .flex_col()
                 .min_w(px(0.))
@@ -2527,8 +2566,14 @@ impl Workbench {
                 .font_family(theme::p().FONT_UI)
                 .text_size(px(14.))
                 .line_height(px(22.))
-                .text_color(c(theme::p().USER_BUBBLE_TEXT))
-                .child(markdown::render_markdown_with_callbacks(&m.blocks(), l, md_callbacks));
+                .text_color(c(theme::p().USER_BUBBLE_TEXT));
+            if has_images {
+                let imgs_el = self.render_message_images(id, &rv.room.room_id, &rec.images, cx);
+                bubble = bubble.child(if has_text { imgs_el.mb(px(6.)) } else { imgs_el });
+            }
+            if has_text || !has_images {
+                bubble = bubble.child(markdown::render_markdown_with_callbacks(&m.blocks(), l, md_callbacks));
+            }
 
             // Always-accessible Gemini-style rewind hook (`↩`) sitting right beside the user bubble.
             let rewind_hook = (!archived && !room_busy && !confirming_rewind).then(|| {
@@ -2736,7 +2781,21 @@ impl Workbench {
             body = body.child(div().mt(px(3.)).text_color(c(theme::p().FAINT)).child(l.t("（没有文字回复）", "(no text reply)")));
         }
         if rec.status == RoomMessageStatus::Error && !rec.error.trim().is_empty() {
-            body = body.child(div().mt(px(6.)).child(callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(rec.error.clone()))));
+            let err_text = rec.error.clone();
+            body = body.child(div().mt(px(6.)).child(callout(
+                Tone::Danger,
+                div()
+                    .text_size(px(theme::p().TEXT_SM))
+                    .child(SelectableText::new(
+                        BlockKey {
+                            msg_id: id,
+                            block_ix: 1_000_000,
+                        },
+                        StyledText::new(err_text.clone()),
+                        err_text.into(),
+                        self.chat_selection.clone(),
+                    )),
+            )));
         }
         if rec.attachment.is_some() {
             body = body.child(self.render_card(m, rv, cx));
@@ -3019,6 +3078,37 @@ impl Workbench {
                     .child(icon("at-sign", 14., theme::p().ICON))
                     .child(l.t("提及", "Mention")),
             );
+        let draft_img_count = self.current_draft_images().len();
+        let can_add_img = !archived && draft_img_count < MAX_IMAGES_PER_MESSAGE;
+        toolbar = toolbar.child(
+            small_btn("composer-attach-image", true)
+                .text_size(px(12.5))
+                .when(!can_add_img, |d| d.opacity(0.45).cursor_default())
+                .tooltip(tip(if draft_img_count >= MAX_IMAGES_PER_MESSAGE {
+                    match l {
+                        Lang::Zh => format!("最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片"),
+                        Lang::En => format!("Up to {MAX_IMAGES_PER_MESSAGE} images per message"),
+                    }
+                } else {
+                    l.t(
+                        "添加图片（支持 Ctrl+V 粘贴或拖入窗口）",
+                        "Attach images (also supports Ctrl+V paste or drag & drop)",
+                    )
+                    .to_string()
+                }))
+                .when(can_add_img, |d| {
+                    d.on_click(cx.listener(|wb, _, _, cx| wb.pick_draft_images(cx)))
+                })
+                .child(icon("image", 14., theme::p().ICON))
+                .child(if draft_img_count > 0 {
+                    match l {
+                        Lang::Zh => format!("图片 {draft_img_count}/{MAX_IMAGES_PER_MESSAGE}"),
+                        Lang::En => format!("Image {draft_img_count}/{MAX_IMAGES_PER_MESSAGE}"),
+                    }
+                } else {
+                    l.t("图片", "Image").to_string()
+                }),
+        );
 
         // Collaboration mode selector pill (`自动（裁判）` / `并行讨论` / `并行开发` / `顺序接力`).
         let cfg_snap = Self::engine(cx).config_snapshot();
@@ -3371,10 +3461,28 @@ impl Workbench {
         } else {
             None
         };
-        let can_send = !empty && !archived && (is_slash_cmd || !targets.is_empty());
+        let wide_hint = window.viewport_size().width >= px(1020.);
+        let can_send = (!empty || draft_img_count > 0) && !archived && (is_slash_cmd || !targets.is_empty());
         toolbar = toolbar
             .child(div().flex_1())
-            .child(div().flex().flex_none().items_center().gap(px(4.)).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).child(kbd("Ctrl")).child(kbd("Enter")).child(l.t("发送", "send")))
+            .child(
+                div()
+                    .id("composer-send-hint")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().FAINT))
+                    .tooltip(tip(composer_hint_tooltip(l)))
+                    .child(kbd("Enter"))
+                    .child(l.t("发送", "send"))
+                    .when(wide_hint, |d| {
+                        d.child("·")
+                            .child(kbd("Shift+Enter"))
+                            .child(l.t("换行", "newline"))
+                    }),
+            )
             .child(
                 div()
                     .id("send")
@@ -3386,6 +3494,7 @@ impl Workbench {
                     .justify_center()
                     .rounded(px(theme::p().R_CONTROL))
                     .bg(c(if can_send { theme::p().SEND } else { theme::p().SWITCH_OFF }))
+                    .tooltip(tip(l.t("发送（Enter）", "Send (Enter)")))
                     .when(can_send, |d| d.cursor_pointer().hover(|s| s.bg(c(theme::p().SEND_HOVER))).on_click(cx.listener(|wb, _, _, cx| wb.send(cx))))
                     .child(icon("send", 15., theme::p().ON_INK)),
             );
@@ -3443,6 +3552,7 @@ impl Workbench {
                     )
             });
 
+        let draft_image_strip = self.render_draft_image_strip(&rv.room.room_id, cx);
         let input_box = div()
             .relative()
             .w_full()
@@ -3453,6 +3563,7 @@ impl Workbench {
             .bg(c(theme::p().CARD_BG))
             .shadow(shadow)
             .when_some(pending_edit_banner, |d, b| d.child(b))
+            .when_some(draft_image_strip, |d, strip| d.child(strip))
             .child(
                 div()
                     .id("composer-text")
@@ -3494,9 +3605,9 @@ impl Workbench {
         let l = self.lang;
         let m = self.mention.as_ref()?;
         let has_member = m.items.iter().any(|i| matches!(i, Completion::Member(_)));
-        let has_slash = m.items.iter().any(|i| matches!(i, Completion::Slash(_, _)));
+        let has_slash = m.items.iter().any(|i| matches!(i, Completion::Slash { .. }));
         let mut card = div()
-            .w(px(360.))
+            .w(px(if has_slash { 480. } else { 360. }))
             .p(px(5.))
             .rounded(px(theme::p().R_CARD + 2.))
             .bg(c(theme::p().CARD_BG))
@@ -3506,17 +3617,32 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(1.));
-        if has_slash {
-            card = card.child(div().px(px(8.)).py(px(4.)).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(l.t("快捷命令", "Slash commands")));
-        } else if has_member {
-            card = card.child(div().px(px(8.)).py(px(4.)).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(l.t("提到成员 · 只让被 @ 的人回复", "Mention · only those you @ reply")));
+        if !has_slash && has_member {
+            card = card.child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().FAINT))
+                    .child(l.t("提到成员 · 只让被 @ 的人回复", "Mention · only those you @ reply")),
+            );
         }
+        let mut list_box = div()
+            .id("mention-pop-list")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .track_scroll(&m.scroll)
+            .flex()
+            .flex_col()
+            .gap(px(1.));
         let mut files_header = false;
+        let mut prev_slash_section: Option<u8> = None;
         for (ix, item) in m.items.iter().enumerate() {
             if matches!(item, Completion::File(_)) && !files_header {
                 files_header = true;
-                card = card.child(
+                list_box = list_box.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(8.))
                         .pt(px(if has_member { 6. } else { 4. }))
                         .pb(px(4.))
@@ -3526,13 +3652,44 @@ impl Workbench {
                         .child(l.t("引用仓库里的文件", "Reference a repository file")),
                 );
             }
+            if let Completion::Slash { is_builtin, is_project, .. } = item {
+                let sec = if *is_builtin {
+                    0
+                } else if *is_project {
+                    1
+                } else {
+                    2
+                };
+                if prev_slash_section != Some(sec) {
+                    let has_prev = prev_slash_section.is_some();
+                    prev_slash_section = Some(sec);
+                    let hdr = match sec {
+                        0 => l.t("内置命令", "Built-in commands"),
+                        1 => l.t("项目技能", "Project skills"),
+                        _ => l.t("技能与插件", "Skills & plugins"),
+                    };
+                    list_box = list_box.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .pt(px(if has_prev { 6. } else { 4. }))
+                            .pb(px(3.))
+                            .when(has_prev, |d| d.mt(px(3.)).border_t_1().border_color(c(theme::p().BORDER)))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().FAINT))
+                            .child(hdr),
+                    );
+                }
+            }
             let on = ix == m.sel;
             let row = div()
                 .id(("mention", ix))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .h(px(32.))
+                .when(!has_slash, |d| d.h(px(32.)))
+                .when(has_slash, |d| d.min_h(px(32.)).py(px(4.)))
                 .px(px(8.))
                 .rounded(px(theme::p().R_CONTROL))
                 .cursor_pointer()
@@ -3559,14 +3716,101 @@ impl Workbench {
                         .child(div().flex_none().max_w(px(150.)).truncate().child(name))
                         .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(dir))
                 }
-                Completion::Slash(cmd, desc) => row
-                    .child(div().w(px(20.)).flex().justify_center().child(icon("rotate-ccw", 13., theme::p().ICON)))
-                    .child(div().flex_none().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).child(*cmd))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child(*desc)),
+                Completion::Slash {
+                    cmd,
+                    desc,
+                    arg_hint,
+                    origin_badge,
+                    scope_badge,
+                    has_hooks,
+                    is_builtin,
+                    is_project,
+                    ..
+                } => {
+                    let top_line = div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::p().FONT_MONO)
+                                .text_size(px(theme::p().TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(theme::p().TEXT))
+                                .child(cmd.clone()),
+                        )
+                        .when_some(arg_hint.clone(), |d, hint| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .font_family(theme::p().FONT_MONO)
+                                    .text_size(px(theme::p().TEXT_XS))
+                                    .text_color(c(theme::p().FAINT))
+                                    .child(hint),
+                            )
+                        })
+                        .when(arg_hint.is_none(), |d| d.child(div().flex_1()))
+                        .when(*has_hooks, |d| {
+                            d.child(tag(None, "hook", theme::p().AMBER_TINT, theme::p().AMBER_INK))
+                        })
+                        .when(!*is_builtin, |d| {
+                            d.when_some(scope_badge.clone(), |d, scope| {
+                                let (bg, fg) = if *is_project {
+                                    (theme::p().BLUE_TINT, theme::p().BLUE_INK)
+                                } else {
+                                    (theme::p().SUBTLE, theme::p().MUTED)
+                                };
+                                d.child(tag(None, scope, bg, fg))
+                            })
+                        })
+                        .when_some(origin_badge.clone(), |d, origin| {
+                            d.child(tag(None, origin, theme::p().SEGMENT_BG, theme::p().TEXT_2))
+                        });
+                    let mut col = div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(top_line);
+                    if !desc.trim().is_empty() {
+                        col = col.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(theme::p().TEXT_XS))
+                                .text_color(c(theme::p().FAINT))
+                                .child(desc.clone()),
+                        );
+                    }
+                    let icon_name = if *is_builtin { "rotate-ccw" } else { "package" };
+                    let icon_col = if *is_project {
+                        theme::p().BLUE_INK
+                    } else {
+                        theme::p().ICON
+                    };
+                    row.items_start()
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .pt(px(2.))
+                                .flex()
+                                .flex_none()
+                                .justify_center()
+                                .child(icon(icon_name, 13., icon_col)),
+                        )
+                        .child(col)
+                }
             };
-            card = card.child(row);
+            list_box = list_box.child(row);
         }
-        card = card.child(
+        card = card.child(list_box).child(
             div()
                 .mt(px(3.))
                 .px(px(8.))
@@ -3577,7 +3821,10 @@ impl Workbench {
                 .text_size(px(theme::p().TEXT_XS))
                 .text_color(c(theme::p().FAINT))
                 .child(if has_slash {
-                    l.t("↑↓ 选择 · Enter 或 Tab 补全命令", "↑↓ choose · Enter or Tab to complete")
+                    l.t(
+                        "↑↓ 选择 · Enter 或 Tab 补全 · 支持 @成员 /技能",
+                        "↑↓ choose · Enter or Tab to complete · supports @member /skill",
+                    )
                 } else {
                     l.t("↑↓ 选择 · Enter 或 Tab 确认 · 不写 @ 就是全部成员一起回复", "↑↓ choose · Enter or Tab to pick · no @ means everyone replies")
                 }),
@@ -3590,6 +3837,339 @@ impl Workbench {
                 .bottom(relative(1.))
                 .pb(px(6.))
                 .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    // --- image rendering & lightbox modal ---
+
+    fn render_message_images(
+        &self,
+        msg_id: i64,
+        room_id: &str,
+        images: &[RoomImageAttachment],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let l = self.lang;
+        let resolved: Vec<(Option<std::path::PathBuf>, &RoomImageAttachment)> = images
+            .iter()
+            .map(|att| (self.resolve_message_image_path(room_id, att, cx), att))
+            .collect();
+        let preview_items: Vec<ImagePreviewItem> = resolved
+            .iter()
+            .filter_map(|(path_opt, att)| {
+                let path = path_opt.clone()?;
+                Some(ImagePreviewItem {
+                    path,
+                    filename: att.filename.clone(),
+                    width: att.width,
+                    height: att.height,
+                    size_bytes: att.size_bytes,
+                    msg_id: Some(msg_id),
+                })
+            })
+            .collect();
+
+        let single = images.len() == 1;
+        let mut grid = if single {
+            div().flex().items_start()
+        } else {
+            div().flex().flex_wrap().gap(px(6.)).max_w(px(364.))
+        };
+
+        let mut valid_ix = 0usize;
+        for (ix, (path_opt, att)) in resolved.into_iter().enumerate() {
+            let (w, h) = if single {
+                single_image_box(att.width, att.height)
+            } else {
+                (116.0, 116.0)
+            };
+            let fit = if single { ObjectFit::Contain } else { ObjectFit::Cover };
+            let tip_text = format_image_meta(&att.filename, att.width, att.height, att.size_bytes);
+            let missing_name = att.filename.clone();
+            let missing_label = l.t("图片不可用", "Image unavailable").to_string();
+            let el_id = ("msg-img", (msg_id as usize).wrapping_mul(16).wrapping_add(ix));
+
+            if let Some(path) = path_opt {
+                let click_items = preview_items.clone();
+                let click_ix = valid_ix;
+                valid_ix += 1;
+                let fb_name = missing_name.clone();
+                let fb_lbl = missing_label.clone();
+                grid = grid.child(
+                    div()
+                        .id(el_id)
+                        .w(px(w))
+                        .h(px(h))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_SOFT))
+                        .bg(c(theme::p().SUBTLE))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(c(theme::p().FOCUS_BORDER)))
+                        .tooltip(tip(tip_text))
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.open_image_preview(click_items.clone(), click_ix, cx);
+                        }))
+                        .child(
+                            img(path)
+                                .image_cache(&self.image_cache)
+                                .size_full()
+                                .object_fit(fit)
+                                .with_fallback(move || {
+                                    missing_image_fallback(&fb_name, &fb_lbl)
+                                }),
+                        ),
+                );
+            } else {
+                grid = grid.child(
+                    div()
+                        .id(el_id)
+                        .w(px(w))
+                        .h(px(h))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(c(theme::p().BORDER_SOFT))
+                        .bg(c(theme::p().SUBTLE))
+                        .tooltip(tip(tip_text))
+                        .child(missing_image_fallback(&missing_name, &missing_label)),
+                );
+            }
+        }
+        grid
+    }
+
+    fn render_draft_image_strip(&self, room_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let staged = self.draft_images.get(room_id)?;
+        if staged.is_empty() {
+            return None;
+        }
+        let l = self.lang;
+        let preview_items: Vec<ImagePreviewItem> = staged
+            .iter()
+            .map(|st| ImagePreviewItem {
+                path: st.path.clone(),
+                filename: st.filename.clone(),
+                width: st.width,
+                height: st.height,
+                size_bytes: st.size_bytes,
+                msg_id: None,
+            })
+            .collect();
+        let mut strip = div()
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(2.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+        for (ix, st) in staged.iter().enumerate() {
+            let tip_text = format_image_meta(&st.filename, st.width, st.height, st.size_bytes);
+            let click_items = preview_items.clone();
+            let rid = room_id.to_string();
+            let sid = st.id.clone();
+            let fb_name = st.filename.clone();
+            let fb_lbl = l.t("图片不可用", "Unavailable").to_string();
+            strip = strip.child(
+                div()
+                    .id(("draft-img", ix))
+                    .relative()
+                    .size(px(64.))
+                    .flex_none()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(theme::p().BORDER_CONTROL))
+                    .bg(c(theme::p().SUBTLE))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(c(theme::p().FOCUS_BORDER)))
+                    .tooltip(tip(tip_text))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.open_image_preview(click_items.clone(), ix, cx);
+                    }))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(7.))
+                            .overflow_hidden()
+                            .child(
+                                img(st.path.clone())
+                                    .image_cache(&self.image_cache)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .with_fallback(move || {
+                                        missing_image_fallback(&fb_name, &fb_lbl)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("draft-img-rm", ix))
+                            .absolute()
+                            .top(px(-6.))
+                            .right(px(-6.))
+                            .size(px(18.))
+                            .rounded_full()
+                            .bg(c(theme::p().INK))
+                            .text_color(c(theme::p().ON_INK))
+                            .shadow_xs()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(theme::p().RED)))
+                            .tooltip(tip(l.t("移除图片", "Remove image")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                cx.stop_propagation();
+                                wb.remove_draft_image(&rid, &sid, cx);
+                            }))
+                            .child(icon("x", 10., theme::p().ON_INK)),
+                    ),
+            );
+        }
+        Some(strip.into_any_element())
+    }
+
+    pub(crate) fn render_image_preview_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.image_preview.as_ref()?;
+        let count = state.items.len();
+        if count == 0 {
+            return None;
+        }
+        let idx = state.index.min(count - 1);
+        let item = &state.items[idx];
+        let l = self.lang;
+        let meta = format_image_meta(&item.filename, item.width, item.height, item.size_bytes);
+        let open_path = item.path.clone();
+        let fb_name = item.filename.clone();
+        let fb_lbl = l.t("无法加载图片文件", "Could not load image file").to_string();
+
+        let mut footer = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(c(theme::p().BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2))
+                    .child(if count > 1 {
+                        format!("{meta} · {}/{count}", idx + 1)
+                    } else {
+                        meta
+                    }),
+            );
+        if count > 1 {
+            footer = footer
+                .child(
+                    small_btn("img-prev", false)
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            if let Some(pv) = wb.image_preview.as_mut() {
+                                let n = pv.items.len().max(1);
+                                pv.index = (pv.index + n - 1) % n;
+                                cx.notify();
+                            }
+                        }))
+                        .child(l.t("上一张", "Prev")),
+                )
+                .child(
+                    small_btn("img-next", false)
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            if let Some(pv) = wb.image_preview.as_mut() {
+                                let n = pv.items.len().max(1);
+                                pv.index = (pv.index + 1) % n;
+                                cx.notify();
+                            }
+                        }))
+                        .child(l.t("下一张", "Next")),
+                );
+        }
+        footer = footer
+            .child(
+                small_btn("img-open-ext", false)
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.open_image_externally(open_path.clone(), cx);
+                    }))
+                    .child(icon("eye", 12., theme::p().ICON))
+                    .child(l.t("用系统打开", "Open externally")),
+            )
+            .child(
+                small_solid("img-close", false)
+                    .on_click(cx.listener(|wb, _, _, cx| {
+                        wb.image_preview = None;
+                        cx.notify();
+                    }))
+                    .child(l.t("关闭", "Close")),
+            );
+
+        let card = div()
+            .id("image-preview-card")
+            .max_w(px(1000.))
+            .max_h(px(760.))
+            .p(px(14.))
+            .rounded(px(theme::p().R_CARD + 4.))
+            .bg(c(theme::p().CARD_BG))
+            .border_1()
+            .border_color(c(theme::p().BORDER_CONTROL))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w(px(280.))
+                    .min_h(px(180.))
+                    .max_w(px(960.))
+                    .max_h(px(640.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(c(theme::p().SUBTLE))
+                    .child(
+                        img(item.path.clone())
+                            .image_cache(&self.image_cache)
+                            .max_w(px(960.))
+                            .max_h(px(640.))
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback(move || {
+                                missing_image_fallback(&fb_name, &fb_lbl)
+                            }),
+                    ),
+            )
+            .child(footer);
+
+        Some(
+            div()
+                .id("image-preview-scrim")
+                .absolute()
+                .inset_0()
+                .bg(theme::shade(0.72))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .on_click(cx.listener(|wb, _, _, cx| {
+                    wb.image_preview = None;
+                    cx.notify();
+                }))
                 .child(card)
                 .into_any_element(),
         )
@@ -4146,6 +4726,10 @@ fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
                 )
             }
             "command" => (format::one_line(&s.label, 80), None),
+            "skill" => (
+                format_skill_step_label(&s.label, l),
+                (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
+            ),
             _ => (
                 format::one_line(&s.label, 80),
                 (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
@@ -4153,6 +4737,11 @@ fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
         };
         let mono = matches!(s.kind.as_str(), "command" | "tool");
         let is_tool_err = is_tool_error_detail(Some(s), detail_opt.as_deref());
+        let icon_color = if s.kind == "skill" {
+            theme::p().BLUE_INK
+        } else {
+            theme::p().ICON
+        };
         col = col.child(
             div()
                 .flex()
@@ -4161,7 +4750,7 @@ fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
                 .px(px(12.))
                 .py(px(3.))
                 .min_w(px(0.))
-                .child(icon(step_icon(&s.kind), 13., theme::p().ICON))
+                .child(icon(step_icon(&s.kind), 13., icon_color))
                 .child(
                     div()
                         .flex_none()
@@ -4570,6 +5159,16 @@ fn format_activity_pill_content(
                 };
                 ("running", lbl, det, false, full_tip)
             }
+            "skill" => {
+                let lbl = format_skill_step_label(&s.label, l);
+                let det = Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty());
+                let full_tip = match (&lbl, &det) {
+                    (a, Some(b)) => Some(format!("{a} · {b}")),
+                    (a, None) if !a.is_empty() => Some(a.clone()),
+                    _ => None,
+                };
+                ("running", lbl, det, false, full_tip)
+            }
             "info" => {
                 let waiting = status == RoomMessageStatus::Queued || is_waiting_queue_step(s);
                 let label_trim = s.label.trim();
@@ -4635,6 +5234,140 @@ pub(crate) fn arbiter_checking_status_line(phase: &str, l: Lang) -> &'static str
         ),
         _ => l.t("裁判正在规划本轮调度…", "Arbiter is planning this turn…"),
     }
+}
+
+fn format_skill_step_label(raw: &str, l: Lang) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return l.t("技能", "Skill").to_string();
+    }
+    if l == Lang::Zh {
+        if let Some(rest) = trimmed
+            .strip_prefix("Skill ")
+            .or_else(|| trimmed.strip_prefix("skill "))
+        {
+            return format::one_line(&format!("技能 {}", rest.trim()), 60);
+        }
+    }
+    format::one_line(trimmed, 60)
+}
+
+fn composer_hint_tooltip(l: Lang) -> &'static str {
+    l.t(
+        "Enter 发送 · Shift+Enter 换行（Ctrl+Enter 也可发送）",
+        "Enter to send · Shift+Enter for newline (Ctrl+Enter also sends)",
+    )
+}
+
+/// Map a completion item index (`m.sel`) to its exact direct child index inside `mention-pop-list`,
+/// accounting for interleaved section header `div`s (files header / slash section headers) so
+/// `ScrollHandle::scroll_to_item` always scrolls the highlighted row into view.
+pub(crate) fn mention_list_child_index(items: &[Completion], sel: usize) -> usize {
+    if items.is_empty() || sel == 0 {
+        return 0;
+    }
+    let target = sel.min(items.len() - 1);
+    let mut child_ix = 0usize;
+    let mut files_header = false;
+    let mut prev_slash_section: Option<u8> = None;
+    for (ix, item) in items.iter().enumerate() {
+        if matches!(item, Completion::File(_)) && !files_header {
+            files_header = true;
+            child_ix += 1;
+        }
+        if let Completion::Slash { is_builtin, is_project, .. } = item {
+            let sec = if *is_builtin {
+                0
+            } else if *is_project {
+                1
+            } else {
+                2
+            };
+            if prev_slash_section != Some(sec) {
+                prev_slash_section = Some(sec);
+                child_ix += 1;
+            }
+        }
+        if ix == target {
+            return child_ix;
+        }
+        child_ix += 1;
+    }
+    child_ix
+}
+
+fn single_image_box(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
+    const MAX_W: f32 = 260.0;
+    const MAX_H: f32 = 200.0;
+    const MIN_DIM: f32 = 64.0;
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let (wf, hf) = (w as f32, h as f32);
+            let scale = (MAX_W / wf).min(MAX_H / hf).min(1.0);
+            let dw = (wf * scale).clamp(MIN_DIM, MAX_W);
+            let dh = (hf * scale).clamp(MIN_DIM, MAX_H);
+            (dw.round(), dh.round())
+        }
+        _ => (220.0, 150.0),
+    }
+}
+
+fn format_image_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_image_meta(
+    filename: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    size_bytes: u64,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let name = filename.trim();
+    if !name.is_empty() {
+        parts.push(name.to_string());
+    }
+    if let (Some(w), Some(h)) = (width, height) {
+        if w > 0 && h > 0 {
+            parts.push(format!("{w}×{h}"));
+        }
+    }
+    if size_bytes > 0 {
+        parts.push(format_image_bytes(size_bytes));
+    }
+    parts.join(" · ")
+}
+
+fn missing_image_fallback(filename: &str, label: &str) -> AnyElement {
+    div()
+        .size_full()
+        .p(px(8.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .bg(c(theme::p().SUBTLE))
+        .text_size(px(theme::p().TEXT_XS))
+        .text_color(c(theme::p().FAINT))
+        .child(icon("image", 18., theme::p().FAINT))
+        .child(
+            div()
+                .max_w_full()
+                .truncate()
+                .child(if filename.trim().is_empty() {
+                    label.to_string()
+                } else {
+                    filename.to_string()
+                }),
+        )
+        .into_any_element()
 }
 
 fn is_tool_error_detail(step: Option<&RoomStepRecord>, detail: Option<&str>) -> bool {
@@ -5354,5 +6087,93 @@ mod tests {
             assert!(is_write_upgrade_capsule(phase, en_body));
             assert!(line_en.starts_with("Arbiter · Dev"));
         }
+    }
+
+    #[test]
+    fn skill_step_icon_and_activity_pill_localization() {
+        assert_eq!(step_icon("skill"), "package");
+        let step = RoomStepRecord {
+            id: 7,
+            msg_id: 99,
+            step_no: 1,
+            kind: "skill".into(),
+            label: "Skill /web".into(),
+            detail: "Claude · Global".into(),
+            ts: String::new(),
+        };
+        let (glyph_zh, lbl_zh, det_zh, wait_zh, tip_zh) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[step.clone()], Lang::Zh);
+        assert_eq!(glyph_zh, "running");
+        assert_eq!(lbl_zh, "技能 /web");
+        assert_eq!(det_zh.as_deref(), Some("Claude · Global"));
+        assert!(!wait_zh);
+        assert_eq!(tip_zh.as_deref(), Some("技能 /web · Claude · Global"));
+
+        let (_, lbl_en, _, _, _) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[step], Lang::En);
+        assert_eq!(lbl_en, "Skill /web");
+    }
+
+    #[test]
+    fn single_image_box_preserves_aspect_ratio_and_clamps() {
+        assert_eq!(single_image_box(Some(1920), Some(1080)), (260.0, 146.0));
+        assert_eq!(single_image_box(Some(600), Some(1200)), (100.0, 200.0));
+        assert_eq!(single_image_box(Some(160), Some(120)), (160.0, 120.0));
+        assert_eq!(single_image_box(Some(2000), Some(20)), (260.0, 64.0));
+        assert_eq!(single_image_box(None, None), (220.0, 150.0));
+    }
+
+    #[test]
+    fn composer_hint_and_image_metadata_formatting() {
+        assert!(composer_hint_tooltip(Lang::Zh).contains("Enter"));
+        assert!(composer_hint_tooltip(Lang::Zh).contains("Shift+Enter"));
+        assert!(composer_hint_tooltip(Lang::Zh).contains("Ctrl+Enter"));
+        assert!(composer_hint_tooltip(Lang::En).contains("Shift+Enter"));
+        assert_eq!(
+            format_image_meta("shot.png", Some(1280), Some(720), 256 * 1024),
+            "shot.png · 1280×720 · 256 KB"
+        );
+        assert_eq!(format_image_bytes(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    #[test]
+    fn mention_list_child_index_accounts_for_section_headers() {
+        // Members (2) + [files header] + Files (2):
+        // child 0 = Claude, child 1 = Codex, child 2 = files header, child 3 = a.rs, child 4 = b.rs
+        let at_items = vec![
+            Completion::Member(Vendor::Claude),
+            Completion::Member(Vendor::Codex),
+            Completion::File("src/a.rs".into()),
+            Completion::File("src/b.rs".into()),
+        ];
+        assert_eq!(mention_list_child_index(&at_items, 0), 0);
+        assert_eq!(mention_list_child_index(&at_items, 1), 1);
+        assert_eq!(mention_list_child_index(&at_items, 2), 3);
+        assert_eq!(mention_list_child_index(&at_items, 3), 4);
+
+        // Slash: [hdr0] + builtin0 + builtin1 + [hdr1] + proj0 + [hdr2] + global0
+        let mk_slash = |cmd: &str, is_builtin: bool, is_project: bool| Completion::Slash {
+            cmd: cmd.into(),
+            desc: String::new(),
+            arg_hint: None,
+            origin_badge: None,
+            scope_badge: None,
+            has_hooks: false,
+            is_builtin,
+            is_project,
+            append_space: !is_builtin,
+        };
+        let slash_items = vec![
+            mk_slash("/compact", true, false),
+            mk_slash("/clear", true, false),
+            mk_slash("/deploy", false, true),
+            mk_slash("/web", false, false),
+        ];
+        // sel 0 returns 0 so wrapping back to top reveals the first section header too.
+        assert_eq!(mention_list_child_index(&slash_items, 0), 0);
+        // child 0 = hdr0, child 1 = /compact, child 2 = /clear, child 3 = hdr1, child 4 = /deploy, child 5 = hdr2, child 6 = /web
+        assert_eq!(mention_list_child_index(&slash_items, 1), 2);
+        assert_eq!(mention_list_child_index(&slash_items, 2), 4);
+        assert_eq!(mention_list_child_index(&slash_items, 3), 6);
     }
 }

@@ -31,6 +31,7 @@ static FILES: &[(&str, &[u8])] = embedded![
     "icons/folder-plus.svg",
     "icons/git-branch.svg",
     "icons/git-merge.svg",
+    "icons/image.svg",
     "icons/jobs.svg",
     "icons/list.svg",
     "icons/lock.svg",

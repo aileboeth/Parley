@@ -1652,6 +1652,9 @@ fn claude_and_codex_room_argv_flags() {
             disable_all_tools: true,
             system_prompt: None,
             ephemeral_session: false,
+            image_paths: Vec::new(),
+            add_dirs: Vec::new(),
+            extra_headless_read_dirs: Vec::new(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -1688,6 +1691,9 @@ fn claude_and_codex_room_argv_flags() {
             disable_all_tools: true,
             system_prompt: None,
             ephemeral_session: false,
+            image_paths: Vec::new(),
+            add_dirs: Vec::new(),
+            extra_headless_read_dirs: Vec::new(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -6547,6 +6553,9 @@ async fn p0_global_timeouts_pure_chat_and_repo_rooms_and_idle_vs_total_error() {
         disable_all_tools: true,
         system_prompt: None,
         ephemeral_session: false,
+        image_paths: Vec::new(),
+        add_dirs: Vec::new(),
+        extra_headless_read_dirs: Vec::new(),
         cancel: None,
         on_stdout_line: None,
     };
@@ -7628,6 +7637,7 @@ async fn get_room_messages_around_tail_snap_and_after_pagination() {
                 reply_to_msg_id: None,
                 auto_round: 0,
                 attachment: None,
+                images: Vec::new(),
             })
             .unwrap();
         ids.push(m.msg_id);
@@ -15110,6 +15120,7 @@ async fn polish_core_regressions_storage_superseded_busy_delete_stop_loss_handof
                 reply_to_msg_id: None,
                 auto_round: 0,
                 attachment: None,
+                images: Vec::new(),
             })
             .unwrap();
         let db_path = h.engine.config_snapshot().db_path();

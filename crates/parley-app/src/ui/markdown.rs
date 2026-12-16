@@ -2,7 +2,8 @@
 //! then drawn with GPUI primitives (paragraphs, headings, lists, quotes, inline code, fenced
 //! code with a copy button, scrollable tables, rules). `@Claude` / `@Codex` / `@Antigravity` /
 //! `@agy` mentions are tinted wherever they appear outside code, and Markdown links, bare URLs,
-//! and repo `file:line` / `#L10-L20` references are interactive via GPUI `InteractiveText`.
+//! and repo `file:line` / `#L10-L20` references are interactive via `SelectableText` (or GPUI
+//! `InteractiveText` when rendered without a `ChatSelectionHandle`).
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -19,12 +20,23 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 use super::components::{icon, tip};
 use super::i18n::Lang;
+use super::selectable_text::{BlockKey, ChatSelectionHandle, SelectableText};
 use super::theme::{self, c};
 
 #[derive(Clone, Default)]
 pub struct MarkdownCallbacks {
     pub on_open_url: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     pub on_open_file: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    pub selection: Option<ChatSelectionHandle>,
+    pub msg_id: Option<i64>,
+}
+
+impl MarkdownCallbacks {
+    pub fn with_selection(mut self, selection: ChatSelectionHandle, msg_id: i64) -> Self {
+        self.selection = Some(selection);
+        self.msg_id = Some(msg_id);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -955,23 +967,38 @@ fn render_inline_with_callbacks(
     counter: &mut usize,
     l: Lang,
     callbacks: &MarkdownCallbacks,
+    separator_before: &'static str,
 ) -> AnyElement {
     let styled = render_inline(inline);
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut targets: Vec<LinkTarget> = Vec::new();
+    let mut handled_links: Vec<(Range<usize>, LinkTarget)> = Vec::new();
     for (r, t) in &inline.links {
         let handled = match t {
             LinkTarget::Url(_) => callbacks.on_open_url.is_some(),
             LinkTarget::File(_) => callbacks.on_open_file.is_some(),
         };
         if handled {
-            ranges.push(r.clone());
-            targets.push(t.clone());
+            handled_links.push((r.clone(), t.clone()));
         }
     }
-    if ranges.is_empty() {
+
+    if let (Some(selection), Some(msg_id)) = (&callbacks.selection, callbacks.msg_id) {
+        *counter += 1;
+        let key = BlockKey { msg_id, block_ix: *counter };
+        let plain: SharedString = inline.text.clone().into();
+        let mut el = SelectableText::new(key, styled, plain, selection.clone())
+            .with_separator_before(separator_before);
+        if !handled_links.is_empty() {
+            el = el.with_links(handled_links, callbacks, l);
+        }
+        return el.into_any_element();
+    }
+
+    if handled_links.is_empty() {
         return styled.into_any_element();
     }
+
+    let ranges: Vec<Range<usize>> = handled_links.iter().map(|(r, _)| r.clone()).collect();
+    let targets: Vec<LinkTarget> = handled_links.into_iter().map(|(_, t)| t).collect();
 
     *counter += 1;
     let id = ("md-text", *counter);
@@ -1029,7 +1056,7 @@ pub fn render_markdown_with_callbacks(
     callbacks: MarkdownCallbacks,
 ) -> AnyElement {
     let mut counter = 0usize;
-    render_blocks(blocks, l, &callbacks, &mut counter, 0).into_any_element()
+    render_blocks(blocks, l, &callbacks, &mut counter, 0, false).into_any_element()
 }
 
 fn render_blocks(
@@ -1038,10 +1065,11 @@ fn render_blocks(
     callbacks: &MarkdownCallbacks,
     counter: &mut usize,
     depth: usize,
+    in_list: bool,
 ) -> gpui::Div {
     let mut col = div().flex().flex_col().gap(px(8.)).min_w(px(0.));
     for b in blocks {
-        col = col.child(render_block(b, l, callbacks, counter, depth));
+        col = col.child(render_block(b, l, callbacks, counter, depth, in_list));
     }
     col
 }
@@ -1052,11 +1080,18 @@ fn render_block(
     callbacks: &MarkdownCallbacks,
     counter: &mut usize,
     depth: usize,
+    in_list: bool,
 ) -> AnyElement {
     match block {
         Block::Para(inline) => div()
             .min_w(px(0.))
-            .child(render_inline_with_callbacks(inline, counter, l, callbacks))
+            .child(render_inline_with_callbacks(
+                inline,
+                counter,
+                l,
+                callbacks,
+                if in_list { "\n" } else { "\n\n" },
+            ))
             .into_any_element(),
         Block::Heading(level, inline) => {
             let (size, lh) = match level {
@@ -1065,12 +1100,13 @@ fn render_block(
                 _ => (14.5, 22.),
             };
             div()
+                .min_w(px(0.))
                 .pt(px(if *level <= 2 { 4. } else { 2. }))
                 .font_family(theme::p().FONT_DISPLAY)
                 .text_size(px(size))
                 .line_height(px(lh))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(render_inline_with_callbacks(inline, counter, l, callbacks))
+                .child(render_inline_with_callbacks(inline, counter, l, callbacks, "\n\n"))
                 .into_any_element()
         }
         Block::List { ordered, start, items } => {
@@ -1088,17 +1124,23 @@ fn render_block(
                         .flex()
                         .items_start()
                         .child(div().w(px(22.)).flex_none().text_color(c(theme::p().MUTED)).child(marker))
-                        .child(render_blocks(item, l, callbacks, counter, depth + 1).flex_1().gap(px(4.))),
+                        .child(
+                            render_blocks(item, l, callbacks, counter, depth + 1, true)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(4.)),
+                        ),
                 );
             }
             list.into_any_element()
         }
         Block::Quote(inner) => div()
+            .min_w(px(0.))
             .pl(px(12.))
             .border_l_2()
             .border_color(c(theme::p().BORDER_CONTROL))
             .text_color(c(theme::p().MUTED))
-            .child(render_blocks(inner, l, callbacks, counter, depth))
+            .child(render_blocks(inner, l, callbacks, counter, depth, false))
             .into_any_element(),
         Block::Code { lang, text } => {
             *counter += 1;
@@ -1106,6 +1148,17 @@ fn render_block(
             let copy_text = text.clone();
             let hash = code_block_hash(lang, text, block_id);
             let copied = CODE_COPY_FLASH.with(|s| s.borrow().active_hash == Some(hash));
+            let code_el: AnyElement = if let (Some(selection), Some(msg_id)) =
+                (&callbacks.selection, callbacks.msg_id)
+            {
+                let key = BlockKey { msg_id, block_ix: block_id };
+                let plain = SharedString::from(text.clone());
+                SelectableText::new(key, StyledText::new(plain.clone()), plain, selection.clone())
+                    .with_separator_before("\n\n")
+                    .into_any_element()
+            } else {
+                SharedString::from(text.clone()).into_any_element()
+            };
             div()
                 .flex()
                 .flex_col()
@@ -1189,7 +1242,7 @@ fn render_block(
                         .line_height(px(20.))
                         .text_color(c(theme::p().TEXT))
                         .whitespace_nowrap()
-                        .child(SharedString::from(text.clone())),
+                        .child(code_el),
                 )
                 .into_any_element()
         }
@@ -1204,7 +1257,8 @@ fn render_block(
                 .text_size(px(13.));
             if !head.is_empty() {
                 let mut row = div().flex().bg(c(theme::p().SUBTLE));
-                for h in head {
+                for (col_ix, h) in head.iter().enumerate() {
+                    let sep = if col_ix == 0 { "\n\n" } else { "\t" };
                     row = row.child(
                         div()
                             .flex_1()
@@ -1212,21 +1266,28 @@ fn render_block(
                             .px(px(10.))
                             .py(px(6.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(render_inline_with_callbacks(h, counter, l, callbacks)),
+                            .child(render_inline_with_callbacks(h, counter, l, callbacks, sep)),
                     );
                 }
                 table = table.child(row);
             }
-            for r in rows {
+            for (row_ix, r) in rows.iter().enumerate() {
                 let mut row = div().flex().border_t_1().border_color(c(theme::p().BORDER_SOFT));
-                for x in r {
+                for (col_ix, x) in r.iter().enumerate() {
+                    let sep = if col_ix > 0 {
+                        "\t"
+                    } else if head.is_empty() && row_ix == 0 {
+                        "\n\n"
+                    } else {
+                        "\n"
+                    };
                     row = row.child(
                         div()
                             .flex_1()
                             .min_w(px(96.))
                             .px(px(10.))
                             .py(px(6.))
-                            .child(render_inline_with_callbacks(x, counter, l, callbacks)),
+                            .child(render_inline_with_callbacks(x, counter, l, callbacks, sep)),
                     );
                 }
                 table = table.child(row);

@@ -11,10 +11,10 @@ use tracing::{debug, warn};
 
 use parley_core::{
     ArbiterTestRequest, ConsultRequest, CreateRoomRequest, DelegateRequest,
-    DeleteRoomMessageRequest, ForkRoomRequest, GlobalSettingsUpdate, JobFilter, MergeRequest,
-    ParleyEngine, ParleyError, ReadRoomFileRequest, RepoConfig, ReviewRequest, RoomGcRequest,
-    RoomMergeRequest, RoomSearchRequest, RoomWaitRequest, SendRoomMessageRequest, UnblockAction,
-    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitRequest,
+    DeleteRoomMessageRequest, ForkRoomRequest, GlobalSettingsUpdate, JobFilter, ListSkillsRequest,
+    MergeRequest, ParleyEngine, ParleyError, ReadRoomFileRequest, RepoConfig, ReviewRequest,
+    RoomGcRequest, RoomMergeRequest, RoomSearchRequest, RoomWaitRequest, SendRoomMessageRequest,
+    UnblockAction, UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, WaitRequest,
 };
 
 use crate::protocol::{IpcError, IpcEventFrame, IpcRequest, IpcResponse, IpcResult};
@@ -330,6 +330,14 @@ async fn dispatch_request(
             Ok(serde_json::to_value(snap)?)
         }
         "models.list" => Ok(serde_json::to_value(engine.model_catalog())?),
+        "skills.list" | "rooms.skills.list" => {
+            let req: ListSkillsRequest = if params.is_null() {
+                ListSkillsRequest::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(engine.list_skills(req).await?)?)
+        }
         "models.refresh" => {
             let vendor = match params.get("vendor").and_then(Value::as_str) {
                 Some(s) if !s.trim().is_empty() => Some(Vendor::from_str(s)?),

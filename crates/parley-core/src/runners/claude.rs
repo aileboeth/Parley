@@ -1692,11 +1692,32 @@ pub(crate) fn build_combined_system_prompt(
     } else {
         None
     };
-    match (base_sp, project_instructions) {
-        (Some(sp), Some(pi)) => Some(format!("{sp}\n\n{pi}")),
-        (Some(sp), None) => Some(sp.to_string()),
-        (None, Some(pi)) => Some(pi),
-        (None, None) => None,
+    // Only inject ambient `<parley-project-skills>` on fresh Turn 1 (`req.session_id.is_empty()`)
+    // when the caller did not already freeze it into `base_sp`. Resumed turns must never mutate
+    // `--append-system-prompt` mid-session (protects Anthropic prompt cache & warm PTY reuse).
+    let project_skills_catalog = if !req.disable_all_tools
+        && req.session_id.is_empty()
+        && !base_sp.is_some_and(|s| s.contains("<parley-project-skills>"))
+    {
+        crate::skills::SkillRegistry::new().build_project_skills_catalog_for_repo(&req.cwd)
+    } else {
+        None
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if let Some(sp) = base_sp {
+        parts.push(sp.to_string());
+    }
+    if let Some(pi) = project_instructions {
+        parts.push(pi);
+    }
+    if let Some(ps) = project_skills_catalog {
+        parts.push(ps);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
     }
 }
 
@@ -2093,6 +2114,21 @@ impl ClaudeRunner {
         } else {
             argv.push("--session-id".to_string());
             argv.push(assigned_session_id.to_string());
+        }
+
+        if !req.disable_all_tools {
+            let extra_headless = if cfg.claude_write_permission != ClaudeWritePermission::FullAccess
+            {
+                req.extra_headless_read_dirs.as_slice()
+            } else {
+                &[]
+            };
+            for dir in crate::runners::dedup_normalized_dirs(
+                req.add_dirs.iter().chain(extra_headless.iter()),
+            ) {
+                argv.push("--add-dir".to_string());
+                argv.push(dir.to_string_lossy().to_string());
+            }
         }
 
         let isolate = cfg.isolate_claude_home;
@@ -3025,6 +3061,9 @@ impl VendorRunner for ClaudeRunner {
             disable_all_tools: false,
             system_prompt: None,
             ephemeral_session: false,
+            image_paths: Vec::new(),
+            add_dirs: Vec::new(),
+            extra_headless_read_dirs: Vec::new(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -3630,5 +3669,60 @@ mod tests {
             assert_write_safe_guard_behavior(ps_cmd(&ws_ps1), tmp.path());
             assert_readonly_guard_behavior(ps_cmd(&ro_ps1), tmp.path());
         }
+    }
+
+    #[test]
+    fn build_combined_system_prompt_skips_project_skills_fallback_on_resumed_turns() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let skill_dir = repo.join(".claude").join("skills").join("gamma");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: gamma\ndescription: Added mid-session\n---\nRun gamma.\n",
+        )
+        .unwrap();
+
+        let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+        let make_req = |sid: &str| TurnRequest {
+            job_id: "job_1".to_string(),
+            turn_no: 1,
+            kind: crate::models::JobKind::Consult,
+            vendor: Vendor::Claude,
+            cwd: repo.clone(),
+            prompt: "hi".to_string(),
+            log_path: tmp.path().join("turn.jsonl"),
+            port: 0,
+            timeout_sec: 30.0,
+            session_id: sid.to_string(),
+            ephemeral: false,
+            readonly: true,
+            schema: None,
+            model: String::new(),
+            effort: String::new(),
+            extra_allowed_cmds: Vec::new(),
+            skip_git_repo_check: true,
+            stream_partial_text: false,
+            disable_all_tools: false,
+            system_prompt: Some("Base frozen protocol".to_string()),
+            ephemeral_session: false,
+            image_paths: Vec::new(),
+            add_dirs: Vec::new(),
+            extra_headless_read_dirs: Vec::new(),
+            cancel: None,
+            on_stdout_line: None,
+        };
+
+        let fresh = build_combined_system_prompt(&cfg, &make_req(""), false, None).unwrap();
+        assert!(fresh.contains("<parley-project-skills>"), "{fresh}");
+        assert!(fresh.contains("gamma"), "{fresh}");
+
+        let resumed =
+            build_combined_system_prompt(&cfg, &make_req("sid_existing"), false, None).unwrap();
+        assert_eq!(resumed, "Base frozen protocol");
+        assert!(
+            !resumed.contains("<parley-project-skills>"),
+            "resumed session must never inject mid-session project skills: {resumed}"
+        );
     }
 }

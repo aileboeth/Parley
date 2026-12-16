@@ -9,6 +9,7 @@ repository.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 globset.workspace = true
+image.workspace = true
 portable-pty.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

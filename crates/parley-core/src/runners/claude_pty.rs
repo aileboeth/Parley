@@ -3116,6 +3116,25 @@ struct PtyLaunchConfig {
     disable_all_tools: bool,
     system_prompt: Option<String>,
     claude_autocompact_tokens: u64,
+    add_dirs: Vec<PathBuf>,
+}
+
+fn normalize_sorted_add_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut normalized = crate::runners::dedup_normalized_dirs(dirs);
+    normalized.sort_by(|a, b| {
+        let ka = if cfg!(windows) {
+            a.to_string_lossy().to_ascii_lowercase()
+        } else {
+            a.to_string_lossy().to_string()
+        };
+        let kb = if cfg!(windows) {
+            b.to_string_lossy().to_ascii_lowercase()
+        } else {
+            b.to_string_lossy().to_string()
+        };
+        ka.cmp(&kb)
+    });
+    normalized
 }
 
 impl PtyLaunchConfig {
@@ -3135,6 +3154,7 @@ impl PtyLaunchConfig {
             && self.disable_all_tools == other.disable_all_tools
             && self.system_prompt == other.system_prompt
             && self.claude_autocompact_tokens == other.claude_autocompact_tokens
+            && self.add_dirs == other.add_dirs
     }
 }
 
@@ -4003,6 +4023,12 @@ impl ClaudePtyPool {
             user_claude_dir.as_deref(),
         );
 
+        let launch_add_dirs = if req.disable_all_tools {
+            Vec::new()
+        } else {
+            normalize_sorted_add_dirs(&req.add_dirs)
+        };
+
         let desired_launch_cfg = PtyLaunchConfig {
             cwd: normalize_path(&req.cwd),
             model: req.model.trim().to_string(),
@@ -4013,6 +4039,7 @@ impl ClaudePtyPool {
             disable_all_tools: req.disable_all_tools,
             system_prompt: combined_system_prompt.clone(),
             claude_autocompact_tokens: cfg.claude_autocompact_tokens,
+            add_dirs: launch_add_dirs,
         };
 
         // Check pool for existing live session with matching resume launch config (Item #10:
@@ -4838,6 +4865,7 @@ impl ClaudePtyPool {
         let mut prev_cwd: Option<PathBuf> = None;
         let mut prev_model = String::new();
         let mut prev_effort = String::new();
+        let mut prev_add_dirs: Vec<PathBuf> = Vec::new();
 
         loop {
             let (session, active_guard, spawned_for_compact) = match acquired.take() {
@@ -4899,6 +4927,11 @@ impl ClaudePtyPool {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let effective_add_dirs = if !ctx.add_dirs.is_empty() {
+                        normalize_sorted_add_dirs(&ctx.add_dirs)
+                    } else {
+                        normalize_sorted_add_dirs(&prev_add_dirs)
+                    };
                     let desired_launch_cfg = PtyLaunchConfig {
                         cwd: normalize_path(&cwd),
                         model: model.clone(),
@@ -4909,6 +4942,7 @@ impl ClaudePtyPool {
                         disable_all_tools: false,
                         system_prompt: compact_system_prompt.clone(),
                         claude_autocompact_tokens: cfg.claude_autocompact_tokens,
+                        add_dirs: effective_add_dirs.clone(),
                     };
                     let synth_req = TurnRequest {
                         job_id: format!("compact_{sid}"),
@@ -4936,6 +4970,9 @@ impl ClaudePtyPool {
                         disable_all_tools: false,
                         system_prompt: compact_system_prompt,
                         ephemeral_session: false,
+                        image_paths: Vec::new(),
+                        add_dirs: effective_add_dirs,
+                        extra_headless_read_dirs: Vec::new(),
                         cancel: ctx.cancel.clone(),
                         on_stdout_line: None,
                     };
@@ -4988,6 +5025,7 @@ impl ClaudePtyPool {
                     prev_cwd = Some(session.launch_cfg.cwd.clone());
                     prev_model = session.launch_cfg.model.clone();
                     prev_effort = session.launch_cfg.effort.clone();
+                    prev_add_dirs = session.launch_cfg.add_dirs.clone();
                     drop(_turn_serial);
                     self.inner.remove_session_if_same(sid, &session);
                     session.force_terminate();
@@ -5590,6 +5628,13 @@ impl ClaudePtyPool {
             args.push(empty_mcp.to_string_lossy().to_string());
             if should_use_strict_mcp_config(Path::new(DEFAULT_MANAGED_MCP_CONFIG)) {
                 args.push("--strict-mcp-config".to_string());
+            }
+        }
+
+        if !launch_cfg.disable_all_tools {
+            for dir in &launch_cfg.add_dirs {
+                args.push("--add-dir".to_string());
+                args.push(dir.to_string_lossy().to_string());
             }
         }
 
@@ -6402,6 +6447,9 @@ impl crate::arbiter::ClaudeArbiterTransport for ClaudePtyArbiterTransport {
                 disable_all_tools: true,
                 system_prompt: Some(req.system_prompt),
                 ephemeral_session: true,
+                image_paths: Vec::new(),
+                add_dirs: Vec::new(),
+                extra_headless_read_dirs: Vec::new(),
                 cancel: Some(cancel),
                 on_stdout_line: None,
             };

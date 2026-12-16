@@ -416,6 +416,9 @@ pub struct EntrySnapshot {
     pub inflight_turns: Vec<InflightTurnSummary>,
     #[serde(default)]
     pub recent_messages: Vec<RecentMessageSummary>,
+    /// Optional compact 1-line summary when `user_message` explicitly invokes a discovered `/skill`.
+    #[serde(default)]
+    pub active_skill_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2629,11 +2632,20 @@ RULES:
   - \"keep_and_queue\": running turn is still valuable; queue the new turn after it.
   - \"keep_and_skip\": running turn already covers it or vendor is not needed for this message.
 - When `Explicit @mentions/targets` is not \"none\", you MUST preserve those exact enabled vendor(s) in `targets` (do NOT drop or substitute them, and do NOT use \"keep_and_skip\" for them); still choose the best `action`, `allow_write`, `inflight_actions`, and `focus_notes`.
+- If `Active skill` is shown and notes no task arguments were provided (bare `/skill` with no task), prefer read-only \"discuss\" (or \"single\" with `allow_write=false`) so the agent confirms intent before editing files.
 - Only use vendor names from enabled_vendors: \"claude\", \"codex\", \"agy\".
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
 
 JSON schema:
 {\"action\":\"discuss|parallel_dev|sequential_dev|single\",\"targets\":[\"claude\"],\"allow_write\":false,\"inflight_actions\":{\"agy\":\"cancel_and_restart\"},\"focus_notes\":{\"claude\":\"optional brief focus\"},\"reason\":\"short reason\"}".to_string();
+
+    let skill_line = snapshot
+        .active_skill_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!("Active skill: {}\n", truncate_chars(h, 240)))
+        .unwrap_or_default();
 
     let user = format!(
         "Room: {} (has_repo={}, is_git_repo={}, edit_mode={})\n\
@@ -2641,6 +2653,7 @@ JSON schema:
          Explicit @mentions/targets: {}\n\
          In-flight turns:\n{}\n\
          Recent messages:\n{}\n\
+         {skill_line}\
          New user message:\n{}",
         truncate_chars(snapshot.room_title.trim(), 80),
         snapshot.has_repo,

@@ -375,6 +375,13 @@ impl AgyRunner {
         }
         argv.push("--dangerously-skip-permissions".to_string());
 
+        if !req.disable_all_tools {
+            for dir in crate::runners::dedup_normalized_dirs(&req.add_dirs) {
+                argv.push("--add-dir".to_string());
+                argv.push(dir.to_string_lossy().to_string());
+            }
+        }
+
         if !req.model.is_empty() {
             argv.push("--model".to_string());
             argv.push(req.model.clone());
@@ -428,6 +435,13 @@ impl AgyRunner {
             argv.push("plan".to_string());
         }
         argv.push("--dangerously-skip-permissions".to_string());
+
+        if !req.disable_all_tools {
+            for dir in crate::runners::dedup_normalized_dirs(&req.add_dirs) {
+                argv.push("--add-dir".to_string());
+                argv.push(dir.to_string_lossy().to_string());
+            }
+        }
 
         if !req.model.is_empty() {
             argv.push("--model".to_string());

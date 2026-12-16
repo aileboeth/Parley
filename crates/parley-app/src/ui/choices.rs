@@ -480,6 +480,7 @@ impl Workbench {
             allow_write: collab_mode.allows_write(),
             reply_to_msg_id: None,
             files: Vec::new(),
+            images: Vec::new(),
             timeout_sec: None,
             collab_mode: Some(collab_mode),
         };

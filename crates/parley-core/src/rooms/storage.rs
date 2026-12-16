@@ -8,9 +8,9 @@ use rusqlite::{params, OptionalExtension, Row};
 use crate::error::{ParleyError, Result};
 use crate::models::Vendor;
 use crate::rooms::models::{
-    RoomAttachment, RoomCollabMode, RoomEditMode, RoomMemberRecord, RoomMessageRecord,
-    RoomMessageStatus, RoomMessageWindow, RoomRecord, RoomSearchHit, RoomSearchRequest,
-    RoomSearchResult, RoomSender, RoomStepRecord, RoomTurnMode,
+    RoomAttachment, RoomCollabMode, RoomEditMode, RoomImageAttachment, RoomMemberRecord,
+    RoomMessageRecord, RoomMessageStatus, RoomMessageWindow, RoomRecord, RoomSearchHit,
+    RoomSearchRequest, RoomSearchResult, RoomSender, RoomStepRecord, RoomTurnMode,
 };
 use crate::storage::{utc_now_iso, Storage};
 
@@ -76,6 +76,7 @@ pub struct NewRoomMessage {
     pub reply_to_msg_id: Option<i64>,
     pub auto_round: u8,
     pub attachment: Option<RoomAttachment>,
+    pub images: Vec<RoomImageAttachment>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -105,6 +106,14 @@ fn parse_attachment_json(raw: &str) -> Option<RoomAttachment> {
         return None;
     }
     serde_json::from_str::<RoomAttachment>(trimmed).ok()
+}
+
+fn parse_images_json(raw: &str) -> Vec<RoomImageAttachment> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<RoomImageAttachment>>(trimmed).unwrap_or_default()
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
@@ -215,7 +224,16 @@ fn row_to_message(r: &Row<'_>) -> rusqlite::Result<RoomMessageRecord> {
     let status_s: String = r.get("status")?;
     let mode_s: String = r.get("mode")?;
     let mentions_raw: String = r.get("mentions_json")?;
-    let attachment_raw: String = r.get("attachment_json")?;
+    let attachment_raw: String = r
+        .get::<_, Option<String>>("attachment_json")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let images_raw: String = r
+        .get::<_, Option<String>>("images_json")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     Ok(RoomMessageRecord {
         msg_id: r.get("msg_id")?,
         room_id: r.get("room_id")?,
@@ -227,6 +245,7 @@ fn row_to_message(r: &Row<'_>) -> rusqlite::Result<RoomMessageRecord> {
         reply_to_msg_id: r.get("reply_to_msg_id")?,
         auto_round: r.get::<_, i64>("auto_round")?.clamp(0, 255) as u8,
         attachment: parse_attachment_json(&attachment_raw),
+        images: parse_images_json(&images_raw),
         steps: Vec::new(),
         duration_sec: r.get("duration_sec")?,
         input_tokens: r.get("input_tokens")?,
@@ -255,9 +274,16 @@ SELECT
     r.*,
     (SELECT COUNT(*) FROM room_messages m WHERE m.room_id = r.room_id) AS message_count,
     COALESCE(
-        (SELECT m.content_md FROM room_messages m
+        (SELECT CASE
+                    WHEN m.content_md != '' THEN m.content_md
+                    ELSE '[Image]'
+                END
+         FROM room_messages m
          WHERE m.room_id = r.room_id
-           AND m.content_md != ''
+           AND (
+               m.content_md != ''
+               OR (COALESCE(m.images_json, '[]') != '' AND COALESCE(m.images_json, '[]') != '[]')
+           )
            AND NOT (
                m.sender_type = 'system'
                AND (
@@ -785,6 +811,11 @@ impl Storage {
             Some(att) => serde_json::to_string(att)?,
             None => String::new(),
         };
+        let images_json = if msg.images.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&msg.images)?
+        };
         let finished_at = if msg.status.is_active() {
             String::new()
         } else {
@@ -798,10 +829,10 @@ impl Storage {
                 r#"
                 INSERT INTO room_messages (
                     room_id, sender_type, status, mode, content_md, mentions_json,
-                    reply_to_msg_id, auto_round, attachment_json,
+                    reply_to_msg_id, auto_round, attachment_json, images_json,
                     duration_sec, input_tokens, cache_read_tokens, output_tokens,
                     error, created_at, finished_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0.0, 0, 0, 0, '', ?10, ?11)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0.0, 0, 0, 0, '', ?11, ?12)
                 "#,
                 params![
                     msg.room_id,
@@ -813,6 +844,7 @@ impl Storage {
                     msg.reply_to_msg_id,
                     msg.auto_round as i64,
                     attachment_json,
+                    images_json,
                     now,
                     finished_at,
                 ],
@@ -1367,7 +1399,10 @@ impl Storage {
               AND msg_id > ?2
               AND msg_id <= ?3
               AND status IN ('done', 'cancelled')
-              AND content_md != ''
+              AND (
+                  content_md != ''
+                  OR (COALESCE(images_json, '[]') != '' AND COALESCE(images_json, '[]') != '[]')
+              )
             ORDER BY msg_id ASC
             "#,
         )?;
@@ -1422,6 +1457,34 @@ impl Storage {
             if let Some(att) = parse_attachment_json(&att_json) {
                 if !att.reverted && !att.direct_snapshot_path.is_empty() {
                     out.insert((room_id, msg_id));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `(room_id, filename)` pairs for every user-attached image file still referenced by any
+    /// row in `room_messages.images_json`, used by storage GC to safely prune orphans.
+    pub fn list_referenced_room_image_files(&self) -> Result<HashSet<(String, String)>> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT room_id, images_json
+            FROM room_messages
+            WHERE COALESCE(images_json, '[]') != '' AND COALESCE(images_json, '[]') != '[]'
+            "#,
+        )?;
+        let mut out = HashSet::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (room_id, raw_json) = row?;
+            for img in parse_images_json(&raw_json) {
+                if let Some(fname) = img.rel_path.strip_prefix("attachments/") {
+                    if !fname.is_empty() && !fname.contains(['/', '\\']) {
+                        out.insert((room_id.clone(), fname.to_string()));
+                    }
                 }
             }
         }

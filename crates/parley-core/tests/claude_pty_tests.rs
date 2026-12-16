@@ -1167,6 +1167,9 @@ fn make_turn_req(cwd: &Path, log_path: PathBuf, session_id: &str, prompt: &str) 
         disable_all_tools: false,
         system_prompt: Some("Parley frozen L1 protocol".to_string()),
         ephemeral_session: false,
+        image_paths: Vec::new(),
+        add_dirs: Vec::new(),
+        extra_headless_read_dirs: Vec::new(),
         cancel: None,
         on_stdout_line: None,
     }
@@ -3329,6 +3332,7 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
             model: "sonnet".to_string(),
             effort: "medium".to_string(),
             system_prompt: None,
+            add_dirs: Vec::new(),
             cancel: None,
         },
     );
@@ -3368,6 +3372,7 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
             model: "sonnet".to_string(),
             effort: "medium".to_string(),
             system_prompt: Some(frozen_proto.clone()),
+            add_dirs: Vec::new(),
             cancel: None,
         },
     );
@@ -3421,6 +3426,60 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
         serde_json::from_str::<Value>(&after_compact.raw_text).unwrap()["pid"].as_u64(),
         Some(compact_pid),
         "Follow-up turn with matching frozen room prompt must reuse freshly compacted warm PTY PID"
+    );
+
+    // Case 4c: unpooled `/compact` carrying `add_dirs` (e.g. room attachments dir) passes
+    // `--add-dir` to the resumed PTY AND is reused (same PID) by a follow-up turn with matching `add_dirs`!
+    runner.close_pty_session(&sp_sid);
+    let att_dir = tmp.path().join("room_attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let unpooled_with_add_dirs = runner.compact_session(
+        &sp_sid,
+        &CompactContext {
+            cwd: Some(workspace.clone()),
+            model: "sonnet".to_string(),
+            effort: "medium".to_string(),
+            system_prompt: Some(frozen_proto.clone()),
+            add_dirs: vec![att_dir.clone()],
+            cancel: None,
+        },
+    );
+    assert!(
+        unpooled_with_add_dirs.compacted,
+        "Unpooled /compact with add_dirs failed: {}",
+        unpooled_with_add_dirs.reason
+    );
+    let traces_add_dir = read_mock_traces(&cfg.claude_home(), &sp_sid);
+    let add_dir_startup = traces_add_dir
+        .iter()
+        .rev()
+        .find(|v| v["event"] == "startup" && v["isResume"] == true)
+        .expect("expected startup trace for unpooled compact with add_dirs");
+    let add_dir_argv: Vec<&str> = add_dir_startup["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        add_dir_argv.contains(&"--add-dir"),
+        "Unpooled /compact with add_dirs must pass --add-dir: {:?}",
+        add_dir_argv
+    );
+    let add_dir_compact_pid = add_dir_startup["pid"].as_u64().unwrap();
+    let mut follow_req = make_turn_req(
+        &workspace,
+        tmp.path().join("after_add_dir_compact.jsonl"),
+        &sp_sid,
+        "continue after add_dir compact",
+    );
+    follow_req.add_dirs = vec![att_dir.clone()];
+    let after_add_dir = runner.run_turn(&follow_req).unwrap();
+    assert!(after_add_dir.ok);
+    assert_eq!(
+        serde_json::from_str::<Value>(&after_add_dir.raw_text).unwrap()["pid"].as_u64(),
+        Some(add_dir_compact_pid),
+        "Follow-up turn with matching add_dirs must reuse freshly compacted warm PTY PID"
     );
 
     // -----------------------------------------------------------------------
@@ -3643,6 +3702,7 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
             model: "sonnet".to_string(),
             effort: "medium".to_string(),
             system_prompt: Some("Parley frozen L1 protocol".to_string()),
+            add_dirs: Vec::new(),
             cancel: None,
         },
     );

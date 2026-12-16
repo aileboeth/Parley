@@ -45,15 +45,19 @@ use crate::models::{
     PausedGitOp, RoomWorkspaceHealth, SlotRecoveryResult, StructuredDiff, UnblockAction, Vendor,
 };
 use crate::rooms::context::{build_recovery_handoff, HandoffInput, HandoffReason};
+use crate::rooms::images::{
+    cleanup_ingested_room_images, format_image_markers, ingest_room_images,
+    resolve_room_image_path, stage_existing_room_attachments, MAX_ACTIVE_TURN_IMAGES,
+};
 use crate::rooms::models::{
     CompactMemberResult, CreateRoomRequest, DeleteMessageScope, DeleteRoomMessageRequest,
     DeleteRoomMessageResult, ForkRoomRequest, ForkRoomResult, ReadRoomFileRequest, RoomAttachment,
     RoomClearResult, RoomCollabMode, RoomCompactResult, RoomDeleteResult, RoomDetail,
-    RoomDiscardResult, RoomEditMode,
-    RoomFilePreview, RoomMemberRecord, RoomMergeRequest, RoomMessageRecord, RoomMessageStatus,
-    RoomMessageWindow, RoomRecord, RoomResetResult, RoomRevertResult, RoomSearchRequest,
-    RoomSearchResult, RoomSender, RoomStepRecord, RoomTurnMode, RoomWaitRequest, RoomWaitResult,
-    SendRoomMessageRequest, SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
+    RoomDiscardResult, RoomEditMode, RoomFilePreview, RoomImageAttachment, RoomMemberRecord,
+    RoomMergeRequest, RoomMessageRecord, RoomMessageStatus, RoomMessageWindow, RoomRecord,
+    RoomResetResult, RoomRevertResult, RoomSearchRequest, RoomSearchResult, RoomSender,
+    RoomStepRecord, RoomTurnMode, RoomWaitRequest, RoomWaitResult, SendRoomMessageRequest,
+    SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
     blank_markdown_non_prose, build_room_turn_prompt_v2, contains_choice_block,
@@ -1130,6 +1134,41 @@ pub(crate) fn derive_room_title_from_message(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn message_text_with_image_markers(text: &str, images: &[RoomImageAttachment]) -> String {
+    let trimmed = text.trim();
+    let Some(marker) = format_image_markers(images) else {
+        return trimmed.to_string();
+    };
+    if trimmed.is_empty() {
+        marker
+    } else {
+        format!("{trimmed}\n{marker}")
+    }
+}
+
+pub(crate) fn derive_room_title_from_message_or_images(
+    text: &str,
+    images: &[RoomImageAttachment],
+) -> Option<String> {
+    if let Some(title) = derive_room_title_from_message(text) {
+        return Some(title);
+    }
+    let first = images.first()?;
+    let stem = Path::new(&first.filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&first.filename)
+        .trim();
+    let candidate = if stem.is_empty() {
+        "Image".to_string()
+    } else if images.len() > 1 {
+        format!("Image: {stem} (+{})", images.len() - 1)
+    } else {
+        format!("Image: {stem}")
+    };
+    Some(truncate_title_weighted(&candidate, 72))
 }
 
 fn has_unsettled_code_card(msg: &RoomMessageRecord) -> bool {
@@ -4397,10 +4436,10 @@ impl ParleyEngine {
                 req.msg_id
             )));
         }
-        let restored_text = if target.sender == RoomSender::User {
-            target.content_md.clone()
+        let (restored_text, target_restore_images) = if target.sender == RoomSender::User {
+            (target.content_md.clone(), target.images.clone())
         } else {
-            String::new()
+            (String::new(), Vec::new())
         };
 
         let targets: Vec<RoomMessageRecord> = match req.scope {
@@ -4572,6 +4611,18 @@ impl ParleyEngine {
         // Clean up per-message disk artifacts strictly inside `room_data_dir`.
         let cfg = self.config_snapshot();
         let room_data_dir = cfg.room_data_dir(&room_id);
+        // On rewind (`auto_revert_changes`), stage copies of the withdrawn user message's
+        // surviving images into `staging_dir` BEFORE unlinking the room's attachment files.
+        let restored_images = if auto_revert_changes && !target_restore_images.is_empty() {
+            let rd = room_data_dir.clone();
+            let sd = cfg.staging_dir();
+            let imgs = target_restore_images;
+            tokio::task::spawn_blocking(move || stage_existing_room_attachments(&rd, &sd, &imgs))
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if room_data_dir.is_dir() {
             let norm_data_dir = normalize_path(&room_data_dir);
             let remove_file_if_jailed = |p: &Path| {
@@ -4604,6 +4655,9 @@ impl ParleyEngine {
                         remove_file_if_jailed(Path::new(&att.direct_snapshot_path));
                     }
                 }
+                if !m.images.is_empty() {
+                    cleanup_ingested_room_images(&room_data_dir, &m.images);
+                }
             }
         }
 
@@ -4627,6 +4681,7 @@ impl ParleyEngine {
             stale_session_vendors,
             reverted_msg_ids,
             restored_text,
+            restored_images,
             room: decorated,
         })
     }
@@ -5045,6 +5100,8 @@ impl ParleyEngine {
                     (run, restricted_permit, slot_guard)
                 };
 
+                let attachments_dir = cfg.room_attachments_dir(room_id);
+                let _ = std::fs::create_dir_all(&attachments_dir);
                 let ctx = CompactContext {
                     cwd: (!member.session_cwd.is_empty())
                         .then(|| PathBuf::from(&member.session_cwd)),
@@ -5052,6 +5109,7 @@ impl ParleyEngine {
                     effort,
                     system_prompt: (!member.frozen_system_prompt.trim().is_empty())
                         .then(|| member.frozen_system_prompt.clone()),
+                    add_dirs: vec![attachments_dir],
                     cancel: Some(run.flag.clone()),
                 };
                 let cancel_flag = run.flag.clone();
@@ -5366,12 +5424,13 @@ impl ParleyEngine {
             .ok()
     }
 
-    fn push_info_step(
+    fn push_room_step(
         &self,
         room_id: &str,
         msg_id: i64,
         vendor: Vendor,
         counter: &AtomicU64,
+        kind: &str,
         label: &str,
         detail: &str,
     ) -> Option<RoomStepRecord> {
@@ -5379,7 +5438,7 @@ impl ParleyEngine {
         if let Ok(step) = self
             .inner
             .storage
-            .append_room_step(msg_id, step_no, "info", label, detail)
+            .append_room_step(msg_id, step_no, kind, label, detail)
         {
             self.inner.events.emit_ephemeral(
                 "room.message.step",
@@ -5395,6 +5454,18 @@ impl ParleyEngine {
         } else {
             None
         }
+    }
+
+    fn push_info_step(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+        vendor: Vendor,
+        counter: &AtomicU64,
+        label: &str,
+        detail: &str,
+    ) -> Option<RoomStepRecord> {
+        self.push_room_step(room_id, msg_id, vendor, counter, "info", label, detail)
     }
 
     fn update_info_step(
@@ -5577,6 +5648,7 @@ impl ParleyEngine {
                     summary: phase_tag.to_string(),
                     ..Default::default()
                 }),
+                images: Vec::new(),
             }) {
                 self.inner.events.emit(
                     "room.message.created",
@@ -5669,13 +5741,15 @@ impl ParleyEngine {
                 } else {
                     m.mentions.clone()
                 };
+                let content_with_images =
+                    message_text_with_image_markers(&m.content_md, &m.images);
                 RecentMessageSummary {
                     msg_id: m.msg_id,
                     sender: m.sender.as_str().to_string(),
                     mode: m.mode,
                     status: m.status,
                     content_excerpt: truncate_arbiter_excerpt_head_tail(
-                        &m.content_md,
+                        &content_with_images,
                         head_chars,
                         tail_chars,
                     ),
@@ -5699,9 +5773,9 @@ impl ParleyEngine {
     ) -> Result<SendRoomMessageResult> {
         let room_id = req.room_id.trim().to_string();
         let text = req.text.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && req.images.is_empty() {
             return Err(ParleyError::InvalidInput(
-                "Message text cannot be empty".to_string(),
+                "Message text or at least one image attachment is required".to_string(),
             ));
         }
 
@@ -5772,11 +5846,22 @@ impl ParleyEngine {
             || is_default_room_title(&room.title, &room.repo_path))
             && self.inner.storage.count_room_user_messages(&room_id)? == 0;
 
+        let room_data_dir = self.config_snapshot().room_data_dir(&room_id);
+        let ingested_images = if req.images.is_empty() {
+            Vec::new()
+        } else {
+            let data_dir_c = room_data_dir.clone();
+            let raw_images = req.images.clone();
+            tokio::task::spawn_blocking(move || ingest_room_images(&data_dir_c, &raw_images))
+                .await
+                .map_err(|e| ParleyError::InvalidInput(format!("Image ingest task failed: {e}")))??
+        };
+
         // Async Auto entry routing: persist user_msg & return promptly so UI/IPC never block
         // for 1-15s behind `decide_entry`, while `stop_room`/`delete_room`/`shutdown_rooms` can
         // immediately cancel in-flight routing and concurrent sends serialize via `entry_route_lock`.
         if use_arbiter_entry && self.inner.arbiter.is_enabled() {
-            let user_msg = self.inner.storage.insert_room_message(&NewRoomMessage {
+            let user_msg = match self.inner.storage.insert_room_message(&NewRoomMessage {
                 room_id: room_id.clone(),
                 sender: RoomSender::User,
                 status: RoomMessageStatus::Done,
@@ -5786,7 +5871,14 @@ impl ParleyEngine {
                 reply_to_msg_id: req.reply_to_msg_id,
                 auto_round: 0,
                 attachment: None,
-            })?;
+                images: ingested_images.clone(),
+            }) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    cleanup_ingested_room_images(&room_data_dir, &ingested_images);
+                    return Err(e);
+                }
+            };
             self.inner.events.emit(
                 "room.message.created",
                 json!({ "room_id": room_id, "message": user_msg }),
@@ -5794,7 +5886,10 @@ impl ParleyEngine {
             );
 
             if should_auto_title {
-                if let Some(derived) = derive_room_title_from_message(&user_msg.content_md) {
+                if let Some(derived) = derive_room_title_from_message_or_images(
+                    &user_msg.content_md,
+                    &user_msg.images,
+                ) {
                     if let Ok(updated_room) = self.inner.storage.update_room(
                         &room_id,
                         &RoomUpdateFields {
@@ -5888,7 +5983,7 @@ impl ParleyEngine {
         self.supersede_auto_chat_round(&room_id, &ctrl);
 
         // 1. Persist user message.
-        let user_msg = self.inner.storage.insert_room_message(&NewRoomMessage {
+        let user_msg = match self.inner.storage.insert_room_message(&NewRoomMessage {
             room_id: room_id.clone(),
             sender: RoomSender::User,
             status: RoomMessageStatus::Done,
@@ -5898,7 +5993,14 @@ impl ParleyEngine {
             reply_to_msg_id: req.reply_to_msg_id,
             auto_round: 0,
             attachment: None,
-        })?;
+            images: ingested_images.clone(),
+        }) {
+            Ok(msg) => msg,
+            Err(e) => {
+                cleanup_ingested_room_images(&room_data_dir, &ingested_images);
+                return Err(e);
+            }
+        };
         self.inner.events.emit(
             "room.message.created",
             json!({ "room_id": room_id, "message": user_msg }),
@@ -5907,7 +6009,9 @@ impl ParleyEngine {
 
         // Auto-title placeholder/default-named rooms from the first user message (zero LLM cost).
         if should_auto_title {
-            if let Some(derived) = derive_room_title_from_message(&user_msg.content_md) {
+            if let Some(derived) =
+                derive_room_title_from_message_or_images(&user_msg.content_md, &user_msg.images)
+            {
                 if let Ok(updated_room) = self.inner.storage.update_room(
                     &room_id,
                     &RoomUpdateFields {
@@ -5928,7 +6032,9 @@ impl ParleyEngine {
 
         // 2. Create queued placeholder messages for every target vendor so UI shows them immediately,
         //    and pre-register cancel handles before `tokio::spawn` so instant Stop never races.
-        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 420);
+        let user_excerpt_src =
+            message_text_with_image_markers(&user_msg.content_md, &user_msg.images);
+        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 240, 180);
         let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         let mut triggered_messages = Vec::new();
         for vendor in &targets {
@@ -5942,6 +6048,7 @@ impl ParleyEngine {
                 reply_to_msg_id: Some(user_msg.msg_id),
                 auto_round: 0,
                 attachment: None,
+                images: Vec::new(),
             })?;
             ctrl.get_or_register_cancel(placeholder.msg_id, *vendor);
             self.inner.events.emit(
@@ -6147,6 +6254,45 @@ impl ParleyEngine {
             false
         };
 
+        let active_skill_hint =
+            if let Some(inv) = crate::skills::parse_skill_invocation(&user_msg.content_md) {
+                let registry = self.inner.skill_registry.clone();
+                let cfg_snap = self.config_snapshot();
+                let repo_opt = has_repo.then(|| PathBuf::from(room.repo_path.trim()));
+                let pref_vendor = if effective_explicit.len() == 1 {
+                    Some(effective_explicit[0])
+                } else {
+                    None
+                };
+                let effective_args = if inv.arguments.trim().is_empty() && !user_msg.images.is_empty() {
+                    format_image_markers(&user_msg.images).unwrap_or_default()
+                } else {
+                    inv.arguments.clone()
+                };
+                tokio::task::spawn_blocking(move || {
+                    let desc = registry.resolve_skill(
+                        &cfg_snap,
+                        &inv.raw_name,
+                        repo_opt.as_deref(),
+                        pref_vendor,
+                        false,
+                    )?;
+                    crate::skills::expand_skill_prompt(
+                        &desc,
+                        &effective_args,
+                        pref_vendor.unwrap_or(Vendor::Claude),
+                        repo_opt.as_deref(),
+                    )
+                    .ok()
+                    .map(|exp| exp.arbiter_summary)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+
         let snap = EntrySnapshot {
             room_id: room_id.clone(),
             room_title: room.title.clone(),
@@ -6154,10 +6300,11 @@ impl ParleyEngine {
             is_git_repo: is_git,
             edit_mode: room.edit_mode,
             enabled_vendors: enabled_members.clone(),
-            user_message: user_msg.content_md.clone(),
+            user_message: message_text_with_image_markers(&user_msg.content_md, &user_msg.images),
             explicit_targets: effective_explicit.clone(),
             inflight_turns,
             recent_messages,
+            active_skill_hint,
         };
 
         // 3. Run `decide_entry` cooperatively cancellably (dropping future triggers CancelOnDrop).
@@ -6378,6 +6525,7 @@ impl ParleyEngine {
                 reply_to_msg_id: Some(user_msg.msg_id),
                 auto_round: 0,
                 attachment: None,
+                images: Vec::new(),
             }) else {
                 continue;
             };
@@ -6403,7 +6551,9 @@ impl ParleyEngine {
             return;
         }
 
-        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 420);
+        let user_excerpt_src =
+            message_text_with_image_markers(&user_msg.content_md, &user_msg.images);
+        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 240, 180);
         let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         // Transfer the `active_orchestrations` count to `run_room_orchestration`.
         orch_guard.armed = false;
@@ -6568,6 +6718,7 @@ impl ParleyEngine {
             reply_to_msg_id: Some(reply_target_id),
             auto_round: orig.auto_round,
             attachment: None,
+            images: Vec::new(),
         })?;
         ctrl.get_or_register_cancel(placeholder.msg_id, vendor);
         self.inner.events.emit(
@@ -6581,7 +6732,9 @@ impl ParleyEngine {
         let ctrl_bg = ctrl.clone();
         let room_id_bg = room_id.clone();
         let initial_pairs = vec![(vendor, placeholder.msg_id)];
-        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 420);
+        let user_excerpt_src =
+            message_text_with_image_markers(&user_msg.content_md, &user_msg.images);
+        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 240, 180);
         let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         let retry_arbiter_managed =
             room.collab_mode == RoomCollabMode::Auto && self.inner.arbiter.is_enabled();
@@ -6646,6 +6799,7 @@ impl ParleyEngine {
                 summary,
                 ..Default::default()
             }),
+            images: Vec::new(),
         })?;
         self.inner.events.emit(
             "room.message.created",
@@ -6746,6 +6900,7 @@ impl ParleyEngine {
                 summary,
                 ..Default::default()
             }),
+            images: Vec::new(),
         })?;
         self.inner.events.emit(
             "room.message.created",
@@ -6858,6 +7013,8 @@ impl ParleyEngine {
                 target_can_read_files: !source.repo_path.is_empty(),
                 target_vendor: Vendor::Agy,
                 reason: HandoffReason::RoomFork,
+                room_data_dir: None,
+                active_images: &[],
             });
             let summary_line = format!(
                 "Forked from `{}` ({} messages, ~{} tokens)",
@@ -6877,6 +7034,7 @@ impl ParleyEngine {
                     summary: summary_line,
                     ..Default::default()
                 }),
+                images: Vec::new(),
             })?;
             self.inner.events.emit(
                 "room.message.created",
@@ -7917,6 +8075,7 @@ impl ParleyEngine {
                                         reply_to_msg_id: Some(latest_batch_msg_id),
                                         auto_round: next_round,
                                         attachment: None,
+                                        images: Vec::new(),
                                     })
                                 else {
                                     continue;
@@ -8232,6 +8391,7 @@ impl ParleyEngine {
                                     reply_to_msg_id: Some(reply_to_id),
                                     auto_round: next_round,
                                     attachment: None,
+                                    images: Vec::new(),
                                 })
                             else {
                                 emit_handoff_cancelled("cancelled");
@@ -8643,6 +8803,7 @@ impl ParleyEngine {
                     reply_to_msg_id: Some(reply_to_id),
                     auto_round: next_round,
                     attachment: None,
+                    images: Vec::new(),
                 }) else {
                     break;
                 };
@@ -9223,6 +9384,8 @@ impl ParleyEngine {
 
         let room_data_dir = cfg.room_data_dir(room_id);
         std::fs::create_dir_all(&room_data_dir)?;
+        let attachments_dir = cfg.room_attachments_dir(room_id);
+        std::fs::create_dir_all(&attachments_dir)?;
         let log_path = room_data_dir.join(format!("msg_{msg_id}_{}.jsonl", vendor.as_str()));
 
         let mut port = cfg.port_for_vendor(vendor.as_str());
@@ -9836,16 +9999,145 @@ impl ParleyEngine {
                 Some(room.custom_system_prompt.as_str()).filter(|s| !s.trim().is_empty());
             let claude_epoch = self.claude_config_epoch();
 
+            // Resolve explicit `/skill [args]` invocation (strictly on initial user round
+            // Expand an explicitly invoked `/skill` on the triggering user turn (`auto_round == 0`).
+            // Ambient `<parley-project-skills>` catalog is built lazily below from `target_cwd`
+            // on fresh turns (`!is_resume && !is_default_ws`) for ALL vendors including Claude,
+            // so Claude freezes it into `member.frozen_system_prompt` and never mutates it mid-session.
+            let trigger_skill_inv = if auto_round == 0 {
+                let reply_to = self
+                    .inner
+                    .storage
+                    .get_room_message(msg_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.reply_to_msg_id);
+                let trigger_user_msg = match reply_to {
+                    Some(rid) => all_prior
+                        .iter()
+                        .find(|m| m.msg_id == rid && m.sender == RoomSender::User)
+                        .cloned()
+                        .or_else(|| {
+                            self.inner
+                                .storage
+                                .get_room_message(rid)
+                                .ok()
+                                .flatten()
+                                .filter(|m| m.sender == RoomSender::User)
+                        }),
+                    None => all_prior
+                        .iter()
+                        .rev()
+                        .find(|m| m.sender == RoomSender::User && m.msg_id == ceiling_msg_id)
+                        .cloned(),
+                };
+                trigger_user_msg.as_ref().and_then(|m| {
+                    let mut inv = crate::skills::parse_skill_invocation(&m.content_md)?;
+                    if inv.arguments.trim().is_empty() && !m.images.is_empty() {
+                        if let Some(markers) = format_image_markers(&m.images) {
+                            inv.arguments = markers;
+                        }
+                    }
+                    Some(inv)
+                })
+            } else {
+                None
+            };
+            let skill_repo_root: Option<PathBuf> = if is_default_ws {
+                None
+            } else {
+                Some(repo_path.clone())
+            };
+            let (expanded_skill, skill_expand_warn) = if let Some(inv) = trigger_skill_inv {
+                let registry = self.inner.skill_registry.clone();
+                let cfg_for_skill = cfg.clone();
+                let repo_for_skill = skill_repo_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(desc) = registry.resolve_skill(
+                        &cfg_for_skill,
+                        &inv.raw_name,
+                        repo_for_skill.as_deref(),
+                        Some(vendor),
+                        false,
+                    ) {
+                        match crate::skills::expand_skill_prompt(
+                            &desc,
+                            &inv.arguments,
+                            vendor,
+                            repo_for_skill.as_deref(),
+                        ) {
+                            Ok(expanded) => (Some(expanded), None),
+                            Err(err) => (
+                                None,
+                                Some((
+                                    format!("Skill /{} unavailable", desc.invoke_name),
+                                    err.to_string(),
+                                )),
+                            ),
+                        }
+                    } else {
+                        (None, None)
+                    }
+                })
+                .await
+                .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+
+            let (active_skill_invocation, active_skill_extra_read_dirs) =
+                if let Some(expanded) = expanded_skill {
+                    self.push_room_step(
+                        room_id,
+                        msg_id,
+                        vendor,
+                        &step_counter,
+                        "skill",
+                        &expanded.step_label,
+                        &expanded.step_detail,
+                    );
+                    (Some(expanded.prompt_block), expanded.extra_read_dirs)
+                } else {
+                    if let Some((warn_label, warn_detail)) = skill_expand_warn {
+                        self.push_info_step(
+                            room_id,
+                            msg_id,
+                            vendor,
+                            &step_counter,
+                            &warn_label,
+                            &warn_detail,
+                        );
+                    }
+                    (None, Vec::new())
+                };
+
             // Run the turn; on a resumed turn whose native session vanished (deleted externally,
             // archived) or overflowed, clear ONLY this member and retry ONCE in a fresh session
             // seeded with a budgeted recovery handoff.
             let mut retried = false;
+            let mut cached_project_skills_catalog: Option<Option<String>> = None;
             let (t_res, next_fingerprint, effective_system_prompt): (
                 TurnResult,
                 RoomStateFingerprint,
                 String,
             ) = loop {
                 let is_resume = !member.native_session_id.is_empty();
+                let turn_project_skills_catalog = if !is_resume && !is_default_ws {
+                    if cached_project_skills_catalog.is_none() {
+                        let registry = self.inner.skill_registry.clone();
+                        let cwd_for_catalog = target_cwd.clone();
+                        let built_cat = tokio::task::spawn_blocking(move || {
+                            registry.build_project_skills_catalog_for_repo(&cwd_for_catalog)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        cached_project_skills_catalog = Some(built_cat);
+                    }
+                    cached_project_skills_catalog.clone().flatten()
+                } else {
+                    None
+                };
                 // Unified invariant: a fresh native session joining a room that already has history
                 // always receives a budgeted recovery handoff (covers recovery, rollover, compaction,
                 // reset, and unarchive -> send).
@@ -9876,6 +10168,61 @@ impl ParleyEngine {
                 } else {
                     Vec::new()
                 };
+                let active_image_candidates: Vec<&RoomMessageRecord> = if is_resume {
+                    unseen
+                        .iter()
+                        .filter(|m| m.sender == RoomSender::User && !m.images.is_empty())
+                        .collect()
+                } else if effective_reason.is_none() {
+                    all_prior
+                        .iter()
+                        .filter(|m| m.sender == RoomSender::User && !m.images.is_empty())
+                        .collect()
+                } else {
+                    // Collect ALL unseen user image messages (`msg_id > effective_last_seen`) so
+                    // quota-pause / auto-relay resumes, cross-vendor handoffs, and multi-image
+                    // bursts never drop earlier unseen images behind a newer text-only message.
+                    let mut unseen_user_imgs: Vec<&RoomMessageRecord> = all_prior
+                        .iter()
+                        .filter(|m| {
+                            m.sender == RoomSender::User
+                                && !m.images.is_empty()
+                                && m.msg_id > effective_last_seen
+                        })
+                        .collect();
+                    if unseen_user_imgs.is_empty() {
+                        if let Some(latest_user) = all_prior
+                            .iter()
+                            .rev()
+                            .find(|m| m.sender == RoomSender::User)
+                            .filter(|m| {
+                                !m.images.is_empty()
+                                    && (m.msg_id == ceiling_msg_id || auto_round == 0)
+                            })
+                        {
+                            unseen_user_imgs.push(latest_user);
+                        }
+                    }
+                    unseen_user_imgs
+                };
+
+                let mut active_images: Vec<(i64, String)> = Vec::new();
+                let mut active_image_paths: Vec<PathBuf> = Vec::new();
+                let mut seen_img_paths: HashSet<PathBuf> = HashSet::new();
+                for m in active_image_candidates {
+                    for img in &m.images {
+                        if active_image_paths.len() >= MAX_ACTIVE_TURN_IMAGES {
+                            break;
+                        }
+                        if let Some(abs) = resolve_room_image_path(&room_data_dir, img) {
+                            if seen_img_paths.insert(abs.clone()) {
+                                active_image_paths.push(abs);
+                                active_images.push((m.msg_id, img.id.clone()));
+                            }
+                        }
+                    }
+                }
+
                 let prev_fp = RoomStateFingerprint::from_json(&member.last_state_fingerprint);
                 let mut prompt_room = room.clone();
                 if let Some(cm) = effective_collab_mode {
@@ -9901,12 +10248,30 @@ impl ParleyEngine {
                     spill_dir: Some(spill_dir.as_path()),
                     focus_files,
                     arbiter_focus_note,
+                    room_data_dir: Some(room_data_dir.as_path()),
+                    active_images: &active_images,
+                    active_skill_invocation: active_skill_invocation.clone(),
+                    project_skills_catalog: turn_project_skills_catalog.clone(),
                 });
                 // Freeze L1 system prompt per native session so `--append-system-prompt` stays
-                // byte-identical across resumed turns even if room metadata/members change mid-session.
+                // byte-identical across resumed turns and `/compact` even if room metadata,
+                // members, or repo skills change mid-session.
                 let effective_system_prompt =
                     if is_resume && !member.frozen_system_prompt.is_empty() {
                         member.frozen_system_prompt.clone()
+                    } else if vendor == Vendor::Claude {
+                        match turn_project_skills_catalog
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(cat)
+                                if !built.system_protocol.contains("<parley-project-skills>") =>
+                            {
+                                format!("{}\n\n{cat}", built.system_protocol)
+                            }
+                            _ => built.system_protocol,
+                        }
                     } else {
                         built.system_protocol
                     };
@@ -9945,6 +10310,15 @@ impl ParleyEngine {
                     disable_all_tools: false,
                     system_prompt: Some(effective_system_prompt.clone()),
                     ephemeral_session: false,
+                    image_paths: active_image_paths,
+                    add_dirs: {
+                        let mut dirs = vec![attachments_dir.clone()];
+                        if vendor == Vendor::Agy {
+                            dirs.extend(active_skill_extra_read_dirs.iter().cloned());
+                        }
+                        dirs
+                    },
+                    extra_headless_read_dirs: active_skill_extra_read_dirs.clone(),
                     cancel: Some(cancel_flag.clone()),
                     on_stdout_line: Some(on_line.clone()),
                 };
@@ -13130,6 +13504,7 @@ impl ParleyEngine {
                     summary,
                     ..Default::default()
                 }),
+                images: Vec::new(),
             }) {
                 Ok(note_msg) => {
                     self.inner.events.emit(

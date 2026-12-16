@@ -1,6 +1,7 @@
 //! Multi-AI group chat room domain, persistence, context budgeting, incremental sync prompts, and orchestrator.
 
 pub mod context;
+pub mod images;
 pub mod models;
 pub mod orchestrator;
 pub mod prompt;
@@ -12,6 +13,17 @@ pub use context::{
     neutralize_slash_commands, prune_spill_dir, truncate_tail_chars, truncate_utf8_head_tail,
     write_spill_transcript, HandoffInput, HandoffOutput, HandoffReason, IncrementalDeltaInput,
     IncrementalDeltaOutput, VendorContextProfile,
+};
+pub use images::{
+    cleanup_ingested_room_images, detect_image_format, expected_room_image_path,
+    format_image_markers, gc_orphan_room_attachments, gc_staging_dir, ingest_room_images,
+    is_safe_staged_image_path, is_supported_image_extension, remove_staged_image_if_temp,
+    resolve_room_image_path, sanitize_dib_v4v5_bmp_header, sanitize_image_filename,
+    stage_clipboard_image_bytes, stage_existing_room_attachments, stage_local_image_file,
+    validate_image_file_for_external_open, DetectedImageFormat, StagedImage, ATTACHMENTS_SUBDIR,
+    MAX_ACTIVE_TURN_IMAGES, MAX_ANIMATION_DECODED_BYTES, MAX_ANIMATION_FRAMES,
+    MAX_BMP_DECODE_PIXELS, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
+    MAX_IMAGE_PIXELS,
 };
 pub use models::*;
 pub use prompt::{

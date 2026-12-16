@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::models::Vendor;
+use crate::rooms::images::{format_image_markers, resolve_room_image_path};
 use crate::rooms::models::{RoomEditMode, RoomMessageRecord, RoomRecord, RoomSender};
 use crate::rooms::prompt::find_first_mention_byte_offset;
 
@@ -580,6 +581,10 @@ pub struct HandoffInput<'a> {
     pub messages: &'a [RoomMessageRecord],
     pub latest_diff: Option<&'a str>,
     pub spill_dir: Option<&'a Path>,
+    pub room_data_dir: Option<&'a Path>,
+    /// Ordered `(msg_id, image_id)` pairs actively forwarded on this turn (matching exact CLI
+    /// `-i` attachment order and `MAX_ACTIVE_TURN_IMAGES` cap).
+    pub active_images: &'a [(i64, String)],
     pub target_can_read_files: bool,
     pub target_vendor: Vendor,
     pub reason: HandoffReason,
@@ -632,20 +637,6 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
         None => None,
     };
 
-    // Pre-render each message at Tier 0 (Full), Tier 1 (Brief), and Tier 2 (Stub).
-    let mut tier0 = Vec::with_capacity(n);
-    let mut tier1 = Vec::with_capacity(n);
-    let mut tier2 = Vec::with_capacity(n);
-    let mut tier0_was_capped = vec![false; n];
-
-    for (idx, msg) in messages.iter().enumerate() {
-        let (full_txt, was_capped) = render_handoff_tier0(msg, input.target_vendor, &profile);
-        tier0_was_capped[idx] = was_capped;
-        tier0.push(full_txt);
-        tier1.push(render_handoff_tier1(msg, input.target_vendor, &profile));
-        tier2.push(render_handoff_tier2(msg, input.target_vendor));
-    }
-
     // Strict priority order (t3code):
     // 1. Newest user message
     // 2. Newest AI reply
@@ -658,6 +649,32 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
         .rposition(|m| matches!(m.sender, RoomSender::Vendor(_)));
     let p3_first_user = messages.iter().position(|m| m.sender == RoomSender::User);
     let p4_latest_card = messages.iter().rposition(|m| m.attachment.is_some());
+
+    // Pre-render each message at Tier 0 (Full), Tier 1 (Brief), and Tier 2 (Stub).
+    let mut tier0 = Vec::with_capacity(n);
+    let mut tier1 = Vec::with_capacity(n);
+    let mut tier2 = Vec::with_capacity(n);
+    let mut tier0_was_capped = vec![false; n];
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let (full_txt, was_capped) = render_handoff_tier0(
+            msg,
+            input.target_vendor,
+            &profile,
+            input.room_data_dir,
+            input.active_images,
+        );
+        tier0_was_capped[idx] = was_capped;
+        tier0.push(full_txt);
+        tier1.push(render_handoff_tier1(
+            msg,
+            input.target_vendor,
+            &profile,
+            input.room_data_dir,
+            input.active_images,
+        ));
+        tier2.push(render_handoff_tier2(msg, input.target_vendor));
+    }
 
     let mut priority_order: Vec<usize> = Vec::with_capacity(n);
     let mut seen_idx = HashSet::with_capacity(n);
@@ -869,6 +886,10 @@ pub struct IncrementalDeltaInput<'a> {
     /// that precede `unseen_messages` (e.g. "Ask Codex to review Claude's change").
     pub lookup_messages: &'a [RoomMessageRecord],
     pub spill_dir: Option<&'a Path>,
+    pub room_data_dir: Option<&'a Path>,
+    /// Ordered `(msg_id, image_id)` pairs actively forwarded on this turn (matching exact CLI
+    /// `-i` attachment order and `MAX_ACTIVE_TURN_IMAGES` cap).
+    pub active_images: &'a [(i64, String)],
     pub target_can_read_files: bool,
 }
 
@@ -923,6 +944,8 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
             input.target_vendor,
             &profile,
             input.spill_dir,
+            input.room_data_dir,
+            input.active_images,
             input.target_can_read_files,
         );
         if was_capped {
@@ -954,7 +977,13 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
         }
 
         tier0.push(rendered);
-        tier1.push(render_handoff_tier1(msg, input.target_vendor, &profile));
+        tier1.push(render_handoff_tier1(
+            msg,
+            input.target_vendor,
+            &profile,
+            input.room_data_dir,
+            input.active_images,
+        ));
         tier2.push(render_handoff_tier2(msg, input.target_vendor));
     }
 
@@ -1731,10 +1760,107 @@ fn sanitize_message_content(msg: &RoomMessageRecord) -> String {
     collapse_nested_references(trimmed)
 }
 
+fn format_image_meta_parens(img: &crate::rooms::models::RoomImageAttachment) -> String {
+    match (img.width, img.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => format!("({w}x{h}, {})", img.mime_type),
+        _ => format!("({})", img.mime_type),
+    }
+}
+
+fn format_message_images_for_prompt(
+    msg: &RoomMessageRecord,
+    target_vendor: Vendor,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
+) -> Option<String> {
+    if msg.images.is_empty() {
+        return None;
+    }
+
+    // Match images in this message against the exact ordered `(msg_id, image_id)` list
+    // selected by the orchestrator for this turn (capped at `MAX_ACTIVE_TURN_IMAGES`).
+    let mut selected: Vec<(usize, &crate::rooms::models::RoomImageAttachment)> = Vec::new();
+    let mut omitted: Vec<&crate::rooms::models::RoomImageAttachment> = Vec::new();
+    if room_data_dir.is_some() && !active_images.is_empty() {
+        for img in &msg.images {
+            if let Some(pos) = active_images
+                .iter()
+                .position(|(mid, iid)| *mid == msg.msg_id && iid == &img.id)
+            {
+                selected.push((pos + 1, img));
+            } else {
+                omitted.push(img);
+            }
+        }
+    }
+
+    if selected.is_empty() {
+        return format_image_markers(&msg.images);
+    }
+
+    let mut lines = match target_vendor {
+        Vendor::Codex => {
+            let mut out = vec![
+                "[Attached images (attached natively to this turn in order):".to_string(),
+            ];
+            for (global_idx, img) in &selected {
+                out.push(format!(
+                    "{global_idx}. {} {}",
+                    img.filename,
+                    format_image_meta_parens(img)
+                ));
+            }
+            out.push("]".to_string());
+            out
+        }
+        Vendor::Claude | Vendor::Agy => {
+            let tool = match target_vendor {
+                Vendor::Claude => "Read",
+                Vendor::Agy => "read_file",
+                Vendor::Codex => unreachable!(),
+            };
+            let mut out = vec![format!(
+                "[Attached images (use your {tool} tool to inspect these local image files before answering):"
+            )];
+            for (_, img) in &selected {
+                let meta = format_image_meta_parens(img);
+                match room_data_dir.and_then(|d| resolve_room_image_path(d, img)) {
+                    Some(abs) => out.push(format!("- {} {}: {}", img.filename, meta, abs.display())),
+                    None => out.push(format!("- {} {} [file unavailable]", img.filename, meta)),
+                }
+            }
+            out.push("]".to_string());
+            out
+        }
+    };
+
+    if !omitted.is_empty() {
+        let names: Vec<&str> = omitted
+            .iter()
+            .map(|img| {
+                let n = img.filename.trim();
+                if n.is_empty() {
+                    img.rel_path.as_str()
+                } else {
+                    n
+                }
+            })
+            .collect();
+        lines.push(format!(
+            "[Additional images not attached to this turn (per-turn cap reached): {}]",
+            names.join(", ")
+        ));
+    }
+
+    Some(lines.join("\n"))
+}
+
 fn render_handoff_tier0(
     msg: &RoomMessageRecord,
     target_vendor: Vendor,
     profile: &VendorContextProfile,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
 ) -> (String, bool) {
     let speaker = english_speaker_label(msg.sender, target_vendor);
     let reply_tag = msg
@@ -1762,6 +1888,12 @@ fn render_handoff_tier0(
     } else {
         format!("{header}\n{body}")
     };
+    if let Some(txt) =
+        format_message_images_for_prompt(msg, target_vendor, room_data_dir, active_images)
+    {
+        out.push('\n');
+        out.push_str(&txt);
+    }
     if let Some(att_txt) = format_attachment_tier0(msg, profile.command_tail_chars) {
         out.push('\n');
         out.push_str(&att_txt);
@@ -1773,6 +1905,8 @@ fn render_handoff_tier1(
     msg: &RoomMessageRecord,
     target_vendor: Vendor,
     profile: &VendorContextProfile,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
 ) -> String {
     let speaker = english_speaker_label(msg.sender, target_vendor);
     let sanitized = sanitize_message_content(msg);
@@ -1785,6 +1919,12 @@ fn render_handoff_tier1(
     } else {
         format!("### [#{}] {speaker}\n{clipped}", msg.msg_id)
     };
+    if let Some(img_note) =
+        format_message_images_for_prompt(msg, target_vendor, room_data_dir, active_images)
+    {
+        out.push('\n');
+        out.push_str(&img_note);
+    }
     if let Some(att_note) = format_attachment_brief(msg) {
         out.push('\n');
         out.push_str(&att_note);
@@ -1803,7 +1943,11 @@ fn render_handoff_tier2(msg: &RoomMessageRecord, target_vendor: Vendor) -> Strin
         let cut = nth_char_byte_offset(&single_line, STUB_PREVIEW_CHARS);
         format!("{}…", &single_line[..cut])
     } else if single_line.is_empty() {
-        format_attachment_brief(msg).unwrap_or_else(|| "(empty)".to_string())
+        format_image_markers(&msg.images)
+            .or_else(|| format_attachment_brief(msg))
+            .unwrap_or_else(|| "(empty)".to_string())
+    } else if let Some(img_note) = format_image_markers(&msg.images) {
+        format!("{single_line} {img_note}")
     } else {
         single_line
     };
@@ -1907,6 +2051,10 @@ fn build_full_spill_document(
             RoomSender::Vendor(v) => vendor_short_label(v),
         };
         let mut block = format!("## [#{}] {speaker}\n{}", msg.msg_id, msg.content_md.trim());
+        if let Some(img_note) = format_image_markers(&msg.images) {
+            block.push('\n');
+            block.push_str(&img_note);
+        }
         if let Some(att) = &msg.attachment {
             if !att.diff_stat.trim().is_empty() {
                 block.push_str(&format!("\n\nDiff stat:\n{}", att.diff_stat.trim()));
@@ -1971,17 +2119,25 @@ fn build_delta_spill_document(room_id: &str, unseen: &[RoomMessageRecord]) -> St
             RoomSender::System => "System",
             RoomSender::Vendor(v) => vendor_short_label(v),
         };
-        parts.push(format!("## [#{}] {speaker}\n{}", msg.msg_id, msg.content_md.trim()));
+        let mut block = format!("## [#{}] {speaker}\n{}", msg.msg_id, msg.content_md.trim());
+        if let Some(img_note) = format_image_markers(&msg.images) {
+            block.push('\n');
+            block.push_str(&img_note);
+        }
+        parts.push(block);
     }
     parts.join("\n\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_delta_message_tier0(
     msg: &RoomMessageRecord,
     room_id: &str,
     target_vendor: Vendor,
     profile: &VendorContextProfile,
     spill_dir: Option<&Path>,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
     target_can_read_files: bool,
 ) -> (String, bool, Option<PathBuf>) {
     let speaker = english_speaker_label(msg.sender, target_vendor);
@@ -2040,6 +2196,12 @@ fn render_delta_message_tier0(
     } else {
         format!("{prefix} {body}")
     };
+    if let Some(txt) =
+        format_message_images_for_prompt(msg, target_vendor, room_data_dir, active_images)
+    {
+        out.push('\n');
+        out.push_str(&txt);
+    }
     if let Some(att_txt) = format_attachment_tier0(msg, profile.command_tail_chars) {
         out.push('\n');
         out.push_str(&att_txt);
@@ -2188,6 +2350,7 @@ mod tests {
             reply_to_msg_id: None,
             auto_round: 0,
             attachment: None,
+            images: Vec::new(),
             steps: Vec::new(),
             duration_sec: 0.1,
             input_tokens: 0,
@@ -2430,6 +2593,8 @@ mod tests {
             messages: &msgs,
             latest_diff: None,
             spill_dir: Some(tmp.path()),
+            room_data_dir: None,
+            active_images: &[],
             target_can_read_files: true,
             target_vendor: Vendor::Agy,
             reason: HandoffReason::AgyAutoRollover,
@@ -2492,6 +2657,8 @@ mod tests {
             unseen_messages: &[peer1, peer2, user_trigger],
             lookup_messages: &[],
             spill_dir: Some(tmp.path()),
+            room_data_dir: None,
+            active_images: &[],
             target_can_read_files: true,
         });
 
@@ -2521,6 +2688,8 @@ mod tests {
             unseen_messages: &[user_msg],
             lookup_messages: &[],
             spill_dir: Some(tmp.path()),
+            room_data_dir: None,
+            active_images: &[],
             target_can_read_files: true,
         });
 
@@ -2565,6 +2734,8 @@ mod tests {
             unseen_messages: &[review_req],
             lookup_messages: &[claude_card],
             spill_dir: Some(tmp.path()),
+            room_data_dir: None,
+            active_images: &[],
             target_can_read_files: true,
         });
 
@@ -2626,6 +2797,8 @@ mod tests {
             messages: &[commit_card, bare_branch],
             latest_diff: None,
             spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
             target_can_read_files: false,
             target_vendor: Vendor::Codex,
             reason: HandoffReason::SessionRecovered,
@@ -2639,6 +2812,120 @@ mod tests {
             !handoff.text.contains("[Code change: 0 file(s), +0 -0, `direct` (applied)]"),
             "bare branch notice must not render as empty applied code change: {}",
             handoff.text
+        );
+    }
+
+    #[test]
+    fn active_images_use_global_codex_indices_separate_closing_bracket_and_survive_tier1() {
+        let tmp = TempDir::new().unwrap();
+        let room_data = tmp.path().join("rm_img_ctx");
+        let att_dir = room_data.join("attachments");
+        fs::create_dir_all(&att_dir).unwrap();
+        for name in ["i1.png", "i2.png", "i3.png", "i4.png"] {
+            fs::write(att_dir.join(name), b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+        let mk_img = |id: &str, fname: &str| crate::rooms::models::RoomImageAttachment {
+            id: id.to_string(),
+            filename: fname.to_string(),
+            rel_path: format!("attachments/{id}.png"),
+            mime_type: "image/png".to_string(),
+            size_bytes: 128,
+            width: Some(100),
+            height: Some(80),
+        };
+
+        let mut u1 = make_msg(1, RoomSender::User, "First batch");
+        u1.images = vec![mk_img("i1", "a.png"), mk_img("i2", "b.png")];
+        let mut u2 = make_msg(2, RoomSender::User, "Second batch");
+        u2.images = vec![mk_img("i3", "c.png"), mk_img("i4", "d.png")];
+
+        // Only first 3 images selected (simulating per-turn cap cutting mid-message on u2).
+        let active = vec![
+            (1i64, "i1".to_string()),
+            (1i64, "i2".to_string()),
+            (2i64, "i3".to_string()),
+        ];
+
+        let codex_delta = format_incremental_deltas(&IncrementalDeltaInput {
+            room_id: "rm_img_ctx",
+            target_vendor: Vendor::Codex,
+            unseen_messages: &[u1.clone(), u2.clone()],
+            lookup_messages: &[],
+            spill_dir: None,
+            room_data_dir: Some(&room_data),
+            active_images: &active,
+            target_can_read_files: true,
+        });
+        assert!(codex_delta.text.contains("1. a.png"), "{}", codex_delta.text);
+        assert!(codex_delta.text.contains("2. b.png"), "{}", codex_delta.text);
+        assert!(codex_delta.text.contains("3. c.png"), "{}", codex_delta.text);
+        assert!(
+            !codex_delta.text.contains("1. c.png"),
+            "second message must continue global 1-based numbering, not restart at 1: {}",
+            codex_delta.text
+        );
+        assert!(
+            codex_delta.text.contains("per-turn cap reached): d.png"),
+            "omitted image must not be claimed as natively attached: {}",
+            codex_delta.text
+        );
+
+        let claude_delta = format_incremental_deltas(&IncrementalDeltaInput {
+            room_id: "rm_img_ctx",
+            target_vendor: Vendor::Claude,
+            unseen_messages: &[u1.clone(), u2.clone()],
+            lookup_messages: &[],
+            spill_dir: None,
+            room_data_dir: Some(&room_data),
+            active_images: &active,
+            target_can_read_files: true,
+        });
+        // Closing `]` must be on its own line, never glued onto local file paths (`i1.png]`, `i2.png]`, `i3.png]`).
+        assert!(!claude_delta.text.contains("i1.png]"), "{}", claude_delta.text);
+        assert!(!claude_delta.text.contains("i2.png]"), "{}", claude_delta.text);
+        assert!(!claude_delta.text.contains("i3.png]"), "{}", claude_delta.text);
+        assert!(claude_delta.text.contains("i2.png\n]"), "{}", claude_delta.text);
+        assert!(claude_delta.text.contains("i3.png\n]"), "{}", claude_delta.text);
+
+        // Under tight Agy budget (max_delta_tokens = 20_000) forcing Tier 0 -> Tier 1 degradation
+        // on earlier message u1 (without dropping it to Stub), active image paths MUST survive!
+        let mut u1_big = u1.clone();
+        u1_big.content_md = format!(
+            "Check this screenshot.\n```rust\n{}\n```",
+            "let line_of_context_for_tier1_test = 123456789;\n".repeat(200)
+        );
+        let mut unseen = vec![u1_big];
+        for i in 0..5 {
+            unseen.push(make_msg(
+                3 + i,
+                RoomSender::Vendor(Vendor::Claude),
+                &format!(
+                    "Peer reply #{i}: {}",
+                    "Detailed analysis tokens pushing delta just over Agy 20k budget. ".repeat(240)
+                ),
+            ));
+        }
+        unseen.push(make_msg(20, RoomSender::User, "Follow-up trigger"));
+        let agy_delta = format_incremental_deltas(&IncrementalDeltaInput {
+            room_id: "rm_img_ctx",
+            target_vendor: Vendor::Agy,
+            unseen_messages: &unseen,
+            lookup_messages: &[],
+            spill_dir: Some(tmp.path()),
+            room_data_dir: Some(&room_data),
+            active_images: &[(1i64, "i1".to_string()), (1i64, "i2".to_string())],
+            target_can_read_files: true,
+        });
+        assert!(agy_delta.truncated);
+        assert!(
+            agy_delta.text.contains("### [#1] User"),
+            "expected u1 to degrade to Tier 1 (Brief) under budget pressure: {}",
+            agy_delta.text
+        );
+        assert!(
+            agy_delta.text.contains("read_file") && agy_delta.text.contains("i1.png"),
+            "degraded Tier 1 active image message must preserve read_file paths: {}",
+            agy_delta.text
         );
     }
 }

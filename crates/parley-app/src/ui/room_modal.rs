@@ -462,6 +462,7 @@ impl Workbench {
     pub(crate) fn open_new_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.room_menu = None;
         self.member_popover = None;
+        self.chat_selection.clear();
         let mut form = self.new_form(None, String::new(), window, cx);
         // Pre-check ONLY installed & signed-in vendors when diagnostics are ready.
         if let Some(report) = self.doctor.ready() {
@@ -510,6 +511,7 @@ impl Workbench {
         };
         self.room_menu = None;
         self.member_popover = None;
+        self.chat_selection.clear();
         let mut members = [false; 3];
         let mut models = [String::new(), String::new(), String::new()];
         let mut efforts = [String::new(), String::new(), String::new()];
@@ -721,8 +723,9 @@ impl Workbench {
                     f.saving = true;
                     f.error = None;
                 }
+                let repo_changed = repo != room.repo_path;
                 let mode_or_repo_changed =
-                    repo != room.repo_path || (mode != room.edit_mode && !repo.is_empty());
+                    repo_changed || (mode != room.edit_mode && !repo.is_empty());
                 let req = UpdateRoomRequest {
                     title: (title != room.title).then_some(title),
                     repo_path: (repo != room.repo_path).then(|| repo.clone()),
@@ -777,8 +780,14 @@ impl Workbench {
                     move |wb, res, cx| match res {
                         Ok(_) => {
                             wb.modal = None;
+                            if repo_changed {
+                                wb.invalidate_room_skills(&room_id);
+                            }
                             wb.reload_rooms(cx);
                             if wb.current_room_id() == Some(room_id.as_str()) {
+                                if repo_changed {
+                                    wb.load_room_skills(room_id.clone(), true, cx);
+                                }
                                 wb.load_room(room_id, false, cx);
                                 wb.refresh_repo_dirty(cx);
                                 wb.pending_focus = true;

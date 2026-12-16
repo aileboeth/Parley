@@ -21,6 +21,221 @@ pub fn pick_folder_blocking(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
+/// Open a native OS multi-file image picker dialog (call on a background thread).
+pub fn pick_images_blocking(title: &str) -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+        .pick_files()
+        .unwrap_or_default()
+}
+
+/// Strip Windows verbatim prefix (`\\?\` / `\\?\UNC\`) before passing a path to `ShellExecuteW`,
+/// since shell handlers (e.g. Photos) reject verbatim-prefixed paths.
+fn strip_verbatim_prefix_for_shell(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn is_symlink_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Open a local file with the OS default application (via `ShellExecuteW` on Windows, avoiding
+/// `cmd.exe` shell parsing and `DETACHED_PROCESS`). Rejects missing files and symlinks /
+/// Windows reparse points.
+pub fn open_file_default(path: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("File does not exist: {}", path.display()))?;
+    if is_symlink_or_reparse_meta(&meta) {
+        return Err(format!("Refusing to open symlink or reparse point: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("Path is not a regular file: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let clean = strip_verbatim_prefix_for_shell(path);
+        let verb_w: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let file_w: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(file_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = res.0 as isize;
+        if code <= 32 {
+            return Err(format!("Failed to open file (ShellExecuteW code {code})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Opening files is only supported on Windows".to_string())
+    }
+}
+
+/// Prepend a 14-byte `BITMAPFILEHEADER` to a Win32 `CF_DIB` buffer.
+///
+/// Only adds 12 bytes of `BI_BITFIELDS` masks for 40-byte `BITMAPINFOHEADER` (V3); V4 (108-byte)
+/// and V5 (124-byte) headers embed the masks inside the header itself.
+fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    const MAX_BMP_BYTES: usize = 64 * 1024 * 1024;
+    if dib.len() < 40 || dib.len() > MAX_BMP_BYTES.saturating_sub(14) {
+        return None;
+    }
+
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if header_size < 40 || (header_size as usize) > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+
+    let color_table_size: u32 = if bit_count <= 8 {
+        let colors_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+        let entries = if colors_used == 0 {
+            1u32.checked_shl(bit_count as u32)?
+        } else {
+            colors_used
+        };
+        entries.checked_mul(4)?
+    } else if compression == 3 && header_size == 40 {
+        12 // BI_BITFIELDS masks only follow BITMAPINFOHEADER (40 bytes), not V4/V5
+    } else {
+        0
+    };
+
+    let pixel_offset = 14u32.checked_add(header_size)?.checked_add(color_table_size)?;
+    let file_size = 14u32.checked_add(u32::try_from(dib.len()).ok()?)?;
+    if pixel_offset > file_size {
+        return None;
+    }
+
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]);
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+/// Fallback Win32 clipboard raster image reader used when GPUI returns `ImageFormat::Svg`
+/// (e.g. Figma / Illustrator / Excalidraw placing `image/svg+xml` ahead of `PNG` / `CF_DIB`).
+/// Reads `PNG`, `JFIF`, `GIF`, or `CF_DIB` directly without touching clipboard ownership.
+pub fn read_clipboard_raster_fallback_bytes() -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        const CF_DIB: u32 = 8;
+        const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+
+        struct LockedGlobal {
+            global: HGLOBAL,
+            ptr: *const u8,
+            len: usize,
+        }
+        impl LockedGlobal {
+            fn lock(global: HGLOBAL) -> Option<Self> {
+                let len = unsafe { GlobalSize(global) };
+                if len == 0 || len > MAX_CLIPBOARD_BYTES {
+                    return None;
+                }
+                let ptr = unsafe { GlobalLock(global) };
+                if ptr.is_null() {
+                    return None;
+                }
+                Some(Self {
+                    global,
+                    ptr: ptr as *const u8,
+                    len,
+                })
+            }
+            fn as_bytes(&self) -> &[u8] {
+                unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+            }
+        }
+        impl Drop for LockedGlobal {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = GlobalUnlock(self.global);
+                }
+            }
+        }
+
+        fn read_format_bytes(fmt: u32) -> Option<Vec<u8>> {
+            if fmt == 0 {
+                return None;
+            }
+            let handle = unsafe { GetClipboardData(fmt).ok()? };
+            let locked = LockedGlobal::lock(HGLOBAL(handle.0))?;
+            let bytes = locked.as_bytes();
+            (!bytes.is_empty()).then(|| bytes.to_vec())
+        }
+
+        unsafe { OpenClipboard(None).ok()? };
+        let _guard = ClipboardGuard;
+
+        for name in ["PNG", "JFIF", "GIF"] {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let fmt = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+            if let Some(bytes) = read_format_bytes(fmt) {
+                return Some(bytes);
+            }
+        }
+
+        let dib = read_format_bytes(CF_DIB)?;
+        convert_dib_to_bmp(&dib)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Open a local folder in the native file manager (Windows Explorer).
 pub fn open_folder_in_explorer(path: &std::path::Path) -> Result<(), String> {
     if !path.is_dir() {
@@ -757,5 +972,59 @@ mod tests {
         let mut buf = [0u16; 16];
         copy_utf16_truncated("ab\0cd", &mut buf);
         assert_eq!(decode_cstr(&buf), "abcd");
+    }
+
+    #[test]
+    fn shell_path_normalization_strips_verbatim_prefixes() {
+        use std::path::Path;
+        assert_eq!(
+            super::strip_verbatim_prefix_for_shell(Path::new(r"\\?\C:\Users\cys\pic.png")),
+            r"C:\Users\cys\pic.png"
+        );
+        assert_eq!(
+            super::strip_verbatim_prefix_for_shell(Path::new(r"\\?\UNC\server\share\pic.png")),
+            r"\\server\share\pic.png"
+        );
+        assert_eq!(
+            super::strip_verbatim_prefix_for_shell(Path::new(r"D:\data\pic.png")),
+            r"D:\data\pic.png"
+        );
+    }
+
+    #[test]
+    fn open_file_default_rejects_missing_file() {
+        let missing = std::env::temp_dir().join("parley-definitely-missing-file-9f8e7d6c.png");
+        assert!(super::open_file_default(&missing).is_err());
+    }
+
+    #[test]
+    fn convert_dib_to_bmp_handles_v3_and_v4_v5_bitfields_headers() {
+        // V3 (40-byte) BI_BITFIELDS adds 12 mask bytes -> pixel_offset = 14 + 40 + 12 = 66.
+        let mut dib_v3 = vec![0u8; 40 + 12 + 16];
+        dib_v3[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_v3[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_v3[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let bmp_v3 = super::convert_dib_to_bmp(&dib_v3).expect("valid V3 DIB");
+        assert_eq!(&bmp_v3[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bmp_v3[10..14].try_into().unwrap()), 66);
+
+        // V4 (108-byte) BI_BITFIELDS embeds masks -> pixel_offset = 14 + 108 = 122 (no +12).
+        let mut dib_v4 = vec![0u8; 108 + 16];
+        dib_v4[0..4].copy_from_slice(&108u32.to_le_bytes());
+        dib_v4[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_v4[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let bmp_v4 = super::convert_dib_to_bmp(&dib_v4).expect("valid V4 DIB");
+        assert_eq!(u32::from_le_bytes(bmp_v4[10..14].try_into().unwrap()), 122);
+
+        // V5 (124-byte) BI_BITFIELDS embeds masks -> pixel_offset = 14 + 124 = 138.
+        let mut dib_v5 = vec![0u8; 124 + 16];
+        dib_v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib_v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_v5[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let bmp_v5 = super::convert_dib_to_bmp(&dib_v5).expect("valid V5 DIB");
+        assert_eq!(u32::from_le_bytes(bmp_v5[10..14].try_into().unwrap()), 138);
+
+        // Truncated DIB rejected cleanly.
+        assert!(super::convert_dib_to_bmp(&[0u8; 20]).is_none());
     }
 }

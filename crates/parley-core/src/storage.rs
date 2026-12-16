@@ -242,6 +242,7 @@ impl Storage {
                 reply_to_msg_id INTEGER,
                 auto_round INTEGER NOT NULL DEFAULT 0,
                 attachment_json TEXT DEFAULT '',
+                images_json TEXT NOT NULL DEFAULT '[]',
                 duration_sec REAL NOT NULL DEFAULT 0.0,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
                 cache_read_tokens INTEGER NOT NULL DEFAULT 0,
@@ -1348,6 +1349,7 @@ fn migrate_room_columns(conn: &Connection) -> Result<()> {
         "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_column(conn, "room_members", "last_active_at", "TEXT")?;
+    ensure_column(conn, "room_messages", "images_json", "TEXT NOT NULL DEFAULT '[]'")?;
     ensure_room_messages_fts(conn);
     Ok(())
 }

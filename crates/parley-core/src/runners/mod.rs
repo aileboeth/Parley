@@ -98,6 +98,9 @@ pub struct CompactContext {
     /// Optional frozen room system prompt so an unpooled interactive `--resume` launched for
     /// `/compact` retains the room protocol if later turns reuse that warm PTY process.
     pub system_prompt: Option<String>,
+    /// Extra directories (`--add-dir`, e.g. room attachments dir) so an unpooled or
+    /// dirty-relaunched interactive `--resume` PTY spawned for `/compact` matches later turns.
+    pub add_dirs: Vec<PathBuf>,
     /// Set to stop the compaction (Stop in the UI, room deletion, shutdown).
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -166,6 +169,13 @@ pub struct TurnRequest {
     pub system_prompt: Option<String>,
     /// Opt-in ephemeral session flag (treated identically to `ephemeral` by all runners).
     pub ephemeral_session: bool,
+    /// Local image files attached to this turn (passed natively via `-i` on Codex).
+    pub image_paths: Vec<PathBuf>,
+    /// Additional directories granted read access alongside `cwd` (Claude PTY + headless `--add-dir`, Agy `--add-dir`).
+    pub add_dirs: Vec<PathBuf>,
+    /// Extra read directories passed via `--add-dir` ONLY on Claude headless (`-p`) non-FullAccess turns
+    /// (omitted from InteractivePty launch config to preserve warm PTY session reuse).
+    pub extra_headless_read_dirs: Vec<PathBuf>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub on_stdout_line: Option<Arc<dyn Fn(usize, &str) + Send + Sync>>,
 }
@@ -175,6 +185,30 @@ impl TurnRequest {
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral || self.ephemeral_session
     }
+}
+
+/// Normalize and deduplicate directory paths while preserving first-seen order.
+/// Uses case-insensitive comparison on Windows so equivalent drive/path casing never duplicates flags.
+pub(crate) fn dedup_normalized_dirs<'a>(
+    dirs: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let norm = crate::config::normalize_path(dir);
+        let key = if cfg!(windows) {
+            norm.to_string_lossy().to_ascii_lowercase()
+        } else {
+            norm.to_string_lossy().to_string()
+        };
+        if seen.insert(key) {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 pub type RunnerTurnRequest = TurnRequest;

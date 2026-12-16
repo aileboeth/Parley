@@ -3,15 +3,17 @@
 //! Keeps Codex session history (`sessions/`, `archived_sessions/`, `sqlite/`,
 //! `history.jsonl`, `session_index.jsonl`, `*.sqlite*`) strictly isolated inside
 //! `<PARLEY_HOME>/codex-home` while safely syncing user auth & configuration
-//! (`auth.json`, `config.toml`, `instructions.md`, `skills/`) from the dynamically
-//! discovered source Codex home (`CODEX_HOME` or `~/.codex`).
+//! (`auth.json`, `config.toml`, `instructions.md`, `skills/`, `prompts/`) from the
+//! dynamically discovered source Codex home (`CODEX_HOME` or `~/.codex`).
 //!
 //! - Zero hardcoded personal paths.
 //! - Never logs file contents or credentials.
-//! - Uses safe atomic copy/update (skipping symlinks/reparse points) so deleting
-//!   or resetting Parley's shadow home can never delete user originals.
+//! - Uses safe atomic copy/update into regular files (dereferencing user-owned junctions/symlinks
+//!   inside `skills/` and `prompts/` with cycle + depth + byte-budget guards, while strictly
+//!   refusing to write or delete through symlink destinations) so deleting or resetting Parley's
+//!   shadow home can never delete user originals.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -21,6 +23,7 @@ use crate::claude_sync::atomic_write_file;
 use crate::config::normalize_path;
 
 const MAX_SKILLS_SYNC_DEPTH: usize = 16;
+const MAX_SKILLS_SYNC_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 fn codex_sync_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -121,48 +124,169 @@ fn sync_regular_file(
     Ok(SyncOutcome::Updated)
 }
 
-/// Safely mirror regular files under `src_dir` into `dst_dir` without following symlinks
-/// or touching anything outside `dst_dir`.
-fn sync_dir_safe(src_dir: &Path, dst_dir: &Path, depth: usize) -> std::io::Result<SyncOutcome> {
-    if depth > MAX_SKILLS_SYNC_DEPTH || !src_dir.is_dir() || is_symlink_or_reparse_point(src_dir) {
+fn canon_dir_key(path: &Path) -> String {
+    let s = normalize_path(path).to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Copy a single file from `src` (following source symlinks/junctions) into regular file `dst`
+/// inside the shadow home, honoring `remaining_bytes` and strictly refusing symlink destinations.
+fn sync_file_deref_src(
+    src: &Path,
+    dst: &Path,
+    remaining_bytes: &mut u64,
+) -> std::io::Result<SyncOutcome> {
+    let Ok(meta) = std::fs::metadata(src) else {
+        return Ok(SyncOutcome::Skipped);
+    };
+    if !meta.is_file() {
         return Ok(SyncOutcome::Skipped);
     }
-    if is_symlink_or_reparse_point(dst_dir) {
+    if is_symlink_or_reparse_point(dst) {
         return Ok(SyncOutcome::Skipped);
     }
+    let file_len = meta.len();
+    if file_len > *remaining_bytes {
+        return Ok(SyncOutcome::Skipped);
+    }
+    *remaining_bytes -= file_len;
+
+    let src_bytes = std::fs::read(src)?;
+    if dst.is_dir() && !is_symlink_or_reparse_point(dst) {
+        let _ = remove_dir_no_symlinks(dst);
+    } else if dst.is_file() {
+        if let Ok(dst_bytes) = std::fs::read(dst) {
+            if dst_bytes == src_bytes {
+                return Ok(SyncOutcome::Unchanged);
+            }
+        }
+    }
+    atomic_write_file(dst, &src_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    Ok(SyncOutcome::Updated)
+}
+
+/// Safely mirror files under `src_dir` into regular copied files in `dst_dir`.
+///
+/// Follows user-owned junctions/symlinks on the source side (e.g. junction-installed skills)
+/// with canonical ancestor cycle detection, bounded recursion depth, `.git` exclusion, and a
+/// total byte cap, while strictly refusing to write or delete through symlinks on the destination.
+fn sync_dir_deref_safe(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    active_ancestors: &mut HashSet<String>,
+    remaining_bytes: &mut u64,
+) -> std::io::Result<SyncOutcome> {
+    if depth > MAX_SKILLS_SYNC_DEPTH {
+        return Ok(SyncOutcome::Skipped);
+    }
+    let Ok(src_meta) = std::fs::metadata(src_dir) else {
+        return Ok(SyncOutcome::Skipped);
+    };
+    if !src_meta.is_dir() || is_symlink_or_reparse_point(dst_dir) {
+        return Ok(SyncOutcome::Skipped);
+    }
+
+    let src_key = canon_dir_key(src_dir);
+    if !active_ancestors.insert(src_key.clone()) {
+        // Junction/symlink cycle detected; terminate cleanly.
+        return Ok(SyncOutcome::Skipped);
+    }
+    let result = sync_dir_deref_safe_inner(
+        src_dir,
+        dst_dir,
+        depth,
+        active_ancestors,
+        remaining_bytes,
+    );
+    active_ancestors.remove(&src_key);
+    result
+}
+
+#[cfg(windows)]
+fn expected_entry_key(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy().to_ascii_lowercase()
+}
+
+#[cfg(not(windows))]
+fn expected_entry_key(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    name.to_os_string()
+}
+
+fn sync_dir_deref_safe_inner(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    active_ancestors: &mut HashSet<String>,
+    remaining_bytes: &mut u64,
+) -> std::io::Result<SyncOutcome> {
     let mut changed = false;
+    if dst_dir.is_file() && !is_symlink_or_reparse_point(dst_dir) {
+        std::fs::remove_file(dst_dir)?;
+        changed = true;
+    }
     if !dst_dir.exists() {
         std::fs::create_dir_all(dst_dir)?;
         changed = true;
     }
 
-    let mut expected_names: BTreeSet<std::ffi::OsString> = BTreeSet::new();
-    for entry in std::fs::read_dir(src_dir)? {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let src_child = entry.path();
-        if is_symlink_or_reparse_point(&src_child) {
+    let mut entries: Vec<(std::ffi::OsString, PathBuf)> = std::fs::read_dir(src_dir)?
+        .flatten()
+        .map(|e| (e.file_name(), e.path()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut expected_names = BTreeSet::new();
+    for (name, src_child) in entries {
+        if name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git")) {
             continue;
         }
+        let Ok(target_meta) = std::fs::metadata(&src_child) else {
+            // Broken symlink or unreadable entry: skip safely.
+            continue;
+        };
         let dst_child = dst_dir.join(&name);
-        if src_child.is_dir() {
-            expected_names.insert(name);
-            if sync_dir_safe(&src_child, &dst_child, depth + 1)? == SyncOutcome::Updated {
-                changed = true;
+        if target_meta.is_dir() {
+            match sync_dir_deref_safe(
+                &src_child,
+                &dst_child,
+                depth + 1,
+                active_ancestors,
+                remaining_bytes,
+            )? {
+                SyncOutcome::Updated => {
+                    expected_names.insert(expected_entry_key(&name));
+                    changed = true;
+                }
+                SyncOutcome::Unchanged => {
+                    expected_names.insert(expected_entry_key(&name));
+                }
+                SyncOutcome::Skipped => {}
             }
-        } else if src_child.is_file() {
-            expected_names.insert(name);
-            if sync_regular_file(&src_child, &dst_child, false)? == SyncOutcome::Updated {
-                changed = true;
+        } else if target_meta.is_file() {
+            match sync_file_deref_src(&src_child, &dst_child, remaining_bytes)? {
+                SyncOutcome::Updated => {
+                    expected_names.insert(expected_entry_key(&name));
+                    changed = true;
+                }
+                SyncOutcome::Unchanged => {
+                    expected_names.insert(expected_entry_key(&name));
+                }
+                SyncOutcome::Skipped => {}
             }
         }
     }
 
     // Prune stale entries strictly inside the shadow copy (never following symlinks).
-    if let Ok(entries) = std::fs::read_dir(dst_dir) {
-        for entry in entries.flatten() {
+    if let Ok(dst_entries) = std::fs::read_dir(dst_dir) {
+        for entry in dst_entries.flatten() {
             let name = entry.file_name();
-            if expected_names.contains(&name) {
+            if expected_names.contains(&expected_entry_key(&name)) {
                 continue;
             }
             let p = entry.path();
@@ -280,7 +404,8 @@ pub fn extract_codex_config_relative_files(config_toml_path: &Path) -> Vec<PathB
 ///   so the caller gracefully falls back to Codex's default home.
 /// - Syncs ONLY `auth.json`, `config.toml`, `instructions.md`, `AGENTS.md`, `.env`,
 ///   relative config-referenced catalog/instruction files (e.g. `model_catalog_json`),
-///   and `skills/`.
+///   `skills/` (dereferencing user-owned junctions/symlinks into regular shadow copies),
+///   and optional `prompts/`.
 /// - Never syncs `sessions/`, `archived_sessions/`, `sqlite/`, `history.jsonl`,
 ///   `session_index.jsonl`, `hooks.json`, or `*.sqlite*`.
 pub fn prepare_codex_shadow_home(
@@ -433,18 +558,32 @@ pub fn prepare_codex_shadow_home(
         }
     }
 
-    let src_skills = src_dir.join("skills");
-    let dst_skills = parley_codex_home.join("skills");
-    if src_skills.is_dir() {
-        match sync_dir_safe(&src_skills, &dst_skills, 0) {
-            Ok(SyncOutcome::Updated) => {
-                synced_items.push("skills/".to_string());
+    let mut remaining_bytes = MAX_SKILLS_SYNC_TOTAL_BYTES;
+    for (dir_name, label) in [("skills", "skills/"), ("prompts", "prompts/")] {
+        let src_sub = src_dir.join(dir_name);
+        let dst_sub = parley_codex_home.join(dir_name);
+        if src_sub.is_dir() {
+            let mut active_ancestors = HashSet::new();
+            match sync_dir_deref_safe(
+                &src_sub,
+                &dst_sub,
+                0,
+                &mut active_ancestors,
+                &mut remaining_bytes,
+            ) {
+                Ok(SyncOutcome::Updated) => {
+                    synced_items.push(label.to_string());
+                    changed = true;
+                }
+                Ok(SyncOutcome::Unchanged) => {
+                    synced_items.push(label.to_string());
+                }
+                Ok(SyncOutcome::Skipped) | Err(_) => {}
+            }
+        } else if dst_sub.exists() && !is_symlink_or_reparse_point(&dst_sub) {
+            if remove_dir_no_symlinks(&dst_sub).is_ok() {
                 changed = true;
             }
-            Ok(SyncOutcome::Unchanged) => {
-                synced_items.push("skills/".to_string());
-            }
-            Ok(SyncOutcome::Skipped) | Err(_) => {}
         }
     }
 
@@ -455,5 +594,193 @@ pub fn prepare_codex_shadow_home(
         synced_items,
         changed,
         fallback_reason: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_file(path: &Path, content: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn sync_mirrors_skills_and_prompts_idempotently_and_prunes_removed() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src-codex");
+        let shadow = tmp.path().join("shadow-codex");
+
+        write_file(&src.join("skills/alpha/SKILL.md"), b"# alpha\n");
+        write_file(&src.join("prompts/review.md"), b"Review carefully\n");
+
+        let r1 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(r1.isolated);
+        assert!(r1.changed);
+        assert!(r1.synced_items.iter().any(|i| i == "skills/"));
+        assert!(r1.synced_items.iter().any(|i| i == "prompts/"));
+        assert_eq!(
+            std::fs::read_to_string(shadow.join("skills/alpha/SKILL.md")).unwrap(),
+            "# alpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shadow.join("prompts/review.md")).unwrap(),
+            "Review carefully\n"
+        );
+
+        // Second sync with unchanged source is a no-op.
+        let r2 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(r2.isolated);
+        assert!(!r2.changed);
+
+        // Removing `prompts/` in source prunes `shadow/prompts/`.
+        std::fs::remove_dir_all(src.join("prompts")).unwrap();
+        let r3 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(r3.changed);
+        assert!(!shadow.join("prompts").exists());
+        assert!(!r3.synced_items.iter().any(|i| i == "prompts/"));
+    }
+
+    #[test]
+    fn sync_dereferences_skill_junctions_into_regular_copies_and_preserves_target_on_delete() {
+        let tmp = TempDir::new().unwrap();
+        let external_repo = tmp.path().join("external-skill-repo");
+        write_file(&external_repo.join("SKILL.md"), b"# junctioned skill\n");
+        write_file(&external_repo.join("references/guide.md"), b"guide\n");
+        write_file(&external_repo.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+        let src = tmp.path().join("src-codex");
+        std::fs::create_dir_all(src.join("skills")).unwrap();
+        let junction = src.join("skills").join("linked-skill");
+        if !make_dir_link(&junction, &external_repo) {
+            return;
+        }
+
+        let shadow = tmp.path().join("shadow-codex");
+        let r1 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(r1.isolated);
+        assert!(r1.changed);
+
+        let copied_dir = shadow.join("skills").join("linked-skill");
+        assert!(copied_dir.is_dir());
+        // Must be a real directory copy, NEVER a junction/symlink inside shadow home!
+        assert!(!is_symlink_or_reparse_point(&copied_dir));
+        assert_eq!(
+            std::fs::read_to_string(copied_dir.join("SKILL.md")).unwrap(),
+            "# junctioned skill\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copied_dir.join("references/guide.md")).unwrap(),
+            "guide\n"
+        );
+        // `.git` metadata inside linked skill repo must be skipped.
+        assert!(!copied_dir.join(".git").exists());
+
+        // Second sync is unchanged.
+        let r2 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(!r2.changed);
+
+        // Removing the shadow copy leaves the original external target untouched.
+        remove_dir_no_symlinks(&shadow.join("skills")).unwrap();
+        assert!(external_repo.join("SKILL.md").is_file());
+        assert!(external_repo.join("references/guide.md").is_file());
+    }
+
+    #[test]
+    fn sync_guards_directory_cycles_and_enforces_byte_budget() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src-skills");
+        let dst = tmp.path().join("dst-skills");
+        let sub = src.join("cyclic");
+        write_file(&sub.join("SKILL.md"), b"hello");
+
+        let loop_link = sub.join("loop-back");
+        if make_dir_link(&loop_link, &src) {
+            let mut ancestors = HashSet::new();
+            let mut budget = MAX_SKILLS_SYNC_TOTAL_BYTES;
+            let outcome =
+                sync_dir_deref_safe(&src, &dst, 0, &mut ancestors, &mut budget).unwrap();
+            assert_eq!(outcome, SyncOutcome::Updated);
+            assert!(dst.join("cyclic/SKILL.md").is_file());
+            assert!(!dst.join("cyclic/loop-back").exists());
+        }
+
+        // Byte budget cap prevents copying files exceeding remaining budget.
+        let src2 = tmp.path().join("budget-src");
+        let dst2 = tmp.path().join("budget-dst");
+        write_file(&src2.join("a-small.txt"), &[b'a'; 10]);
+        write_file(&src2.join("b-large.txt"), &[b'b'; 100]);
+        let mut ancestors = HashSet::new();
+        let mut tiny_budget = 32u64;
+        sync_dir_deref_safe(&src2, &dst2, 0, &mut ancestors, &mut tiny_budget).unwrap();
+        assert!(dst2.join("a-small.txt").is_file());
+        assert!(!dst2.join("b-large.txt").exists());
+        assert_eq!(tiny_budget, 22);
+    }
+
+    #[test]
+    fn sync_preserves_skills_and_prompts_across_windows_case_only_rename() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src-codex");
+        let shadow = tmp.path().join("shadow-codex");
+
+        write_file(&src.join("skills/Alpha/SKILL.md"), b"# alpha\n");
+        write_file(&src.join("prompts/Review.md"), b"Review carefully\n");
+
+        let r1 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(r1.isolated);
+        assert!(r1.changed);
+        assert!(shadow.join("skills/Alpha/SKILL.md").is_file());
+        assert!(shadow.join("prompts/Review.md").is_file());
+
+        // Case-only rename on source (`Alpha` -> `alpha`, `SKILL.md` -> `skill.md`, `Review.md` -> `review.md`).
+        std::fs::rename(src.join("skills/Alpha/SKILL.md"), src.join("skills/Alpha/skill.md"))
+            .unwrap();
+        std::fs::rename(src.join("skills/Alpha"), src.join("skills/alpha")).unwrap();
+        std::fs::rename(src.join("prompts/Review.md"), src.join("prompts/review.md")).unwrap();
+
+        let r2 = prepare_codex_shadow_home(&shadow, Some(&src), true);
+        assert!(r2.isolated);
+        assert!(
+            shadow.join("skills/alpha/skill.md").is_file(),
+            "case-only rename must never prune the synced skill directory or file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shadow.join("skills/alpha/skill.md")).unwrap(),
+            "# alpha\n"
+        );
+        assert!(
+            shadow.join("prompts/review.md").is_file(),
+            "case-only rename must never prune the synced prompt file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shadow.join("prompts/review.md")).unwrap(),
+            "Review carefully\n"
+        );
     }
 }

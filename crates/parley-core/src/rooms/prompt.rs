@@ -839,10 +839,20 @@ pub struct RoomTurnPromptV2Input<'a> {
     pub unseen_messages: &'a [RoomMessageRecord],
     pub latest_diff: Option<&'a str>,
     pub spill_dir: Option<&'a Path>,
+    pub room_data_dir: Option<&'a Path>,
+    /// Ordered `(msg_id, image_id)` pairs actively forwarded on this turn (matching exact CLI
+    /// `-i` attachment order and `MAX_ACTIVE_TURN_IMAGES` cap).
+    pub active_images: &'a [(i64, String)],
     pub focus_files: &'a [String],
     /// Optional concise focus guidance from the collaboration arbiter, injected cleanly in the
     /// L2 turn delta without mutating the frozen L1 system prompt.
     pub arbiter_focus_note: Option<&'a str>,
+    /// Optional expanded `<parley-skill-invocation>` block for the current user turn (`auto_round == 0`),
+    /// injected after `<parley-delta>` WITHOUT passing through `neutralize_slash_commands`.
+    pub active_skill_invocation: Option<String>,
+    /// Optional bounded `<parley-project-skills>` ambient catalog for Turn 1 (`!is_resume`)
+    /// on Codex and Antigravity (Claude receives it frozen in `build_combined_system_prompt`).
+    pub project_skills_catalog: Option<String>,
 }
 
 /// Output of `build_room_turn_prompt_v2`.
@@ -885,6 +895,17 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
 
     if !input.is_resume && !input.inject_protocol_via_system_channel {
         sections.push(system_protocol.clone());
+    }
+
+    if !input.is_resume && input.vendor != Vendor::Claude {
+        if let Some(catalog) = input
+            .project_skills_catalog
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sections.push(catalog.to_string());
+        }
     }
 
     if let Some(delta_banner) = state_delta {
@@ -931,6 +952,8 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
                 messages: input.all_messages,
                 latest_diff: input.latest_diff,
                 spill_dir: input.spill_dir,
+                room_data_dir: input.room_data_dir,
+                active_images: input.active_images,
                 target_can_read_files,
                 target_vendor: input.vendor,
                 reason,
@@ -952,6 +975,8 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
                 unseen_messages: msgs,
                 lookup_messages: input.all_messages,
                 spill_dir: input.spill_dir,
+                room_data_dir: input.room_data_dir,
+                active_images: input.active_images,
                 target_can_read_files,
             });
             spill_paths.extend(delta.spill_paths);
@@ -972,6 +997,8 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
             unseen_messages: input.unseen_messages,
             lookup_messages: input.all_messages,
             spill_dir: input.spill_dir,
+            room_data_dir: input.room_data_dir,
+            active_images: input.active_images,
             target_can_read_files,
         });
         spill_paths.extend(delta.spill_paths);
@@ -984,6 +1011,17 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
         }
         delta.truncated
     };
+
+    // Inject explicitly invoked skill instructions AFTER `<parley-delta>` / `<parley-handoff>`
+    // without running `neutralize_slash_commands` (preserves Windows `cmd /c` and CLI flags for Agy).
+    if let Some(skill_block) = input
+        .active_skill_invocation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(skill_block.to_string());
+    }
 
     let user_prompt = sections.join("\n\n");
     let estimated_tokens = estimate_tokens(&user_prompt);
@@ -1191,6 +1229,7 @@ mod tests {
             reply_to_msg_id: None,
             auto_round: 0,
             attachment: None,
+            images: Vec::new(),
             steps: Vec::new(),
             duration_sec: 0.1,
             input_tokens: 0,
@@ -1425,8 +1464,12 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
             unseen_messages: &[m1.clone()],
             latest_diff: None,
             spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
             focus_files: &[],
             arbiter_focus_note: None,
+            active_skill_invocation: None,
+            project_skills_catalog: None,
         });
         assert!(t1.user_prompt.contains("Reply in the user's language."));
         assert!(!t1.user_prompt.contains("[Workspace state update:"));
@@ -1448,8 +1491,12 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
             unseen_messages: &[m2.clone()],
             latest_diff: None,
             spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
             focus_files: &[],
             arbiter_focus_note: None,
+            active_skill_invocation: None,
+            project_skills_catalog: None,
         });
         assert!(!t2.user_prompt.contains("Reply in the user's language."));
         assert!(!t2.user_prompt.contains("[Workspace state update:"));
@@ -1472,8 +1519,12 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
             unseen_messages: &[m2],
             latest_diff: None,
             spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
             focus_files: &[],
             arbiter_focus_note: Some("Review lock ordering only; do not re-edit parser.rs."),
+            active_skill_invocation: None,
+            project_skills_catalog: None,
         });
         assert!(t3
             .user_prompt
@@ -1481,5 +1532,105 @@ Real prose: 请 @Claude 和 @agy 评审一下。";
         assert!(t3
             .user_prompt
             .contains("[Arbiter focus: Review lock ordering only; do not re-edit parser.rs.]"));
+    }
+
+    #[test]
+    fn v2_prompt_injects_skill_after_delta_unmangled_for_agy_and_gates_project_catalog() {
+        let room = sample_room("D:/agent/repo", false);
+        let enabled = vec![Vendor::Claude, Vendor::Codex, Vendor::Agy];
+        let m1 = make_msg(1, RoomSender::User, "/exe polish button");
+        let skill_block = "<parley-skill-invocation name=\"exe\">\nRun: cmd /c \"C:/tools/check.cmd\" /verify\n</parley-skill-invocation>".to_string();
+        let catalog = "<parley-project-skills>\n- `deploy` (.claude/skills/deploy/SKILL.md): Deploy\n</parley-project-skills>".to_string();
+
+        // Agy Turn 1: gets `<parley-project-skills>`, `<parley-delta>` (with neutralized `/exe`),
+        // and `<parley-skill-invocation>` AFTER delta with intact `cmd /c`!
+        let agy_t1 = build_room_turn_prompt_v2(&RoomTurnPromptV2Input {
+            room: &room,
+            vendor: Vendor::Agy,
+            enabled_members: &enabled,
+            branch_name: "parley/rm_prompt_test-agy",
+            mode: RoomTurnMode::Readonly,
+            auto_round: 0,
+            is_resume: false,
+            custom_system_prompt: None,
+            inject_protocol_via_system_channel: true,
+            prev_state_fingerprint: None,
+            handoff_reason: None,
+            all_messages: &[m1.clone()],
+            unseen_messages: &[m1.clone()],
+            latest_diff: None,
+            spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
+            focus_files: &[],
+            arbiter_focus_note: None,
+            active_skill_invocation: Some(skill_block.clone()),
+            project_skills_catalog: Some(catalog.clone()),
+        });
+        assert!(agy_t1.user_prompt.contains("<parley-project-skills>"));
+        let delta_pos = agy_t1
+            .user_prompt
+            .find("/\u{2060}exe polish button")
+            .expect("neutralized user delta line for Agy");
+        let skill_pos = agy_t1
+            .user_prompt
+            .find("<parley-skill-invocation")
+            .expect("skill invocation tag");
+        assert!(skill_pos > delta_pos);
+        assert!(agy_t1.user_prompt[skill_pos..].contains("cmd /c"));
+        assert!(!agy_t1.user_prompt[skill_pos..].contains('\u{2060}'));
+
+        // Agy Turn 2 (resumed): omits `<parley-project-skills>`.
+        let agy_t2 = build_room_turn_prompt_v2(&RoomTurnPromptV2Input {
+            room: &room,
+            vendor: Vendor::Agy,
+            enabled_members: &enabled,
+            branch_name: "parley/rm_prompt_test-agy",
+            mode: RoomTurnMode::Readonly,
+            auto_round: 0,
+            is_resume: true,
+            custom_system_prompt: None,
+            inject_protocol_via_system_channel: true,
+            prev_state_fingerprint: Some(&agy_t1.next_state_fingerprint),
+            handoff_reason: None,
+            all_messages: &[m1.clone()],
+            unseen_messages: &[m1.clone()],
+            latest_diff: None,
+            spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
+            focus_files: &[],
+            arbiter_focus_note: None,
+            active_skill_invocation: None,
+            project_skills_catalog: Some(catalog.clone()),
+        });
+        assert!(!agy_t2.user_prompt.contains("<parley-project-skills>"));
+
+        // Claude Turn 1: omits `<parley-project-skills>` from user prompt (frozen in Claude system prompt).
+        let claude_t1 = build_room_turn_prompt_v2(&RoomTurnPromptV2Input {
+            room: &room,
+            vendor: Vendor::Claude,
+            enabled_members: &enabled,
+            branch_name: "parley/rm_prompt_test-claude",
+            mode: RoomTurnMode::Readonly,
+            auto_round: 0,
+            is_resume: false,
+            custom_system_prompt: None,
+            inject_protocol_via_system_channel: true,
+            prev_state_fingerprint: None,
+            handoff_reason: None,
+            all_messages: &[m1.clone()],
+            unseen_messages: &[m1],
+            latest_diff: None,
+            spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
+            focus_files: &[],
+            arbiter_focus_note: None,
+            active_skill_invocation: Some(skill_block),
+            project_skills_catalog: Some(catalog),
+        });
+        assert!(!claude_t1.user_prompt.contains("<parley-project-skills>"));
+        assert!(claude_t1.user_prompt.contains("<parley-skill-invocation"));
     }
 }

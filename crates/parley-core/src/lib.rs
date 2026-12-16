@@ -18,6 +18,7 @@ pub mod models;
 pub mod rooms;
 pub mod runners;
 pub mod safety;
+pub mod skills;
 pub mod storage;
 pub mod terminal;
 pub mod updater;
@@ -40,6 +41,14 @@ pub use rooms::*;
 pub use runners::{
     CompactResult, RunnerTurnRequest, RunnerTurnResult, SessionErrorKind, TurnRequest, TurnResult,
     VendorRunner,
+};
+pub use skills::{
+    build_project_skills_catalog, expand_skill_prompt, fuzzy_match_skill,
+    parse_skill_frontmatter, parse_skill_invocation, resolve_skill_in_catalog,
+    ExpandedSkillPrompt, ListSkillsRequest, SkillCatalogSnapshot, SkillDescriptor, SkillFormat,
+    SkillFrontmatter, SkillHookSummary, SkillInvocation, SkillOrigin, SkillRegistry, SkillRoots,
+    SkillScope, LARGE_SKILL_EXCERPT_BYTES, MAX_INLINE_SKILL_BODY_BYTES, MAX_PROJECT_CATALOG_BYTES,
+    MAX_PROJECT_CATALOG_ENTRIES, MAX_SKILL_FILE_BYTES,
 };
 pub use terminal::{
     TermColor, TerminalEvent, TerminalManager, TerminalRow, TerminalScreenSnapshot,

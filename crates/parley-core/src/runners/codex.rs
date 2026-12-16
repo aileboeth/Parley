@@ -340,6 +340,16 @@ impl CodexRunner {
             vec![exe, "exec".to_string()]
         };
 
+        // Attach local images via `-i <path>` BEFORE `--disable` so clap never confuses
+        // the trailing `-` (stdin prompt) with a variadic `<FILE>...` argument.
+        for img_path in &req.image_paths {
+            if img_path.as_os_str().is_empty() {
+                continue;
+            }
+            argv.push("-i".to_string());
+            argv.push(img_path.to_string_lossy().to_string());
+        }
+
         argv.extend([
             "--disable".to_string(),
             "hooks".to_string(),

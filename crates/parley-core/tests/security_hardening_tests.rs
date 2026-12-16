@@ -319,6 +319,9 @@ fn codex_effort_quoting_session_id_validation_and_shadow_home_check() {
         disable_all_tools: false,
         system_prompt: None,
         ephemeral_session: true,
+        image_paths: Vec::new(),
+        add_dirs: Vec::new(),
+        extra_headless_read_dirs: Vec::new(),
         cancel: None,
         on_stdout_line: None,
     };

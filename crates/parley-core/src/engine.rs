@@ -53,6 +53,7 @@ use crate::runners::claude_pty::{
 use crate::runners::codex::CodexRunner;
 use crate::runners::{TurnRequest, TurnResult, VendorRunner};
 use crate::safety::{stage_scan_and_commit, SafetyVerdict};
+use crate::skills::{ListSkillsRequest, SkillCatalogSnapshot, SkillRegistry};
 use crate::storage::{utc_now_iso, JobUpdate, NewJobRecord, Storage, TurnFinish};
 use crate::terminal::TerminalManager;
 use crate::updater::{
@@ -359,6 +360,7 @@ pub(crate) struct EngineInner {
     pub(crate) worktrees: WorktreeManager,
     pub(crate) usage: UsageMonitor,
     pub(crate) model_catalog: Arc<ModelCatalogManager>,
+    pub(crate) skill_registry: Arc<SkillRegistry>,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
     pub(crate) vendor_locks: HashMap<Vendor, Arc<AsyncMutex<()>>>,
@@ -460,12 +462,39 @@ impl ParleyEngine {
         config.ensure_dirs()?;
         config.load_global_overrides();
         let shared_config = Arc::new(RwLock::new(config));
-        Self::with_shared_config_and_runners(shared_config, runners)
+        Self::with_shared_config_and_runners_and_skills(
+            shared_config,
+            runners,
+            SkillRegistry::new(),
+        )
+    }
+
+    pub fn with_runners_and_skill_registry(
+        mut config: ParleyConfig,
+        runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+        skill_registry: SkillRegistry,
+    ) -> Result<Self> {
+        config.ensure_dirs()?;
+        config.load_global_overrides();
+        let shared_config = Arc::new(RwLock::new(config));
+        Self::with_shared_config_and_runners_and_skills(shared_config, runners, skill_registry)
     }
 
     fn with_shared_config_and_runners(
         shared_config: Arc<RwLock<ParleyConfig>>,
         runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+    ) -> Result<Self> {
+        Self::with_shared_config_and_runners_and_skills(
+            shared_config,
+            runners,
+            SkillRegistry::new(),
+        )
+    }
+
+    fn with_shared_config_and_runners_and_skills(
+        shared_config: Arc<RwLock<ParleyConfig>>,
+        runners: HashMap<Vendor, Arc<dyn VendorRunner>>,
+        skill_registry: SkillRegistry,
     ) -> Result<Self> {
         let config = shared_config.read().expect("config read lock").clone();
         config.ensure_dirs()?;
@@ -477,6 +506,7 @@ impl ParleyEngine {
         let worktrees = WorktreeManager::new(storage.clone());
         let usage = UsageMonitor::with_parley_home(storage.clone(), config.parley_home.clone(), 60);
         let model_catalog = Arc::new(ModelCatalogManager::new(shared_config.clone()));
+        let skill_registry = Arc::new(skill_registry);
         let terminals = Arc::new(TerminalManager::new());
 
         let mut vendor_locks = HashMap::new();
@@ -500,6 +530,7 @@ impl ParleyEngine {
                 worktrees,
                 usage,
                 model_catalog,
+                skill_registry,
                 terminals,
                 runners,
                 vendor_locks,
@@ -590,6 +621,55 @@ impl ParleyEngine {
         })
         .await;
         self.inner.terminals.kill_all();
+    }
+
+    /// Access the engine's unified multi-vendor skill discovery registry.
+    pub fn skill_registry(&self) -> &Arc<SkillRegistry> {
+        &self.inner.skill_registry
+    }
+
+    /// Discover global, plugin, and optional project-local skills across Claude, Antigravity,
+    /// Codex, and shared `~/.agents` roots (runs filesystem scan inside `spawn_blocking`).
+    pub async fn list_skills(&self, req: ListSkillsRequest) -> Result<SkillCatalogSnapshot> {
+        let explicit_repo = req
+            .repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let repo_path = match explicit_repo {
+            Some(p) => Some(p),
+            None => {
+                if let Some(rid) = req
+                    .room_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(room) = self.inner.storage.get_room(rid)? else {
+                        return Err(ParleyError::NotFound(format!("Room `{rid}` not found")));
+                    };
+                    let rp = room.repo_path.trim();
+                    if rp.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(rp))
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        let cfg = self.config_snapshot();
+        let registry = self.inner.skill_registry.clone();
+        let refresh = req.refresh;
+        let include_builtin = req.include_builtin;
+        tokio::task::spawn_blocking(move || {
+            registry.list_skills(&cfg, repo_path.as_deref(), refresh, include_builtin)
+        })
+        .await
+        .map_err(|e| ParleyError::Runner(format!("skill scan task failed: {e}")))
     }
 
     /// Access the engine's room collaboration arbiter service (dedicated 1-permit CLI gate +
@@ -2635,6 +2715,9 @@ impl ParleyEngine {
                 disable_all_tools: false,
                 system_prompt: None,
                 ephemeral_session: false,
+                image_paths: Vec::new(),
+                add_dirs: Vec::new(),
+                extra_headless_read_dirs: Vec::new(),
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -3143,6 +3226,9 @@ impl ParleyEngine {
                 disable_all_tools: false,
                 system_prompt: None,
                 ephemeral_session: false,
+                image_paths: Vec::new(),
+                add_dirs: Vec::new(),
+                extra_headless_read_dirs: Vec::new(),
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -3416,6 +3502,9 @@ impl ParleyEngine {
                 disable_all_tools: false,
                 system_prompt: None,
                 ephemeral_session: false,
+                image_paths: Vec::new(),
+                add_dirs: Vec::new(),
+                extra_headless_read_dirs: Vec::new(),
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -4014,17 +4103,29 @@ impl ParleyEngine {
             let spills = cfg.spills_dir();
             let jobs_dir = cfg.jobs_dir();
             let rooms_data = cfg.data_dir().join("rooms");
+            let staging_dir = cfg.staging_dir();
             let ttl = cfg.spill_ttl_days;
             let referenced_snaps = self
                 .inner
                 .storage
                 .list_referenced_direct_snapshots()
                 .unwrap_or_default();
+            let referenced_images = self
+                .inner
+                .storage
+                .list_referenced_room_image_files()
+                .unwrap_or_default();
             report.pruned_spill_files = tokio::task::spawn_blocking(move || {
                 gc_spill_tree(&spills, ttl, dry_run, 0)
                     + gc_legacy_prompt_files(&jobs_dir, ttl, dry_run, 0)
                     + gc_legacy_prompt_files(&rooms_data, ttl, dry_run, 0)
                     + gc_orphan_direct_snapshots(&rooms_data, &referenced_snaps, dry_run)
+                    + crate::rooms::images::gc_orphan_room_attachments(
+                        &rooms_data,
+                        &referenced_images,
+                        dry_run,
+                    )
+                    + crate::rooms::images::gc_staging_dir(&staging_dir, 24 * 3600, dry_run)
             })
             .await
             .unwrap_or(0);

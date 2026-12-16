@@ -411,6 +411,7 @@ fn entry_decision_parser_validation_and_fallback() {
             partial_output: String::new(),
         }],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
 
     let raw = r#"```json
@@ -591,6 +592,7 @@ fn prompt_builders_include_constraints_and_truncate_utf8_cleanly() {
         explicit_targets: vec![Vendor::Codex],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let (sys_e, usr_e) = build_entry_prompt(&entry_snap);
     assert!(sys_e.contains("Do NOT use any tools"));
@@ -707,6 +709,7 @@ async fn arbiter_service_mock_success_fallback_and_cli_single_permit_serializati
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
 
     // 1. Valid mock reply -> used_fallback == false (also verifies futures are `Send` inside `tokio::spawn`).
@@ -1417,6 +1420,7 @@ async fn cli_arbiter_holds_semaphore_through_cancel_teardown_and_shares_sem_in_t
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
 
     // Abort/drop the first decide_entry mid-flight (simulating timeout / stop_room cancellation).
@@ -1554,6 +1558,7 @@ fn resilient_json_extraction_and_schema_key_selection() {
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let entry_raw = "Leading { fn bar() {\n{\"action\":\"single\",\"targets\":[\"codex\"],\"allow_write\":true,\"reason\":\"ok\"}\nDebug metadata: {\"ignored\":true} and {}";
     let entry_dec = parse_entry_decision(entry_raw, &entry_snap).unwrap();
@@ -1624,6 +1629,7 @@ fn entry_explicit_targets_hard_constraint_and_handoff_blocked_target_and_unlimit
             partial_output: String::new(),
         }],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let (sys_e, _) = build_entry_prompt(&snap_single_explicit);
     assert!(
@@ -1786,6 +1792,7 @@ fn issue_a_user_readonly_detection_and_entry_policy_clamp_notes() {
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let raw_parallel = serde_json::json!({
         "action": "parallel_dev",
@@ -1819,6 +1826,7 @@ fn issue_a_user_readonly_detection_and_entry_policy_clamp_notes() {
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let clamped_single = parse_entry_decision(
         r#"{"action":"single","targets":["claude"],"allow_write":true,"reason":"Claude can patch it"}"#,
@@ -2460,6 +2468,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         explicit_targets: vec![Vendor::Claude, Vendor::Codex],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let long_zh_reason = "这是一段很长的中文裁判理由用于验证连续规则限制不会被截断抹除。".repeat(12);
     let raw_zh = serde_json::json!({
@@ -2489,6 +2498,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         explicit_targets: vec![Vendor::Claude, Vendor::Codex],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let long_en_reason = "Detailed explanation of why a single writer could handle this task cleanly. ".repeat(5);
     let raw_en = serde_json::json!({
@@ -2517,6 +2527,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let dec_p1 = parse_entry_decision(
         r#"{"action":"parallel_dev","targets":["claude"],"focus_notes":{"claude":"Own parser","codex":"Non-target leak"},"reason":"Claude handles it"}"#,
@@ -2548,6 +2559,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         explicit_targets: vec![],
         inflight_turns: vec![],
         recent_messages: vec![],
+        active_skill_hint: None,
     };
     let dec_mixed_en = parse_entry_decision(
         r#"{"action":"parallel_dev","targets":["claude","codex"],"reason":"Split implementation"}"#,

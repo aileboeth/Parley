@@ -16,6 +16,7 @@ pub mod prefs;
 mod rail;
 mod room_drawer;
 mod room_modal;
+pub mod selectable_text;
 mod settings;
 mod terminal;
 pub mod text_input;
@@ -26,22 +27,23 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, point, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, FollowMode,
-    KeyBinding, ListAlignment, ListOffset, ListState, Pixels, Point, ScrollHandle, SharedString,
-    Subscription, Task, Window,
+    actions, div, point, prelude::*, px, App, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, FollowMode, KeyBinding, ListAlignment, ListOffset, ListState, Pixels, Point,
+    Resource, RetainAllImageCache, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use parley_core::{
     config::ClaudeExecutionMode, AutoRelayCapPauseState, DeleteMessageScope,
-    DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus, MergePreview,
-    ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest, RepoDetail,
-    RoomCollabMode, RoomFilePreview, RoomMemberRecord, RoomMessageRecord, RoomMessageStatus,
-    RoomRecord,
-    RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord, RoomWorkspaceHealth,
-    SendRoomMessageRequest, StructuredDiff, UpdateDownloadProgress, UpdateRoomMemberRequest,
-    UpdateRoomRequest, UsageSnapshot, Vendor, VendorModelCatalog,
+    DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus, ListSkillsRequest,
+    MergePreview, ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest, RepoDetail,
+    RoomCollabMode, RoomFilePreview, RoomImageAttachment, RoomMemberRecord, RoomMessageRecord,
+    RoomMessageStatus, RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord,
+    RoomWorkspaceHealth, SendRoomMessageRequest, SkillCatalogSnapshot, SkillOrigin, SkillScope,
+    StagedImage, StructuredDiff, UpdateDownloadProgress, UpdateRoomMemberRequest,
+    UpdateRoomRequest, UsageSnapshot, Vendor, VendorModelCatalog, MAX_IMAGES_PER_MESSAGE,
 };
 use serde_json::Value;
 
@@ -51,6 +53,7 @@ use i18n::Lang;
 use markdown::{Block, MarkdownCallbacks};
 use prefs::UiPrefs;
 use room_modal::RoomForm;
+use selectable_text::ChatSelectionHandle;
 use settings::SettingsTab;
 use terminal::{TerminalCloseRequested, TerminalExited, TerminalPanel};
 use text_input::{InputEvent, TextInput};
@@ -58,7 +61,7 @@ use theme::c;
 
 actions!(
     parley_workbench,
-    [NewRoom, FocusSearch, ToggleTerminal, ShowSettings, StopRoom, CloseOverlay]
+    [NewRoom, FocusSearch, ToggleTerminal, ShowSettings, StopRoom, CloseOverlay, CopyChatSelection]
 );
 
 /// Messages loaded per page when a room opens or "earlier messages" is clicked.
@@ -72,7 +75,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-`", ToggleTerminal, Some("Workbench")),
         KeyBinding::new("ctrl-,", ShowSettings, Some("Workbench")),
         KeyBinding::new("ctrl-.", StopRoom, Some("Workbench")),
-        KeyBinding::new("escape", CloseOverlay, Some("Workbench")),
+        KeyBinding::new("escape", CloseOverlay, Some("Workbench && !ImeComposing")),
+        KeyBinding::new("ctrl-c", CopyChatSelection, Some("Workbench && !Terminal && !TerminalPanel")),
     ]);
 }
 
@@ -339,7 +343,39 @@ pub struct ArbiterLiveNote {
 pub enum Completion {
     Member(Vendor),
     File(String),
-    Slash(&'static str, &'static str),
+    Slash {
+        cmd: String,
+        desc: String,
+        arg_hint: Option<String>,
+        origin_badge: Option<String>,
+        scope_badge: Option<String>,
+        has_hooks: bool,
+        is_builtin: bool,
+        is_project: bool,
+        append_space: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ImagePreviewItem {
+    pub path: PathBuf,
+    pub filename: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub size_bytes: u64,
+    pub msg_id: Option<i64>,
+}
+
+pub struct ImagePreviewState {
+    pub items: Vec<ImagePreviewItem>,
+    pub index: usize,
+}
+
+pub(crate) struct SendRestore {
+    pub text: String,
+    pub allow_write: bool,
+    pub attach_files: Vec<String>,
+    pub staged_images: Vec<StagedImage>,
 }
 
 pub struct Mention {
@@ -347,6 +383,7 @@ pub struct Mention {
     pub start: usize,
     pub items: Vec<Completion>,
     pub sel: usize,
+    pub scroll: ScrollHandle,
 }
 
 pub struct DiffDrawer {
@@ -407,6 +444,7 @@ pub struct PendingEdit {
     pub room_id: String,
     pub msg_id: i64,
     pub saved_draft: String,
+    pub saved_images: Vec<StagedImage>,
 }
 
 pub enum Modal {
@@ -427,6 +465,7 @@ pub struct Workbench {
     pub(crate) lang: Lang,
     pub(crate) prefs: UiPrefs,
     pub(crate) parley_home: PathBuf,
+    pub(crate) staging_dir: PathBuf,
     pub(crate) ipc_online: bool,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) search: Entity<TextInput>,
@@ -477,7 +516,9 @@ pub struct Workbench {
     pub(crate) composer: Entity<TextInput>,
     pub(crate) allow_write: bool,
     pub(crate) mention: Option<Mention>,
+    pub(crate) suppress_mention_once: bool,
     pub(crate) attach_files: Vec<String>,
+    pub(crate) draft_images: HashMap<String, Vec<StagedImage>>,
     pub(crate) drafts: HashMap<String, String>,
     pub(crate) pending_edit: Option<PendingEdit>,
     pub(crate) history_idx: Option<usize>,
@@ -488,6 +529,16 @@ pub struct Workbench {
     pub(crate) repo_trust_busy: HashSet<String>,
     pub(crate) repo_local_clear_busy: HashSet<String>,
     pub(crate) repo_trust_error: HashMap<String, SharedString>,
+    pub(crate) room_skills: HashMap<String, (Instant, SkillCatalogSnapshot)>,
+    pub(crate) skills_req_seq: HashMap<String, u64>,
+    pub(crate) skills_in_flight: HashSet<String>,
+
+    // chat selection & image cache / lightbox
+    pub(crate) chat_selection: ChatSelectionHandle,
+    pub(crate) image_cache: Entity<RetainAllImageCache>,
+    pub(crate) pending_clear_image_cache: bool,
+    pub(crate) pending_evict_images: Vec<PathBuf>,
+    pub(crate) image_preview: Option<ImagePreviewState>,
 
     // workspace health & recovery
     pub(crate) workspace_health: Option<RoomWorkspaceHealth>,
@@ -559,10 +610,35 @@ impl Focusable for Workbench {
     }
 }
 
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        self.cleanup_all_staged_temp_images();
+    }
+}
+
 impl Workbench {
+    /// Remove any remaining temporary staged image files held in composer drafts or pending edits
+    /// (invoked on app quit and `Drop`).
+    pub(crate) fn cleanup_all_staged_temp_images(&mut self) {
+        let staging_dir = self.staging_dir.clone();
+        for list in self.draft_images.values_mut() {
+            for img in list.drain(..) {
+                parley_core::remove_staged_image_if_temp(&staging_dir, &img);
+            }
+        }
+        self.draft_images.clear();
+        if let Some(pe) = self.pending_edit.as_mut() {
+            for img in pe.saved_images.drain(..) {
+                parley_core::remove_staged_image_if_temp(&staging_dir, &img);
+            }
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, ipc_online: bool) -> Self {
         let host = cx.global::<ParleyHost>();
-        let parley_home = host.engine.config_snapshot().parley_home;
+        let cfg_snap = host.engine.config_snapshot();
+        let parley_home = cfg_snap.parley_home.clone();
+        let staging_dir = cfg_snap.staging_dir();
         let prefs = UiPrefs::load(&parley_home);
         theme::set(prefs.theme, prefs.serif_ai);
         let lang = prefs.lang;
@@ -596,8 +672,26 @@ impl Workbench {
             }
         });
 
-        let composer = cx.new(|cx| TextInput::multi(cx, "", 2).auto_grow(10).text_px(14., 22.).bare());
-        let composer_sub = cx.subscribe(&composer, |wb, _, ev: &InputEvent, cx| wb.on_composer_event(*ev, cx));
+        let composer = cx.new(|cx| {
+            TextInput::multi(cx, "", 2)
+                .auto_grow(10)
+                .enter_to_submit(true)
+                .accept_images(true)
+                .text_px(14., 22.)
+                .bare()
+        });
+        let composer_sub = cx.subscribe(&composer, |wb, _, ev: &InputEvent, cx| {
+            wb.on_composer_event(ev.clone(), cx)
+        });
+        let composer_blur_sub = cx.on_blur(&composer.focus_handle(cx), window, |wb, _, cx| {
+            if wb.mention.is_some() {
+                wb.close_mention(cx);
+                cx.notify();
+            }
+        });
+        let focus_handle = cx.focus_handle();
+        let chat_selection = ChatSelectionHandle::new(focus_handle.clone());
+        let image_cache = RetainAllImageCache::new(cx);
         let term_exit_sub = cx.subscribe(&terminals, |wb, _, _: &TerminalExited, cx| {
             wb.load_doctor(cx);
             wb.refresh_models(None, true, cx);
@@ -614,8 +708,9 @@ impl Workbench {
             lang,
             prefs: prefs.clone(),
             parley_home,
+            staging_dir,
             ipc_online,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             search,
             repos: Load::Loading,
             rooms: Vec::new(),
@@ -646,7 +741,9 @@ impl Workbench {
             composer,
             allow_write: true,
             mention: None,
+            suppress_mention_once: false,
             attach_files: Vec::new(),
+            draft_images: HashMap::new(),
             drafts: HashMap::new(),
             pending_edit: None,
             history_idx: None,
@@ -657,6 +754,14 @@ impl Workbench {
             repo_trust_busy: HashSet::new(),
             repo_local_clear_busy: HashSet::new(),
             repo_trust_error: HashMap::new(),
+            room_skills: HashMap::new(),
+            skills_req_seq: HashMap::new(),
+            skills_in_flight: HashSet::new(),
+            chat_selection,
+            image_cache,
+            pending_clear_image_cache: false,
+            pending_evict_images: Vec::new(),
+            image_preview: None,
             workspace_health: None,
             health_busy: HashSet::new(),
             abort_op_confirm: false,
@@ -708,7 +813,7 @@ impl Workbench {
             notice_timer_seq: 0,
             was_window_active: true,
             pending_focus: false,
-            _subs: vec![search_sub, composer_sub, term_exit_sub, term_close_sub],
+            _subs: vec![search_sub, composer_sub, composer_blur_sub, term_exit_sub, term_close_sub],
             _tasks: Vec::new(),
         };
         wb.apply_rooms(initial_rooms);
@@ -927,7 +1032,7 @@ impl Workbench {
     pub(crate) fn notice_in_timeline(&self) -> bool {
         notice_renders_in_timeline(
             self.room.is_some(),
-            self.modal.is_some(),
+            self.modal.is_some() || self.image_preview.is_some(),
             self.drawer.is_some() || self.file_drawer.is_some(),
         )
     }
@@ -957,6 +1062,7 @@ impl Workbench {
     ) {
         self.room_menu = None;
         self.member_popover = None;
+        self.chat_selection.clear();
         self.settings.tab = tab;
         self.sync_arbiter_inputs_from_engine(cx);
         self.modal = Some(Modal::Settings);
@@ -1456,11 +1562,17 @@ impl Workbench {
         self.workspace_health = None;
         self.health_busy.clear();
         self.abort_op_confirm = false;
+        self.room_skills.clear();
+        for seq in self.skills_req_seq.values_mut() {
+            *seq = seq.wrapping_add(1);
+        }
+        self.skills_in_flight.clear();
         // Events may have been missed: resync both quota pauses and auto-relay cap pauses from engine.
         self.quota_paused = Self::engine(cx).quota_pauses();
         self.auto_relay_cap_paused = Self::engine(cx).auto_relay_cap_pauses();
         self.seed_active(cx);
         if let Some(id) = self.room.as_ref().map(|r| r.room.room_id.clone()) {
+            self.load_room_skills(id.clone(), true, cx);
             self.load_room(id, false, cx);
         }
     }
@@ -1531,22 +1643,21 @@ impl Workbench {
             return;
         }
         if let Some(prev) = self.current_room_id().map(str::to_string) {
-            let text = if self
-                .pending_edit
-                .as_ref()
-                .is_some_and(|pe| pe.room_id == prev)
-            {
-                self.pending_edit.take().map(|pe| pe.saved_draft).unwrap_or_default()
-            } else {
-                self.composer.read(cx).text().to_string()
-            };
+            let text = self
+                .abandon_pending_edit_for_room(&prev, cx)
+                .unwrap_or_else(|| self.composer.read(cx).text().to_string());
             if text.trim().is_empty() {
                 self.drafts.remove(&prev);
             } else {
                 self.drafts.insert(prev, text);
             }
         }
-        self.pending_edit = None;
+        if let Some(pe) = self.pending_edit.take() {
+            self.discard_staged_images(pe.saved_images, cx);
+        }
+        self.chat_selection.clear();
+        self.image_preview = None;
+        self.pending_clear_image_cache = true;
         self.load_room(id, true, cx);
     }
 
@@ -1640,9 +1751,12 @@ impl Workbench {
             self.workspace_health = None;
             self.health_busy.clear();
             self.abort_op_confirm = false;
-            self.prefs.last_room = Some(id);
+            self.chat_selection.clear();
+            self.image_preview = None;
+            self.prefs.last_room = Some(id.clone());
             self.save_prefs_async(cx);
             self.refresh_repo_dirty(cx);
+            self.load_room_skills(id, false, cx);
         } else {
             self.abort_op_confirm = false;
             if self.workspace_health.as_ref().map(|h| h.room_id.as_str()) != Some(id.as_str()) {
@@ -1690,22 +1804,21 @@ impl Workbench {
         let switching = self.current_room_id() != Some(room_id.as_str());
         if switching {
             if let Some(prev) = self.current_room_id().map(str::to_string) {
-                let text = if self
-                    .pending_edit
-                    .as_ref()
-                    .is_some_and(|pe| pe.room_id == prev)
-                {
-                    self.pending_edit.take().map(|pe| pe.saved_draft).unwrap_or_default()
-                } else {
-                    self.composer.read(cx).text().to_string()
-                };
+                let text = self
+                    .abandon_pending_edit_for_room(&prev, cx)
+                    .unwrap_or_else(|| self.composer.read(cx).text().to_string());
                 if text.trim().is_empty() {
                     self.drafts.remove(&prev);
                 } else {
                     self.drafts.insert(prev, text);
                 }
             }
-            self.pending_edit = None;
+            if let Some(pe) = self.pending_edit.take() {
+                self.discard_staged_images(pe.saved_images, cx);
+            }
+            self.chat_selection.clear();
+            self.image_preview = None;
+            self.pending_clear_image_cache = true;
         }
         self.room_load_seq = self.room_load_seq.wrapping_add(1);
         let seq = self.room_load_seq;
@@ -1828,10 +1941,13 @@ impl Workbench {
             None => l.t("先在左边新建一个群", "Create a room on the left first"),
             Some(rv) if rv.room.archived => l.t("这个群已归档，恢复后才能发消息", "This room is archived; restore it to send messages"),
             Some(rv) if rv.is_bound() => l.t(
-                "发给全部成员。@ 指定成员或引用文件，/ 使用快捷命令",
-                "To everyone. @ to pick a member or file, / for commands",
+                "发给全部成员。@ 提及成员或文件，/ 使用技能或命令，可粘贴/拖入图片",
+                "To everyone. @ member or file, / skills or commands, paste/drop images",
             ),
-            Some(_) => l.t("发给全部成员。@ 指定成员，/ 使用快捷命令", "To everyone. @ for member, / for commands"),
+            Some(_) => l.t(
+                "发给全部成员。@ 提及成员，/ 使用技能或命令，可粘贴/拖入图片",
+                "To everyone. @ member, / skills or commands, paste/drop images",
+            ),
         };
         self.composer.update(cx, |t, cx| t.set_placeholder(text, cx));
     }
@@ -2188,11 +2304,29 @@ impl Workbench {
                         .as_ref()
                         .is_some_and(|pe| pe.room_id == room_id && pe.msg_id == *id)
                     {
-                        self.pending_edit = None;
+                        let _ = self.abandon_pending_edit_for_room(&room_id, cx);
                     }
                 }
+                self.chat_selection.clear_if_msg_in(&ids);
+                if self
+                    .image_preview
+                    .as_ref()
+                    .is_some_and(|pv| pv.items.iter().any(|it| it.msg_id.is_some_and(|mid| ids.contains(&mid))))
+                {
+                    self.image_preview = None;
+                }
                 if here {
+                    let room_data_dir = Self::engine(cx).config_snapshot().room_data_dir(&room_id);
                     if let Some(rv) = self.room.as_mut() {
+                        for m in &rv.msgs {
+                            if ids.contains(&m.rec.msg_id) {
+                                for att in &m.rec.images {
+                                    if let Some(p) = parley_core::expected_room_image_path(&room_data_dir, att) {
+                                        self.pending_evict_images.push(p);
+                                    }
+                                }
+                            }
+                        }
                         rv.remove_msg_ids(&ids);
                         if let Some(room) = p
                             .get("room")
@@ -2386,6 +2520,14 @@ impl Workbench {
                     if room.archived {
                         self.auto_relay_cap_paused.remove(&room_id);
                     }
+                    let repo_changed = self
+                        .room_skills
+                        .get(&room_id)
+                        .is_some_and(|(_, snap)| snap.repo_path != room.repo_path)
+                        || (here && self.room.as_ref().is_some_and(|rv| rv.room.repo_path != room.repo_path));
+                    if repo_changed {
+                        self.invalidate_room_skills(&room_id);
+                    }
                     if here {
                         let mode_changed = self.room.as_ref().map(|rv| rv.room.edit_mode != room.edit_mode || rv.room.repo_path != room.repo_path).unwrap_or(false);
                         if let Some(rv) = self.room.as_mut() {
@@ -2398,6 +2540,9 @@ impl Workbench {
                             self.health_busy.clear();
                             self.refresh_repo_dirty(cx);
                             self.refresh_workspace_health(cx);
+                        }
+                        if repo_changed {
+                            self.load_room_skills(room_id.clone(), true, cx);
                         }
                         self.update_placeholder(cx);
                     }
@@ -2417,12 +2562,19 @@ impl Workbench {
                 self.quota_paused.remove(&room_id);
                 self.auto_relay_cap_paused.remove(&room_id);
                 self.drafts.remove(&room_id);
+                self.invalidate_room_skills(&room_id);
+                self.skills_req_seq.remove(&room_id);
+                if let Some(staged) = self.draft_images.remove(&room_id) {
+                    self.discard_staged_images(staged, cx);
+                }
                 if self
                     .pending_edit
                     .as_ref()
                     .is_some_and(|pe| pe.room_id == room_id)
                 {
-                    self.pending_edit = None;
+                    if let Some(pe) = self.pending_edit.take() {
+                        self.discard_staged_images(pe.saved_images, cx);
+                    }
                 }
                 self.unread_rooms.remove(&room_id);
                 self.room_previews.remove(&room_id);
@@ -2458,6 +2610,9 @@ impl Workbench {
                     self.workspace_health = None;
                     self.health_busy.clear();
                     self.abort_op_confirm = false;
+                    self.chat_selection.clear();
+                    self.image_preview = None;
+                    self.pending_clear_image_cache = true;
                     self.history_idx = None;
                     self.composer.update(cx, |t, _| t.set_history_active(false));
                     if let Some(next) = self.rooms.iter().find(|r| !r.archived).map(|r| r.room_id.clone()) {
@@ -2497,7 +2652,12 @@ impl Workbench {
                     self.history_idx = None;
                     self.composer.update(cx, |t, _| t.set_history_active(false));
                 }
-                self.update_mention(cx);
+                if self.suppress_mention_once {
+                    self.suppress_mention_once = false;
+                    self.close_mention(cx);
+                } else {
+                    self.update_mention(cx);
+                }
                 cx.notify();
             }
             InputEvent::Submit => self.send(cx),
@@ -2509,6 +2669,8 @@ impl Workbench {
                 if let Some(m) = self.mention.as_mut() {
                     let n = m.items.len().max(1);
                     m.sel = if ev == InputEvent::NavUp { (m.sel + n - 1) % n } else { (m.sel + 1) % n };
+                    let child_ix = chat::mention_list_child_index(&m.items, m.sel);
+                    m.scroll.scroll_to_item(child_ix);
                 }
                 cx.notify();
             }
@@ -2520,6 +2682,8 @@ impl Workbench {
             }
             InputEvent::HistoryUp => self.recall_history(-1, cx),
             InputEvent::HistoryDown => self.recall_history(1, cx),
+            InputEvent::PasteImage(img) => self.stage_clipboard_image(img, cx),
+            InputEvent::PasteImagePaths(paths) => self.stage_local_image_paths(paths, cx),
         }
     }
 
@@ -2571,45 +2735,118 @@ impl Workbench {
         self.composer.update(cx, |t, _| t.set_capture_nav(false));
     }
 
-    /// Find a half-typed `/command` or `@token` right before the caret and list completions.
-    fn update_mention(&mut self, cx: &mut Context<Self>) {
-        let (text, caret) = {
-            let t = self.composer.read(cx);
-            (t.text().to_string(), t.cursor())
-        };
-        let Some(rv) = self.room.as_ref() else { return };
+    /// Invalidate cached skills for `room_id` and bump its request sequence so any in-flight
+    /// scan for an older repo binding is dropped upon completion.
+    pub(crate) fn invalidate_room_skills(&mut self, room_id: &str) {
+        self.room_skills.remove(room_id);
+        self.skills_in_flight.remove(room_id);
+        self.skills_req_seq
+            .entry(room_id.to_string())
+            .and_modify(|s| *s = s.wrapping_add(1))
+            .or_insert(1);
+    }
 
-        // 1. Slash command completion when typing `/` at the start of the composer.
-        if let Some(sq) = slash_token(&text, caret) {
-            let l = self.lang;
-            let mut items: Vec<Completion> = Vec::new();
-            let candidates = [
-                ("/compact", l.t("压缩全部成员上下文（能原地压缩的原地压，否则换新会话带摘要）", "Compact every member's context (in place where possible, else a fresh session with a summary)")),
-                ("/compact @Claude", l.t("仅压缩 Claude 上下文（交互终端下优先原生原地压缩）", "Compact only Claude's context (native in-place compaction in ConPTY)")),
-                ("/compact @Codex", l.t("仅压缩 Codex 上下文并保留摘要", "Compact only Codex's context")),
-                ("/compact @Antigravity", l.t("仅压缩 Antigravity 上下文并保留摘要", "Compact only Antigravity's context")),
-                ("/clear", l.t("清空全部成员上下文，开启全新会话", "Clear context for all members")),
-                ("/clear @Claude", l.t("仅清空 Claude 上下文", "Clear only Claude's context")),
-                ("/clear @Codex", l.t("仅清空 Codex 上下文", "Clear only Codex's context")),
-                ("/clear @Antigravity", l.t("仅清空 Antigravity 上下文", "Clear only Antigravity's context")),
-            ];
-            let ql = sq.to_ascii_lowercase();
-            for (cmd, desc) in candidates {
-                if cmd.to_ascii_lowercase().starts_with(&ql) {
-                    items.push(Completion::Slash(cmd, desc));
+    /// Load or stale-refresh the room's discovered skills catalog off the UI thread.
+    pub(crate) fn load_room_skills(&mut self, room_id: String, force: bool, cx: &mut Context<Self>) {
+        if !force {
+            if let Some((loaded_at, _)) = self.room_skills.get(&room_id) {
+                if loaded_at.elapsed() < Duration::from_secs(10) {
+                    return;
                 }
             }
+            if self.skills_in_flight.contains(&room_id) {
+                return;
+            }
+        }
+        let seq = {
+            let entry = self.skills_req_seq.entry(room_id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        self.skills_in_flight.insert(room_id.clone());
+        let engine = Self::engine(cx);
+        let req_room = room_id.clone();
+        let done_room = room_id;
+        self.run_async(
+            cx,
+            async move {
+                engine
+                    .list_skills(ListSkillsRequest {
+                        room_id: Some(req_room),
+                        repo_path: None,
+                        refresh: force,
+                        include_builtin: false,
+                    })
+                    .await
+            },
+            move |wb, res, cx| {
+                // Drop stale results superseded by a newer `force` scan or repo invalidation.
+                if wb.skills_req_seq.get(&done_room).copied() != Some(seq) {
+                    return;
+                }
+                wb.skills_in_flight.remove(&done_room);
+                if let Ok(snap) = res {
+                    wb.room_skills.insert(done_room.clone(), (Instant::now(), snap));
+                    // Refresh ONLY if the user still has the completion popup open (never re-open
+                    // an already accepted `/compact` or `Esc`-dismissed popover).
+                    if wb.mention.is_some() && wb.current_room_id() == Some(done_room.as_str()) {
+                        let (text, caret) = {
+                            let t = wb.composer.read(cx);
+                            (t.text().to_string(), t.cursor())
+                        };
+                        if slash_token(&text, caret).is_some() {
+                            wb.update_mention(cx);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Find a half-typed `/command` (at start or after leading `@Vendor`) or `@token` right
+    /// before the caret and list completions.
+    fn update_mention(&mut self, cx: &mut Context<Self>) {
+        let (text, caret, has_selection) = {
+            let t = self.composer.read(cx);
+            (t.text().to_string(), t.cursor(), t.has_selection())
+        };
+        if has_selection {
+            self.close_mention(cx);
+            return;
+        }
+        let Some(rv) = self.room.as_ref() else { return };
+        let room_id = rv.room.room_id.clone();
+
+        // 1. Slash command / skill completion at start of composer or after leading `@Vendor`.
+        if let Some((slash_start, sq)) = slash_token(&text, caret) {
+            let stale = self
+                .room_skills
+                .get(&room_id)
+                .map(|(t, _)| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if stale {
+                self.load_room_skills(room_id.clone(), false, cx);
+            }
+            let catalog = self.room_skills.get(&room_id).map(|(_, snap)| snap);
+            let allow_builtins = text[..slash_start].trim().is_empty();
+            let items = build_slash_completions(&sq, allow_builtins, catalog, self.lang);
             if !items.is_empty() {
-                let sel = self
-                    .mention
-                    .as_ref()
-                    .filter(|m| m.start == 0)
-                    .map(|m| m.sel.min(items.len() - 1))
-                    .unwrap_or(0);
-                self.mention = Some(Mention { start: 0, items, sel });
+                let (sel, scroll) = match self.mention.as_ref().filter(|m| m.start == slash_start) {
+                    Some(m) => (m.sel.min(items.len() - 1), m.scroll.clone()),
+                    None => (0, ScrollHandle::new()),
+                };
+                scroll.scroll_to_item(chat::mention_list_child_index(&items, sel));
+                self.mention = Some(Mention {
+                    start: slash_start,
+                    items,
+                    sel,
+                    scroll,
+                });
                 self.composer.update(cx, |t, _| t.set_capture_nav(true));
                 return;
             }
+            self.close_mention(cx);
+            return;
         }
 
         // 2. `@member` or `@file` completion.
@@ -2618,6 +2855,7 @@ impl Workbench {
             self.close_mention(cx);
             return;
         };
+        let Some(rv) = self.room.as_ref() else { return };
         let q = query.to_lowercase();
         let mut items: Vec<Completion> = rv
             .enabled_members()
@@ -2644,13 +2882,17 @@ impl Workbench {
             self.close_mention(cx);
             return;
         }
-        let sel = self
-            .mention
-            .as_ref()
-            .filter(|m| m.start == start)
-            .map(|m| m.sel.min(items.len() - 1))
-            .unwrap_or(0);
-        self.mention = Some(Mention { start, items, sel });
+        let (sel, scroll) = match self.mention.as_ref().filter(|m| m.start == start) {
+            Some(m) => (m.sel.min(items.len() - 1), m.scroll.clone()),
+            None => (0, ScrollHandle::new()),
+        };
+        scroll.scroll_to_item(chat::mention_list_child_index(&items, sel));
+        self.mention = Some(Mention {
+            start,
+            items,
+            sel,
+            scroll,
+        });
         self.composer.update(cx, |t, _| t.set_capture_nav(true));
     }
 
@@ -2802,7 +3044,7 @@ impl Workbench {
                     .as_ref()
                     .map(|rv| rv.room.repo_path == loaded_repo)
                     .unwrap_or(false);
-                if still_in_repo {
+                if still_in_repo && wb.mention.is_some() {
                     let (text, caret) = {
                         let t = wb.composer.read(cx);
                         (t.text().to_string(), t.cursor())
@@ -2817,8 +3059,17 @@ impl Workbench {
 
     pub(crate) fn accept_mention(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(m) = self.mention.take() else { return };
-        let Some(item) = m.items.get(ix).cloned() else { return };
+        let Some(item) = m.items.get(ix).cloned() else {
+            self.close_mention(cx);
+            cx.notify();
+            return;
+        };
         let caret = self.composer.read(cx).cursor();
+        if caret < m.start {
+            self.close_mention(cx);
+            cx.notify();
+            return;
+        }
         let insert = match &item {
             Completion::Member(v) => format!("@{} ", format::member_name(*v)),
             Completion::File(path) => {
@@ -2827,14 +3078,364 @@ impl Workbench {
                 }
                 format!("@{path} ")
             }
-            Completion::Slash(cmd, _) => cmd.to_string(),
+            Completion::Slash { cmd, append_space, .. } => {
+                if *append_space {
+                    format!("{cmd} ")
+                } else {
+                    cmd.clone()
+                }
+            }
         };
+        // Suppress the deferred `InputEvent::Changed` re-scan so accepting `/compact` or `/clear`
+        // closes the popup cleanly and lets a subsequent Enter submit without looping.
+        self.suppress_mention_once = true;
         self.composer.update(cx, |t, cx| {
             t.set_capture_nav(false);
             t.replace_range(m.start..caret, &insert, cx);
         });
         self.mention = None;
         cx.notify();
+    }
+
+    // --- draft images & lightbox preview ---
+
+    fn is_room_writable(&self, room_id: &str) -> bool {
+        self.rooms
+            .iter()
+            .find(|r| r.room_id == room_id)
+            .map(|r| !r.archived)
+            .unwrap_or_else(|| {
+                self.room
+                    .as_ref()
+                    .is_some_and(|rv| rv.room.room_id == room_id && !rv.room.archived)
+            })
+    }
+
+    fn discard_staged_images(&mut self, staged: Vec<StagedImage>, cx: &mut Context<Self>) {
+        if staged.is_empty() {
+            return;
+        }
+        let staging_dir = Self::engine(cx).config_snapshot().staging_dir();
+        for img in &staged {
+            self.pending_evict_images.push(img.path.clone());
+        }
+        cx.background_spawn(async move {
+            for img in &staged {
+                parley_core::remove_staged_image_if_temp(&staging_dir, img);
+            }
+        })
+        .detach();
+    }
+
+    /// Abandon an active `pending_edit` for `room_id`: discard the edit's staged images,
+    /// restore the user's pre-edit `saved_images` into `draft_images[room_id]`, and return
+    /// the pre-edit `saved_draft` text.
+    fn abandon_pending_edit_for_room(
+        &mut self,
+        room_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if !self
+            .pending_edit
+            .as_ref()
+            .is_some_and(|pe| pe.room_id == room_id)
+        {
+            return None;
+        }
+        let pe = self.pending_edit.take()?;
+        if let Some(edit_imgs) = self.draft_images.remove(room_id) {
+            self.discard_staged_images(edit_imgs, cx);
+        }
+        if !pe.saved_images.is_empty() {
+            if self.is_room_writable(room_id) {
+                self.draft_images.insert(room_id.to_string(), pe.saved_images);
+            } else {
+                self.discard_staged_images(pe.saved_images, cx);
+            }
+        }
+        Some(pe.saved_draft)
+    }
+
+    pub(crate) fn current_draft_images(&self) -> &[StagedImage] {
+        let Some(rid) = self.current_room_id() else {
+            return &[];
+        };
+        self.draft_images.get(rid).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(crate) fn stage_clipboard_image(&mut self, img: Arc<gpui::Image>, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let Some(rv) = self.room.as_ref() else { return };
+        if rv.room.archived {
+            self.notify_user(Tone::Warn, l.t("这个群已归档，恢复后才能添加图片。", "This room is archived; restore it before attaching images."));
+            cx.notify();
+            return;
+        }
+        let room_id = rv.room.room_id.clone();
+        let existing = self.draft_images.get(&room_id).map(Vec::len).unwrap_or(0);
+        if existing >= MAX_IMAGES_PER_MESSAGE {
+            self.notify_user_auto(
+                Tone::Warn,
+                match l {
+                    Lang::Zh => format!("每条消息最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片。"),
+                    Lang::En => format!("At most {MAX_IMAGES_PER_MESSAGE} images per message."),
+                },
+                cx,
+            );
+            return;
+        }
+        let staging_dir = Self::engine(cx).config_snapshot().staging_dir();
+        let raw_bytes = img.bytes().to_vec();
+        self.run_blocking(
+            cx,
+            move |_| parley_core::stage_clipboard_image_bytes(&staging_dir, &raw_bytes, None),
+            move |wb, res, cx| match res {
+                Ok(staged) => {
+                    if !wb.is_room_writable(&room_id) {
+                        wb.discard_staged_images(vec![staged], cx);
+                        return;
+                    }
+                    let over_cap = wb
+                        .draft_images
+                        .get(&room_id)
+                        .map(Vec::len)
+                        .unwrap_or(0)
+                        >= MAX_IMAGES_PER_MESSAGE;
+                    if over_cap {
+                        wb.discard_staged_images(vec![staged], cx);
+                        wb.notify_user_auto(
+                            Tone::Warn,
+                            match wb.lang {
+                                Lang::Zh => format!("每条消息最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片。"),
+                                Lang::En => format!("At most {MAX_IMAGES_PER_MESSAGE} images per message."),
+                            },
+                            cx,
+                        );
+                    } else {
+                        wb.draft_images.entry(room_id).or_default().push(staged);
+                    }
+                    cx.notify();
+                }
+                Err(e) => wb.notify_user(
+                    Tone::Warn,
+                    match wb.lang {
+                        Lang::Zh => format!("无法粘贴图片：{e}"),
+                        Lang::En => format!("Could not paste image: {e}"),
+                    },
+                ),
+            },
+        );
+    }
+
+    pub(crate) fn stage_local_image_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let Some(rv) = self.room.as_ref() else { return };
+        if rv.room.archived {
+            self.notify_user(Tone::Warn, l.t("这个群已归档，恢复后才能添加图片。", "This room is archived; restore it before attaching images."));
+            cx.notify();
+            return;
+        }
+        let room_id = rv.room.room_id.clone();
+        self.stage_local_image_paths_for_room(room_id, paths, cx);
+    }
+
+    pub(crate) fn stage_local_image_paths_for_room(
+        &mut self,
+        room_id: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let l = self.lang;
+        if !self.is_room_writable(&room_id) {
+            return;
+        }
+        let supported: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| parley_core::is_supported_image_extension(p))
+            .collect();
+        if supported.is_empty() {
+            self.notify_user_auto(
+                Tone::Warn,
+                l.t(
+                    "仅支持 PNG、JPEG、GIF、WebP、BMP 图片文件。",
+                    "Only PNG, JPEG, GIF, WebP, and BMP image files are supported.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let existing = self.draft_images.get(&room_id).map(Vec::len).unwrap_or(0);
+        let remaining = MAX_IMAGES_PER_MESSAGE.saturating_sub(existing);
+        if remaining == 0 {
+            self.notify_user_auto(
+                Tone::Warn,
+                match l {
+                    Lang::Zh => format!("每条消息最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片。"),
+                    Lang::En => format!("At most {MAX_IMAGES_PER_MESSAGE} images per message."),
+                },
+                cx,
+            );
+            return;
+        }
+        let overflow_count = supported.len().saturating_sub(remaining);
+        let to_stage: Vec<PathBuf> = supported.into_iter().take(remaining).collect();
+        let staging_dir = Self::engine(cx).config_snapshot().staging_dir();
+        self.run_blocking(
+            cx,
+            move |_| {
+                let mut ok = Vec::new();
+                let mut errs = Vec::new();
+                for p in to_stage {
+                    match parley_core::stage_local_image_file(&staging_dir, &p) {
+                        Ok(staged) => ok.push(staged),
+                        Err(e) => errs.push(e.to_string()),
+                    }
+                }
+                Ok((ok, errs))
+            },
+            move |wb, res, cx| {
+                let Ok((staged_list, errs)) = res else { return };
+                if !wb.is_room_writable(&room_id) {
+                    wb.discard_staged_images(staged_list, cx);
+                    return;
+                }
+                let mut dropped_overflow: Vec<StagedImage> = Vec::new();
+                let list = wb.draft_images.entry(room_id).or_default();
+                for img in staged_list {
+                    if list.len() < MAX_IMAGES_PER_MESSAGE {
+                        list.push(img);
+                    } else {
+                        dropped_overflow.push(img);
+                    }
+                }
+                let hit_cap = overflow_count > 0 || !dropped_overflow.is_empty();
+                if !dropped_overflow.is_empty() {
+                    wb.discard_staged_images(dropped_overflow, cx);
+                }
+                if let Some(first_err) = errs.first() {
+                    wb.notify_user(
+                        Tone::Warn,
+                        match wb.lang {
+                            Lang::Zh => format!("部分图片无法添加：{first_err}"),
+                            Lang::En => format!("Some image(s) could not be attached: {first_err}"),
+                        },
+                    );
+                } else if hit_cap {
+                    wb.notify_user_auto(
+                        Tone::Warn,
+                        match wb.lang {
+                            Lang::Zh => format!("每条消息最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片，超出部分已忽略。"),
+                            Lang::En => format!("At most {MAX_IMAGES_PER_MESSAGE} images per message; extra image(s) skipped."),
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(crate) fn pick_draft_images(&mut self, cx: &mut Context<Self>) {
+        let Some(rv) = self.room.as_ref() else { return };
+        if rv.room.archived {
+            return;
+        }
+        let target_room_id = rv.room.room_id.clone();
+        let title = self.lang.t("选择要发送的图片", "Choose images to attach").to_string();
+        self.run_blocking(
+            cx,
+            move |_| Ok(crate::desktop::pick_images_blocking(&title)),
+            move |wb, res, cx| {
+                if let Ok(paths) = res {
+                    if !paths.is_empty() {
+                        wb.stage_local_image_paths_for_room(target_room_id, paths, cx);
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn remove_draft_image(&mut self, room_id: &str, staged_id: &str, cx: &mut Context<Self>) {
+        let removed = self.draft_images.get_mut(room_id).and_then(|list| {
+            let pos = list.iter().position(|img| img.id == staged_id)?;
+            Some(list.remove(pos))
+        });
+        if let Some(img) = removed {
+            if self
+                .image_preview
+                .as_ref()
+                .is_some_and(|pv| pv.items.iter().any(|it| it.path == img.path))
+            {
+                self.image_preview = None;
+            }
+            self.pending_evict_images.push(img.path.clone());
+            let staging_dir = Self::engine(cx).config_snapshot().staging_dir();
+            cx.background_spawn(async move {
+                parley_core::remove_staged_image_if_temp(&staging_dir, &img);
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_image_preview(
+        &mut self,
+        items: Vec<ImagePreviewItem>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let idx = index.min(items.len() - 1);
+        self.image_preview = Some(ImagePreviewState { items, index: idx });
+        cx.notify();
+    }
+
+    pub(crate) fn open_image_externally(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let cfg = Self::engine(cx).config_snapshot();
+        let mut allowed_roots: Vec<PathBuf> = vec![cfg.staging_dir()];
+        if let Some(rid) = self.current_room_id() {
+            allowed_roots.push(cfg.room_attachments_dir(rid));
+        }
+        for s in self.current_draft_images() {
+            allowed_roots.push(s.path.clone());
+        }
+        let l = self.lang;
+        let safe_path = match parley_core::validate_image_file_for_external_open(&path, &allowed_roots) {
+            Ok(p) => p,
+            Err(_) => {
+                self.notify_user(
+                    Tone::Warn,
+                    l.t("出于安全限制，无法从外部打开该路径。", "Blocked opening path outside room attachments."),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(e) = crate::desktop::open_file_default(&safe_path) {
+            self.notify_user(
+                Tone::Danger,
+                match l {
+                    Lang::Zh => format!("无法用系统程序打开图片：{e}"),
+                    Lang::En => format!("Could not open image externally: {e}"),
+                },
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resolve_message_image_path(
+        &self,
+        room_id: &str,
+        att: &RoomImageAttachment,
+        cx: &App,
+    ) -> Option<PathBuf> {
+        let room_data_dir = Self::engine(cx).config_snapshot().room_data_dir(room_id);
+        parley_core::resolve_room_image_path(&room_data_dir, att)
     }
 
     pub(crate) fn composer_targets(&self, cx: &App) -> (Vec<Vendor>, bool) {
@@ -2849,7 +3450,8 @@ impl Workbench {
     pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
         let l = self.lang;
         let text = self.composer.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        let has_images = !self.current_draft_images().is_empty();
+        if text.is_empty() && !has_images {
             return;
         }
         if self.room.as_ref().map(|r| r.room.archived).unwrap_or(true) {
@@ -2864,52 +3466,48 @@ impl Workbench {
         self.composer.update(cx, |t, _| t.set_history_active(false));
         let Some(rv) = self.room.as_ref() else { return };
         if text.eq_ignore_ascii_case("/compact") || text.to_ascii_lowercase().starts_with("/compact ") {
-            let arg = text[8..].trim().trim_start_matches('@');
-            let vendor = if arg.is_empty() {
-                None
-            } else {
-                match arg.to_ascii_lowercase().as_str() {
-                    "claude" => Some(Vendor::Claude),
-                    "codex" => Some(Vendor::Codex),
-                    "agy" | "antigravity" => Some(Vendor::Agy),
-                    _ => {
-                        self.notify_user(
-                            Tone::Warn,
-                            l.t("用法：/compact 或 /compact @Claude / @Codex / @Antigravity", "Usage: /compact or /compact @Claude / @Codex / @Antigravity"),
-                        );
-                        cx.notify();
-                        return;
-                    }
+            let vendor = match parse_slash_target_arg(&text[8..]) {
+                Ok(v) => v,
+                Err(()) => {
+                    self.notify_user(
+                        Tone::Warn,
+                        l.t(
+                            "用法：/compact 或 /compact @Claude / @Codex / @Antigravity / @all",
+                            "Usage: /compact or /compact @Claude / @Codex / @Antigravity / @all",
+                        ),
+                    );
+                    cx.notify();
+                    return;
                 }
             };
             let room_id = rv.room.room_id.clone();
-            self.pending_edit = None;
+            if let Some(pe) = self.pending_edit.take() {
+                self.discard_staged_images(pe.saved_images, cx);
+            }
             self.composer.update(cx, |t, cx| t.set_text("", cx));
             self.attach_files.clear();
             self.compact_context_for_room(room_id, vendor, cx);
             return;
         }
         if text.eq_ignore_ascii_case("/clear") || text.to_ascii_lowercase().starts_with("/clear ") {
-            let arg = text[6..].trim().trim_start_matches('@');
-            let vendor = if arg.is_empty() {
-                None
-            } else {
-                match arg.to_ascii_lowercase().as_str() {
-                    "claude" => Some(Vendor::Claude),
-                    "codex" => Some(Vendor::Codex),
-                    "agy" | "antigravity" => Some(Vendor::Agy),
-                    _ => {
-                        self.notify_user(
-                            Tone::Warn,
-                            l.t("用法：/clear 或 /clear @Claude / @Codex / @Antigravity", "Usage: /clear or /clear @Claude / @Codex / @Antigravity"),
-                        );
-                        cx.notify();
-                        return;
-                    }
+            let vendor = match parse_slash_target_arg(&text[6..]) {
+                Ok(v) => v,
+                Err(()) => {
+                    self.notify_user(
+                        Tone::Warn,
+                        l.t(
+                            "用法：/clear 或 /clear @Claude / @Codex / @Antigravity / @all",
+                            "Usage: /clear or /clear @Claude / @Codex / @Antigravity / @all",
+                        ),
+                    );
+                    cx.notify();
+                    return;
                 }
             };
             let room_id = rv.room.room_id.clone();
-            self.pending_edit = None;
+            if let Some(pe) = self.pending_edit.take() {
+                self.discard_staged_images(pe.saved_images, cx);
+            }
             self.composer.update(cx, |t, cx| t.set_text("", cx));
             self.attach_files.clear();
             self.clear_context_for_room(room_id, vendor, cx);
@@ -2927,44 +3525,95 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let rid = rv.room.room_id.clone();
+        let collab_mode = rv.room.collab_mode;
+        let jumped_old = rv.has_newer;
         let files: Vec<String> = self.attach_files.iter().filter(|f| text.contains(f.as_str())).cloned().collect();
+        let staged_images = self.draft_images.remove(&rid).unwrap_or_default();
+        let images: Vec<String> = staged_images
+            .iter()
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .collect();
         self.member_popover = None;
         self.collab_popover_open = false;
-        let collab_mode = rv.room.collab_mode;
         let restore_allow_write = collab_mode.allows_write();
         let restore_files = self.attach_files.clone();
         let req = SendRoomMessageRequest {
-            room_id: rv.room.room_id.clone(),
+            room_id: rid.clone(),
             text: text.clone(),
             targets: Vec::new(),
             allow_write: collab_mode.allows_write(),
             reply_to_msg_id: None,
             files,
+            images,
             timeout_sec: None,
             collab_mode: Some(collab_mode),
         };
         self.quota_paused.remove(&req.room_id);
-        let jumped_old = rv.has_newer;
-        let rid = rv.room.room_id.clone();
         let pending_edit = self
             .pending_edit
             .take()
             .filter(|pe| pe.room_id == rid);
         if !jumped_old {
-            rv.list.set_follow_mode(FollowMode::Tail);
+            if let Some(rv) = self.room.as_ref() {
+                rv.list.set_follow_mode(FollowMode::Tail);
+            }
         }
         self.auto_relay_cap_paused.remove(&req.room_id);
         self.composer.update(cx, |t, cx| t.set_text("", cx));
         self.attach_files.clear();
+        let restore = SendRestore {
+            text,
+            allow_write: restore_allow_write,
+            attach_files: restore_files,
+            staged_images,
+        };
         if let Some(edit) = pending_edit {
-            self.dispatch_edit_resend(
-                edit,
-                req,
-                (text, restore_allow_write, restore_files),
-                cx,
-            );
+            self.dispatch_edit_resend(edit, req, restore, cx);
         } else {
-            self.dispatch(req, Some((text, restore_allow_write, restore_files)), cx);
+            self.dispatch(req, Some(restore), cx);
+        }
+    }
+
+    fn cleanup_staged_images_after_send(&mut self, staged: Vec<StagedImage>, cx: &mut Context<Self>) {
+        if staged.is_empty() {
+            return;
+        }
+        let staging_dir = Self::engine(cx).config_snapshot().staging_dir();
+        for img in &staged {
+            // Evict ALL sent staged paths from RetainAllImageCache (including local non-temp files)
+            // so overwriting a local image on disk and re-attaching never displays a stale thumbnail.
+            self.pending_evict_images.push(img.path.clone());
+        }
+        cx.background_spawn(async move {
+            for img in &staged {
+                parley_core::remove_staged_image_if_temp(&staging_dir, img);
+            }
+        })
+        .detach();
+    }
+
+    fn restore_staged_images(
+        &mut self,
+        room_id: &str,
+        staged: Vec<StagedImage>,
+        cx: &mut Context<Self>,
+    ) {
+        if staged.is_empty() {
+            return;
+        }
+        let mut overflow: Vec<StagedImage> = Vec::new();
+        {
+            let entry = self.draft_images.entry(room_id.to_string()).or_default();
+            let mut combined = staged;
+            combined.append(entry);
+            if combined.len() > MAX_IMAGES_PER_MESSAGE {
+                overflow = combined.split_off(MAX_IMAGES_PER_MESSAGE);
+            }
+            *entry = combined;
+        }
+        if !overflow.is_empty() {
+            self.discard_staged_images(overflow, cx);
         }
     }
 
@@ -2972,7 +3621,7 @@ impl Workbench {
         &mut self,
         edit: PendingEdit,
         req: SendRoomMessageRequest,
-        restore: (String, bool, Vec<String>),
+        restore: SendRestore,
         cx: &mut Context<Self>,
     ) {
         let engine = Self::engine(cx);
@@ -3008,6 +3657,7 @@ impl Workbench {
                 }
                 match outer {
                     Ok((Ok(result), _)) => {
+                        wb.cleanup_staged_images_after_send(restore.staged_images, cx);
                         if wb.current_room_id() == Some(room_id.as_str()) {
                             if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
                                 wb.load_room(room_id.clone(), false, cx);
@@ -3030,34 +3680,56 @@ impl Workbench {
                                 });
                                 wb.applying_history = false;
                             }
-                        } else if !edit.saved_draft.trim().is_empty() {
-                            wb.drafts.entry(room_id).or_insert(edit.saved_draft);
+                            if !edit.saved_images.is_empty() {
+                                if wb.is_room_writable(&room_id) {
+                                    wb.restore_staged_images(&room_id, edit.saved_images, cx);
+                                } else {
+                                    wb.discard_staged_images(edit.saved_images, cx);
+                                }
+                            }
+                        } else {
+                            if !edit.saved_draft.trim().is_empty() {
+                                wb.drafts.entry(room_id.clone()).or_insert(edit.saved_draft);
+                            }
+                            if !edit.saved_images.is_empty() {
+                                if wb.is_room_writable(&room_id) {
+                                    wb.restore_staged_images(&room_id, edit.saved_images, cx);
+                                } else {
+                                    wb.discard_staged_images(edit.saved_images, cx);
+                                }
+                            }
                         }
                     }
                     Ok((Err(e), deleted_old)) => {
                         wb.notify_user(Tone::Danger, e);
-                        let (text, allow_write, attach_files) = restore;
+                        wb.restore_staged_images(&room_id, restore.staged_images, cx);
                         if wb.composer.read(cx).text().is_empty()
                             && wb.current_room_id() == Some(room_id.as_str())
                         {
-                            wb.composer.update(cx, |t, cx| t.set_text(text, cx));
-                            wb.allow_write = allow_write;
-                            wb.attach_files = attach_files;
+                            wb.composer.update(cx, |t, cx| t.set_text(restore.text, cx));
+                            wb.allow_write = restore.allow_write;
+                            wb.attach_files = restore.attach_files;
                             if !deleted_old {
                                 wb.pending_edit = Some(edit);
+                            } else {
+                                wb.discard_staged_images(edit.saved_images, cx);
                             }
+                        } else {
+                            wb.discard_staged_images(edit.saved_images, cx);
                         }
                     }
                     Err(e) => {
                         wb.notify_user(Tone::Danger, e);
-                        let (text, allow_write, attach_files) = restore;
+                        wb.restore_staged_images(&room_id, restore.staged_images, cx);
                         if wb.composer.read(cx).text().is_empty()
                             && wb.current_room_id() == Some(room_id.as_str())
                         {
-                            wb.composer.update(cx, |t, cx| t.set_text(text, cx));
-                            wb.allow_write = allow_write;
-                            wb.attach_files = attach_files;
+                            wb.composer.update(cx, |t, cx| t.set_text(restore.text, cx));
+                            wb.allow_write = restore.allow_write;
+                            wb.attach_files = restore.attach_files;
                             wb.pending_edit = Some(edit);
+                        } else {
+                            wb.discard_staged_images(edit.saved_images, cx);
                         }
                     }
                 }
@@ -3113,7 +3785,7 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<(String, bool, Vec<String>)>, cx: &mut Context<Self>) {
+    pub(crate) fn dispatch(&mut self, req: SendRoomMessageRequest, restore: Option<SendRestore>, cx: &mut Context<Self>) {
         let engine = Self::engine(cx);
         let room_id = req.room_id.clone();
         // Any message the user sends in the room answers a quota or auto-relay cap pause.
@@ -3130,6 +3802,9 @@ impl Workbench {
             }
             match res {
                 Ok(result) => {
+                    if let Some(r) = restore {
+                        wb.cleanup_staged_images_after_send(r.staged_images, cx);
+                    }
                     if wb.current_room_id() == Some(room_id.as_str()) {
                         if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
                             wb.load_room(room_id, false, cx);
@@ -3146,11 +3821,12 @@ impl Workbench {
                 }
                 Err(e) => {
                     wb.notify_user(Tone::Danger, e);
-                    if let Some((text, allow_write, attach_files)) = restore {
+                    if let Some(r) = restore {
+                        wb.restore_staged_images(&room_id, r.staged_images, cx);
                         if wb.composer.read(cx).text().is_empty() && wb.current_room_id() == Some(room_id.as_str()) {
-                            wb.composer.update(cx, |t, cx| t.set_text(text, cx));
-                            wb.allow_write = allow_write;
-                            wb.attach_files = attach_files;
+                            wb.composer.update(cx, |t, cx| t.set_text(r.text, cx));
+                            wb.allow_write = r.allow_write;
+                            wb.attach_files = r.attach_files;
                         }
                     }
                 }
@@ -3192,6 +3868,7 @@ impl Workbench {
             allow_write: implement,
             reply_to_msg_id: Some(msg_id),
             files: Vec::new(),
+            images: Vec::new(),
             timeout_sec: None,
             collab_mode: Some(if implement {
                 RoomCollabMode::SequentialDev
@@ -3266,35 +3943,32 @@ impl Workbench {
                 wb.busy.remove(&(msg_id, "rewind"));
                 match res {
                     Ok(r) => {
+                        wb.chat_selection.clear_if_msg_in(&r.deleted_msg_ids);
                         let n = r.deleted_msg_ids.len().max(1);
                         let rev = r.reverted_msg_ids.len();
-                        if wb.current_room_id() == Some(rid_check.as_str())
-                            && !r.restored_text.trim().is_empty()
-                        {
-                            wb.applying_history = true;
-                            wb.composer.update(cx, |t, cx| {
-                                t.set_text(r.restored_text.clone(), cx);
-                                t.set_history_active(false);
-                            });
-                            wb.applying_history = false;
+                        let has_text = !r.restored_text.trim().is_empty();
+                        let has_images = !r.restored_images.is_empty();
+                        if has_images {
+                            if wb.is_room_writable(&rid_check) {
+                                wb.restore_staged_images(&rid_check, r.restored_images, cx);
+                            } else {
+                                wb.discard_staged_images(r.restored_images, cx);
+                            }
+                        }
+                        if wb.current_room_id() == Some(rid_check.as_str()) && (has_text || has_images) {
+                            if has_text {
+                                wb.applying_history = true;
+                                wb.composer.update(cx, |t, cx| {
+                                    t.set_text(r.restored_text.clone(), cx);
+                                    t.set_history_active(false);
+                                });
+                                wb.applying_history = false;
+                            }
                             wb.pending_focus = true;
                         }
                         wb.refresh_repo_dirty(cx);
                         wb.refresh_workspace_health(cx);
-                        let msg = match (l, rev > 0) {
-                            (Lang::Zh, true) => format!(
-                                "已撤回 {n} 条消息、还原 {rev} 处代码改动并清理底层会话，原话已放回输入框。"
-                            ),
-                            (Lang::Zh, false) => format!(
-                                "已撤回 {n} 条消息并同步清理底层会话，原话已放回输入框。"
-                            ),
-                            (Lang::En, true) => format!(
-                                "Rewound {n} messages, reverted {rev} code change(s), cleaned vendor sessions, and restored your prompt."
-                            ),
-                            (Lang::En, false) => format!(
-                                "Rewound {n} messages, cleaned vendor sessions, and restored your prompt."
-                            ),
-                        };
+                        let msg = rewind_toast_message(l, n, rev, has_text, has_images);
                         wb.notify_user_auto(Tone::Success, msg, cx);
                     }
                     Err(e) => wb.notify_user(Tone::Danger, e),
@@ -3343,6 +4017,7 @@ impl Workbench {
                 wb.busy.remove(&(msg_id, "delete"));
                 match res {
                     Ok(r) => {
+                        wb.chat_selection.clear_if_msg_in(&r.deleted_msg_ids);
                         let n = r.deleted_msg_ids.len().max(1);
                         let reset_any = !r.stale_session_vendors.is_empty();
                         wb.notify_user_auto(
@@ -3406,16 +4081,63 @@ impl Workbench {
         }
 
         let text = rv.msgs[ix].text().to_string();
-        // Preserve the user's original pre-edit draft so canceling restores it cleanly.
-        let saved_draft = match self.pending_edit.take() {
-            Some(pe) if pe.room_id == room_id => pe.saved_draft,
-            _ => self.composer.read(cx).text().to_string(),
+        let msg_images = rv.msgs[ix].rec.images.clone();
+        // Preserve the user's original pre-edit draft text & images so canceling restores them cleanly.
+        let (saved_draft, saved_images) = match self.pending_edit.take() {
+            Some(pe) if pe.room_id == room_id => {
+                if let Some(prev_edit_imgs) = self.draft_images.remove(&room_id) {
+                    self.discard_staged_images(prev_edit_imgs, cx);
+                }
+                (pe.saved_draft, pe.saved_images)
+            }
+            other => {
+                if let Some(pe) = other {
+                    self.discard_staged_images(pe.saved_images, cx);
+                }
+                let draft_text = self.composer.read(cx).text().to_string();
+                let draft_imgs = self.draft_images.remove(&room_id).unwrap_or_default();
+                (draft_text, draft_imgs)
+            }
         };
         self.pending_edit = Some(PendingEdit {
-            room_id,
+            room_id: room_id.clone(),
             msg_id,
             saved_draft,
+            saved_images,
         });
+
+        if !msg_images.is_empty() {
+            let cfg = Self::engine(cx).config_snapshot();
+            let room_data_dir = cfg.room_data_dir(&room_id);
+            let staging_dir = cfg.staging_dir();
+            let target_room = room_id;
+            self.run_blocking(
+                cx,
+                move |_| {
+                    Ok(parley_core::stage_existing_room_attachments(
+                        &room_data_dir,
+                        &staging_dir,
+                        &msg_images,
+                    ))
+                },
+                move |wb, res, cx| {
+                    let Ok(staged) = res else { return };
+                    if staged.is_empty() {
+                        return;
+                    }
+                    let still_editing_same = wb
+                        .pending_edit
+                        .as_ref()
+                        .is_some_and(|pe| pe.room_id == target_room && pe.msg_id == msg_id);
+                    if still_editing_same && wb.is_room_writable(&target_room) {
+                        wb.restore_staged_images(&target_room, staged, cx);
+                        cx.notify();
+                    } else {
+                        wb.discard_staged_images(staged, cx);
+                    }
+                },
+            );
+        }
 
         self.history_idx = None;
         self.applying_history = true;
@@ -3431,6 +4153,16 @@ impl Workbench {
 
     pub(crate) fn cancel_pending_edit(&mut self, cx: &mut Context<Self>) {
         let Some(pe) = self.pending_edit.take() else { return };
+        if let Some(edit_imgs) = self.draft_images.remove(&pe.room_id) {
+            self.discard_staged_images(edit_imgs, cx);
+        }
+        if !pe.saved_images.is_empty() {
+            if self.is_room_writable(&pe.room_id) {
+                self.draft_images.insert(pe.room_id.clone(), pe.saved_images);
+            } else {
+                self.discard_staged_images(pe.saved_images, cx);
+            }
+        }
         if self.current_room_id() == Some(pe.room_id.as_str()) {
             self.history_idx = None;
             self.applying_history = true;
@@ -3590,6 +4322,8 @@ impl Workbench {
             on_open_file: Some(Rc::new(move |spec, _window, cx| {
                 let _ = wb_file.update(cx, |wb, cx| wb.open_file_preview(spec, cx));
             })),
+            selection: None,
+            msg_id: None,
         }
     }
 
@@ -3846,6 +4580,9 @@ impl Workbench {
 
     /// Dismiss the topmost transient UI overlay; returns true if anything was dismissed.
     fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.image_preview.take().is_some() {
+            return true;
+        }
         if self.close_modal_dropdown(cx) {
             return true;
         }
@@ -3884,6 +4621,9 @@ impl Workbench {
             self.close_mention(cx);
             return true;
         }
+        if self.chat_selection.clear() {
+            return true;
+        }
         if self.confirm.is_some() {
             self.set_confirm(None);
             return true;
@@ -3912,19 +4652,318 @@ impl Workbench {
         window.focus(&fh, cx);
         cx.notify();
     }
+
+    fn on_copy_chat_selection(
+        &mut self,
+        _: &CopyChatSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() || self.image_preview.is_some() {
+            cx.propagate();
+            return;
+        }
+        if self.terminal_open && self.terminals.focus_handle(cx).contains_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
+        if let Some(text) = self.chat_selection.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else {
+            cx.propagate();
+        }
+    }
 }
 
-/// Returns the `/...` prefix when the composer begins with `/` on a single line.
-pub(crate) fn slash_token(text: &str, caret: usize) -> Option<String> {
+fn rewind_toast_message(
+    l: Lang,
+    n: usize,
+    rev: usize,
+    has_text: bool,
+    has_images: bool,
+) -> String {
+    let what_zh = match (has_text, has_images) {
+        (true, true) => "原话与图片已放回输入框。",
+        (false, true) => "原图片已放回输入框。",
+        _ => "原话已放回输入框。",
+    };
+    let what_en = match (has_text, has_images) {
+        (true, true) => "and restored your prompt and image(s).",
+        (false, true) => "and restored your image(s).",
+        _ => "and restored your prompt.",
+    };
+    match (l, rev > 0) {
+        (Lang::Zh, true) => format!(
+            "已撤回 {n} 条消息、还原 {rev} 处代码改动并清理底层会话，{what_zh}"
+        ),
+        (Lang::Zh, false) => format!(
+            "已撤回 {n} 条消息并同步清理底层会话，{what_zh}"
+        ),
+        (Lang::En, true) => format!(
+            "Rewound {n} messages, reverted {rev} code change(s), cleaned vendor sessions, {what_en}"
+        ),
+        (Lang::En, false) => format!(
+            "Rewound {n} messages, cleaned vendor sessions, {what_en}"
+        ),
+    }
+}
+
+/// Parse the optional target argument after `/compact` or `/clear`.
+///
+/// Accepts empty or broadcast tokens (`@all`, `＠all`, `@everyone`, `@所有人`, `@全员`, `@大家`)
+/// as `Ok(None)` (all members), and vendor mentions (`@Claude`, `＠Codex`, `@Agy`, `@Antigravity`)
+/// as `Ok(Some(vendor))`.
+pub(crate) fn parse_slash_target_arg(raw: &str) -> Result<Option<Vendor>, ()> {
+    let arg = raw.trim().trim_start_matches(['@', '＠']).trim();
+    if arg.is_empty()
+        || arg.eq_ignore_ascii_case("all")
+        || arg.eq_ignore_ascii_case("everyone")
+        || matches!(arg, "所有人" | "全员" | "大家")
+    {
+        return Ok(None);
+    }
+    match arg.to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => Ok(Some(Vendor::Claude)),
+        "codex" => Ok(Some(Vendor::Codex)),
+        "agy" | "antigravity" => Ok(Some(Vendor::Agy)),
+        _ => Err(()),
+    }
+}
+
+/// Returns `(slash_start_byte, "/...")` when the composer has a leading `/command`
+/// (either at the start of the single line, or right after leading `@Vendor` / `＠Vendor` /
+/// broadcast mentions matching `parley_core::parse_skill_invocation`).
+///
+/// Built-in target completions (`/compact @...`, `/clear @...`) stay active across a space when
+/// `/` starts the line; all other `/skill` tokens close once whitespace follows so arguments and
+/// `@file` completions work normally.
+pub(crate) fn slash_token(text: &str, caret: usize) -> Option<(usize, String)> {
+    const LEADING_MENTIONS: [&str; 7] = [
+        "antigravity",
+        "claude-code",
+        "claude",
+        "codex",
+        "agy",
+        "everyone",
+        "all",
+    ];
+    const ZH_BROADCASTS: [&str; 3] = ["所有人", "全员", "大家"];
+    let is_sep = |c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '、')
+    };
+
     let caret = caret.min(text.len());
     if !text.is_char_boundary(caret) {
         return None;
     }
     let before = &text[..caret];
-    if !before.starts_with('/') || before.contains('\n') || before.len() > 32 {
+    if before.contains('\n') {
         return None;
     }
-    Some(before.to_string())
+    let mut offset = 0usize;
+    let mut saw_mention = false;
+    loop {
+        let rest = &before[offset..];
+        let trimmed = rest.trim_start();
+        offset += rest.len() - trimmed.len();
+        let rest = &before[offset..];
+        if rest.is_empty() {
+            return None;
+        }
+        if rest.starts_with('/') {
+            if !rest.chars().any(char::is_whitespace) {
+                if rest.len() > 64 {
+                    return None;
+                }
+                return Some((offset, rest.to_string()));
+            }
+            if !saw_mention {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if (first.eq_ignore_ascii_case("/compact") || first.eq_ignore_ascii_case("/clear"))
+                    && rest.len() <= 40
+                {
+                    return Some((offset, rest.to_string()));
+                }
+            }
+            return None;
+        }
+        if rest.starts_with('@') || rest.starts_with('＠') {
+            let prefix_len = if rest.starts_with('@') { 1 } else { '＠'.len_utf8() };
+            let after_at = &rest[prefix_len..];
+            let matched_len = if let Some(kw) = ZH_BROADCASTS.iter().find(|&&k| after_at.starts_with(k)) {
+                kw.len()
+            } else {
+                let end = after_at
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                    .unwrap_or(after_at.len());
+                let word = after_at[..end].to_ascii_lowercase();
+                if !LEADING_MENTIONS.contains(&word.as_str()) {
+                    return None;
+                }
+                end
+            };
+            let after_word = &after_at[matched_len..];
+            let after_sep = after_word.trim_start_matches(is_sep);
+            if after_sep.len() == after_word.len() {
+                // Must be followed by whitespace/separator (prevents matching `@claude/foo.rs`).
+                return None;
+            }
+            let sep_len = after_word.len() - after_sep.len();
+            offset += prefix_len + matched_len + sep_len;
+            saw_mention = true;
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Build ranked `/` completion entries: Built-ins -> Project skills -> Global & Plugin primary
+/// skills -> sub-skill overrides (shown only when the user typed a non-empty filter query).
+pub(crate) fn build_slash_completions(
+    query: &str,
+    allow_builtins: bool,
+    catalog: Option<&SkillCatalogSnapshot>,
+    l: Lang,
+) -> Vec<Completion> {
+    let q_lower = query.to_ascii_lowercase();
+    let q_raw = query.trim_start_matches('/');
+    let q_skill = q_raw.trim().to_ascii_lowercase();
+    let has_space = q_raw.chars().any(char::is_whitespace);
+
+    let mut out: Vec<Completion> = Vec::new();
+
+    if allow_builtins {
+        let base_builtins: [(&str, &str); 2] = [
+            (
+                "/compact",
+                l.t(
+                    "压缩当前群所有成员上下文（可附焦点）",
+                    "Compact all members' context (optional focus)",
+                ),
+            ),
+            (
+                "/clear",
+                l.t(
+                    "清空所有成员上下文，开启全新会话",
+                    "Clear all members' context for a fresh session",
+                ),
+            ),
+        ];
+        let target_builtins: [(&str, &str); 8] = [
+            (
+                "/compact @Claude",
+                l.t("仅压缩 Claude 的上下文", "Compact only Claude's context"),
+            ),
+            (
+                "/compact @Codex",
+                l.t("仅压缩 Codex 的上下文", "Compact only Codex's context"),
+            ),
+            (
+                "/compact @Antigravity",
+                l.t("仅压缩 Antigravity 的上下文", "Compact only Antigravity's context"),
+            ),
+            (
+                "/compact @all",
+                l.t("压缩所有成员上下文", "Compact all members' context"),
+            ),
+            (
+                "/clear @Claude",
+                l.t("仅清空 Claude 的上下文", "Clear only Claude's context"),
+            ),
+            (
+                "/clear @Codex",
+                l.t("仅清空 Codex 的上下文", "Clear only Codex's context"),
+            ),
+            (
+                "/clear @Antigravity",
+                l.t("仅清空 Antigravity 的上下文", "Clear only Antigravity's context"),
+            ),
+            (
+                "/clear @all",
+                l.t("清空所有成员上下文", "Clear all members' context"),
+            ),
+        ];
+        let builtins_iter: Box<dyn Iterator<Item = (&str, &str)>> = if has_space {
+            Box::new(target_builtins.into_iter())
+        } else {
+            Box::new(base_builtins.into_iter())
+        };
+        for (cmd, desc) in builtins_iter {
+            if cmd.to_ascii_lowercase().starts_with(&q_lower) {
+                out.push(Completion::Slash {
+                    cmd: cmd.to_string(),
+                    desc: desc.to_string(),
+                    arg_hint: None,
+                    origin_badge: None,
+                    scope_badge: Some(l.t("内置", "Built-in").to_string()),
+                    has_hooks: false,
+                    is_builtin: true,
+                    is_project: false,
+                    append_space: false,
+                });
+            }
+        }
+    }
+
+    if !has_space {
+        if let Some(snap) = catalog {
+            let mut scored: Vec<(u8, u32, &parley_core::SkillDescriptor)> = snap
+                .skills
+                .iter()
+                .filter(|s| s.user_invocable)
+                .filter(|s| !(q_skill.is_empty() && s.is_sub_skill_override))
+                .filter_map(|s| {
+                    let score = parley_core::fuzzy_match_skill(s, &q_skill)?;
+                    // Partition strictly into the 2 non-builtin UI sections (Project vs Skills & plugins)
+                    // so `fuzzy_match_skill` ranks exact/prefix sub-skill queries above weak description matches.
+                    let tier = if s.is_project_local || s.scope.is_project() {
+                        0
+                    } else {
+                        1
+                    };
+                    Some((tier, score, s))
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.invoke_name.cmp(&b.2.invoke_name))
+                    .then_with(|| a.2.id.cmp(&b.2.id))
+            });
+            for (_, _, skill) in scored.into_iter().take(40) {
+                let origin_badge = Some(match (skill.origin, l) {
+                    (SkillOrigin::Claude, _) => "Claude".to_string(),
+                    (SkillOrigin::Agy, _) => "Agy".to_string(),
+                    (SkillOrigin::Codex, _) => "Codex".to_string(),
+                    (SkillOrigin::Shared, Lang::Zh) => "共享".to_string(),
+                    (SkillOrigin::Shared, Lang::En) => "Shared".to_string(),
+                });
+                let scope_badge = match &skill.scope {
+                    SkillScope::Project => Some(l.t("项目", "Project").to_string()),
+                    SkillScope::Plugin { plugin_name } => Some(plugin_name.clone()),
+                    SkillScope::Global => None,
+                    SkillScope::Builtin => Some(l.t("内置", "Built-in").to_string()),
+                };
+                let arg_hint = {
+                    let trimmed = skill.argument_hint.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                };
+                out.push(Completion::Slash {
+                    cmd: format!("/{}", skill.invoke_name),
+                    desc: skill.description.clone(),
+                    arg_hint,
+                    origin_badge,
+                    scope_badge,
+                    has_hooks: skill.has_hooks,
+                    is_builtin: false,
+                    is_project: skill.is_project_local || skill.scope.is_project(),
+                    append_space: true,
+                });
+            }
+        }
+    }
+
+    out
 }
 
 /// `(start of '@', text after it)` when the caret sits right after `@word` or `＠word` (no spaces).
@@ -4135,6 +5174,20 @@ fn apply_claude_quota_event_to_pauses(
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_clear_image_cache {
+            self.pending_clear_image_cache = false;
+            self.pending_evict_images.clear();
+            self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
+        } else if !self.pending_evict_images.is_empty() {
+            let evict = std::mem::take(&mut self.pending_evict_images);
+            self.image_cache.update(cx, |cache, cx| {
+                for path in evict {
+                    let res = Resource::Path(Arc::from(path.as_path()));
+                    cache.remove(&res, window, cx);
+                }
+            });
+        }
+
         // Clear any stale tray hover tooltip as soon as the window regains focus (if no other rooms are unread).
         let is_active = window.is_window_active();
         if is_active && !self.was_window_active && self.unread_rooms.is_empty() {
@@ -4158,6 +5211,7 @@ impl Render for Workbench {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|wb, _: &NewRoom, window, cx| wb.open_new_room(window, cx)))
             .on_action(cx.listener(|wb, _: &FocusSearch, window, cx| {
+                wb.chat_selection.clear();
                 let fh = wb.search.focus_handle(cx);
                 window.focus(&fh, cx);
                 cx.notify();
@@ -4166,6 +5220,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|wb, _: &ShowSettings, window, cx| wb.open_settings(window, cx)))
             .on_action(cx.listener(|wb, _: &StopRoom, _, cx| wb.stop_room(cx)))
             .on_action(cx.listener(Self::on_close_overlay))
+            .on_action(cx.listener(Self::on_copy_chat_selection))
             .relative()
             .flex()
             .size_full()
@@ -4177,6 +5232,7 @@ impl Render for Workbench {
             .child(self.render_stage(window, cx))
             .when_some(room_menu, |d, m| d.child(m))
             .when_some(self.render_modal(window, cx), |d, m| d.child(m))
+            .when_some(self.render_image_preview_modal(cx), |d, m| d.child(m))
             .when_some(top_notice, |d, n| d.child(n))
     }
 }
@@ -4468,16 +5524,18 @@ fn apply_arbiter_decision_event(
 mod tests {
     use super::{
         apply_arbiter_decision_event, apply_claude_quota_event_to_pauses, apply_usage_result,
-        format_completion_notification, mention_token, merge_model_catalog_snapshot,
-        merge_vendor_catalog_if_fresher, notice_renders_in_timeline, parse_arbiter_decision_note,
-        parse_auto_state_payload, should_poll_claude_pty_on_tick, slash_token,
-        sync_auto_relay_cap_from_engine, sync_quota_pause_from_engine, ArbiterActiveState,
-        ArbiterCheckState, ArbiterLiveNote, AutoState, Load,
+        build_slash_completions, format_completion_notification, mention_token,
+        merge_model_catalog_snapshot, merge_vendor_catalog_if_fresher, notice_renders_in_timeline,
+        parse_arbiter_decision_note, parse_auto_state_payload, parse_slash_target_arg,
+        should_poll_claude_pty_on_tick, slash_token, sync_auto_relay_cap_from_engine,
+        sync_quota_pause_from_engine, ArbiterActiveState, ArbiterCheckState, ArbiterLiveNote,
+        AutoState, Completion, Load,
     };
     use crate::ui::Lang;
     use parley_core::{
         config::ClaudeExecutionMode, engine::QuotaPause, AgyUsageSnapshot, AutoRelayCapPauseState,
-        CatalogSource, ModelCatalogSnapshot, RoomMessageStatus, StatsSnapshot, UsageSnapshot,
+        CatalogSource, ModelCatalogSnapshot, RoomMessageStatus, SkillCatalogSnapshot,
+        SkillDescriptor, SkillFormat, SkillOrigin, SkillScope, StatsSnapshot, UsageSnapshot,
         Vendor, VendorModelCatalog, VendorQuotaSnapshot,
     };
     use std::collections::{BTreeMap, HashMap};
@@ -4495,11 +5553,126 @@ mod tests {
     }
 
     #[test]
-    fn slash_token_matches_single_line_commands() {
-        assert_eq!(slash_token("/cl", 3), Some("/cl".into()));
-        assert_eq!(slash_token("/clear @Cl", 10), Some("/clear @Cl".into()));
+    fn slash_token_matches_single_line_commands_and_after_leading_mentions() {
+        assert_eq!(slash_token("/cl", 3), Some((0, "/cl".into())));
+        assert_eq!(slash_token("/clear @Cl", 10), Some((0, "/clear @Cl".into())));
+        assert_eq!(slash_token("/compact @Co", 12), Some((0, "/compact @Co".into())));
+        assert_eq!(slash_token("/web args", 9), None);
         assert_eq!(slash_token("hi /clear", 9), None);
         assert_eq!(slash_token("/clear\nnext", 11), None);
+        assert_eq!(slash_token("@Claude /web", 12), Some((8, "/web".into())));
+        assert_eq!(
+            slash_token("＠Claude @Codex /claude:web", "＠Claude @Codex /claude:web".len()),
+            Some(("＠Claude @Codex ".len(), "/claude:web".into()))
+        );
+        assert_eq!(slash_token("@Claude /web args", 17), None);
+        assert_eq!(slash_token("@Claude /clear @Co", 18), None);
+        assert_eq!(slash_token("@all /web", 9), Some((5, "/web".into())));
+        assert_eq!(
+            slash_token("@所有人 /web", "@所有人 /web".len()),
+            Some(("@所有人 ".len(), "/web".into()))
+        );
+        // Non-vendor file mentions or unseparated paths must NOT trigger slash completion.
+        assert_eq!(slash_token("@src/main.rs /web", 17), None);
+        assert_eq!(slash_token("@claude/foo.rs", 14), None);
+    }
+
+    #[test]
+    fn parse_slash_target_arg_accepts_all_broadcast_and_fullwidth_mentions() {
+        assert_eq!(parse_slash_target_arg(""), Ok(None));
+        assert_eq!(parse_slash_target_arg("@all"), Ok(None));
+        assert_eq!(parse_slash_target_arg("＠ALL"), Ok(None));
+        assert_eq!(parse_slash_target_arg("@everyone"), Ok(None));
+        assert_eq!(parse_slash_target_arg("@所有人"), Ok(None));
+        assert_eq!(parse_slash_target_arg("@Claude"), Ok(Some(Vendor::Claude)));
+        assert_eq!(parse_slash_target_arg("＠claude"), Ok(Some(Vendor::Claude)));
+        assert_eq!(parse_slash_target_arg("@Codex"), Ok(Some(Vendor::Codex)));
+        assert_eq!(parse_slash_target_arg("@Antigravity"), Ok(Some(Vendor::Agy)));
+        assert_eq!(parse_slash_target_arg("@agy"), Ok(Some(Vendor::Agy)));
+        assert_eq!(parse_slash_target_arg("@unknown"), Err(()));
+    }
+
+    #[test]
+    fn build_slash_completions_ranks_sections_and_hides_sub_skills_on_bare_slash() {
+        let mk_skill = |id: &str, name: &str, scope: SkillScope, sub: bool| SkillDescriptor {
+            id: id.into(),
+            name: name.into(),
+            qualified_names: Vec::new(),
+            invoke_name: name.into(),
+            description: format!("desc {name}"),
+            argument_hint: String::new(),
+            origin: SkillOrigin::Claude,
+            scope: scope.clone(),
+            format: SkillFormat::SkillDir,
+            file_path: format!("/skills/{name}/SKILL.md"),
+            base_dir: format!("/skills/{name}"),
+            plugin_root: None,
+            disable_model_invocation: sub,
+            user_invocable: true,
+            is_sub_skill_override: sub,
+            has_hooks: false,
+            hooks: Vec::new(),
+            is_project_local: scope.is_project(),
+            allowed_tools: Vec::new(),
+            also_in: Vec::new(),
+        };
+        let snap = SkillCatalogSnapshot {
+            repo_path: "D:/repo".into(),
+            scanned_at: String::new(),
+            skills: vec![
+                mk_skill("g1", "web", SkillScope::Global, false),
+                mk_skill("s1", "sub-helper", SkillScope::Global, true),
+                mk_skill("p1", "deploy", SkillScope::Project, false),
+                mk_skill(
+                    "pl1",
+                    "plugin-tool",
+                    SkillScope::Plugin { plugin_name: "demo".into() },
+                    false,
+                ),
+            ],
+            plugin_count: 1,
+            has_collisions: false,
+        };
+
+        // Bare `/` shows Built-ins -> Project -> Primary Global/Plugin, and hides sub-skill overrides.
+        let bare = build_slash_completions("/", true, Some(&snap), Lang::En);
+        let cmds: Vec<&str> = bare
+            .iter()
+            .map(|c| match c {
+                Completion::Slash { cmd, .. } => cmd.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(cmds, vec!["/compact", "/clear", "/deploy", "/web", "/plugin-tool"]);
+
+        // Typing a query reveals matching sub-skill overrides cleanly.
+        let filtered = build_slash_completions("/sub", true, Some(&snap), Lang::En);
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(&filtered[0], Completion::Slash { cmd, .. } if cmd == "/sub-helper"));
+
+        // Exact/prefix sub-skill match must outrank a weak description match on a primary skill.
+        let mut snap_rank = snap.clone();
+        snap_rank.skills[0].description = "fetches sub-helper docs on the web".into();
+        let ranked = build_slash_completions("/sub-helper", true, Some(&snap_rank), Lang::En);
+        let ranked_cmds: Vec<&str> = ranked
+            .iter()
+            .map(|c| match c {
+                Completion::Slash { cmd, .. } => cmd.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(ranked_cmds, vec!["/sub-helper", "/web"]);
+
+        // After `@Claude /`, built-ins are excluded while project & user skills still appear.
+        let after_mention = build_slash_completions("/", false, Some(&snap), Lang::En);
+        let cmds2: Vec<&str> = after_mention
+            .iter()
+            .map(|c| match c {
+                Completion::Slash { cmd, .. } => cmd.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(cmds2, vec!["/deploy", "/web", "/plugin-tool"]);
     }
 
     #[test]
@@ -5238,5 +6411,21 @@ mod tests {
         assert_eq!(st_multi.max_rounds, 4);
         assert_eq!(st_multi.next_vendor, Some(Vendor::Claude));
         assert_eq!(st_multi.next_vendors, vec![Vendor::Claude, Vendor::Agy]);
+    }
+
+    #[test]
+    fn rewind_toast_message_adapts_for_text_and_images() {
+        use super::rewind_toast_message;
+
+        let zh_img_only = rewind_toast_message(Lang::Zh, 2, 0, false, true);
+        assert!(zh_img_only.contains("原图片已放回输入框"));
+        let zh_both = rewind_toast_message(Lang::Zh, 2, 1, true, true);
+        assert!(zh_both.contains("原话与图片已放回输入框"));
+        let en_img_only = rewind_toast_message(Lang::En, 3, 0, false, true);
+        assert!(en_img_only.contains("restored your image(s)"));
+        let en_both = rewind_toast_message(Lang::En, 3, 1, true, true);
+        assert!(en_both.contains("restored your prompt and image(s)"));
+        let en_text_only = rewind_toast_message(Lang::En, 1, 0, true, false);
+        assert!(en_text_only.contains("restored your prompt."));
     }
 }

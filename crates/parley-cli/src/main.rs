@@ -409,6 +409,9 @@ enum RoomCommands {
         /// Focus file paths (repeatable and/or comma-separated)
         #[arg(long = "files", value_delimiter = ',')]
         files: Vec<String>,
+        /// Local image file paths to attach (repeatable, e.g. `-i a.png -i b.jpg`)
+        #[arg(short = 'i', long = "image")]
+        images: Vec<PathBuf>,
         /// Reply to an existing message ID
         #[arg(long)]
         reply_to: Option<i64>,
@@ -1330,6 +1333,24 @@ fn read_prompt_text(
     Err("Provide prompt text via `-` / `--stdin`, `--file <path>`, or positional argument.".to_string())
 }
 
+fn resolve_room_send_prompt_text(
+    prompt: Option<&str>,
+    file: Option<&Path>,
+    stdin: bool,
+    has_images: bool,
+) -> Result<String, String> {
+    if has_images {
+        if let Some(p) = file {
+            return read_prompt_text(None, Some(p), false);
+        }
+        if stdin || prompt == Some("-") {
+            return read_prompt_text(prompt, None, stdin);
+        }
+        return Ok(prompt.unwrap_or("").trim().to_string());
+    }
+    read_prompt_text(prompt, file, stdin)
+}
+
 fn read_optional_file(path: Option<&Path>) -> Result<String, String> {
     let Some(p) = path else {
         return Ok(String::new());
@@ -1492,8 +1513,11 @@ fn normalize_stdin_dash(raw: Vec<String>) -> Vec<String> {
         "--effort",
         "--timeout",
         "--files",
+        "-i",
+        "--image",
         "--targets",
         "--reply-to",
+        "--collab-mode",
         "--title",
         "--mode",
         "--edit-mode",
@@ -2500,6 +2524,11 @@ fn run_room_command<'a>(
                         mode = m.mode,
                         body = m.content_md
                     );
+                    if let Some(marker) =
+                        parley_core::rooms::images::format_image_markers(&m.images)
+                    {
+                        println!("  {marker}");
+                    }
                     if let Some(att) = &m.attachment {
                         println!(
                             "  [card: {} · {} files +{} -{} · branch={}]",
@@ -2522,12 +2551,18 @@ fn run_room_command<'a>(
             write,
             targets,
             files,
+            images,
             reply_to,
             collab_mode,
             timeout,
             json: as_json,
         } => {
-            let text = read_prompt_text(prompt.as_deref(), file.as_deref(), stdin)?;
+            let text = resolve_room_send_prompt_text(
+                prompt.as_deref(),
+                file.as_deref(),
+                stdin,
+                !images.is_empty(),
+            )?;
             let parsed_collab_mode = match collab_mode {
                 Some(m) => Some(RoomCollabMode::from_str(&m).map_err(|e| e.to_string())?),
                 None => None,
@@ -2547,6 +2582,21 @@ fn run_room_command<'a>(
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
+            let cwd = std::env::current_dir().ok();
+            let resolved_images: Vec<String> = images
+                .into_iter()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| {
+                    let abs = if p.is_absolute() {
+                        p
+                    } else if let Some(ref base) = cwd {
+                        base.join(&p)
+                    } else {
+                        p
+                    };
+                    abs.to_string_lossy().to_string()
+                })
+                .collect();
             let req = SendRoomMessageRequest {
                 room_id: room_id.clone(),
                 text,
@@ -2554,6 +2604,7 @@ fn run_room_command<'a>(
                 allow_write: write || parsed_collab_mode.is_some_and(|m| m.allows_write()),
                 reply_to_msg_id: reply_to,
                 files: parsed_files,
+                images: resolved_images,
                 timeout_sec: timeout,
                 collab_mode: parsed_collab_mode,
             };
@@ -3983,5 +4034,94 @@ mod tests {
             parley_core::config::ClaudeExecutionMode::HeadlessPrint
         );
         assert!(parse_claude_execution_mode_arg("bogus").is_err());
+    }
+
+    #[test]
+    fn parse_room_send_images_flag_with_and_without_prompt() {
+        let with_prompt = parse(&[
+            "parley",
+            "room",
+            "send",
+            "rm_1",
+            "-i",
+            "shot1.png",
+            "--image",
+            "dir/shot2.jpg",
+            "Compare these",
+        ])
+        .unwrap();
+        match with_prompt.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Send {
+                        room_id,
+                        prompt,
+                        images,
+                        ..
+                    },
+            } => {
+                assert_eq!(room_id, "rm_1");
+                assert_eq!(prompt.as_deref(), Some("Compare these"));
+                assert_eq!(
+                    images,
+                    vec![PathBuf::from("shot1.png"), PathBuf::from("dir/shot2.jpg")]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let image_only = parse(&[
+            "parley",
+            "room",
+            "send",
+            "rm_2",
+            "-i",
+            "only.webp",
+        ])
+        .unwrap();
+        match image_only.command {
+            Commands::Room {
+                action:
+                    RoomCommands::Send {
+                        room_id,
+                        prompt,
+                        images,
+                        ..
+                    },
+            } => {
+                assert_eq!(room_id, "rm_2");
+                assert_eq!(prompt, None);
+                assert_eq!(images, vec![PathBuf::from("only.webp")]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_room_send_prompt_text_with_images_handles_empty_prompt_without_blocking_stdin() {
+        assert_eq!(
+            resolve_room_send_prompt_text(None, None, false, true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_room_send_prompt_text(Some(""), None, false, true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_room_send_prompt_text(Some("   \t\n "), None, false, true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_room_send_prompt_text(Some("  inspect mockup  "), None, false, true).unwrap(),
+            "inspect mockup"
+        );
+        let prompt_file = std::env::temp_dir().join(format!(
+            "parley_cli_img_prompt_test_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&prompt_file, "\u{feff}from file\n").unwrap();
+        let from_file = resolve_room_send_prompt_text(None, Some(&prompt_file), false, true);
+        let _ = std::fs::remove_file(&prompt_file);
+        assert_eq!(from_file.unwrap(), "from file");
     }
 }

@@ -230,6 +230,14 @@ fn main() {
         ui::init(cx);
 
         cx.on_app_quit(|cx| {
+            // Clean up any temporary staged composer images still held by open workbench windows.
+            for win in cx.windows() {
+                if let Some(wb_handle) = win.downcast::<ui::Workbench>() {
+                    let _ = wb_handle.update(cx, |wb, _, _| {
+                        wb.cleanup_all_staged_temp_images();
+                    });
+                }
+            }
             // Remove the Win32 tray icon immediately so no ghost icon lingers during exit.
             if cx.has_global::<DesktopIntegration>() {
                 let _ = cx.remove_global::<DesktopIntegration>();

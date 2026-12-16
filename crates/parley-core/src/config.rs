@@ -1512,6 +1512,14 @@ impl ParleyConfig {
         self.data_dir().join("rooms").join(room_id)
     }
 
+    pub fn room_attachments_dir(&self, room_id: &str) -> PathBuf {
+        self.room_data_dir(room_id).join("attachments")
+    }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.data_dir().join("staging")
+    }
+
     pub fn worktrees_dir(&self) -> PathBuf {
         self.parley_home.join("worktrees")
     }

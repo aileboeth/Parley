@@ -3,13 +3,16 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem,
-    ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardEntry,
+    ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Image, ImageFormat,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -23,11 +26,12 @@ actions!(
         SelectLeft, SelectRight, SelectUp, SelectDown, SelectWordLeft, SelectWordRight,
         SelectAll, Home, End, SelectHome, SelectEnd,
         Undo, Redo,
-        Paste, Cut, Copy, Newline, Submit, Cancel, Tab
+        Paste, Cut, Copy, Enter, Newline, Submit, Cancel, Tab
     ]
 );
 
 const CONTEXT: &str = "TextInput";
+const IME_COMPOSING_CONTEXT: &str = "TextInput ImeComposing";
 const MAX_UNDO_HISTORY: usize = 100;
 
 pub fn bind_keys(cx: &mut App) {
@@ -61,17 +65,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-insert", Paste, ctx),
         KeyBinding::new("ctrl-x", Cut, ctx),
         KeyBinding::new("ctrl-c", Copy, ctx),
-        KeyBinding::new("enter", Newline, ctx),
+        KeyBinding::new("enter", Enter, ctx),
+        KeyBinding::new("shift-enter", Newline, ctx),
         KeyBinding::new("ctrl-enter", Submit, ctx),
         KeyBinding::new("escape", Cancel, ctx),
         KeyBinding::new("tab", Tab, ctx),
     ]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Changed,
-    /// Enter in a single-line input, Ctrl+Enter in a multi-line one.
+    /// Enter in a single-line or enter-to-submit multi-line input, or Ctrl+Enter.
     Submit,
     Cancel,
     /// While a completion list is open (`set_capture_nav(true)`): Up / Down move in it,
@@ -82,6 +87,10 @@ pub enum InputEvent {
     /// Up / Down when the input is empty and not capturing completion navigation (composer history).
     HistoryUp,
     HistoryDown,
+    /// Clipboard image pasted into an input with `accept_images(true)`.
+    PasteImage(Arc<Image>),
+    /// Clipboard external file path(s) containing supported image(s) (`accept_images(true)`).
+    PasteImagePaths(Vec<PathBuf>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +163,8 @@ pub struct TextInput {
     content: String,
     placeholder: SharedString,
     multiline: bool,
+    enter_to_submit: bool,
+    accept_images: bool,
     rows: usize,
     /// Grow with the content up to this many rows (multi-line only; `rows` is the minimum).
     max_rows: usize,
@@ -199,6 +210,8 @@ impl TextInput {
             content: String::new(),
             placeholder,
             multiline,
+            enter_to_submit: false,
+            accept_images: false,
             rows,
             max_rows: rows,
             visual_rows: 1,
@@ -250,6 +263,21 @@ impl TextInput {
         self
     }
 
+    /// Multi-line: bare `Enter` emits `InputEvent::Submit` (`Shift+Enter` inserts `\n`;
+    /// `Ctrl+Enter` also emits `Submit`). Defaults to `false` so modal textareas keep `Enter`
+    /// as newline.
+    pub fn enter_to_submit(mut self, on: bool) -> Self {
+        self.enter_to_submit = on;
+        self
+    }
+
+    /// Intercept clipboard image entries / image file paths on paste and emit
+    /// `InputEvent::PasteImage` / `InputEvent::PasteImagePaths`.
+    pub fn accept_images(mut self, on: bool) -> Self {
+        self.accept_images = on;
+        self
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
     }
@@ -261,6 +289,11 @@ impl TextInput {
     /// Byte offset of the caret.
     pub fn cursor(&self) -> usize {
         self.cursor_offset()
+    }
+
+    /// True when a non-empty text range is currently selected.
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
     }
 
     fn snapshot(&self) -> EditSnapshot {
@@ -334,6 +367,10 @@ impl TextInput {
     // --- editing actions ---
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
         } else {
@@ -342,6 +379,10 @@ impl TextInput {
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), cx);
         } else {
@@ -350,6 +391,10 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if let Some(ev) = vertical_key_event(self.capture_nav, self.content.is_empty(), self.history_active, true) {
             cx.emit(ev);
             return;
@@ -359,6 +404,10 @@ impl TextInput {
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if let Some(ev) = vertical_key_event(self.capture_nav, self.content.is_empty(), self.history_active, false) {
             cx.emit(ev);
             return;
@@ -368,11 +417,19 @@ impl TextInput {
     }
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let target = prev_word_boundary(&self.content, self.cursor_offset());
         self.move_to(target, cx);
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let target = next_word_boundary(&self.content, self.cursor_offset());
         self.move_to(target, cx);
     }
@@ -388,6 +445,10 @@ impl TextInput {
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.capture_nav {
             cx.emit(InputEvent::Accept);
         } else {
@@ -416,6 +477,9 @@ impl TextInput {
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
+        if self.capture_nav {
+            cx.emit(InputEvent::Changed);
+        }
         cx.notify();
     }
 
@@ -433,11 +497,19 @@ impl TextInput {
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let line_start = self.line_start(self.cursor_offset());
         self.move_to(line_start, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let line_end = self.line_end(self.cursor_offset());
         self.move_to(line_end, cx);
     }
@@ -473,6 +545,10 @@ impl TextInput {
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.selected_range.is_empty() {
             let prev = prev_word_boundary(&self.content, self.cursor_offset());
             if prev == self.cursor_offset() {
@@ -484,6 +560,10 @@ impl TextInput {
     }
 
     fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.selected_range.is_empty() {
             let next = next_word_boundary(&self.content, self.cursor_offset());
             if next == self.cursor_offset() {
@@ -495,6 +575,10 @@ impl TextInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             if prev == self.cursor_offset() {
@@ -506,6 +590,10 @@ impl TextInput {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         if self.selected_range.is_empty() {
             let next = self.next_boundary(self.cursor_offset());
             if next == self.cursor_offset() {
@@ -516,39 +604,82 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        match enter_action_decision(
+            self.marked_range.is_some(),
+            self.capture_nav,
+            self.multiline,
+            self.enter_to_submit,
+        ) {
+            EnterDecision::PropagateForIme => cx.propagate(),
+            EnterDecision::AcceptCompletion => cx.emit(InputEvent::Accept),
+            EnterDecision::Submit => cx.emit(InputEvent::Submit),
+            EnterDecision::InsertNewline => self.replace_text_in_range(None, "\n", window, cx),
+        }
+    }
+
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.capture_nav {
-            cx.emit(InputEvent::Accept);
-        } else if self.multiline {
-            self.replace_text_in_range(None, "\n", window, cx);
-        } else {
-            cx.emit(InputEvent::Submit);
+        match newline_action_decision(self.marked_range.is_some(), self.multiline) {
+            NewlineDecision::PropagateForIme => cx.propagate(),
+            NewlineDecision::InsertNewline => self.replace_text_in_range(None, "\n", window, cx),
+            NewlineDecision::Ignore => {}
         }
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(InputEvent::Submit);
+        match submit_action_decision(self.marked_range.is_some()) {
+            SubmitDecision::PropagateForIme => cx.propagate(),
+            SubmitDecision::Submit => cx.emit(InputEvent::Submit),
+        }
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         cx.emit(InputEvent::Cancel);
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.replace("\r\n", "\n");
-            let text = if self.multiline { text } else { text.replace('\n', " ") };
-            self.replace_text_in_range(None, &text, window, cx);
+        let Some(item) = cx.read_from_clipboard() else { return };
+        match classify_clipboard_paste(&item, self.accept_images) {
+            PastePayload::Image(img) => {
+                if img.format == ImageFormat::Svg {
+                    if let Some(raster_bytes) = crate::desktop::read_clipboard_raster_fallback_bytes() {
+                        let fmt = sniff_gpui_raster_format(&raster_bytes);
+                        cx.emit(InputEvent::PasteImage(Arc::new(Image::from_bytes(
+                            fmt,
+                            raster_bytes,
+                        ))));
+                        return;
+                    }
+                }
+                cx.emit(InputEvent::PasteImage(img));
+            }
+            PastePayload::ImagePaths(paths) => cx.emit(InputEvent::PasteImagePaths(paths)),
+            PastePayload::Text(text) => {
+                let text = text.replace("\r\n", "\n");
+                let text = if self.multiline { text } else { text.replace('\n', " ") };
+                self.replace_text_in_range(None, &text, window, cx);
+            }
+            PastePayload::None => {}
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.selected_range.is_empty() {
-            let range = clamp_range(&self.content, self.selected_range.clone());
-            if !range.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    self.content[range].to_string(),
-                ));
+        match copy_action_decision(self.masked, !self.selected_range.is_empty()) {
+            CopyDecision::IgnoreMasked => {}
+            CopyDecision::PropagateEmpty => cx.propagate(),
+            CopyDecision::CopySelection => {
+                let range = clamp_range(&self.content, self.selected_range.clone());
+                if !range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.content[range].to_string(),
+                    ));
+                } else {
+                    cx.propagate();
+                }
             }
         }
     }
@@ -629,6 +760,9 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        if self.capture_nav {
+            cx.emit(InputEvent::Changed);
+        }
         cx.notify();
     }
 
@@ -636,6 +770,9 @@ impl TextInput {
         if self.masked {
             self.selected_range = 0..self.content.len();
             self.selection_reversed = false;
+            if self.capture_nav {
+                cx.emit(InputEvent::Changed);
+            }
             cx.notify();
             return;
         }
@@ -646,6 +783,9 @@ impl TextInput {
                 start = idx;
                 self.selected_range = start..idx + word.len();
                 self.selection_reversed = false;
+                if self.capture_nav {
+                    cx.emit(InputEvent::Changed);
+                }
                 cx.notify();
                 return;
             }
@@ -1182,7 +1322,11 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
         div()
-            .key_context(CONTEXT)
+            .key_context(if self.marked_range.is_some() {
+                IME_COMPOSING_CONTEXT
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -1211,6 +1355,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
@@ -1237,6 +1382,162 @@ impl Render for TextInput {
             .when(self.mono, |d| d.font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)))
             .child(InputElement { input: cx.entity() })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterDecision {
+    PropagateForIme,
+    AcceptCompletion,
+    Submit,
+    InsertNewline,
+}
+
+fn enter_action_decision(
+    has_marked_range: bool,
+    capture_nav: bool,
+    multiline: bool,
+    enter_to_submit: bool,
+) -> EnterDecision {
+    if has_marked_range {
+        EnterDecision::PropagateForIme
+    } else if capture_nav {
+        EnterDecision::AcceptCompletion
+    } else if !multiline || enter_to_submit {
+        EnterDecision::Submit
+    } else {
+        EnterDecision::InsertNewline
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewlineDecision {
+    PropagateForIme,
+    InsertNewline,
+    Ignore,
+}
+
+fn newline_action_decision(has_marked_range: bool, multiline: bool) -> NewlineDecision {
+    if has_marked_range {
+        NewlineDecision::PropagateForIme
+    } else if multiline {
+        NewlineDecision::InsertNewline
+    } else {
+        NewlineDecision::Ignore
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitDecision {
+    PropagateForIme,
+    Submit,
+}
+
+fn submit_action_decision(has_marked_range: bool) -> SubmitDecision {
+    if has_marked_range {
+        SubmitDecision::PropagateForIme
+    } else {
+        SubmitDecision::Submit
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyDecision {
+    IgnoreMasked,
+    PropagateEmpty,
+    CopySelection,
+}
+
+fn copy_action_decision(masked: bool, has_selection: bool) -> CopyDecision {
+    if masked {
+        CopyDecision::IgnoreMasked
+    } else if !has_selection {
+        CopyDecision::PropagateEmpty
+    } else {
+        CopyDecision::CopySelection
+    }
+}
+
+/// True when `path` has a supported image file extension (`.png`, `.jpg`, `.jpeg`, `.gif`,
+/// `.webp`, `.bmp`, case-insensitive).
+pub(crate) fn is_supported_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PastePayload {
+    Text(String),
+    ImagePaths(Vec<PathBuf>),
+    Image(Arc<Image>),
+    None,
+}
+
+fn sniff_gpui_raster_format(bytes: &[u8]) -> ImageFormat {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ImageFormat::Png
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ImageFormat::Gif
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ImageFormat::Webp
+    } else {
+        ImageFormat::Bmp
+    }
+}
+
+fn classify_clipboard_paste(item: &ClipboardItem, accept_images: bool) -> PastePayload {
+    if !accept_images {
+        return item.text().map(PastePayload::Text).unwrap_or(PastePayload::None);
+    }
+
+    // 1. Prefer meaningful text entries (e.g. Excel/Word copies include both text and CF_DIB),
+    //    while ignoring whitespace-only or U+FFFC object-replacement placeholder strings that
+    //    browsers/WebViews/RichEdit place alongside clipboard images.
+    let mut text = String::new();
+    for entry in item.entries() {
+        if let ClipboardEntry::String(s) = entry {
+            text.push_str(&s.text);
+        }
+    }
+    let has_meaningful_text = !text
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
+        .is_empty();
+    if has_meaningful_text {
+        return PastePayload::Text(text);
+    }
+
+    // 2. External file paths containing at least one supported image extension (Explorer / WeChat).
+    let mut image_paths = Vec::new();
+    for entry in item.entries() {
+        if let ClipboardEntry::ExternalPaths(ext) = entry {
+            for p in ext.paths() {
+                if is_supported_image_path(p) {
+                    image_paths.push(p.clone());
+                }
+            }
+        }
+    }
+    if !image_paths.is_empty() {
+        return PastePayload::ImagePaths(image_paths);
+    }
+
+    // 3. Direct image entry (Win+Shift+S, PrintScreen, browser "Copy Image").
+    for entry in item.entries() {
+        if let ClipboardEntry::Image(img) = entry {
+            return PastePayload::Image(Arc::new(img.clone()));
+        }
+    }
+
+    // 4. Fall back to GPUI's default text extraction (e.g. non-image external paths).
+    item.text().map(PastePayload::Text).unwrap_or(PastePayload::None)
 }
 
 fn vertical_key_event(
@@ -1676,5 +1977,145 @@ mod tests {
         let safe_raw = resolve_display_offset_to_raw(shorter, Some(&map), 15);
         assert_eq!(safe_raw, shorter.len());
         assert!(shorter.is_char_boundary(safe_raw));
+    }
+
+    #[test]
+    fn enter_shift_enter_ctrl_enter_respect_ime_completion_and_modes() {
+        use super::{
+            copy_action_decision, enter_action_decision, newline_action_decision,
+            submit_action_decision, CopyDecision, EnterDecision, NewlineDecision, SubmitDecision,
+        };
+
+        // Active IME composition (`marked_range.is_some()`) ALWAYS propagates so Windows
+        // TranslateMessage commits the composition and never prematurely submits.
+        assert_eq!(enter_action_decision(true, false, true, true), EnterDecision::PropagateForIme);
+        assert_eq!(enter_action_decision(true, true, true, true), EnterDecision::PropagateForIme);
+        assert_eq!(enter_action_decision(true, false, false, false), EnterDecision::PropagateForIme);
+        assert_eq!(newline_action_decision(true, true), NewlineDecision::PropagateForIme);
+        assert_eq!(submit_action_decision(true), SubmitDecision::PropagateForIme);
+
+        // Completion popup open (`capture_nav`) always accepts instead of submitting.
+        assert_eq!(enter_action_decision(false, true, true, true), EnterDecision::AcceptCompletion);
+        assert_eq!(enter_action_decision(false, true, true, false), EnterDecision::AcceptCompletion);
+
+        // Chat composer (`multiline = true, enter_to_submit = true`): Enter submits, Shift+Enter inserts newline.
+        assert_eq!(enter_action_decision(false, false, true, true), EnterDecision::Submit);
+        assert_eq!(newline_action_decision(false, true), NewlineDecision::InsertNewline);
+        assert_eq!(submit_action_decision(false), SubmitDecision::Submit);
+
+        // Modal textarea (`multiline = true, enter_to_submit = false`, e.g. RoomForm custom_prompt): Enter inserts newline.
+        assert_eq!(enter_action_decision(false, false, true, false), EnterDecision::InsertNewline);
+        assert_eq!(newline_action_decision(false, true), NewlineDecision::InsertNewline);
+
+        // Single-line inputs (`multiline = false`): Enter submits, Shift+Enter is ignored.
+        assert_eq!(enter_action_decision(false, false, false, false), EnterDecision::Submit);
+        assert_eq!(newline_action_decision(false, false), NewlineDecision::Ignore);
+
+        // Copy: masked never leaks or propagates; unmasked empty propagates (for chat selection Ctrl+C);
+        // unmasked non-empty copies local selection.
+        assert_eq!(copy_action_decision(true, true), CopyDecision::IgnoreMasked);
+        assert_eq!(copy_action_decision(true, false), CopyDecision::IgnoreMasked);
+        assert_eq!(copy_action_decision(false, false), CopyDecision::PropagateEmpty);
+        assert_eq!(copy_action_decision(false, true), CopyDecision::CopySelection);
+    }
+
+    #[test]
+    fn clipboard_paste_classification_and_image_extensions() {
+        use std::path::{Path, PathBuf};
+
+        use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat};
+
+        use super::{classify_clipboard_paste, is_supported_image_path, PastePayload};
+
+        // Supported image extensions (case-insensitive).
+        for ok in ["a.png", "B.JPG", "c.JPEG", "d.gif", "e.WebP", "f.bmp"] {
+            assert!(is_supported_image_path(Path::new(ok)), "expected supported: {ok}");
+        }
+        for bad in ["a.txt", "b.rs", "c.svg", "d.pdf", "noext", "dir/"] {
+            assert!(!is_supported_image_path(Path::new(bad)), "expected unsupported: {bad}");
+        }
+
+        let sample_img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]);
+
+        // 1. Non-empty text + image (Excel/Word): text ALWAYS wins so tables paste as text.
+        let text_and_img = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("cell1\tcell2".into())),
+                ClipboardEntry::Image(sample_img.clone()),
+            ],
+        };
+        assert_eq!(
+            classify_clipboard_paste(&text_and_img, true),
+            PastePayload::Text("cell1\tcell2".into())
+        );
+
+        // 2. Empty, whitespace-only, or U+FFFC object-replacement string + image: image wins.
+        for placeholder in ["", " ", "\n\t", "\u{FFFC}", " \u{FFFC}\n"] {
+            let placeholder_and_img = ClipboardItem {
+                entries: vec![
+                    ClipboardEntry::String(ClipboardString::new(placeholder.into())),
+                    ClipboardEntry::Image(sample_img.clone()),
+                ],
+            };
+            assert!(
+                matches!(
+                    classify_clipboard_paste(&placeholder_and_img, true),
+                    PastePayload::Image(ref img) if img.as_ref() == &sample_img
+                ),
+                "expected image to win over placeholder text {placeholder:?}"
+            );
+        }
+        // Whitespace-only string WITHOUT an image still pastes as text via fallback.
+        let whitespace_only = ClipboardItem {
+            entries: vec![ClipboardEntry::String(ClipboardString::new("   ".into()))],
+        };
+        assert_eq!(
+            classify_clipboard_paste(&whitespace_only, true),
+            PastePayload::Text("   ".into())
+        );
+        let empty_text_and_img = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new(String::new())),
+                ClipboardEntry::Image(sample_img.clone()),
+            ],
+        };
+
+        // 3. ExternalPaths with mixed image + non-image files: picks only supported images.
+        let mixed_paths = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [
+                    PathBuf::from("C:/tmp/notes.txt"),
+                    PathBuf::from("C:/tmp/shot.PNG"),
+                    PathBuf::from("C:/tmp/diagram.webp"),
+                ]
+                .into_iter()
+                .collect(),
+            ))],
+        };
+        assert_eq!(
+            classify_clipboard_paste(&mixed_paths, true),
+            PastePayload::ImagePaths(vec![
+                PathBuf::from("C:/tmp/shot.PNG"),
+                PathBuf::from("C:/tmp/diagram.webp"),
+            ])
+        );
+
+        // 4. ExternalPaths with non-image files only: falls back to text.
+        let txt_only = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [PathBuf::from("C:/tmp/readme.md")].into_iter().collect(),
+            ))],
+        };
+        assert_eq!(
+            classify_clipboard_paste(&txt_only, true),
+            PastePayload::Text("C:/tmp/readme.md".into())
+        );
+
+        // 5. accept_images = false (search/settings/title): never emits Image or ImagePaths.
+        assert_eq!(classify_clipboard_paste(&empty_text_and_img, false), PastePayload::None);
+        assert_eq!(
+            classify_clipboard_paste(&mixed_paths, false),
+            PastePayload::Text("C:/tmp/notes.txtC:/tmp/shot.PNGC:/tmp/diagram.webp".into())
+        );
     }
 }

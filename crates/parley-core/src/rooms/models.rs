@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ParleyError;
 use crate::models::{CleanupResult, Vendor};
+use crate::rooms::images::StagedImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -424,6 +425,27 @@ pub struct RoomAttachment {
     pub summary: String,
 }
 
+/// User-attached raster image stored under `<PARLEY_HOME>/data/rooms/<room_id>/attachments/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomImageAttachment {
+    /// Stable UUID (v4 simple hex) identifying this attachment.
+    pub id: String,
+    /// Sanitized original display filename (never a directory path).
+    pub filename: String,
+    /// Relative path under `cfg.room_data_dir(room_id)`, always `"attachments/<id>.<ext>"`.
+    pub rel_path: String,
+    /// Canonical MIME type: `"image/png"`, `"image/jpeg"`, `"image/gif"`, or `"image/webp"`.
+    pub mime_type: String,
+    /// Stored file size in bytes.
+    pub size_bytes: u64,
+    /// Pixel width decoded from image header, if available.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Pixel height decoded from image header, if available.
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMessageRecord {
     pub msg_id: i64,
@@ -436,6 +458,8 @@ pub struct RoomMessageRecord {
     pub reply_to_msg_id: Option<i64>,
     pub auto_round: u8,
     pub attachment: Option<RoomAttachment>,
+    #[serde(default)]
+    pub images: Vec<RoomImageAttachment>,
     #[serde(default)]
     pub steps: Vec<RoomStepRecord>,
     pub duration_sec: f64,
@@ -522,6 +546,9 @@ pub struct SendRoomMessageRequest {
     pub reply_to_msg_id: Option<i64>,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Optional local image paths to validate, copy into room attachments storage, and attach to this user message.
+    #[serde(default)]
+    pub images: Vec<String>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
     /// Explicit collaboration mode override for this turn (`auto` | `discuss` | `parallel_dev` | `sequential_dev`).
@@ -770,6 +797,10 @@ pub struct DeleteRoomMessageResult {
     /// Original user prompt text when rewinding/withdrawing a user message (convenient to restore into composer).
     #[serde(default)]
     pub restored_text: String,
+    /// Staged temporary copies of the withdrawn user message's image attachments when rewinding,
+    /// so the UI can restore them into the composer before the room attachments are deleted.
+    #[serde(default)]
+    pub restored_images: Vec<StagedImage>,
     pub room: RoomRecord,
 }
 
