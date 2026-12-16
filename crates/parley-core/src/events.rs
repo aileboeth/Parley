@@ -15,6 +15,120 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+fn is_agy_terminal_step_state(state: &str) -> bool {
+    let low = state.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "" | "done" | "completed" | "error" | "failed")
+}
+
+fn is_agy_error_step_state(state: &str) -> bool {
+    let low = state.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "error" | "failed")
+}
+
+fn collapse_single_line(s: &str, max_chars: usize) -> String {
+    let single = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_chars(&single, max_chars)
+}
+
+fn get_param_str<'a>(
+    params: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    for want in keys {
+        if let Some(v) = params.get(*want).and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        for (k, val) in params {
+            if k.eq_ignore_ascii_case(want) {
+                if let Some(v) = val.as_str() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_agy_tool_params(
+    tool_name: &str,
+    params: &serde_json::Map<String, Value>,
+) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    if tool_name.eq_ignore_ascii_case("update_steps") {
+        if let Some(steps) = params.get("steps").and_then(Value::as_array) {
+            if let Some(active_title) = steps.iter().find_map(|s| {
+                let st = s.get("status").and_then(Value::as_str)?;
+                if st.eq_ignore_ascii_case("in_progress") {
+                    s.get("title").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            }) {
+                return collapse_single_line(active_title, 200);
+            }
+            if !steps.is_empty() {
+                return format!("{} steps", steps.len());
+            }
+        }
+    }
+    if let Some(cmd) = get_param_str(params, &["CommandLine", "command", "cmd"]) {
+        return collapse_single_line(cmd, 200);
+    }
+    if let Some(path) = get_param_str(
+        params,
+        &[
+            "Path",
+            "path",
+            "file_path",
+            "AbsolutePath",
+            "TargetFile",
+            "DirectoryPath",
+        ],
+    ) {
+        let start = params
+            .get("StartLine")
+            .or_else(|| params.get("start_line"))
+            .and_then(Value::as_i64);
+        let end = params
+            .get("EndLine")
+            .or_else(|| params.get("end_line"))
+            .and_then(Value::as_i64);
+        let formatted = match (start, end) {
+            (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
+            (Some(s), None) => format!("{path}:{s}"),
+            _ => path.to_string(),
+        };
+        return collapse_single_line(&formatted, 220);
+    }
+    if let Some(query) = get_param_str(params, &["Query", "query", "Pattern", "pattern"]) {
+        if let Some(scope) =
+            get_param_str(params, &["SearchPath", "search_path", "SearchDirectory"])
+        {
+            return collapse_single_line(&format!("{query} in {scope}"), 220);
+        }
+        return collapse_single_line(query, 220);
+    }
+    if let Some(url) = get_param_str(params, &["Url", "url", "focus", "Focus"]) {
+        return collapse_single_line(url, 220);
+    }
+    serde_json::to_string(params)
+        .map(|raw| collapse_single_line(&raw, 240))
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone)]
 pub enum RoomStreamChunk {
     /// Incremental text delta (from Claude `--include-partial-messages` or Agy `text_delta`).
@@ -217,23 +331,81 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         }
                     }
                     let st = su.get("step_type").and_then(Value::as_str).unwrap_or("");
-                    if st == "agent_response" {
+                    if st.eq_ignore_ascii_case("agent_response") {
                         if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
                             if !delta.is_empty() {
                                 out.push(RoomStreamChunk::TextDelta(delta.to_string()));
                             }
                         }
+                    } else if st.eq_ignore_ascii_case("user_input")
+                        || st.eq_ignore_ascii_case("system_message")
+                    {
+                        // Internal Agy protocol bookkeeping; never emit as user-facing tool steps.
+                    } else if st.eq_ignore_ascii_case("checkpoint") {
+                        let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                        if is_agy_terminal_step_state(state) && !is_agy_error_step_state(state) {
+                            out.push(RoomStreamChunk::Step {
+                                kind: "info".to_string(),
+                                label: "Native context compaction".to_string(),
+                                detail: "Antigravity checkpoint compacted session context."
+                                    .to_string(),
+                            });
+                        }
                     } else if !st.is_empty() {
                         let state = su.get("state").and_then(Value::as_str).unwrap_or("");
-                        if state != "completed" {
+                        if is_agy_terminal_step_state(state) {
+                            let tool_info = su.get("tool_info").and_then(Value::as_object);
+                            let label = su
+                                .get("tool_name")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    tool_info
+                                        .and_then(|ti| ti.get("name"))
+                                        .and_then(Value::as_str)
+                                })
+                                .map(str::trim)
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or(st)
+                                .to_string();
+                            let param_summary = tool_info
+                                .and_then(|ti| ti.get("parameters"))
+                                .and_then(Value::as_object)
+                                .map(|p| summarize_agy_tool_params(&label, p))
+                                .unwrap_or_default();
+                            let detail = if is_agy_error_step_state(state) {
+                                let err_msg = tool_info
+                                    .and_then(|ti| ti.get("error"))
+                                    .and_then(|e| {
+                                        e.as_str().or_else(|| {
+                                            e.get("message").and_then(Value::as_str)
+                                        })
+                                    })
+                                    .or_else(|| su.get("error").and_then(Value::as_str))
+                                    .map(str::trim)
+                                    .filter(|e| !e.is_empty());
+                                match (err_msg, param_summary.is_empty()) {
+                                    (Some(msg), false) => {
+                                        truncate_chars(&format!("[error] {msg} ({param_summary})"), 240)
+                                    }
+                                    (Some(msg), true) => {
+                                        truncate_chars(&format!("[error] {msg}"), 240)
+                                    }
+                                    (None, false) => {
+                                        truncate_chars(&format!("[error] {param_summary}"), 240)
+                                    }
+                                    (None, true) => "[error]".to_string(),
+                                }
+                            } else {
+                                param_summary
+                            };
                             out.push(RoomStreamChunk::Step {
-                                kind: if st.contains("think") {
+                                kind: if st.to_ascii_lowercase().contains("think") {
                                     "thinking".to_string()
                                 } else {
                                     "tool".to_string()
                                 },
-                                label: st.to_string(),
-                                detail: state.to_string(),
+                                label,
+                                detail,
                             });
                         }
                     }
@@ -383,11 +555,22 @@ pub fn parse_live_log_line(vendor: Vendor, raw_line: &str) -> Value {
                     }
                     let st = su.get("step_type").and_then(Value::as_str).unwrap_or("");
                     let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                    let tool_name = su
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            su.get("tool_info")
+                                .and_then(|ti| ti.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .filter(|n| !n.trim().is_empty());
+                    let display = tool_name.unwrap_or(st);
                     return json!({
                         "kind": "step",
                         "step_type": st,
+                        "tool_name": tool_name,
                         "state": state,
-                        "text": format!("{st} ({state})"),
+                        "text": format!("{display} ({state})"),
                     });
                 }
             }

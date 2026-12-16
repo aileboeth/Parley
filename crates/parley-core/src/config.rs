@@ -787,8 +787,12 @@ pub fn default_agy_context_window_tokens() -> u64 {
 /// - `< 2` (unversioned legacy): defaulted `agy_auto_rollover_ratio` to `0.85`; on load,
 ///   legacy `0.85` (within `1e-3`) is migrated to `0.0` (native context management).
 /// - `2`: `agy_auto_rollover_ratio = 0.0` is the default; explicit values (including `0.85`)
-///   in version `>= 2` files are preserved verbatim.
-pub const CURRENT_GLOBAL_CONFIG_VERSION: u32 = 2;
+///   in version `>= 2` files are preserved verbatim. Defaulted `arbiter.timeout_sec` to `15`
+///   (previously uneditable in Settings UI).
+/// - `3`: `arbiter.timeout_sec` defaults to `30` (configurable in Settings UI); pre-v3
+///   `timeout_sec = 15` is migrated to `30` on load, while explicit v3 `15` or any non-15
+///   value is preserved verbatim.
+pub const CURRENT_GLOBAL_CONFIG_VERSION: u32 = 3;
 
 pub fn default_agy_auto_rollover_ratio() -> f32 {
     0.0
@@ -872,9 +876,9 @@ pub fn default_auto_check_updates() -> bool {
     true
 }
 
-/// Default arbiter decision timeout in seconds (clamped `3..=60`).
+/// Default arbiter decision timeout in seconds (clamped `3..=60`, default `30`).
 pub fn default_arbiter_timeout_sec() -> u64 {
-    15
+    30
 }
 
 /// Backend mode for the room collaboration arbiter.
@@ -1106,7 +1110,7 @@ pub struct ArbiterConfig {
     pub mode: ArbiterMode,
     pub cli: ArbiterCliConfig,
     pub api: ArbiterApiConfig,
-    /// Per-decision timeout in seconds (clamped `3..=60`, default `15`).
+    /// Per-decision timeout in seconds (clamped `3..=60`, default `30`).
     #[serde(default = "default_arbiter_timeout_sec")]
     pub timeout_sec: u64,
 }
@@ -1668,7 +1672,7 @@ impl ParleyConfig {
             .or(parsed.agy_auto_rollover_ratio)
         {
             if v.is_finite() {
-                if config_version < CURRENT_GLOBAL_CONFIG_VERSION && (v - 0.85).abs() <= 1e-3 {
+                if config_version < 2 && (v - 0.85).abs() <= 1e-3 {
                     // Migrate legacy pre-v2 default (0.85) to native context management (0.0).
                     self.agy_auto_rollover_ratio = 0.0;
                 } else {
@@ -1726,7 +1730,12 @@ impl ParleyConfig {
                 self.arbiter.mode = ArbiterMode::from_str_lossy(mode_s);
             }
             if let Some(t) = arb.timeout_sec {
-                self.arbiter.timeout_sec = t.clamp(3, 60);
+                if config_version < 3 && t == 15 {
+                    // Migrate legacy pre-v3 default (15s, previously uneditable in Settings UI) to 30s.
+                    self.arbiter.timeout_sec = default_arbiter_timeout_sec();
+                } else {
+                    self.arbiter.timeout_sec = t.clamp(3, 60);
+                }
             }
             if let Some(ref cli) = arb.cli {
                 let parsed_vendor = cli

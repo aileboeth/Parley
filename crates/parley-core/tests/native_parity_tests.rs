@@ -313,6 +313,7 @@ fn claude_quota_cache_roundtrip_monotonic_merge_and_zero_oauth_pending() {
                 resets_at: w1,
                 ..Default::default()
             }),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -344,6 +345,7 @@ fn claude_quota_cache_roundtrip_monotonic_merge_and_zero_oauth_pending() {
                 ..Default::default()
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -366,6 +368,7 @@ fn claude_quota_cache_roundtrip_monotonic_merge_and_zero_oauth_pending() {
                 ..Default::default()
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -421,6 +424,7 @@ fn claude_quota_cache_roundtrip_monotonic_merge_and_zero_oauth_pending() {
                 ..Default::default()
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -895,6 +899,7 @@ fn engine_sync_claude_quota_from_cache_feeds_events_and_clears_on_home_switch() 
                 ..Default::default()
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1175,6 +1180,7 @@ async fn non_room_claude_consult_respects_global_semaphore_and_preserves_interac
                 ..Default::default()
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1395,6 +1401,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 observed_at: now_secs,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1413,6 +1420,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 observed_at: now_secs + 10,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1436,6 +1444,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 observed_at: now_secs + 50,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1462,6 +1471,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 observed_at: now_secs + 100,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1489,6 +1499,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 resets_at: now_secs + 5 * 86400,
                 observed_at: t_old,
             }),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1511,6 +1522,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 resets_at: now_secs + 5 * 86400,
                 observed_at: now_secs,
             }),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1543,6 +1555,7 @@ fn claude_quota_jitter_tolerance_and_per_window_observed_at_across_usage_and_scr
                 resets_at: now_secs + 5 * 86400,
                 observed_at: now_secs,
             }),
+            ..Default::default()
         })
         .unwrap(),
     )
@@ -2084,6 +2097,7 @@ async fn engine_quota_epoch_rejection_api_key_cache_clear_auto_relay_pauses_and_
                 observed_at: now_secs,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2412,6 +2426,7 @@ fn sync_claude_quota_from_cache_prunes_expired_in_memory_reading_and_emits_clear
                 observed_at: now_secs,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2528,6 +2543,7 @@ fn claude_quota_cache_mode_isolation_legacy_fallback_and_sync_shutdown_nonblocki
                 observed_at: now_secs,
             }),
             seven_day: None,
+            ..Default::default()
         })
         .unwrap(),
     )
@@ -2590,6 +2606,7 @@ fn claude_quota_cache_mode_isolation_legacy_fallback_and_sync_shutdown_nonblocki
                 observed_at: now_secs + 60,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2615,6 +2632,7 @@ fn claude_quota_cache_mode_isolation_legacy_fallback_and_sync_shutdown_nonblocki
                 observed_at: now_secs + 90,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2836,4 +2854,238 @@ fn claude_trust_file_optimistic_concurrency_retries_and_preserves_external_write
     );
     assert!(final_exhaust.get("projects").is_none());
     assert_no_stray_artifacts(tmp.path());
+}
+
+#[test]
+fn claude_statusline_scripts_capture_session_cost_and_pty_cost_estimator() {
+    use parley_core::claude_sync::{
+        CLAUDE_STATUSLINE_SCRIPT_JS, CLAUDE_STATUSLINE_SCRIPT_PS1, CLAUDE_STATUSLINE_SCRIPT_PY,
+    };
+    use parley_core::runners::claude_pty::{
+        estimate_claude_tokens_cost_usd, read_statusline_session_cost_usd,
+    };
+    use parley_core::usage::claude_quota_cache_path_for_mode;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. Direct per-token USD cost estimator (fallback when cost-state & statusLine absent).
+    assert_eq!(estimate_claude_tokens_cost_usd("claude-opus-5-5", 0, 0, 0, 0, 0), None);
+    let opus_est = estimate_claude_tokens_cost_usd(
+        "claude-opus-5-5",
+        10_000,    // $0.05
+        0,         // $0.00
+        100_000,   // $1.00 (1h cache write @ $10/M)
+        1_000_000, // $0.50 (cache read @ $0.50/M)
+        40_000,    // $1.00 (output @ $25/M)
+    )
+    .unwrap();
+    assert!((opus_est - 2.55).abs() < 1e-6, "got {opus_est}");
+
+    let sonnet_est = estimate_claude_tokens_cost_usd(
+        "claude-sonnet-4-5",
+        1_000_000, // $3.00
+        0,
+        0,
+        0,
+        1_000_000, // $15.00
+    )
+    .unwrap();
+    assert!((sonnet_est - 18.0).abs() < 1e-6, "got {sonnet_est}");
+
+    // 2. StatusLine scripts capture `cost.total_cost_usd` per `session_id` (both with & without rate_limits)
+    //    and skip rewriting on unchanged ticks.
+    let verify_cost_script = |label: &str,
+                              program: &str,
+                              extra_args: &[&str],
+                              script_name: &str,
+                              script_src: &str| {
+        let home = tmp.path().join(format!("cost-{label}"));
+        let hooks = home.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let script_path = hooks.join(script_name);
+        std::fs::write(&script_path, script_src).unwrap();
+        let cache_path = claude_quota_cache_path_for_mode(&home, false);
+        let script_arg = script_path.to_string_lossy().to_string();
+        let mut args: Vec<&str> = extra_args.to_vec();
+        args.push(&script_arg);
+
+        let run_one = |body: &str| {
+            let mut child = Command::new(program)
+                .args(&args)
+                .env("PARLEY_CLAUDE_QUOTA_CACHE", &cache_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("failed to spawn {program}: {e}"));
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(body.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{label}: stderr={}", String::from_utf8_lossy(&out.stderr));
+        };
+
+        // Cost-only payload (no rate_limits, e.g. API key user) still records session cost.
+        let p_cost_only = serde_json::json!({
+            "session_id": "sid-cost-1",
+            "cost": { "total_cost_usd": 1.25 }
+        })
+        .to_string();
+        run_one(&p_cost_only);
+        assert_eq!(
+            read_statusline_session_cost_usd(&home, false, "sid-cost-1"),
+            Some(1.25),
+            "{label}: cost-only payload must persist session_costs"
+        );
+
+        // Higher cost + rate_limits updates monotonically.
+        let p_higher = serde_json::json!({
+            "session_id": "sid-cost-1",
+            "cost": { "total_cost_usd": 2.755 },
+            "rate_limits": { "five_hour": { "used_percentage": 42.0, "resets_at": 1999999999 } }
+        })
+        .to_string();
+        run_one(&p_higher);
+        assert_eq!(
+            read_statusline_session_cost_usd(&home, false, "sid-cost-1"),
+            Some(2.755),
+            "{label}: increased session cost must update"
+        );
+
+        // Lower/duplicate tick must NOT regress cost or rewrite cache mtime.
+        let before_mtime = std::fs::metadata(&cache_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        run_one(&p_higher);
+        let after_mtime = std::fs::metadata(&cache_path).unwrap().modified().unwrap();
+        assert_eq!(
+            before_mtime, after_mtime,
+            "{label}: identical cost + quota tick must skip cache rewrite"
+        );
+
+        // Rust-side quota cache write MUST preserve `session_costs` written by statusLine!
+        parley_core::usage::record_claude_quota_observation_for_mode(
+            &home,
+            false,
+            parley_core::runners::QuotaObservation {
+                five_hour_start: 0.42,
+                five_hour_end: 0.58,
+                resets_at: 1999999999,
+                observed_at: 1999990000,
+            },
+            "turn_telemetry",
+        );
+        assert_eq!(
+            read_statusline_session_cost_usd(&home, false, "sid-cost-1"),
+            Some(2.755),
+            "{label}: Rust-side quota cache write must NEVER wipe statusLine session_costs"
+        );
+
+        // Strict LRU cap of 16 entries (never 17) + recency refresh on updating an older `sid`.
+        // Seed 15 additional ephemeral sessions (total 16 with `sid-cost-1` at index 0).
+        for i in 1..=15 {
+            let p = serde_json::json!({
+                "session_id": format!("sid-eph-{i:02}"),
+                "cost": { "total_cost_usd": 0.1 * (i as f64) }
+            })
+            .to_string();
+            run_one(&p);
+        }
+        // Update `sid-cost-1` (previously oldest at index 0) -> must refresh its recency!
+        let p_refresh = serde_json::json!({
+            "session_id": "sid-cost-1",
+            "cost": { "total_cost_usd": 3.5 }
+        })
+        .to_string();
+        run_one(&p_refresh);
+        // Add a 17th session -> must cap strictly at 16, evicting `sid-eph-01` (NOT `sid-cost-1`)!
+        let p_17 = serde_json::json!({
+            "session_id": "sid-eph-16",
+            "cost": { "total_cost_usd": 1.6 }
+        })
+        .to_string();
+        run_one(&p_17);
+        let cache_after = parley_core::usage::read_claude_quota_cache_for_mode(&home, false).unwrap();
+        assert_eq!(
+            cache_after.session_costs.len(),
+            16,
+            "{label}: session_costs must be capped strictly at 16 entries, got {:?}",
+            cache_after.session_costs.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            cache_after.session_costs.get("sid-cost-1").copied(),
+            Some(3.5),
+            "{label}: recency-refreshed sid-cost-1 must survive eviction"
+        );
+        assert!(
+            !cache_after.session_costs.contains_key("sid-eph-01"),
+            "{label}: oldest unrefreshed sid-eph-01 must be evicted"
+        );
+        assert_eq!(
+            cache_after.session_costs.get("sid-eph-16").copied(),
+            Some(1.6),
+            "{label}: newest sid-eph-16 must be kept"
+        );
+
+        // Non-object `session_costs` in cache file (e.g. string/array) must not crash or inject junk keys.
+        std::fs::write(
+            &cache_path,
+            serde_json::json!({
+                "updated_at": "2026-12-16T00:00:00Z",
+                "observed_at": 1999990000,
+                "source": "statusline",
+                "session_costs": "corrupt-string"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p_recover = serde_json::json!({
+            "session_id": "sid-recover",
+            "cost": { "total_cost_usd": 0.42 }
+        })
+        .to_string();
+        run_one(&p_recover);
+        let recovered = parley_core::usage::read_claude_quota_cache_for_mode(&home, false).unwrap();
+        assert_eq!(recovered.session_costs.len(), 1, "{label}: corrupt non-object session_costs must be ignored cleanly");
+        assert_eq!(recovered.session_costs.get("sid-recover").copied(), Some(0.42));
+    };
+
+    if let Ok(node) = which::which("node") {
+        verify_cost_script(
+            "node",
+            &node.to_string_lossy(),
+            &[],
+            "claude-statusline-quota.js",
+            CLAUDE_STATUSLINE_SCRIPT_JS,
+        );
+    }
+    let py_bin = ["python3", "python"].iter().find_map(|b| {
+        which::which_all(b).ok().and_then(|mut it| {
+            it.find(|p| {
+                !p.components()
+                    .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("WindowsApps"))
+            })
+        })
+    });
+    if let Some(py) = py_bin {
+        verify_cost_script(
+            "python",
+            &py.to_string_lossy(),
+            &[],
+            "claude-statusline-quota.py",
+            CLAUDE_STATUSLINE_SCRIPT_PY,
+        );
+    }
+    #[cfg(windows)]
+    if let Ok(ps) = which::which("powershell.exe") {
+        verify_cost_script(
+            "powershell",
+            &ps.to_string_lossy(),
+            &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"],
+            "claude-statusline-quota.ps1",
+            CLAUDE_STATUSLINE_SCRIPT_PS1,
+        );
+    }
 }

@@ -10616,6 +10616,7 @@ async fn late_statusline_quota_cache_update_trips_auto_relay_brake_and_idle_comp
                     observed_at: now,
                 }),
                 seven_day: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -10703,6 +10704,7 @@ async fn late_statusline_quota_cache_update_trips_auto_relay_brake_and_idle_comp
                 observed_at: now,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -11112,6 +11114,7 @@ async fn idle_sweep_returns_busy_without_stalling_and_rechecks_cold_cache_and_qu
                 observed_at: now,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -11448,6 +11451,22 @@ async fn native_jsonl_compact_boundary_prevents_false_cold_rollover_at_61_min() 
         !evs.iter().any(|e| e.event_type == "room.session.rolled_over"),
         "must not emit room.session.rolled_over when native compact_boundary kept cache warm"
     );
+    let usage_rows: Vec<serde_json::Value> = std::fs::read_to_string(
+        parley_core::usage_log::usage_log_path(&h.engine.config_snapshot()),
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| serde_json::from_str(l).ok())
+    .collect();
+    assert!(
+        usage_rows.iter().any(|r| {
+            r["kind"] == "compaction"
+                && r["trigger"] == "native_idle"
+                && r["vendor"] == "claude"
+                && r["room_id"] == rid_warm
+        }),
+        "sync_claude_member_native_compact_boundary must log a native_idle compaction row: {usage_rows:?}"
+    );
 
     // 2. Even with a stale `compact_boundary` OLDER than `last_active_at` (75m ago vs 61m),
     //    native context management keeps resuming the native session without forced cold rollover.
@@ -11571,6 +11590,7 @@ async fn stale_braked_and_claude_relay_capped_cleared_when_claude_runs_later_in_
                     observed_at: now,
                 }),
                 seven_day: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -11963,6 +11983,7 @@ async fn engine_auto_relay_cap_pauses_set_and_cleared_across_lifecycle_paths() {
                 observed_at: now,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -14509,4 +14530,1217 @@ async fn arbiter_unlimited_rounds_breaks_alternating_ping_pong_safely() {
         "must emit ping_pong_guard arbiter stop event: {evs:?}"
     );
     h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn arbiter_issue_b_autonomous_discuss_to_write_dev_transitions_and_guardrails() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    // Case 1: Discuss -> StartParallelDev ([Claude, Agy]) -> post-dev single Handoff (omitting
+    // `allow_write` must STAY monotonically Write, never downgrading back to Readonly).
+    {
+        let tmp = TempDir::new().unwrap();
+        let claude_fn: ScriptFn = Arc::new(|req, idx| {
+            Ok(ok_turn(
+                Vendor::Claude,
+                "sid_b1_c",
+                &format!("claude turn {idx} readonly={}", req.readonly),
+            ))
+        });
+        let agy_fn: ScriptFn = Arc::new(|req, idx| {
+            Ok(ok_turn(
+                Vendor::Agy,
+                "sid_b1_a",
+                &format!("agy turn {idx} readonly={}", req.readonly),
+            ))
+        });
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        let handoff_n = Arc::new(AtomicUsize::new(0));
+        let hn = handoff_n.clone();
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    match hn.fetch_add(1, Ordering::SeqCst) {
+                        0 => Ok(r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"allow_write":true,"focus_notes":{"claude":"负责Java代码","agy":"负责贴图与音效"},"reason":"方案已对齐，开始并行开发"}"#.to_string()),
+                        // Post-dev handoff omits `allow_write`: orchestrator must keep Write monotonically!
+                        1 => Ok(r#"{"decision":"handoff","next_vendor":"claude","focus_note":"重新构建验证","reason":"资源已补齐，回交构建"}"#.to_string()),
+                        _ => Ok(r#"{"decision":"done","reason":"全部验收通过"}"#.to_string()),
+                    }
+                } else {
+                    Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"先讨论方案"}"#.to_string())
+                }
+            }),
+        })));
+
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Issue B Parallel".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(4),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let before_seq = h.engine.events().head_seq();
+        send_and_wait(&h.engine, &rid, "实现魔刀千刃新特效").await;
+
+        let recs = h.recorded.lock().unwrap().clone();
+        assert_eq!(recs.len(), 5, "expected 2 discuss + 2 parallel_dev + 1 post-dev handoff: {recs:?}");
+        // Initial 2 turns were readonly Discuss.
+        assert!(recs[0].readonly && recs[1].readonly);
+        // Next 2 turns (StartParallelDev) ran in Write mode with per-vendor focus notes.
+        assert!(!recs[2].readonly && !recs[3].readonly);
+        let dev_claude = recs[2..4].iter().find(|r| r.vendor == Vendor::Claude).unwrap();
+        let dev_agy = recs[2..4].iter().find(|r| r.vendor == Vendor::Agy).unwrap();
+        assert!(dev_claude.prompt.contains("负责Java代码"));
+        assert!(dev_agy.prompt.contains("负责贴图与音效"));
+        // 5th turn (post-dev single handoff omitting `allow_write`) stayed Write monotonically!
+        assert_eq!(recs[4].vendor, Vendor::Claude);
+        assert!(!recs[4].readonly, "post-dev handoff must stay Write monotonically");
+
+        let evs = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+        assert!(evs.iter().any(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["phase"] == "handoff"
+                && e.payload["decision"] == "start_parallel_dev"
+                && e.payload["allow_write"] == true
+                && e.payload["next_vendors"] == json!(["claude", "agy"])
+                && e.payload["summary"].as_str().is_some_and(|s| s.contains("裁判转入并行开发"))
+        }));
+        assert!(evs.iter().any(|e| {
+            e.event_type == "room.auto_chat.state"
+                && e.payload["active"] == true
+                && e.payload["next_vendors"] == json!(["claude", "agy"])
+        }));
+        h.engine.shutdown().await;
+    }
+
+    // Case 2: Discuss -> StartSequentialDev ([Claude, Agy]) runs serially in Write mode
+    // (Agy sees Claude's completed write reply).
+    {
+        let tmp = TempDir::new().unwrap();
+        let claude_fn: ScriptFn = Arc::new(|req, idx| {
+            let tag = if req.readonly { "ro" } else { "CLAUDE_WRITE_CONTRACT_V2" };
+            Ok(ok_turn(Vendor::Claude, "sid_b2_c", &format!("c{idx}:{tag}")))
+        });
+        let agy_fn: ScriptFn = Arc::new(|req, idx| {
+            Ok(ok_turn(Vendor::Agy, "sid_b2_a", &format!("a{idx}:ro={}", req.readonly)))
+        });
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        let handoff_n = Arc::new(AtomicUsize::new(0));
+        let hn = handoff_n.clone();
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    if hn.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(r#"{"decision":"start_sequential_dev","next_vendors":["claude","agy"],"allow_write":true,"reason":"先后端后前端"}"#.to_string())
+                    } else {
+                        Ok(r#"{"decision":"done","reason":"完成"}"#.to_string())
+                    }
+                } else {
+                    Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"讨论"}"#.to_string())
+                }
+            }),
+        })));
+
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Issue B Sequential".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(4),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let before_seq = h.engine.events().head_seq();
+        send_and_wait(&h.engine, &rid, "先改接口再改调用方").await;
+
+        let recs = h.recorded.lock().unwrap().clone();
+        assert_eq!(recs.len(), 4);
+        assert_eq!(recs[2].vendor, Vendor::Claude);
+        assert!(!recs[2].readonly);
+        assert_eq!(recs[3].vendor, Vendor::Agy);
+        assert!(!recs[3].readonly);
+        assert!(
+            recs[3].prompt.contains("CLAUDE_WRITE_CONTRACT_V2"),
+            "sequential dev second vendor must see first vendor's write reply"
+        );
+        let evs = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+        assert!(evs.iter().any(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["decision"] == "start_sequential_dev"
+                && e.payload["summary"].as_str().is_some_and(|s| s.contains("裁判转入顺序接力开发"))
+        }));
+        h.engine.shutdown().await;
+    }
+
+    // Case 3: Discuss -> Single-vendor Handoff(allow_write=true) upgrades Readonly -> Write;
+    // AND Case 4: Explicit readonly user prompt ("只讨论方案，不要改代码") blocks write upgrade!
+    {
+        let tmp = TempDir::new().unwrap();
+        let claude_fn: ScriptFn = Arc::new(|req, idx| {
+            Ok(ok_turn(Vendor::Claude, "sid_b3_c", &format!("c{idx}:ro={}", req.readonly)))
+        });
+        let agy_fn: ScriptFn = Arc::new(|req, idx| {
+            Ok(ok_turn(Vendor::Agy, "sid_b3_a", &format!("a{idx}:ro={}", req.readonly)))
+        });
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        let handoff_n = Arc::new(AtomicUsize::new(0));
+        let hn = handoff_n.clone();
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    match hn.fetch_add(1, Ordering::SeqCst) {
+                        0 => Ok(r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"单人落地改动"}"#.to_string()),
+                        1 => Ok(r#"{"decision":"done","reason":"已完成"}"#.to_string()),
+                        _ => Ok(r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"allow_write":true,"reason":"试图违背只读"}"#.to_string()),
+                    }
+                } else {
+                    Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"先讨论"}"#.to_string())
+                }
+            }),
+        })));
+
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Issue B Single & Readonly Guard".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(4),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+
+        // 3a: Single-vendor write upgrade succeeds.
+        let before_seq = h.engine.events().head_seq();
+        send_and_wait(&h.engine, &rid, "修复这个 bug").await;
+        {
+            let recs = h.recorded.lock().unwrap();
+            assert_eq!(recs.len(), 3);
+            assert!(recs[0].readonly && recs[1].readonly);
+            assert_eq!(recs[2].vendor, Vendor::Claude);
+            assert!(!recs[2].readonly, "single Handoff(allow_write=true) must upgrade to Write");
+        }
+        let evs = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+        assert!(evs.iter().any(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["decision"] == "handoff"
+                && e.payload["allow_write"] == true
+                && e.payload["summary"].as_str().is_some_and(|s| s.contains("裁判转入可写开发"))
+        }));
+
+        // 3b: Explicit read-only user prompt blocks write upgrade completely.
+        let before_count = h.recorded.lock().unwrap().len();
+        send_and_wait(&h.engine, &rid, "只讨论方案，不要改代码").await;
+        {
+            let recs = h.recorded.lock().unwrap();
+            assert_eq!(
+                recs.len() - before_count,
+                2,
+                "explicit readonly prompt must block StartParallelDev upgrade"
+            );
+            assert!(recs[before_count..].iter().all(|r| r.readonly));
+        }
+        h.engine.shutdown().await;
+    }
+
+    // Case 5: Claude quota-blocked during `StartParallelDev` triggers exact `claude_quota` pause
+    // without partial Agy write dispatch, and emits `handoff_cancelled`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let claude_fn: ScriptFn = Arc::new(|_req, _idx| {
+            let mut tr = ok_turn(Vendor::Claude, "sid_b5_c", "讨论方案完毕");
+            let now_s = chrono::Utc::now().timestamp().max(0) as u64;
+            tr.quota = Some(parley_core::runners::QuotaObservation {
+                five_hour_start: 0.90,
+                five_hour_end: 0.95,
+                resets_at: now_s + 3600,
+                observed_at: now_s,
+            });
+            Ok(tr)
+        });
+        let agy_fn: ScriptFn = Arc::new(|_req, _idx| {
+            Ok(ok_turn(Vendor::Agy, "sid_b5_a", "同意，可以开工"))
+        });
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    Ok(r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"allow_write":true,"reason":"开工"}"#.to_string())
+                } else {
+                    Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"讨论"}"#.to_string())
+                }
+            }),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Issue B Quota Block".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(4),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let before_seq = h.engine.events().head_seq();
+        send_and_wait(&h.engine, &rid, "讨论并落地").await;
+
+        let recs = h.recorded.lock().unwrap();
+        assert_eq!(recs.len(), 2, "blocked Claude in StartParallelDev must not run partial Agy write");
+        let pauses = h.engine.quota_pauses();
+        assert!(pauses.contains_key(&rid));
+        assert!(
+            pauses[&rid].write,
+            "blocked write-upgrade targeting Claude must record write=true in QuotaPause so Continue resumes in Write mode"
+        );
+        let evs = h.engine.events().replay_since(before_seq, Some(&rid)).unwrap();
+        assert!(evs.iter().any(|e| {
+            e.event_type == "room.arbiter.decision" && e.payload["phase"] == "handoff_cancelled"
+        }));
+        assert!(
+            evs.iter().any(|e| {
+                e.event_type == "room.auto_chat.state"
+                    && e.payload["paused_reason"] == "claude_quota"
+                    && e.payload["mode"] == "write"
+            }),
+            "paused room.auto_chat.state must report mode=write: {evs:?}"
+        );
+        h.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    let tmp = TempDir::new().unwrap();
+    let long_padding = "中间详细分析段落。".repeat(120); // ~1080 chars
+    let claude_reply = format!(
+        "CLAUDE_HEAD_SUMMARY\n{long_padding}\nCLAUDE_TAIL_CONTRACT_QUESTION @Antigravity 请确认 blade_shards.json 命名\n```parley-choices\n{{\"questions\":[{{\"id\":\"q1\",\"title\":\"选择方案\",\"options\":[{{\"label\":\"A\"}},{{\"label\":\"B\"}}]}}]}}\n```"
+    );
+    let agy_reply = format!(
+        "AGY_HEAD_SUMMARY\n{long_padding}\nAGY_TAIL_CONTRACT_QUESTION @Claude 请确认音效清单"
+    );
+
+    let claude_reply_c = claude_reply.clone();
+    let claude_fn: ScriptFn = Arc::new(move |_req, idx| {
+        let content = if idx == 0 {
+            claude_reply_c.clone()
+        } else {
+            format!("CLAUDE_SECOND_HEAD\n{}\nCLAUDE_SECOND_TAIL_MENTION @Antigravity", "补充细节。".repeat(120))
+        };
+        let mut tr = ok_turn(Vendor::Claude, "sid_v015_c", &content);
+        let now_s = chrono::Utc::now().timestamp().max(0) as u64;
+        tr.quota = Some(parley_core::runners::QuotaObservation {
+            five_hour_start: 0.12,
+            five_hour_end: 0.14,
+            resets_at: now_s + 3600,
+            observed_at: now_s,
+        });
+        Ok(tr)
+    });
+    let agy_reply_c = agy_reply.clone();
+    let agy_fn: ScriptFn = Arc::new(move |req, idx| {
+        if let Some(cb) = req.on_stdout_line.as_ref() {
+            // Emit a native Agy checkpoint compaction transition during the turn!
+            cb(1, r#"{"event":"step_update","step_update":{"conversation_id":"sid_v015_a","step_index":10,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"DESIGN.md"}}}}"#);
+            cb(2, r#"{"event":"step_update","step_update":{"conversation_id":"sid_v015_a","step_index":11,"state":"DONE","step_type":"checkpoint","duration_seconds":42.5,"usage":{"input_tokens":20000,"cache_read_tokens":480000,"output_tokens":3000}}}"#);
+            cb(3, r#"{"event":"step_update","step_update":{"conversation_id":"sid_v015_a","step_index":12,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":35000,"cache_read_tokens":0,"output_tokens":500}}}"#);
+        }
+        if idx == 0 {
+            // Give Claude time to finish first with choice block so mid-batch stop_loss runs!
+            std::thread::sleep(Duration::from_millis(220));
+        }
+        Ok(ok_turn(Vendor::Agy, "sid_v015_a", &agy_reply_c))
+    });
+
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.arbiter.mode = ArbiterMode::Cli;
+            cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+        },
+        &[],
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+
+    let arbiter_prompts: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ap = arbiter_prompts.clone();
+    h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        handler: Arc::new(move |sys, user| {
+            ap.lock().unwrap().push((sys.to_string(), user.to_string()));
+            if sys.contains("stop-loss") || sys.contains("stop_loss") {
+                Ok(r#"{"cancel_vendors":[],"reason":"保留 Antigravity 继续完成"}"#.to_string())
+            } else if sys.contains("handoff") {
+                Ok(r#"{"decision":"done","reason":"本轮已汇总完毕"}"#.to_string())
+            } else {
+                Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"并行讨论"}"#.to_string())
+            }
+        }),
+    })));
+
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "v0.1.5 Telemetry & Preview".to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: Some(3),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Turn 1: triggers entry + stop_loss (Claude finishes fast with choice block while Agy is still running).
+    let seq1 = h.engine.events().head_seq();
+    send_and_wait(&h.engine, &rid, "请评估方案").await;
+    let evs1 = h.engine.events().replay_since(seq1, Some(&rid)).unwrap();
+
+    // 1. Live `room.message.finished` for Claude MUST already contain the `Claude 5-hour quota` info step!
+    let claude_fin = evs1
+        .iter()
+        .find(|e| e.event_type == "room.message.finished" && e.payload["message"]["sender"] == "claude")
+        .expect("expected Claude room.message.finished event");
+    let fin_steps = claude_fin.payload["message"]["steps"].as_array().unwrap();
+    assert!(
+        fin_steps.iter().any(|s| s["label"] == "Claude 5-hour quota"),
+        "room.message.finished must include Claude 5-hour quota step live: {fin_steps:?}"
+    );
+    let claude_mid = claude_fin.payload["message"]["msg_id"].as_i64().unwrap();
+    let db_msg = h.engine.storage().get_room_message(claude_mid).unwrap().unwrap();
+    assert_eq!(
+        fin_steps.len(),
+        db_msg.steps.len(),
+        "live room.message.finished step count must match SQLite"
+    );
+
+    // 2. Dead-air `stop_loss_checking` (`active: true`) emitted BEFORE `stop_loss` (`active: false`).
+    let sl_check_pos = evs1
+        .iter()
+        .position(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["phase"] == "stop_loss_checking"
+                && e.payload["active"] == true
+        })
+        .expect("expected stop_loss_checking event");
+    let sl_done_pos = evs1
+        .iter()
+        .position(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["phase"] == "stop_loss"
+                && e.payload["active"] == false
+        })
+        .expect("expected stop_loss terminal event");
+    assert!(sl_check_pos < sl_done_pos);
+
+    // 3. Stop-loss received BOTH head and tail (`parley-choices` / `CLAUDE_TAIL_CONTRACT_QUESTION`)!
+    {
+        let prompts = arbiter_prompts.lock().unwrap();
+        let (_, sl_user) = prompts
+            .iter()
+            .find(|(sys, _)| sys.contains("stop-loss") || sys.contains("stop_loss"))
+            .expect("expected stop_loss prompt");
+        assert!(sl_user.contains("CLAUDE_HEAD_SUMMARY"));
+        assert!(sl_user.contains("CLAUDE_TAIL_CONTRACT_QUESTION"));
+        assert!(sl_user.contains("parley-choices"));
+    }
+
+    // Turn 2: no choice block -> triggers `handoff_checking` + `handoff` (`done`, persists capsule because of @mentions).
+    let seq2 = h.engine.events().head_seq();
+    send_and_wait(&h.engine, &rid, "继续确认接口细节").await;
+    let evs2 = h.engine.events().replay_since(seq2, Some(&rid)).unwrap();
+
+    // 4. Dead-air `handoff_checking` (`active: true`) emitted BEFORE `handoff` (`active: false`).
+    let ho_check_pos = evs2
+        .iter()
+        .position(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["phase"] == "handoff_checking"
+                && e.payload["active"] == true
+        })
+        .expect("expected handoff_checking event");
+    let ho_done_pos = evs2
+        .iter()
+        .position(|e| {
+            e.event_type == "room.arbiter.decision"
+                && e.payload["phase"] == "handoff"
+                && e.payload["active"] == false
+        })
+        .expect("expected handoff terminal event");
+    assert!(ho_check_pos < ho_done_pos);
+
+    // 5. Handoff prompt received BOTH head AND tail of long (>1000 char) batch messages!
+    {
+        let prompts = arbiter_prompts.lock().unwrap();
+        let (_, ho_user) = prompts
+            .iter()
+            .find(|(sys, _)| sys.contains("handoff"))
+            .expect("expected handoff prompt");
+        assert!(ho_user.contains("CLAUDE_SECOND_HEAD"));
+        assert!(ho_user.contains("CLAUDE_SECOND_TAIL_MENTION"));
+        assert!(ho_user.contains("AGY_HEAD_SUMMARY"));
+        assert!(ho_user.contains("AGY_TAIL_CONTRACT_QUESTION"));
+    }
+
+    // 6. `last_message_preview` skips persisted system `arbiter_decision` capsule!
+    let room_after = h.engine.storage().get_room(&rid).unwrap().unwrap();
+    assert!(
+        !room_after.last_message_preview.starts_with("裁判"),
+        "last_message_preview must exclude system arbiter_decision capsules, got: {}",
+        room_after.last_message_preview
+    );
+
+    // 7. `usage-events.jsonl` recorded `"arbiter"` rows for entry/stop_loss/handoff AND
+    //    `"compaction"` (`trigger: "native_checkpoint"`) for Agy's native checkpoint drop!
+    let usage_rows: Vec<serde_json::Value> = std::fs::read_to_string(
+        parley_core::usage_log::usage_log_path(&h.engine.config_snapshot()),
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| serde_json::from_str(l).ok())
+    .collect();
+    for phase in ["entry", "stop_loss", "handoff"] {
+        assert!(
+            usage_rows.iter().any(|r| r["kind"] == "arbiter" && r["phase"] == phase && r["room_id"] == rid),
+            "usage-events.jsonl must record arbiter phase={phase}: {usage_rows:?}"
+        );
+    }
+    assert!(
+        usage_rows.iter().any(|r| {
+            r["kind"] == "compaction"
+                && r["trigger"] == "native_checkpoint"
+                && r["vendor"] == "agy"
+                && r["context_before"] == 500_000
+                && r["context_after"] == 35_000
+                && r["freed_tokens"] == 465_000
+        }),
+        "usage-events.jsonl must record Agy native_checkpoint compaction: {usage_rows:?}"
+    );
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn polish_core_regressions_storage_superseded_busy_delete_stop_loss_handoff_history_thinking_and_agy_retry() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    // 1. `ROOM_SELECT_SQL` `COALESCE(m.attachment_json, '')` preserves `system` messages with SQL NULL `attachment_json`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let h = make_harness(tmp.path(), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "NullAttachmentSystemPreview".to_string(),
+                members: vec![Vendor::Claude],
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let msg = h
+            .engine
+            .storage()
+            .insert_room_message(&parley_core::rooms::storage::NewRoomMessage {
+                room_id: rid.clone(),
+                sender: RoomSender::System,
+                status: RoomMessageStatus::Done,
+                mode: RoomTurnMode::Readonly,
+                content_md: "Legacy system notice with NULL attachment_json".to_string(),
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                auto_round: 0,
+                attachment: None,
+            })
+            .unwrap();
+        let db_path = h.engine.config_snapshot().db_path();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE room_messages SET attachment_json = NULL WHERE msg_id = ?1",
+            rusqlite::params![msg.msg_id],
+        )
+        .unwrap();
+        drop(conn);
+        let room = h.engine.storage().get_room(&rid).unwrap().unwrap();
+        assert_eq!(
+            room.last_message_preview,
+            "Legacy system notice with NULL attachment_json",
+            "NULL attachment_json on a non-arbiter system message must not be hidden by SQL 3-valued logic"
+        );
+        h.engine.shutdown().await;
+    }
+
+    // 2. Superseding an active auto-chat round emits `room.auto_chat.state { active: false, round: 0, reason: "superseded" }`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let round1_started = Arc::new(AtomicBool::new(false));
+        let round1_release = Arc::new(AtomicBool::new(false));
+        let r1s = round1_started.clone();
+        let r1r = round1_release.clone();
+
+        let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+            if idx == 0 {
+                Ok(ok_turn(Vendor::Claude, "sid_sup_c", "@Codex please check this"))
+            } else {
+                Ok(ok_turn(Vendor::Claude, "sid_sup_c", "New turn done"))
+            }
+        });
+        let codex_fn: ScriptFn = Arc::new(move |_req, idx| {
+            if idx == 0 {
+                r1s.store(true, Ordering::SeqCst);
+                let t0 = std::time::Instant::now();
+                while !r1r.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            Ok(ok_turn(Vendor::Codex, "sid_sup_x", "codex done"))
+        });
+        let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, codex_fn, noop_fn());
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "SupersededAutoChat".to_string(),
+                members: vec![Vendor::Claude, Vendor::Codex],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(3),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+
+        let seq0 = h.engine.events().head_seq();
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "@Claude start chain".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        while !round1_started.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(round1_started.load(Ordering::SeqCst));
+
+        // Send a superseding Turn 2 while Turn 1's auto-chat round 1 is active!
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "@Claude new priority task".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        round1_release.store(true, Ordering::SeqCst);
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap();
+
+        let evs = h.engine.events().replay_since(seq0, Some(&rid)).unwrap();
+        assert!(
+            evs.iter().any(|e| {
+                e.event_type == "room.auto_chat.state"
+                    && e.payload["active"] == false
+                    && e.payload["round"] == 0
+                    && e.payload["reason"] == "superseded"
+            }),
+            "superseding an active auto-chat round must emit active=false reason=superseded: {evs:?}"
+        );
+        h.engine.shutdown().await;
+    }
+
+    // 3. `delete_room_message` rejects deletion while `handoff_checking` is in flight (`#69 #4`).
+    {
+        struct AsyncGatedArbiterMock {
+            handoff_entered: Arc<tokio::sync::Notify>,
+            handoff_release: Arc<tokio::sync::Notify>,
+            entered_flag: Arc<AtomicBool>,
+        }
+        impl parley_core::arbiter::MockArbiterTransport for AsyncGatedArbiterMock {
+            fn complete<'a>(
+                &'a self,
+                system_prompt: String,
+                _user_prompt: String,
+                _timeout: Duration,
+            ) -> parley_core::arbiter::ArbiterFuture<'a, parley_core::Result<String>> {
+                let entered = self.handoff_entered.clone();
+                let release = self.handoff_release.clone();
+                let flag = self.entered_flag.clone();
+                Box::pin(async move {
+                    if system_prompt.contains("handoff") {
+                        flag.store(true, Ordering::SeqCst);
+                        entered.notify_waiters();
+                        release.notified().await;
+                        Ok(r#"{"decision":"done","reason":"ok"}"#.to_string())
+                    } else {
+                        Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"discuss"}"#.to_string())
+                    }
+                })
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let handoff_entered = Arc::new(tokio::sync::Notify::new());
+        let handoff_release = Arc::new(tokio::sync::Notify::new());
+        let entered_flag = Arc::new(AtomicBool::new(false));
+
+        let claude_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn(Vendor::Claude, "sid_del_c", "Claude done")));
+        let agy_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn(Vendor::Agy, "sid_del_a", "Agy done")));
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(AsyncGatedArbiterMock {
+            handoff_entered: handoff_entered.clone(),
+            handoff_release: handoff_release.clone(),
+            entered_flag: entered_flag.clone(),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "BusyDeleteHandoff".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(2),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "讨论一下方案".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if !entered_flag.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(5), handoff_entered.notified())
+                .await
+                .expect("decide_handoff must be entered");
+        }
+        assert!(entered_flag.load(Ordering::SeqCst));
+        let done_ai_id = h
+            .engine
+            .get_room_detail(&rid, 50, None)
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.sender.as_vendor().is_some() && m.status == RoomMessageStatus::Done)
+            .expect("finished AI msg must exist before handoff_checking")
+            .msg_id;
+        let del_res = h
+            .engine
+            .delete_room_message(DeleteRoomMessageRequest {
+                room_id: rid.clone(),
+                msg_id: done_ai_id,
+                scope: DeleteMessageScope::Single,
+                allow_unsettled: false,
+            })
+            .await;
+        assert!(
+            del_res.is_err(),
+            "delete_room_message must reject while decide_handoff is in flight"
+        );
+        handoff_release.notify_waiters();
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap();
+        h.engine.shutdown().await;
+    }
+
+    // 4. `phase == "stop_loss"` emits `"decision": "keep"` when `cancel_vendors: []` (`#69 #5`) AND
+    //    Turn 1 skips `handoff_checking` while Turn 2 `has_active_entry_route()` (`#69 #2`).
+    {
+        struct AsyncEntryGateArbiterMock {
+            entry_calls: Arc<AtomicUsize>,
+            handoff_calls: Arc<AtomicUsize>,
+            turn2_entered: Arc<tokio::sync::Notify>,
+            turn2_release: Arc<tokio::sync::Notify>,
+            turn2_flag: Arc<AtomicBool>,
+        }
+        impl parley_core::arbiter::MockArbiterTransport for AsyncEntryGateArbiterMock {
+            fn complete<'a>(
+                &'a self,
+                system_prompt: String,
+                _user_prompt: String,
+                _timeout: Duration,
+            ) -> parley_core::arbiter::ArbiterFuture<'a, parley_core::Result<String>> {
+                let ec = self.entry_calls.clone();
+                let hc = self.handoff_calls.clone();
+                let entered = self.turn2_entered.clone();
+                let release = self.turn2_release.clone();
+                let flag = self.turn2_flag.clone();
+                Box::pin(async move {
+                    if system_prompt.contains("stop-loss") || system_prompt.contains("stop_loss") {
+                        Ok(r#"{"cancel_vendors":[],"reason":"sibling still useful"}"#.to_string())
+                    } else if system_prompt.contains("handoff") {
+                        hc.fetch_add(1, Ordering::SeqCst);
+                        Ok(r#"{"decision":"done","reason":"done"}"#.to_string())
+                    } else {
+                        let n = ec.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"t1"}"#.to_string())
+                        } else {
+                            flag.store(true, Ordering::SeqCst);
+                            entered.notify_waiters();
+                            release.notified().await;
+                            Ok(r#"{"action":"single","targets":["claude"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"t2"}"#.to_string())
+                        }
+                    }
+                })
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let entry_calls = Arc::new(AtomicUsize::new(0));
+        let handoff_calls = Arc::new(AtomicUsize::new(0));
+        let turn2_entered = Arc::new(tokio::sync::Notify::new());
+        let turn2_release = Arc::new(tokio::sync::Notify::new());
+        let turn2_flag = Arc::new(AtomicBool::new(false));
+        let agy_turn1_release = Arc::new(AtomicBool::new(false));
+        let a1r = agy_turn1_release.clone();
+
+        let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+            if idx == 0 {
+                // Trigger stop_loss via explicit choice block while Agy is still running!
+                Ok(ok_turn(
+                    Vendor::Claude,
+                    "sid_slk_c",
+                    "请确认选项：\n```parley-choices\n{\"questions\":[{\"id\":\"q1\",\"title\":\"选型\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}\n```",
+                ))
+            } else {
+                Ok(ok_turn(Vendor::Claude, "sid_slk_c", "Turn 2 reply"))
+            }
+        });
+        let agy_fn: ScriptFn = Arc::new(move |_req, idx| {
+            if idx == 0 {
+                let t0 = std::time::Instant::now();
+                while !a1r.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            Ok(ok_turn(Vendor::Agy, "sid_slk_a", "Agy reply"))
+        });
+
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(AsyncEntryGateArbiterMock {
+            entry_calls: entry_calls.clone(),
+            handoff_calls: handoff_calls.clone(),
+            turn2_entered: turn2_entered.clone(),
+            turn2_release: turn2_release.clone(),
+            turn2_flag: turn2_flag.clone(),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "StopLossKeepAndEntryRouteGuard".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(2),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let seq0 = h.engine.events().head_seq();
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "讨论接口".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Wait for `phase: "stop_loss"` with `decision: "keep"` to fire while Agy is still running!
+        let t0 = std::time::Instant::now();
+        let mut saw_keep = false;
+        while t0.elapsed() < Duration::from_secs(5) {
+            let evs = h.engine.events().replay_since(seq0, Some(&rid)).unwrap();
+            if evs.iter().any(|e| {
+                e.event_type == "room.arbiter.decision"
+                    && e.payload["phase"] == "stop_loss"
+                    && e.payload["decision"] == "keep"
+            }) {
+                saw_keep = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_keep, "no-op stop_loss must emit payload decision=\"keep\"");
+
+        // Now launch Turn 2 (blocks inside `decide_entry` -> `has_active_entry_route() == true`),
+        // then let Turn 1's Agy finish -> Turn 1 must NOT start `handoff_checking`!
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "新问题请直接回答".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if !turn2_flag.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(5), turn2_entered.notified())
+                .await
+                .expect("Turn 2 decide_entry must be entered");
+        }
+        assert!(turn2_flag.load(Ordering::SeqCst));
+        agy_turn1_release.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            handoff_calls.load(Ordering::SeqCst),
+            0,
+            "Turn 1 must not start handoff_checking while Turn 2 entry routing is active"
+        );
+        turn2_release.notify_waiters();
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 10.0,
+            })
+            .await
+            .unwrap();
+        h.engine.shutdown().await;
+    }
+
+    // 5. `handoff_history` resets on `StartParallelDev` (`auto_chat_max_rounds == 0`, `#70 #8`) AND
+    //    a subsequent `StartParallelDev` in `Write` mode is blocked even with finite `max_rounds` (`#68 #2`).
+    {
+        let tmp = TempDir::new().unwrap();
+        let ho_idx = Arc::new(AtomicUsize::new(0));
+        let hi = ho_idx.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+            Ok(ok_turn(Vendor::Claude, "sid_hh_c", &format!("Claude turn {idx}")))
+        });
+        let agy_fn: ScriptFn = Arc::new(|_req, idx| {
+            Ok(ok_turn(Vendor::Agy, "sid_hh_a", &format!("Agy turn {idx}")))
+        });
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    match hi.fetch_add(1, Ordering::SeqCst) {
+                        // Two Discuss reconciliation handoffs to Claude (`[Claude, Claude]`).
+                        0 => Ok(r#"{"decision":"handoff","next_vendor":"claude","allow_write":false,"reason":"clarify 1"}"#.to_string()),
+                        1 => Ok(r#"{"decision":"handoff","next_vendor":"claude","allow_write":false,"reason":"clarify 2"}"#.to_string()),
+                        // Upgrade to ParallelDev (must clear `handoff_history`).
+                        2 => Ok(r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"allow_write":true,"reason":"code now"}"#.to_string()),
+                        // Post-dev handoff to Claude must succeed (NOT false-blocked by `is_self_loop`!).
+                        3 => Ok(r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"rebuild after agy"}"#.to_string()),
+                        // Second `start_parallel_dev` while already in Write mode must be blocked!
+                        4 => Ok(r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"allow_write":true,"reason":"redundant batch"}"#.to_string()),
+                        _ => Ok(r#"{"decision":"done","reason":"finished"}"#.to_string()),
+                    }
+                } else {
+                    Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"discuss"}"#.to_string())
+                }
+            }),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "HandoffHistoryReset".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(0), // unlimited -> enables `ping_pong_guard`
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        send_and_wait(&h.engine, &rid, "先讨论再一起开发").await;
+        let recs = h.recorded.lock().unwrap().clone();
+        // Initial Discuss (2: Claude+Agy) + 2 Discuss handoffs (Claude, Claude) + ParallelDev (2: Claude+Agy, write) + post-dev Handoff (1: Claude, write) = 7 turns total!
+        // Redundant 2nd StartParallelDev in Write mode must NOT launch turns 8 & 9!
+        let write_claude = recs.iter().filter(|r| r.vendor == Vendor::Claude && !r.readonly).count();
+        assert_eq!(
+            write_claude, 2,
+            "post-dev Handoff(Claude) must succeed after StartParallelDev cleared handoff_history, and redundant StartParallelDev must not run: {recs:?}"
+        );
+        assert_eq!(recs.len(), 7, "expected exact 7 turns, got {}", recs.len());
+        h.engine.shutdown().await;
+    }
+
+    // 6. Back-to-back ThinkingDelta blocks insert newline separator & emit live `room.message.step`,
+    //    AND Agy in-turn `ContextFull` retry clears Attempt 1's `agy_checkpoints` (`#69 #3`, `#70 #10`).
+    {
+        let tmp = TempDir::new().unwrap();
+        let claude_fn: ScriptFn = Arc::new(|req, _| {
+            if let Some(cb) = req.on_stdout_line.as_ref() {
+                let d1 = json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "First thought." } }
+                }).to_string();
+                let d2 = json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "Now editing main.rs." } }
+                }).to_string();
+                cb(1, &d1);
+                cb(2, &d2);
+            }
+            Ok(ok_turn(Vendor::Claude, "sid_thk_c", "Done thinking"))
+        });
+        let agy_fn: ScriptFn = Arc::new(|req, idx| {
+            if idx == 0 {
+                // Establish initial Agy session.
+                return Ok(ok_turn(Vendor::Agy, "sid_agy_old", "Initial"));
+            }
+            if idx == 1 {
+                // Attempt 1 on resumed `sid_agy_old`: emits a checkpoint drop then fails `ContextFull`!
+                if let Some(cb) = req.on_stdout_line.as_ref() {
+                    cb(1, r#"{"event":"step_update","step_update":{"conversation_id":"sid_agy_old","step_index":10,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":400000,"cache_read_tokens":0,"output_tokens":1000}}}"#);
+                    cb(2, r#"{"event":"step_update","step_update":{"conversation_id":"sid_agy_old","step_index":11,"state":"DONE","step_type":"checkpoint","duration_seconds":10.0,"usage":{"input_tokens":410000,"cache_read_tokens":0,"output_tokens":500}}}"#);
+                    cb(3, r#"{"event":"step_update","step_update":{"conversation_id":"sid_agy_old","step_index":12,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":50000,"cache_read_tokens":0,"output_tokens":100}}}"#);
+                }
+                return Ok(TurnResult {
+                    ok: false,
+                    exit_code: 1,
+                    session_id: "sid_agy_old".to_string(),
+                    error: "context window exceeded".to_string(),
+                    session_error_kind: Some(SessionErrorKind::ContextFull),
+                    ..Default::default()
+                });
+            }
+            // Attempt 2 in fresh session `sid_agy_new`: succeeds with NO checkpoint.
+            Ok(ok_turn(Vendor::Agy, "sid_agy_new", "Recovered cleanly"))
+        });
+        let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "ThinkingAndAgyRetry".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let mut ev_rx = h.engine.events().subscribe();
+        send_and_wait(&h.engine, &rid, "@Claude @Antigravity test").await;
+        let mut thinking_step_evs = Vec::new();
+        while let Ok(e) = ev_rx.try_recv() {
+            if e.event_type == "room.message.step" && e.payload["step"]["kind"] == "thinking" {
+                thinking_step_evs.push(e);
+            }
+        }
+        assert!(
+            thinking_step_evs.iter().any(|e| {
+                let d = e.payload["step"]["detail"].as_str().unwrap_or("");
+                d.contains("First thought.\nNow editing main.rs.")
+            }),
+            "back-to-back thinking blocks must insert newline separator and emit live room.message.step update: {thinking_step_evs:?}"
+        );
+        let detail_after = h.engine.get_room_detail(&rid, 50, None).unwrap();
+        let claude_msg = detail_after
+            .messages
+            .iter()
+            .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+            .expect("claude msg");
+        assert!(
+            claude_msg
+                .steps
+                .iter()
+                .any(|s| s.kind == "thinking" && s.detail == "First thought.\nNow editing main.rs."),
+            "persisted thinking step must contain newline-separated blocks: {:?}",
+            claude_msg.steps
+        );
+
+        // Trigger Agy resumed turn -> Attempt 1 checkpoint + ContextFull -> Attempt 2 fresh session!
+        send_and_wait(&h.engine, &rid, "@Antigravity trigger rollover").await;
+        let usage_rows: Vec<serde_json::Value> = std::fs::read_to_string(
+            parley_core::usage_log::usage_log_path(&h.engine.config_snapshot()),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+        assert!(
+            !usage_rows.iter().any(|r| {
+                r["kind"] == "compaction"
+                    && r["trigger"] == "native_checkpoint"
+                    && r["session_id"] == "sid_agy_new"
+            }),
+            "Attempt 1 checkpoint before ContextFull rollover must be cleared and NEVER logged under Attempt 2's sid_agy_new: {usage_rows:?}"
+        );
+        h.engine.shutdown().await;
+    }
+
+    // 7. Blocked write-upgrade at `round >= 1` preserves `paused_mode == Write` in BOTH
+    //    `quota_pauses` AND the post-loop `room.auto_chat.state` (`#70 #1`, `#68 #3`), AND
+    //    `handoff_history` resets on `Readonly -> Write` `Handoff` upgrade (`#70 #8`).
+    {
+        let tmp = TempDir::new().unwrap();
+        let ho_idx = Arc::new(AtomicUsize::new(0));
+        let hi = ho_idx.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, _| {
+            let mut tr = ok_turn(Vendor::Claude, "sid_r1_c", "讨论初步结论");
+            let now_s = chrono::Utc::now().timestamp().max(0) as u64;
+            tr.quota = Some(QuotaObservation {
+                five_hour_start: 0.90,
+                five_hour_end: 0.96,
+                resets_at: now_s + 3600,
+                observed_at: now_s,
+            });
+            Ok(tr)
+        });
+        let agy_fn: ScriptFn = Arc::new(|_req, idx| {
+            Ok(ok_turn(Vendor::Agy, "sid_r1_a", &format!("Agy discuss {idx}")))
+        });
+        let h = make_harness(
+            tmp.path(),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+            },
+            &[],
+            claude_fn,
+            noop_fn(),
+            agy_fn,
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    match hi.fetch_add(1, Ordering::SeqCst) {
+                        // Round 1: readonly handoff to Agy (so `round` becomes 1 while `current_mode` stays Readonly).
+                        0 => Ok(r#"{"decision":"handoff","next_vendor":"agy","allow_write":false,"reason":"agy refine"}"#.to_string()),
+                        // Round 2: write upgrade targeting quota-blocked Claude -> must pause with `write=true`!
+                        _ => Ok(r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"claude implement"}"#.to_string()),
+                    }
+                } else {
+                    Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"discuss"}"#.to_string())
+                }
+            }),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Round1BlockedWritePauseMode".to_string(),
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(4),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let seq0 = h.engine.events().head_seq();
+        send_and_wait(&h.engine, &rid, "先讨论再让 Claude 实现").await;
+        let pauses = h.engine.quota_pauses();
+        assert!(pauses.contains_key(&rid), "expected quota pause on blocked Claude write handoff");
+        assert!(
+            pauses[&rid].write,
+            "QuotaPause.write must be true when blocked write handoff pauses at round >= 1"
+        );
+        let evs = h.engine.events().replay_since(seq0, Some(&rid)).unwrap();
+        let last_auto = evs
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "room.auto_chat.state")
+            .expect("expected post-loop room.auto_chat.state");
+        assert_eq!(last_auto.payload["paused_reason"], "claude_quota");
+        assert_eq!(
+            last_auto.payload["mode"], "write",
+            "post-loop room.auto_chat.state must emit paused_mode=\"write\", not stale \"readonly\": {last_auto:?}"
+        );
+        h.engine.shutdown().await;
+    }
 }

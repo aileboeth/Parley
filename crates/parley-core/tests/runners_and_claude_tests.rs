@@ -2335,11 +2335,13 @@ fn claude_cache_creation_and_agy_step_context_accounting_are_accurate() {
     assert_eq!(c_res.cache_read_tokens, 100_859);
     assert_eq!(c_res.cache_creation_tokens, Some(36_785));
 
-    // 2. Antigravity: `last_turn_context_tokens` must use the final `step_update.usage`
-    //    (2,882 + 86,767 = 89,649), NOT the cumulative `result.usage` sum (597,980).
+    // 2. Antigravity: per-turn `step_update.usage` sum (NOT cumulative `result.usage`!) determines
+    //    `input_tokens`, `cache_read_tokens`, `output_tokens`, `api_calls`, and final step context.
     let agy_proc = ProcessResult {
         exit_code: 0,
         stdout_lines: vec![
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_ctx","step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":15790,"cache_read_tokens":0,"output_tokens":1173}}}"#.to_string(),
+            // Duplicate update for same step_index must deduplicate rather than double-count.
             r#"{"event":"step_update","step_update":{"conversation_id":"conv_ctx","step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":15790,"cache_read_tokens":0,"output_tokens":1173}}}"#.to_string(),
             r#"{"event":"step_update","step_update":{"conversation_id":"conv_ctx","step_index":52,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2882,"cache_read_tokens":86767,"output_tokens":9628}}}"#.to_string(),
             r#"{"event":"result","result":{"conversation_id":"conv_ctx","status":"SUCCESS","response":"done","usage":{"input_tokens":91930,"cache_read_tokens":506050,"output_tokens":16832}}}"#.to_string(),
@@ -2352,8 +2354,10 @@ fn claude_cache_creation_and_agy_step_context_accounting_are_accurate() {
     };
     let a_res = AgyRunner::parse_stream_json(&agy_proc, "");
     assert_eq!(a_res.last_turn_context_tokens, Some(89_649));
-    assert_eq!(a_res.input_tokens, 91_930);
-    assert_eq!(a_res.cache_read_tokens, 506_050);
+    assert_eq!(a_res.input_tokens, 18_672);
+    assert_eq!(a_res.cache_read_tokens, 86_767);
+    assert_eq!(a_res.output_tokens, 10_801);
+    assert_eq!(a_res.api_calls, Some(2));
 }
 
 #[test]
@@ -2604,4 +2608,98 @@ fn claude_headless_print_default_mode_does_not_touch_user_claude_json() {
     let iso_val: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&iso_claude_json).unwrap()).unwrap();
     assert_eq!(iso_val["projects"][&ws_key]["hasTrustDialogAccepted"], true);
+}
+
+#[test]
+fn agy_step_update_parser_and_checkpoint_compaction_detection() {
+    use parley_core::events::{parse_room_stream_line, RoomStreamChunk};
+    use parley_core::runners::agy::{detect_agy_checkpoint_compactions, AgyCheckpointCompaction};
+
+    // 1. Suppress internal `user_input` / `system_message` noise & non-terminal `ACTIVE` duplicates.
+    let noise_lines = [
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"user_input"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"system_message"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"DESIGN.md"}}}}"#,
+    ];
+    for line in noise_lines {
+        let chunks = parse_room_stream_line(Vendor::Agy, line);
+        assert!(
+            !chunks.iter().any(|c| matches!(c, RoomStreamChunk::Step { .. })),
+            "line must not emit Step chunk: {line} -> {chunks:?}"
+        );
+    }
+
+    // 2. Terminal `DONE` tool step emits ONCE with real `tool_name` and concise param summary.
+    let read_done = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"D:\\repo\\DESIGN.md","StartLine":160,"EndLine":300}}}}"#;
+    let read_chunks = parse_room_stream_line(Vendor::Agy, read_done);
+    assert!(read_chunks.iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "read_file" && detail == "D:\\repo\\DESIGN.md:160-300"
+    )));
+
+    let cmd_done = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"completed","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test --offline"}}}}"#;
+    let cmd_chunks = parse_room_stream_line(Vendor::Agy, cmd_done);
+    assert!(cmd_chunks.iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "run_command" && detail == "cargo test --offline"
+    )));
+
+    let steps_done = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"status":"done","title":"Step A"},{"status":"in_progress","title":"Build blade models"}]}}}}"#;
+    let steps_chunks = parse_room_stream_line(Vendor::Agy, steps_done);
+    assert!(steps_chunks.iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "update_steps" && detail == "Build blade models"
+    )));
+
+    // 3. `ERROR` tool step emits with `[error]` detail prefix.
+    let err_line = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":6,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"missing.java"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}"#;
+    let err_chunks = parse_room_stream_line(Vendor::Agy, err_line);
+    assert!(err_chunks.iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "read_file" && detail.starts_with("[error] file does not exist")
+    )));
+
+    // 4. `checkpoint` emits `kind = "info"` with readable label, and compaction detector captures drop.
+    let cp_lines = vec![
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":161,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":17814,"cache_read_tokens":461135,"output_tokens":37592}}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":164,"state":"DONE","step_type":"checkpoint","duration_seconds":57.4,"usage":{"input_tokens":38457,"cache_read_tokens":478947,"output_tokens":5916}}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":165,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":40629,"cache_read_tokens":0,"output_tokens":544}}}"#.to_string(),
+    ];
+    let cp_chunks = parse_room_stream_line(Vendor::Agy, &cp_lines[1]);
+    assert!(cp_chunks.iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, .. }
+            if kind == "info" && label == "Native context compaction"
+    )));
+    // Failed/error checkpoint must NOT emit `"Native context compaction"`.
+    for bad_state in ["ERROR", "failed", "ACTIVE"] {
+        let bad_cp = serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "c1",
+                "step_index": 166,
+                "state": bad_state,
+                "step_type": "checkpoint"
+            }
+        })
+        .to_string();
+        let bad_chunks = parse_room_stream_line(Vendor::Agy, &bad_cp);
+        assert!(
+            !bad_chunks.iter().any(|c| matches!(c, RoomStreamChunk::Step { .. })),
+            "non-success checkpoint state={bad_state} must not emit compaction step: {bad_chunks:?}"
+        );
+    }
+    let detected = detect_agy_checkpoint_compactions(&cp_lines);
+    assert_eq!(
+        detected,
+        vec![AgyCheckpointCompaction {
+            pre_tokens: 517_404,
+            post_tokens: 40_629,
+            duration_sec: 57.4,
+        }]
+    );
 }

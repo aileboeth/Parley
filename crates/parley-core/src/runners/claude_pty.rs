@@ -2156,18 +2156,185 @@ fn strip_ansi_lossy(raw: &[u8]) -> String {
 // Incremental `.jsonl` transcript parser & TurnResult accumulator
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct MessageUsage {
+    model: String,
     raw_input: u64,
     cache_creation: u64,
+    cache_creation_1h: u64,
     cache_read: u64,
     output: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AssistantTextEntry {
+    msg_id: String,
+    text: String,
+    is_tool_use_iteration: bool,
+}
+
+/// Estimate Claude USD cost from token counts and model identifier using Anthropic's standard
+/// per-million-token list pricing (used as a fallback when neither JSONL `cost-state` nor the
+/// `statusLine` hook cache reported `total_cost_usd`).
+pub fn estimate_claude_tokens_cost_usd(
+    model: &str,
+    raw_input: u64,
+    cache_creation_5m: u64,
+    cache_creation_1h: u64,
+    cache_read: u64,
+    output: u64,
+) -> Option<f64> {
+    if raw_input == 0
+        && cache_creation_5m == 0
+        && cache_creation_1h == 0
+        && cache_read == 0
+        && output == 0
+    {
+        return None;
+    }
+    let low = model.trim().to_ascii_lowercase();
+    // (input, cache_write_5m, cache_write_1h, cache_read, output) in USD per 1M tokens.
+    let (r_in, r_cw5, r_cw1h, r_cr, r_out) = if low.contains("haiku") {
+        if low.contains("3-5") || low.contains("3.5") {
+            (0.80, 1.00, 1.60, 0.08, 4.00)
+        } else if low.contains("3-haiku") || low.contains("haiku-3") {
+            (0.25, 0.30, 0.50, 0.03, 1.25)
+        } else {
+            (1.00, 1.25, 2.00, 0.10, 5.00)
+        }
+    } else if low.contains("sonnet") {
+        (3.00, 3.75, 6.00, 0.30, 15.00)
+    } else if low.contains("opus")
+        && (low.contains("4-0")
+            || low.contains("4.0")
+            || low.contains("4-1")
+            || low.contains("4.1")
+            || low.contains("opus-4-2025")
+            || low.contains("opus-4@2025")
+            || low.contains("opus-4[")
+            || low.ends_with("opus-4")
+            || low.contains("opus-3")
+            || low.contains("3-opus"))
+    {
+        (15.00, 18.75, 30.00, 1.50, 75.00)
+    } else {
+        // Opus 4.5 / 4.6 / 5.x (and default Claude Code model).
+        (5.00, 6.25, 10.00, 0.50, 25.00)
+    };
+    let usd = (raw_input as f64 * r_in
+        + cache_creation_5m as f64 * r_cw5
+        + cache_creation_1h as f64 * r_cw1h
+        + cache_read as f64 * r_cr
+        + output as f64 * r_out)
+        / 1_000_000.0;
+    if !usd.is_finite() || usd <= 0.0 {
+        None
+    } else {
+        Some((usd * 1_000_000.0).round() / 1_000_000.0)
+    }
+}
+
+/// Read the latest `cost.total_cost_usd` captured by the `statusLine` hook for `session_id`
+/// from Parley's mode-scoped quota cache file.
+pub fn read_statusline_session_cost_usd(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    session_id: &str,
+) -> Option<f64> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let path = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let cost = val
+        .get("session_costs")
+        .and_then(|m| m.get(sid))
+        .and_then(Value::as_f64)?;
+    (cost.is_finite() && cost >= 0.0).then_some((cost * 1_000_000.0).round() / 1_000_000.0)
+}
+
+/// Resolve a monotonically cumulative per-session USD spend across resumed Claude PTY turns.
+///
+/// Precedence:
+/// 1. In-turn JSONL `cost-state` (`cost_state_cost`), floored at `prior`.
+/// 2. Fresh `statusLine` `session_costs[sid]` (`post_statusline_cost`), treating unchanged
+///    `post <= pre` on a non-zero-token turn as stale so slow statusLine ticks never report `$0`
+///    delta, floored at `prior`.
+/// 3. Monotonic accumulation `prior + estimated_turn_cost` so resumed turns never drop from
+///    cumulative spend to a single-turn estimate.
+/// 4. Observed baseline (`post_statusline_cost` / `prior`) on zero-token turns.
+pub fn resolve_monotonic_session_cost_usd(
+    prior_pool_cost: Option<f64>,
+    pre_statusline_cost: Option<f64>,
+    cost_state_cost: Option<f64>,
+    post_statusline_cost: Option<f64>,
+    estimated_turn_cost: Option<f64>,
+    has_nonzero_tokens: bool,
+) -> Option<f64> {
+    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
+    let clean = |v: Option<f64>| v.filter(|c| c.is_finite() && *c >= 0.0);
+
+    let prior_pool = clean(prior_pool_cost);
+    let pre_sl = clean(pre_statusline_cost);
+    let prior = match (prior_pool, pre_sl) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let prior_val = prior.unwrap_or(0.0);
+
+    if let Some(cs) = clean(cost_state_cost) {
+        return Some(round6(cs.max(prior_val)));
+    }
+
+    let post_sl = clean(post_statusline_cost);
+    let fresh_statusline = post_sl.filter(|&post| match pre_sl {
+        Some(pre) => {
+            if has_nonzero_tokens {
+                post > pre + 1e-9
+            } else {
+                post >= pre - 1e-9
+            }
+        }
+        None => {
+            if has_nonzero_tokens {
+                post > 1e-9
+            } else {
+                true
+            }
+        }
+    });
+    if let Some(post) = fresh_statusline {
+        return Some(round6(post.max(prior_val)));
+    }
+
+    if let Some(est) = clean(estimated_turn_cost).filter(|&c| c > 0.0) {
+        return Some(round6(prior_val + est));
+    }
+
+    post_sl
+        .map(|c| round6(c.max(prior_val)))
+        .or_else(|| prior.map(round6))
+}
+
+#[derive(Debug, Clone)]
+struct PendingNullTextRow {
+    msg_id: String,
+    effective_sid: String,
+    texts: Vec<String>,
+    raw_json_line: String,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct JsonlTurnAccumulator {
     pub observed_session_id: Option<String>,
     pub assistant_texts: Vec<String>,
+    text_entries: Vec<AssistantTextEntry>,
+    tool_use_message_ids: HashSet<String>,
+    pending_null_text_rows: Vec<PendingNullTextRow>,
     pub synthetic_texts: Vec<String>,
     per_message_usage: HashMap<String, MessageUsage>,
     distinct_message_ids: HashSet<String>,
@@ -2193,12 +2360,96 @@ pub(crate) struct JsonlTurnAccumulator {
 }
 
 impl JsonlTurnAccumulator {
-    /// Process one `.jsonl` line. `emit(line, forward_to_stdout)` writes to the turn log and,
-    /// only when `forward_to_stdout` is `true`, forwards to `on_stdout_line` (synthetic errors
-    /// are logged only so they never duplicate into chat bubble `content_md`).
+    fn emit_thinking_chunk<F>(effective_sid: &str, text: &str, emit: &mut F)
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        let payload = if text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        };
+        let ev = json!({
+            "type": "stream_event",
+            "session_id": effective_sid,
+            "event": {
+                "type": "content_block_delta",
+                "delta": {
+                    "type": "thinking_delta",
+                    "thinking": payload,
+                }
+            }
+        });
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit(&line, true, true);
+        }
+    }
+
+    fn flush_pending_row<F>(row: PendingNullTextRow, as_thinking: bool, emit: &mut F)
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        if as_thinking {
+            for t in &row.texts {
+                Self::emit_thinking_chunk(&row.effective_sid, t, emit);
+            }
+            emit(&row.raw_json_line, true, false);
+        } else {
+            emit(&row.raw_json_line, true, true);
+        }
+    }
+
+    fn flush_pending_except<F>(&mut self, keep_msg_id: Option<&str>, emit: &mut F)
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        if self.pending_null_text_rows.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        for row in self.pending_null_text_rows.drain(..) {
+            if keep_msg_id.is_some_and(|k| !k.is_empty() && row.msg_id == k) {
+                kept.push(row);
+            } else {
+                let as_thinking = self.tool_use_message_ids.contains(&row.msg_id);
+                Self::flush_pending_row(row, as_thinking, emit);
+            }
+        }
+        self.pending_null_text_rows = kept;
+    }
+
+    fn flush_pending_for_msg<F>(&mut self, msg_id: &str, as_thinking: bool, emit: &mut F)
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        if self.pending_null_text_rows.is_empty() || msg_id.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        for row in self.pending_null_text_rows.drain(..) {
+            if row.msg_id == msg_id {
+                Self::flush_pending_row(row, as_thinking, emit);
+            } else {
+                kept.push(row);
+            }
+        }
+        self.pending_null_text_rows = kept;
+    }
+
+    /// Flush any buffered `stop_reason: null` text-only assistant rows at turn end.
+    pub fn flush_pending<F>(&mut self, emit: &mut F)
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        self.flush_pending_except(None, emit);
+    }
+
+    /// Process one `.jsonl` line. `emit(line, write_log, forward_to_stdout)` writes to the turn
+    /// log when `write_log` is `true` and forwards to `on_stdout_line` when `forward_to_stdout`
+    /// is `true` (keeping raw logging single-copy while stripping mid-turn narration from live UI).
     pub fn process_line<F>(&mut self, raw_line: &str, assigned_sid: &str, mut emit: F)
     where
-        F: FnMut(&str, bool),
+        F: FnMut(&str, bool, bool),
     {
         let s = raw_line.trim_start_matches('\u{feff}').trim();
         if !s.starts_with('{') {
@@ -2254,24 +2505,48 @@ impl JsonlTurnAccumulator {
                 }
 
                 let mut thinking_chunks: Vec<String> = Vec::new();
+                let mut non_tool_text_chunks: Vec<String> = Vec::new();
                 let mut has_ui_blocks = false;
+                let mut has_text_blocks = false;
+                let mut has_tool_use_blocks = false;
+                let mut is_tool_use_step = false;
                 let mut saw_usage = false;
                 let mut is_synthetic = false;
                 let mut synthetic_line_texts: Vec<String> = Vec::new();
+                let mut current_msg_id = String::new();
+                let mut current_stop_reason: Option<String> = None;
 
                 if let Some(msg) = obj.get("message").and_then(Value::as_object) {
-                    is_synthetic = msg.get("model").and_then(Value::as_str) == Some("<synthetic>");
+                    let msg_model = msg
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    is_synthetic = msg_model == "<synthetic>";
                     let treat_as_synthetic = is_synthetic || is_api_error_msg;
                     let msg_id = msg
                         .get("id")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
+                    current_msg_id = msg_id.to_string();
                     if !treat_as_synthetic && !msg_id.is_empty() {
                         self.distinct_message_ids.insert(msg_id.to_string());
                     }
 
+                    let stop_reason = msg.get("stop_reason").and_then(Value::as_str);
+                    current_stop_reason = stop_reason.map(str::to_string);
                     if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        has_tool_use_blocks = blocks
+                            .iter()
+                            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
+                        is_tool_use_step = !treat_as_synthetic
+                            && (stop_reason == Some("tool_use")
+                                || has_tool_use_blocks
+                                || (!msg_id.is_empty()
+                                    && self.tool_use_message_ids.contains(msg_id)));
+                        if is_tool_use_step && !msg_id.is_empty() {
+                            self.tool_use_message_ids.insert(msg_id.to_string());
+                        }
                         for b in blocks {
                             let Some(bo) = b.as_object() else {
                                 continue;
@@ -2288,6 +2563,7 @@ impl JsonlTurnAccumulator {
                                     }
                                 }
                                 Some("text") => {
+                                    has_text_blocks = true;
                                     if let Some(t) = bo.get("text").and_then(Value::as_str) {
                                         if !t.is_empty() {
                                             if treat_as_synthetic {
@@ -2295,7 +2571,20 @@ impl JsonlTurnAccumulator {
                                                 self.synthetic_texts.push(t.to_string());
                                             } else {
                                                 self.assistant_texts.push(t.to_string());
-                                                has_ui_blocks = true;
+                                                self.text_entries.push(AssistantTextEntry {
+                                                    msg_id: msg_id.to_string(),
+                                                    text: t.to_string(),
+                                                    is_tool_use_iteration: is_tool_use_step,
+                                                });
+                                                if is_tool_use_step {
+                                                    // Route mid-turn `tool_use` narration into
+                                                    // collapsible thinking/progress steps instead
+                                                    // of prepending it to the live reply bubble.
+                                                    thinking_chunks.push(t.to_string());
+                                                } else {
+                                                    non_tool_text_chunks.push(t.to_string());
+                                                    has_ui_blocks = true;
+                                                }
                                             }
                                         }
                                     }
@@ -2322,6 +2611,11 @@ impl JsonlTurnAccumulator {
                                 .get("cache_creation_input_tokens")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
+                            let cc_1h = usage
+                                .get("cache_creation")
+                                .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
                             let cr = usage
                                 .get("cache_read_input_tokens")
                                 .and_then(Value::as_u64)
@@ -2339,8 +2633,12 @@ impl JsonlTurnAccumulator {
                                     format!("__anon_{}", self.anon_usage_seq)
                                 };
                                 let entry = self.per_message_usage.entry(key).or_default();
+                                if entry.model.is_empty() && !msg_model.is_empty() {
+                                    entry.model = msg_model.to_string();
+                                }
                                 entry.raw_input = entry.raw_input.max(raw_in);
                                 entry.cache_creation = entry.cache_creation.max(cc);
+                                entry.cache_creation_1h = entry.cache_creation_1h.max(cc_1h);
                                 entry.cache_read = entry.cache_read.max(cr);
                                 entry.output = entry.output.max(out);
                             }
@@ -2396,12 +2694,13 @@ impl JsonlTurnAccumulator {
                     }
                     // Write synthetic / API-error notices to the turn log ONLY (never forward to
                     // `on_stdout_line`, preventing error text duplication in chat bubble `content_md`).
+                    self.flush_pending(&mut emit);
                     if let Some(m) = val.as_object_mut() {
                         m.entry("session_id".to_string())
                             .or_insert_with(|| Value::String(effective_sid));
                     }
                     if let Ok(line) = serde_json::to_string(&val) {
-                        emit(&line, false);
+                        emit(&line, true, false);
                     }
                     return;
                 }
@@ -2410,30 +2709,81 @@ impl JsonlTurnAccumulator {
                     self.saw_turn_activity = true;
                 }
 
-                for t in thinking_chunks {
-                    let ev = json!({
-                        "type": "stream_event",
-                        "session_id": effective_sid,
-                        "event": {
-                            "type": "content_block_delta",
-                            "delta": {
-                                "type": "thinking_delta",
-                                "thinking": t,
-                            }
-                        }
-                    });
-                    if let Ok(line) = serde_json::to_string(&ev) {
-                        emit(&line, true);
+                // Resolve buffered `stop_reason: null` text rows before emitting this row:
+                // - Any different `msg_id` has completed without a `tool_use` -> flush as text.
+                // - Same `msg_id` with `is_tool_use_step` -> retroactively flush as thinking.
+                // - Same `msg_id` with an explicit non-tool `stop_reason` -> flush as text.
+                self.flush_pending_except(
+                    (!current_msg_id.is_empty()).then_some(current_msg_id.as_str()),
+                    &mut emit,
+                );
+                if !current_msg_id.is_empty() {
+                    if is_tool_use_step {
+                        self.flush_pending_for_msg(&current_msg_id, true, &mut emit);
+                    } else if current_stop_reason.is_some() {
+                        self.flush_pending_for_msg(&current_msg_id, false, &mut emit);
                     }
                 }
 
-                if has_ui_blocks {
+                for t in &thinking_chunks {
+                    Self::emit_thinking_chunk(&effective_sid, t, &mut emit);
+                }
+
+                let should_buffer_null_text = !is_tool_use_step
+                    && !has_tool_use_blocks
+                    && current_stop_reason.is_none()
+                    && !current_msg_id.is_empty()
+                    && !non_tool_text_chunks.is_empty();
+
+                if should_buffer_null_text {
+                    if let Some(m) = val.as_object_mut() {
+                        m.entry("session_id".to_string())
+                            .or_insert_with(|| Value::String(effective_sid.clone()));
+                    }
+                    if let Ok(raw_json_line) = serde_json::to_string(&val) {
+                        self.pending_null_text_rows.push(PendingNullTextRow {
+                            msg_id: current_msg_id,
+                            effective_sid,
+                            texts: non_tool_text_chunks,
+                            raw_json_line,
+                        });
+                    }
+                } else if has_ui_blocks {
                     if let Some(m) = val.as_object_mut() {
                         m.entry("session_id".to_string())
                             .or_insert_with(|| Value::String(effective_sid));
                     }
-                    if let Ok(line) = serde_json::to_string(&val) {
-                        emit(&line, true);
+                    if is_tool_use_step && has_tool_use_blocks && has_text_blocks {
+                        // Mixed `text` + `tool_use` line: log raw line ONCE verbatim, then forward
+                        // the filtered `tool_use`-only line to stdout WITHOUT re-logging.
+                        if let Ok(raw_logged) = serde_json::to_string(&val) {
+                            emit(&raw_logged, true, false);
+                        }
+                        let mut filtered = val.clone();
+                        if let Some(blocks) = filtered
+                            .get_mut("message")
+                            .and_then(|m| m.get_mut("content"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            blocks.retain(|b| {
+                                b.get("type").and_then(Value::as_str) != Some("text")
+                            });
+                        }
+                        if let Ok(line) = serde_json::to_string(&filtered) {
+                            emit(&line, false, true);
+                        }
+                    } else if let Ok(line) = serde_json::to_string(&val) {
+                        // Either `tool_use`-only (zero stripped `text` blocks) or final assistant
+                        // text: write to log ONCE and forward to stdout ONCE.
+                        emit(&line, true, true);
+                    }
+                } else if is_tool_use_step && !thinking_chunks.is_empty() {
+                    if let Some(m) = val.as_object_mut() {
+                        m.entry("session_id".to_string())
+                            .or_insert_with(|| Value::String(effective_sid));
+                    }
+                    if let Ok(raw_logged) = serde_json::to_string(&val) {
+                        emit(&raw_logged, true, false);
                     }
                 }
             }
@@ -2441,6 +2791,7 @@ impl JsonlTurnAccumulator {
                 // Never flip `saw_turn_activity` on echoed `user` prompt records: a slow Stop
                 // hook from Turn N can arrive right after Turn N+1's `user` line is written and
                 // before Turn N+1's first `assistant` step.
+                self.flush_pending(&mut emit);
                 let has_tool_result = obj
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -2456,7 +2807,7 @@ impl JsonlTurnAccumulator {
                             .or_insert_with(|| Value::String(effective_sid));
                     }
                     if let Ok(line) = serde_json::to_string(&val) {
-                        emit(&line, true);
+                        emit(&line, true, true);
                     }
                 }
             }
@@ -2475,10 +2826,11 @@ impl JsonlTurnAccumulator {
                         .or_insert_with(|| Value::String(effective_sid));
                 }
                 if let Ok(line) = serde_json::to_string(&val) {
-                    emit(&line, true);
+                    emit(&line, true, true);
                 }
             }
             Some("system") => {
+                self.flush_pending(&mut emit);
                 match obj.get("subtype").and_then(Value::as_str) {
                     Some("turn_duration") => {
                         self.saw_raw_turn_duration = true;
@@ -2505,7 +2857,7 @@ impl JsonlTurnAccumulator {
                         .or_insert_with(|| Value::String(effective_sid));
                 }
                 if let Ok(line) = serde_json::to_string(&val) {
-                    emit(&line, true);
+                    emit(&line, true, true);
                 }
             }
             Some("rate_limit_event") => {
@@ -2568,7 +2920,7 @@ impl JsonlTurnAccumulator {
                     }
                 }
                 if let Ok(line) = serde_json::to_string(&val) {
-                    emit(&line, true);
+                    emit(&line, true, true);
                 }
             }
             _ => {}
@@ -2603,6 +2955,62 @@ impl JsonlTurnAccumulator {
             Some(cc_sum),
             api_calls,
         )
+    }
+
+    /// Return the clean final assistant reply text for this turn: when a multi-step tool turn
+    /// ends with non-`tool_use` text block(s), use ONLY those final turn-end blocks (avoiding
+    /// prepending mid-turn English narration onto the final reply). Falls back cleanly to joined
+    /// `assistant_texts` if no non-`tool_use` text was emitted (e.g., cancelled/partial turn).
+    pub fn final_response_text(&self) -> String {
+        let non_tool: Vec<&str> = self
+            .text_entries
+            .iter()
+            .filter(|e| {
+                !e.is_tool_use_iteration
+                    && (e.msg_id.is_empty() || !self.tool_use_message_ids.contains(&e.msg_id))
+            })
+            .map(|e| e.text.as_str())
+            .collect();
+        let joined = if !non_tool.is_empty() {
+            non_tool.join("\n")
+        } else {
+            self.assistant_texts.join("\n")
+        };
+        joined.trim().to_string()
+    }
+
+    /// Estimate per-turn USD cost from deduplicated per-message token counts and models.
+    pub fn estimated_turn_cost_usd(&self, fallback_model: &str) -> Option<f64> {
+        if self.per_message_usage.is_empty() {
+            return None;
+        }
+        let mut total = 0.0f64;
+        let mut any = false;
+        for u in self.per_message_usage.values() {
+            let model = if u.model.trim().is_empty() {
+                fallback_model
+            } else {
+                u.model.as_str()
+            };
+            let cc_1h = u.cache_creation_1h.min(u.cache_creation);
+            let cc_5m = u.cache_creation.saturating_sub(cc_1h);
+            if let Some(c) = estimate_claude_tokens_cost_usd(
+                model,
+                u.raw_input,
+                cc_5m,
+                cc_1h,
+                u.cache_read,
+                u.output,
+            ) {
+                total += c;
+                any = true;
+            }
+        }
+        if any && total.is_finite() && total > 0.0 {
+            Some((total * 1_000_000.0).round() / 1_000_000.0)
+        } else {
+            None
+        }
     }
 }
 
@@ -3152,10 +3560,45 @@ struct PoolInner {
     /// `turn_mutex`, `screen`, or `child` while held). Shared per-`session_id` hook/settings
     /// files are initialized on `0 -> 1` and deleted on `1 -> 0` strictly after child exit.
     live_instances: Mutex<HashMap<String, usize>>,
+    /// Monotonic cumulative per-session USD spend observed or estimated across turns in this
+    /// pool so resumed turns never regress `session_cost_usd` to a single-turn estimate.
+    session_costs: Mutex<HashMap<String, f64>>,
     generation: AtomicU64,
 }
 
 impl PoolInner {
+    fn get_session_cost(&self, session_id: &str) -> Option<f64> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        self.session_costs
+            .lock()
+            .expect("pty session_costs lock")
+            .get(sid)
+            .copied()
+    }
+
+    fn record_session_cost(&self, session_id: &str, cost: f64) {
+        let sid = session_id.trim();
+        if sid.is_empty() || !cost.is_finite() || cost < 0.0 {
+            return;
+        }
+        let rounded = (cost * 1_000_000.0).round() / 1_000_000.0;
+        let mut map = self
+            .session_costs
+            .lock()
+            .expect("pty session_costs lock");
+        if map.len() >= 512 && !map.contains_key(sid) {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        let entry = map.entry(sid.to_string()).or_insert(0.0);
+        if rounded > *entry {
+            *entry = rounded;
+        }
+    }
     fn acquire_shared_files_slot(
         &self,
         session_id: &str,
@@ -3369,6 +3812,7 @@ impl ClaudePtyPool {
             sessions: Mutex::new(HashMap::new()),
             in_flight_spawns: AtomicUsize::new(0),
             live_instances: Mutex::new(HashMap::new()),
+            session_costs: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         });
         let reaper_stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -3759,12 +4203,18 @@ impl ClaudePtyPool {
             let desired_mode = PtyHookMode::from_turn_request(req, cfg.claude_write_permission);
             write_mode_state(&session.mode_state_path, desired_mode, &req.extra_allowed_cmds)?;
 
-            // Record monotonic pre-turn baselines: Stop hook marker, `.jsonl` byte offset, quota cache.
+            // Record monotonic pre-turn baselines: Stop hook marker, `.jsonl` byte offset, quota cache,
+            // and pre-turn `statusLine` cumulative session cost.
             let mut pre_stop =
                 session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
             let pre_turn_quota = quota_observation_from_claude_cache_for_mode(
                 &cfg.parley_home,
                 cfg.isolate_claude_home,
+            );
+            let pre_turn_statusline_cost = read_statusline_session_cost_usd(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+                &session_id,
             );
             let initial_jsonl =
                 find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id);
@@ -3792,10 +4242,12 @@ impl ClaudePtyPool {
             };
             let mut emitted_line_no: usize = 0;
             let on_stdout_line = req.on_stdout_line.clone();
-            let mut emit_line = |line: &str, forward_to_stdout: bool| {
-                if let Some(fh) = log_fh.as_mut() {
-                    let _ = writeln!(fh, "{line}");
-                    let _ = fh.flush();
+            let mut emit_line = |line: &str, write_log: bool, forward_to_stdout: bool| {
+                if write_log {
+                    if let Some(fh) = log_fh.as_mut() {
+                        let _ = writeln!(fh, "{line}");
+                        let _ = fh.flush();
+                    }
                 }
                 if forward_to_stdout {
                     emitted_line_no += 1;
@@ -3812,7 +4264,7 @@ impl ClaudePtyPool {
                 "session_id": session_id,
             })
             .to_string();
-            emit_line(&init_line, true);
+            emit_line(&init_line, true, true);
 
             // Deliver prompt via verified #94 Bracketed Paste strategy (Case A single-line paste,
             // Case B plain typed directive outside paste for multiline or leading `/`/`!`/`#`,
@@ -4098,6 +4550,10 @@ impl ClaudePtyPool {
                 thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
             };
 
+            // Flush any trailing `stop_reason: null` assistant text rows that ended without a
+            // same-`msg_id` `tool_use` or explicit `stop_reason`.
+            acc.flush_pending(&mut emit_line);
+
             // Assemble TurnResult from accumulated `.jsonl` telemetry + quota cache.
             let duration_sec = rounded_duration(turn_started);
             let (input_tokens, cache_read_tokens, output_tokens, cache_creation_tokens, api_calls) =
@@ -4113,7 +4569,7 @@ impl ClaudePtyPool {
             );
             let quota = merge_turn_quota(pre_turn_quota, acc.quota, post_cache_quota);
 
-            let mut raw_text = acc.assistant_texts.join("\n").trim().to_string();
+            let mut raw_text = acc.final_response_text();
             let ok: bool;
             let mut timed_out = false;
             let mut timed_out_idle = false;
@@ -4220,6 +4676,7 @@ impl ClaudePtyPool {
             let has_jsonl = tailer.has_path()
                 || find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id)
                     .is_some();
+            let fallback_cost_sid = session_id.clone();
             let out_session_id = if matches!(
                 session_error_kind,
                 Some(SessionErrorKind::SessionMissing | SessionErrorKind::AuthRequired)
@@ -4232,9 +4689,40 @@ impl ClaudePtyPool {
                 String::new()
             } else {
                 acc.observed_session_id
+                    .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(session_id)
             };
+
+            let cost_lookup_sid = if !out_session_id.is_empty() {
+                out_session_id.as_str()
+            } else {
+                fallback_cost_sid.as_str()
+            };
+            let pre_sl = (cost_lookup_sid == fallback_cost_sid)
+                .then_some(pre_turn_statusline_cost)
+                .flatten();
+            let prior_pool_cost = self.inner.get_session_cost(cost_lookup_sid);
+            let post_sl = read_statusline_session_cost_usd(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+                cost_lookup_sid,
+            );
+            let has_nonzero_tokens = input_tokens > 0
+                || cache_read_tokens > 0
+                || output_tokens > 0
+                || cache_creation_tokens.unwrap_or(0) > 0;
+            let resolved_session_cost_usd = resolve_monotonic_session_cost_usd(
+                prior_pool_cost,
+                pre_sl,
+                acc.session_cost_usd,
+                post_sl,
+                acc.estimated_turn_cost_usd(&req.model),
+                has_nonzero_tokens,
+            );
+            if let Some(cost) = resolved_session_cost_usd {
+                self.inner.record_session_cost(cost_lookup_sid, cost);
+            }
 
             // Append a summary result line to turn log for Live Log inspection compatibility.
             if let Some(fh) = log_fh.as_mut() {
@@ -4250,7 +4738,7 @@ impl ClaudePtyPool {
                         "cache_read_input_tokens": cache_read_tokens,
                         "output_tokens": output_tokens,
                     },
-                    "total_cost_usd": acc.session_cost_usd,
+                    "total_cost_usd": resolved_session_cost_usd,
                 })
                 .to_string();
                 let _ = writeln!(fh, "{summary_line}");
@@ -4275,7 +4763,7 @@ impl ClaudePtyPool {
                 cache_creation_tokens,
                 quota,
                 api_calls,
-                session_cost_usd: acc.session_cost_usd,
+                session_cost_usd: resolved_session_cost_usd,
             });
         }
     }
@@ -4557,7 +5045,7 @@ impl ClaudePtyPool {
             let idle_limit = Duration::from_secs_f64(CLAUDE_COMPACT_IDLE_TIMEOUT_SEC);
             let mut last_activity = Instant::now();
             let mut acc = JsonlTurnAccumulator::default();
-            let mut noop_emit = |_: &str, _: bool| {};
+            let mut noop_emit = |_: &str, _: bool, _: bool| {};
 
             let mut cancelled = false;
             let mut timed_out = false;
@@ -5595,7 +6083,7 @@ impl ClaudePtyPool {
         emit: &mut F,
         drain_duration: Duration,
     ) where
-        F: FnMut(&str, bool),
+        F: FnMut(&str, bool, bool),
     {
         let deadline = Instant::now() + drain_duration;
         loop {
@@ -5632,7 +6120,7 @@ impl ClaudePtyPool {
         emit: &mut F,
     ) -> bool
     where
-        F: FnMut(&str, bool),
+        F: FnMut(&str, bool, bool),
     {
         let mut poll_cancel_ack = |wait_ms: u64| -> Option<bool> {
             let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -5962,5 +6450,232 @@ impl crate::arbiter::ClaudeArbiterTransport for ClaudePtyArbiterTransport {
             }
             Ok(res.raw_text)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{parse_room_stream_line, RoomStreamChunk};
+
+    #[test]
+    fn jsonl_accumulator_logs_tool_use_once_and_buffers_null_stop_reason_narration() {
+        let mut acc = JsonlTurnAccumulator::default();
+        let mut logged: Vec<String> = Vec::new();
+        let mut forwarded: Vec<String> = Vec::new();
+
+        // 1. Split-line `stop_reason: null` text row followed by same-`msg_id` `tool_use` row:
+        //    Line 1 must be buffered, then retroactively flushed as `ThinkingDelta` (NEVER
+        //    forwarded as `AssistantBlockText`), and both lines must log ONCE each.
+        let line1 = json!({
+            "type": "assistant",
+            "sessionId": "sid-split",
+            "message": {
+                "id": "msg_split_1",
+                "model": "claude-opus-4-6",
+                "stop_reason": null,
+                "content": [{ "type": "text", "text": "Inspecting module before editing." }]
+            }
+        })
+        .to_string();
+        acc.process_line(&line1, "sid-split", |line, w, f| {
+            if w {
+                logged.push(line.to_string());
+            }
+            if f {
+                forwarded.push(line.to_string());
+            }
+        });
+        assert!(
+            logged.is_empty() && forwarded.is_empty(),
+            "stop_reason: null text-only row must be buffered until resolved"
+        );
+
+        let line2 = json!({
+            "type": "assistant",
+            "sessionId": "sid-split",
+            "message": {
+                "id": "msg_split_1",
+                "model": "claude-opus-4-6",
+                "stop_reason": "tool_use",
+                "content": [{ "type": "tool_use", "id": "toolu_only_1", "name": "Edit", "input": { "file_path": "lib.rs" } }]
+            }
+        })
+        .to_string();
+        acc.process_line(&line2, "sid-split", |line, w, f| {
+            if w {
+                logged.push(line.to_string());
+            }
+            if f {
+                forwarded.push(line.to_string());
+            }
+        });
+
+        // 2. Mixed `text + tool_use` on one line: raw line logs ONCE, filtered forwards ONCE.
+        let line3 = json!({
+            "type": "assistant",
+            "sessionId": "sid-split",
+            "message": {
+                "id": "msg_mixed_2",
+                "model": "claude-opus-4-6",
+                "stop_reason": "tool_use",
+                "content": [
+                    { "type": "text", "text": "Running cargo test:" },
+                    { "type": "tool_use", "id": "toolu_mixed_2", "name": "Bash", "input": { "command": "cargo test" } }
+                ]
+            }
+        })
+        .to_string();
+        acc.process_line(&line3, "sid-split", |line, w, f| {
+            if w {
+                logged.push(line.to_string());
+            }
+            if f {
+                forwarded.push(line.to_string());
+            }
+        });
+
+        // 3. Final `stop_reason: null` text-only message that ends cleanly on `flush_pending`:
+        let line4 = json!({
+            "type": "assistant",
+            "sessionId": "sid-split",
+            "message": {
+                "id": "msg_final_3",
+                "model": "claude-opus-4-6",
+                "stop_reason": null,
+                "content": [{ "type": "text", "text": "最终完成。" }]
+            }
+        })
+        .to_string();
+        acc.process_line(&line4, "sid-split", |line, w, f| {
+            if w {
+                logged.push(line.to_string());
+            }
+            if f {
+                forwarded.push(line.to_string());
+            }
+        });
+        acc.flush_pending(&mut |line: &str, w: bool, f: bool| {
+            if w {
+                logged.push(line.to_string());
+            }
+            if f {
+                forwarded.push(line.to_string());
+            }
+        });
+
+        assert_eq!(acc.final_response_text(), "最终完成。");
+
+        // `tool_use`-only line and mixed line must each appear EXACTLY ONCE in per-turn log.
+        assert_eq!(
+            logged.iter().filter(|l| l.contains("toolu_only_1")).count(),
+            1,
+            "tool_use-only JSONL line must be logged once, not twice: {logged:?}"
+        );
+        assert_eq!(
+            logged.iter().filter(|l| l.contains("toolu_mixed_2")).count(),
+            1,
+            "mixed text+tool_use JSONL line must be logged once, not twice: {logged:?}"
+        );
+        assert_eq!(
+            logged.iter().filter(|l| l.contains("Inspecting module before editing.")).count(),
+            2, // 1 raw assistant line + 1 synthesized thinking_delta stream_event
+            "buffered narration logs raw line once + thinking_delta event: {logged:?}"
+        );
+
+        let chunks: Vec<RoomStreamChunk> = forwarded
+            .iter()
+            .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
+            .collect();
+        assert!(
+            chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Inspecting module before editing."))),
+            "null stop_reason narration before tool_use must flush as ThinkingDelta: {chunks:?}"
+        );
+        assert!(
+            !chunks.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("Inspecting module before editing.") || t.contains("Running cargo test:"))),
+            "mid-turn narration must NEVER leak into live AssistantBlockText: {chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t == "最终完成。")),
+            "trailing null stop_reason final reply must flush as AssistantBlockText: {chunks:?}"
+        );
+
+        // 4. Verify `stop_reason: null` text row flushes as AssistantBlockText when `end_turn` or
+        //    next `msg_id` arrives!
+        let mut acc2 = JsonlTurnAccumulator::default();
+        let mut fwd2: Vec<String> = Vec::new();
+        let a1 = json!({
+            "type": "assistant",
+            "sessionId": "sid-2",
+            "message": { "id": "m1", "stop_reason": null, "content": [{ "type": "text", "text": "Part A" }] }
+        })
+        .to_string();
+        let a2 = json!({
+            "type": "assistant",
+            "sessionId": "sid-2",
+            "message": { "id": "m1", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Part B" }] }
+        })
+        .to_string();
+        acc2.process_line(&a1, "sid-2", |line, _w, f| {
+            if f {
+                fwd2.push(line.to_string());
+            }
+        });
+        assert!(fwd2.is_empty());
+        acc2.process_line(&a2, "sid-2", |line, _w, f| {
+            if f {
+                fwd2.push(line.to_string());
+            }
+        });
+        let c2: Vec<RoomStreamChunk> = fwd2
+            .iter()
+            .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
+            .collect();
+        assert!(c2.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t == "Part A")));
+        assert!(c2.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t == "Part B")));
+    }
+
+    #[test]
+    fn resolve_monotonic_session_cost_and_pricing_edge_cases() {
+        // Pricing: Opus 4 (20250514) = $15/$75; Opus 4.5 = $5/$25; Claude 3 Haiku = $0.25/$1.25.
+        let opus4 = estimate_claude_tokens_cost_usd("claude-opus-4-20250514", 1_000_000, 0, 0, 0, 1_000_000).unwrap();
+        assert!((opus4 - 90.0).abs() < 1e-6, "opus-4-20250514 must be $15+$75=$90, got {opus4}");
+        let opus4_bare = estimate_claude_tokens_cost_usd("claude-opus-4", 1_000_000, 0, 0, 0, 1_000_000).unwrap();
+        assert!((opus4_bare - 90.0).abs() < 1e-6, "claude-opus-4 must be $90, got {opus4_bare}");
+        let opus45 = estimate_claude_tokens_cost_usd("claude-opus-4-5-20251101", 1_000_000, 0, 0, 0, 1_000_000).unwrap();
+        assert!((opus45 - 30.0).abs() < 1e-6, "opus-4-5 must be $5+$25=$30, got {opus45}");
+        let haiku3 = estimate_claude_tokens_cost_usd("claude-3-haiku-20240307", 1_000_000, 0, 0, 0, 1_000_000).unwrap();
+        assert!((haiku3 - 1.50).abs() < 1e-6, "claude-3-haiku must be $0.25+$1.25=$1.50, got {haiku3}");
+        let haiku35 = estimate_claude_tokens_cost_usd("claude-3-5-haiku-20241022", 1_000_000, 0, 0, 0, 1_000_000).unwrap();
+        assert!((haiku35 - 4.80).abs() < 1e-6, "claude-3-5-haiku must be $0.80+$4=$4.80, got {haiku35}");
+        let haiku45 = estimate_claude_tokens_cost_usd("claude-haiku-4-5-20251001", 1_000_000, 0, 0, 0, 1_000_000).unwrap();
+        assert!((haiku45 - 6.00).abs() < 1e-6, "claude-haiku-4-5 must be $1+$5=$6, got {haiku45}");
+
+        // Monotonic cumulative cost resolution:
+        // 1. Stale statusLine (`post == pre == 30.77`) on non-zero-token turn -> `30.77 + 1.70 = 32.47` (not $0 delta, not $1.70!).
+        assert_eq!(
+            resolve_monotonic_session_cost_usd(Some(30.77), Some(30.77), None, Some(30.77), Some(1.70), true),
+            Some(32.47)
+        );
+        // 2. Absent statusLine after prior $30.77 -> `30.77 + 1.70 = 32.47` (never drops to $1.70).
+        assert_eq!(
+            resolve_monotonic_session_cost_usd(Some(30.77), None, None, None, Some(1.70), true),
+            Some(32.47)
+        );
+        // 3. Fresh statusLine (`post > pre`) wins over estimate, floored at prior.
+        assert_eq!(
+            resolve_monotonic_session_cost_usd(Some(30.77), Some(30.77), None, Some(33.10), Some(1.70), true),
+            Some(33.10)
+        );
+        // 4. Fresh `cost-state` wins over statusLine and estimate, floored at prior.
+        assert_eq!(
+            resolve_monotonic_session_cost_usd(Some(30.77), Some(30.77), Some(34.25), Some(33.10), Some(1.70), true),
+            Some(34.25)
+        );
+        // 5. Zero-token turn keeps baseline unchanged without inventing cost.
+        assert_eq!(
+            resolve_monotonic_session_cost_usd(Some(30.77), Some(30.77), None, Some(30.77), None, false),
+            Some(30.77)
+        );
     }
 }

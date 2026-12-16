@@ -460,11 +460,10 @@ impl AgyRunner {
         let mut observed_conv_id: Option<String> = None;
         let mut response_text = String::new();
         let mut deltas: Vec<String> = Vec::new();
-        let mut input_tokens: i64 = 0;
-        let mut cache_read_tokens: i64 = 0;
-        let mut output_tokens: i64 = 0;
+        let mut per_step_usage: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        let mut anon_step_usage_seq: usize = 0;
+        let mut fallback_result_usage: Option<(i64, i64, i64, u64)> = None;
         let mut last_step_context_tokens: Option<u64> = None;
-        let mut last_turn_context_tokens: Option<u64> = None;
         let mut status_str = String::new();
         let mut error_msg = String::new();
 
@@ -501,9 +500,11 @@ impl AgyRunner {
                                 }
                             }
                         }
-                        // Each `step_update.usage` holds that single model call's actual context
-                        // window (`input_tokens + cache_read_tokens`), whereas `result.usage`
-                        // sums across all tool steps. Track the final step for context gauges.
+                        // Each `step_update.usage` holds that single model call's actual per-step
+                        // tokens (`input_tokens` uncached + `cache_read_tokens` + `output_tokens`),
+                        // whereas `result.usage` is cumulative across the entire resumed session.
+                        // Deduplicate by `step_index` and sum across the turn so per-turn usage and
+                        // `api_calls` stay exact without O(N^2) cumulative inflation.
                         if let Some(usage) = su.get("usage").and_then(Value::as_object) {
                             let inp = usage
                                 .get("input_tokens")
@@ -515,6 +516,24 @@ impl AgyRunner {
                                 .and_then(Value::as_i64)
                                 .unwrap_or(0)
                                 .max(0);
+                            let out = usage
+                                .get("output_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            if inp + cr + out > 0 {
+                                let key = match su.get("step_index").and_then(Value::as_i64) {
+                                    Some(idx) => format!("step:{idx}"),
+                                    None => {
+                                        anon_step_usage_seq += 1;
+                                        format!("anon:{anon_step_usage_seq}")
+                                    }
+                                };
+                                let entry = per_step_usage.entry(key).or_insert((0, 0, 0));
+                                entry.0 = entry.0.max(inp);
+                                entry.1 = entry.1.max(cr);
+                                entry.2 = entry.2.max(out);
+                            }
                             let step_ctx = (inp + cr) as u64;
                             if step_ctx > 0 {
                                 last_step_context_tokens = Some(step_ctx);
@@ -558,11 +577,9 @@ impl AgyRunner {
                                 .and_then(Value::as_i64)
                                 .unwrap_or(0)
                                 .max(0);
+                            // Fallback only when zero `step_update.usage` events were seen.
                             // When `input_tokens >= cache_read_tokens`, `cache_read_tokens`
                             // is a subset of `input_tokens` (matching Gemini/OpenAI accounting).
-                            // Store uncached input in `input_tokens` so downstream
-                            // `input_tokens + cache_read_tokens` equals `ctx_total` without
-                            // double-counting.
                             let (uncached_inp, ctx_total) = if inp > 0 {
                                 if inp >= cr {
                                     (inp - cr, inp as u64)
@@ -574,20 +591,37 @@ impl AgyRunner {
                             } else {
                                 (0, 0)
                             };
-                            input_tokens = uncached_inp;
-                            cache_read_tokens = cr;
-                            output_tokens = out;
-                            if let Some(step_ctx) = last_step_context_tokens {
-                                last_turn_context_tokens = Some(step_ctx);
-                            } else if ctx_total > 0 {
-                                last_turn_context_tokens = Some(ctx_total);
-                            }
+                            fallback_result_usage = Some((uncached_inp, cr, out, ctx_total));
                         }
                     }
                 }
                 _ => {}
             }
         }
+
+        let (input_tokens, cache_read_tokens, output_tokens, last_turn_context_tokens, api_calls) =
+            if !per_step_usage.is_empty() {
+                let mut inp_sum: i64 = 0;
+                let mut cr_sum: i64 = 0;
+                let mut out_sum: i64 = 0;
+                for (inp, cr, out) in per_step_usage.values() {
+                    inp_sum = inp_sum.saturating_add(*inp);
+                    cr_sum = cr_sum.saturating_add(*cr);
+                    out_sum = out_sum.saturating_add(*out);
+                }
+                let calls = per_step_usage.len().min(u32::MAX as usize) as u32;
+                let ctx = last_step_context_tokens.or_else(|| {
+                    fallback_result_usage
+                        .map(|(_, _, _, ctx_total)| ctx_total)
+                        .filter(|&c| c > 0)
+                });
+                (inp_sum, cr_sum, out_sum, ctx, Some(calls))
+            } else if let Some((uncached_inp, cr, out, ctx_total)) = fallback_result_usage {
+                let ctx = last_step_context_tokens.or((ctx_total > 0).then_some(ctx_total));
+                (uncached_inp, cr, out, ctx, None)
+            } else {
+                (0, 0, 0, last_step_context_tokens, None)
+            };
 
         let raw_text = if !response_text.is_empty() {
             response_text.trim().to_string()
@@ -667,12 +701,109 @@ impl AgyRunner {
                 last_turn_context_tokens,
                 cache_creation_tokens: None,
                 quota: None,
-                api_calls: None,
+                api_calls,
                 session_cost_usd: None,
             },
             observed_conv_id,
         )
     }
+}
+
+/// Observed Antigravity native `checkpoint` context compaction transition within a single turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyCheckpointCompaction {
+    pub pre_tokens: u64,
+    pub post_tokens: u64,
+    pub duration_sec: f64,
+}
+
+/// Stateful line-by-line detector for Antigravity native `checkpoint` compaction transitions.
+/// Tracks `step_update.usage` context occupancy across a `checkpoint` step and emits an
+/// [`AgyCheckpointCompaction`] once the subsequent model call reflects a meaningful drop.
+#[derive(Debug, Default)]
+pub struct AgyCheckpointTracker {
+    last_ctx: Option<u64>,
+    pending_checkpoint: Option<(u64, f64)>,
+}
+
+impl AgyCheckpointTracker {
+    pub fn observe_line(&mut self, raw_line: &str) -> Option<AgyCheckpointCompaction> {
+        let s = raw_line.trim();
+        if !s.starts_with('{') {
+            return None;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(s) else {
+            return None;
+        };
+        let obj = val.as_object()?;
+        if obj.get("event").and_then(Value::as_str) != Some("step_update") {
+            return None;
+        }
+        let su = obj.get("step_update").and_then(Value::as_object)?;
+        let st = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+        let step_ctx = su
+            .get("usage")
+            .and_then(Value::as_object)
+            .map(|usage| {
+                let inp = usage
+                    .get("input_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let cr = usage
+                    .get("cache_read_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                inp.saturating_add(cr)
+            })
+            .filter(|&c| c > 0);
+
+        if st.eq_ignore_ascii_case("checkpoint") {
+            let pre = step_ctx.unwrap_or(0).max(self.last_ctx.unwrap_or(0));
+            let dur = su
+                .get("duration_seconds")
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .unwrap_or(0.0);
+            let (prev_pre, prev_dur) = self.pending_checkpoint.unwrap_or((0, 0.0));
+            self.pending_checkpoint = Some((pre.max(prev_pre), dur.max(prev_dur)));
+            if let Some(c) = step_ctx {
+                self.last_ctx = Some(c);
+            }
+            return None;
+        }
+
+        if let Some(ctx) = step_ctx {
+            self.last_ctx = Some(ctx);
+            if let Some((pre_tokens, duration_sec)) = self.pending_checkpoint.take() {
+                let freed = pre_tokens.saturating_sub(ctx);
+                if pre_tokens > 0
+                    && ctx < pre_tokens
+                    && (ctx.saturating_mul(10) <= pre_tokens.saturating_mul(8) || freed >= 10_000)
+                {
+                    return Some(AgyCheckpointCompaction {
+                        pre_tokens,
+                        post_tokens: ctx,
+                        duration_sec,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Scan Agy `stream-json` stdout lines for native `checkpoint` compaction transitions.
+pub fn detect_agy_checkpoint_compactions(lines: &[String]) -> Vec<AgyCheckpointCompaction> {
+    let mut tracker = AgyCheckpointTracker::default();
+    let mut out = Vec::new();
+    for line in lines {
+        if let Some(comp) = tracker.observe_line(line) {
+            out.push(comp);
+        }
+    }
+    out
 }
 
 pub(crate) fn run_agy_helper_bounded(

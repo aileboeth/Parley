@@ -1598,6 +1598,7 @@ async fn delegate_acquires_claude_semaphore_before_slot_lock_and_headless_api_ke
                 observed_at: now_secs,
             }),
             seven_day: None,
+            ..Default::default()
         },
     )
     .unwrap();

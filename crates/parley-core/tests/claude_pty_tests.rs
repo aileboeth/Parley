@@ -782,6 +782,177 @@ function handleSubmittedInput(rawTyped, pastes) {
     return;
   }
 
+  if (effectivePrompt.includes('SCENARIO:MID_TURN_NARRATION_AND_COST_FALLBACK')) {
+    const withStatusLineCost = effectivePrompt.includes('WITH_STATUSLINE_COST');
+    // Step 1: tool_use iteration with intermediate English narration + Edit tool call.
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: 'claude-opus-5-5',
+        stop_reason: 'tool_use',
+        content: [{ type: 'text', text: 'Now writing the cell system.' }],
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 2000,
+          cache_creation: { ephemeral_1h_input_tokens: 2000 },
+          cache_read_input_tokens: 50000,
+          output_tokens: 400,
+        },
+      },
+    });
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: 'claude-opus-5-5',
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: 'toolu_edit_1', name: 'Edit', input: { file_path: 'Main.java' } }],
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 2000,
+          cache_creation: { ephemeral_1h_input_tokens: 2000 },
+          cache_read_input_tokens: 50000,
+          output_tokens: 600,
+        },
+      },
+    });
+    appendJsonl({
+      type: 'user',
+      sessionId,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_edit_1', content: 'ok' }],
+      },
+    });
+    // Step 2: mixed text + tool_use on the same line (no cost-state written!).
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: `${msgA}_2`,
+        model: 'claude-opus-5-5',
+        stop_reason: 'tool_use',
+        content: [
+          { type: 'text', text: 'Compiling:' },
+          { type: 'tool_use', id: 'toolu_bash_2', name: 'Bash', input: { command: 'gradle build' } },
+        ],
+        usage: {
+          input_tokens: 500,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 52000,
+          output_tokens: 200,
+        },
+      },
+    });
+    appendJsonl({
+      type: 'user',
+      sessionId,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_bash_2', content: 'BUILD SUCCESSFUL' }],
+      },
+    });
+    // Step 3: final end_turn Chinese reply.
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgB,
+        model: 'claude-opus-5-5',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Java 这边做完了：功能已验收通过。' }],
+        usage: {
+          input_tokens: 500,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 53000,
+          output_tokens: 1200,
+        },
+      },
+    });
+    if (withStatusLineCost) {
+      const settings = loadSettings();
+      const sl = settings && settings.statusLine;
+      if (sl && sl.type === 'command' && sl.command) {
+        runCommandHook(sl.command, {
+          session_id: sessionId,
+          cost: { total_cost_usd: 3.4567 },
+          rate_limits: { five_hour: { used_percentage: 40.0, resets_at: windowResetSec } },
+        });
+      }
+    }
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:TOOL_USE_ONLY_TEXT_FALLBACK')) {
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: 'claude-opus-5-5',
+        stop_reason: 'tool_use',
+        content: [{ type: 'text', text: 'Partial progress before ending.' }],
+        usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 50 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:SPLIT_NULL_STOP_REASON_TOOL_USE')) {
+    // Line 1: `stop_reason: null` text narration sharing `msgA` with the next `tool_use` row.
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: 'claude-opus-5-5',
+        stop_reason: null,
+        content: [{ type: 'text', text: 'Null-stop narration before tool call.' }],
+        usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 10000, output_tokens: 100 },
+      },
+    });
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgA,
+        model: 'claude-opus-5-5',
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: 'toolu_null_split_1', name: 'Read', input: { file_path: 'README.md' } }],
+        usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 10000, output_tokens: 150 },
+      },
+    });
+    appendJsonl({
+      type: 'user',
+      sessionId,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_null_split_1', content: 'ok' }],
+      },
+    });
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: {
+        id: msgB,
+        model: 'claude-opus-5-5',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: '读取完成，结论如下。' }],
+        usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 10000, output_tokens: 300 },
+      },
+    });
+    invokeStopHook();
+    process.stdout.write('\r\n❯ ');
+    return;
+  }
+
   if (effectivePrompt.includes('SCENARIO:STREAM_SPLIT_AND_ACCOUNTING')) {
     // Block 1 of msgA: thinking
     appendJsonl({
@@ -3964,4 +4135,180 @@ async fn claude_pty_arbiter_transport_caps_startup_timeout_and_skips_graceful_ca
     );
     std::fs::remove_dir_all(&scratch_boot).expect("scratch_boot removable after timeout");
     transport_b.shutdown();
+}
+
+#[test]
+fn pty_mid_turn_tool_use_narration_excluded_and_cost_telemetry_populated() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("workspace_narration");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mock_cmd = write_mock_cli(tmp.path());
+    let cfg = make_pty_config(tmp.path());
+
+    let runner = ClaudeRunner::with_pty_options(
+        cfg.clone(),
+        ClaudePtyPoolOptions {
+            binary_override: Some(mock_cmd),
+            startup_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    );
+
+    // 1. Multi-step tool_use turn without `cost-state` or `statusLine` cost:
+    //    - `raw_text` must contain ONLY the final non-`tool_use` Chinese reply.
+    //    - Intermediate English narration lines route to `ThinkingDelta` (NOT `AssistantBlockText`).
+    //    - `session_cost_usd` falls back to accurate token-based USD estimate (never `None`).
+    let streamed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = streamed.clone();
+    let mut req1 = make_turn_req(
+        &workspace,
+        tmp.path().join("narration_est.jsonl"),
+        "",
+        "SCENARIO:MID_TURN_NARRATION_AND_COST_FALLBACK",
+    );
+    req1.on_stdout_line = Some(Arc::new(move |_, line| {
+        cap.lock().unwrap().push(line.to_string());
+    }));
+    let res1 = runner.run_turn(&req1).unwrap();
+    assert!(res1.ok, "narration turn failed: {}", res1.error);
+    assert_eq!(res1.raw_text, "Java 这边做完了：功能已验收通过。");
+    assert!(
+        !res1.raw_text.contains("Now writing") && !res1.raw_text.contains("Compiling:"),
+        "mid-turn tool_use narration must not leak into final raw_text: {}",
+        res1.raw_text
+    );
+    let est_cost = res1
+        .session_cost_usd
+        .expect("token-based fallback cost must populate session_cost_usd when cost-state absent");
+    assert!(est_cost > 0.05 && est_cost < 1.0, "unexpected estimated cost: {est_cost}");
+
+    let chunks: Vec<RoomStreamChunk> = streamed
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
+        .collect();
+    assert!(
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Now writing"))),
+        "mid-turn narration must stream as ThinkingDelta: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Compiling:"))),
+        "mixed text+tool_use narration must stream as ThinkingDelta: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::Step { kind, label, .. } if kind == "tool" && label == "Edit")),
+        "Edit tool step must still stream"
+    );
+    assert!(
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::Step { kind, label, .. } if kind == "tool" && label == "Bash")),
+        "Bash tool step from mixed line must still stream"
+    );
+    assert!(
+        !chunks.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("Now writing") || t.contains("Compiling:"))),
+        "mid-turn narration must NOT stream as AssistantBlockText: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("Java 这边做完了"))),
+        "final end_turn Chinese reply must stream as AssistantBlockText"
+    );
+    // Verify per-turn JSONL log writes `tool_use`-only and mixed lines ONCE (no 2x bloat).
+    let log1_text = std::fs::read_to_string(tmp.path().join("narration_est.jsonl")).unwrap();
+    let edit_log_count = log1_text
+        .lines()
+        .filter(|l| l.contains("toolu_edit_1") && l.contains("\"type\":\"assistant\""))
+        .count();
+    let bash_log_count = log1_text
+        .lines()
+        .filter(|l| l.contains("toolu_bash_2") && l.contains("\"type\":\"assistant\""))
+        .count();
+    assert_eq!(edit_log_count, 1, "tool_use-only assistant line must be logged once: {log1_text}");
+    assert_eq!(bash_log_count, 1, "mixed text+tool_use assistant line must be logged once: {log1_text}");
+
+    // 2. When `statusLine` writes `cost.total_cost_usd` (without JSONL `cost-state`),
+    //    `session_cost_usd` reads Claude Code's authoritative statusLine cost (`3.4567`).
+    let req2 = make_turn_req(
+        &workspace,
+        tmp.path().join("narration_statusline_cost.jsonl"),
+        &res1.session_id,
+        "SCENARIO:MID_TURN_NARRATION_AND_COST_FALLBACK WITH_STATUSLINE_COST",
+    );
+    let res2 = runner.run_turn(&req2).unwrap();
+    assert!(res2.ok, "statusLine cost turn failed: {}", res2.error);
+    assert_eq!(res2.session_cost_usd, Some(3.4567));
+    assert_eq!(res2.raw_text, "Java 这边做完了：功能已验收通过。");
+
+    // 3. Fallback when a turn only emitted `tool_use`-iteration text and no final text block:
+    //    `raw_text` falls back cleanly to joined `assistant_texts` instead of empty string,
+    //    AND because `statusLine` did NOT advance past `3.4567` on this non-zero-token resumed
+    //    turn, `session_cost_usd` accumulates monotonically (`> 3.4567`, never `$0` delta or drop!).
+    let req3 = make_turn_req(
+        &workspace,
+        tmp.path().join("tool_use_only_fallback.jsonl"),
+        &res1.session_id,
+        "SCENARIO:TOOL_USE_ONLY_TEXT_FALLBACK",
+    );
+    let res3 = runner.run_turn(&req3).unwrap();
+    assert!(res3.ok);
+    assert_eq!(res3.raw_text, "Partial progress before ending.");
+    let cost3 = res3
+        .session_cost_usd
+        .expect("resumed turn with stale statusLine must keep monotonic cumulative cost");
+    assert!(
+        cost3 > 3.4567,
+        "stale statusLine on non-zero-token resumed turn must accumulate (> 3.4567), got {cost3}"
+    );
+
+    // 4. Split-line `stop_reason: null` text preceding same-`msg_id` `tool_use`:
+    //    Buffered narration must flush as `ThinkingDelta` (never `AssistantBlockText`),
+    //    and `toolu_null_split_1` must log ONCE.
+    let streamed4: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap4 = streamed4.clone();
+    let log4_path = tmp.path().join("split_null_stop.jsonl");
+    let mut req4 = make_turn_req(
+        &workspace,
+        log4_path.clone(),
+        &res1.session_id,
+        "SCENARIO:SPLIT_NULL_STOP_REASON_TOOL_USE",
+    );
+    req4.on_stdout_line = Some(Arc::new(move |_, line| {
+        cap4.lock().unwrap().push(line.to_string());
+    }));
+    let res4 = runner.run_turn(&req4).unwrap();
+    assert!(res4.ok, "split null stop_reason turn failed: {}", res4.error);
+    assert_eq!(res4.raw_text, "读取完成，结论如下。");
+    assert!(
+        res4.session_cost_usd.unwrap_or(0.0) > cost3,
+        "resumed turn 4 cost must increase monotonically above turn 3 ({cost3}): {:?}",
+        res4.session_cost_usd
+    );
+    let chunks4: Vec<RoomStreamChunk> = streamed4
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
+        .collect();
+    assert!(
+        chunks4.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Null-stop narration"))),
+        "buffered stop_reason:null narration must flush as ThinkingDelta: {chunks4:?}"
+    );
+    assert!(
+        !chunks4.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("Null-stop narration"))),
+        "buffered stop_reason:null narration must NEVER leak to AssistantBlockText: {chunks4:?}"
+    );
+    assert!(
+        chunks4.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("读取完成，结论如下。"))),
+        "final end_turn text must still stream as AssistantBlockText: {chunks4:?}"
+    );
+    let log4_text = std::fs::read_to_string(&log4_path).unwrap();
+    assert_eq!(
+        log4_text
+            .lines()
+            .filter(|l| l.contains("toolu_null_split_1") && l.contains("\"type\":\"assistant\""))
+            .count(),
+        1,
+        "split tool_use line must log once"
+    );
+
+    runner.shutdown();
 }

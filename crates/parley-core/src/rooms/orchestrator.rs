@@ -1601,19 +1601,38 @@ impl Drop for MemberRunGuard {
     }
 }
 
-fn truncate_arbiter_excerpt(s: &str, max_chars: usize) -> String {
+fn truncate_arbiter_excerpt_head_tail(
+    s: &str,
+    head_chars: usize,
+    tail_chars: usize,
+) -> String {
     let trimmed = s.trim();
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in trimmed.chars() {
-        if count >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-        count += 1;
+    let total = trimmed.chars().count();
+    let budget = head_chars.saturating_add(tail_chars);
+    if total <= budget || budget == 0 {
+        return trimmed.to_string();
     }
-    out
+    if tail_chars == 0 {
+        let mut out: String = trimmed.chars().take(head_chars).collect();
+        out.push('…');
+        return out;
+    }
+    let head: String = trimmed.chars().take(head_chars).collect();
+    let tail: String = trimmed
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    format!("{}\n…\n{}", head.trim_end(), tail.trim_start())
+}
+
+fn truncate_arbiter_excerpt(s: &str, max_chars: usize) -> String {
+    if max_chars <= 40 {
+        return truncate_arbiter_excerpt_head_tail(s, max_chars, 0);
+    }
+    // Preserve opening summary (40%) AND trailing @mentions / contract questions / choices (60%).
+    let head = (max_chars * 2) / 5;
+    let tail = max_chars.saturating_sub(head);
+    truncate_arbiter_excerpt_head_tail(s, head, tail)
 }
 
 /// Conservative detector for explicit user-blocking replies (in addition to `contains_choice_block`)
@@ -3442,6 +3461,54 @@ impl ParleyEngine {
             .clone()
     }
 
+    fn supersede_auto_chat_round(&self, room_id: &str, ctrl: &RoomControl) {
+        if ctrl.auto_chat_round.swap(0, Ordering::SeqCst) > 0 {
+            self.inner.events.emit(
+                "room.auto_chat.state",
+                json!({
+                    "room_id": room_id,
+                    "active": false,
+                    "round": 0,
+                    "reason": "superseded",
+                }),
+                room_id,
+            );
+        }
+    }
+
+    fn cancel_aborted_placeholders(
+        &self,
+        room_id: &str,
+        ctrl: &RoomControl,
+        pairs: &[(Vendor, i64)],
+    ) {
+        for &(v, mid) in pairs {
+            let flag = ctrl.get_or_register_cancel(mid, v);
+            flag.store(true, Ordering::SeqCst);
+            ctrl.unregister_cancel(mid);
+            if let Ok(finished) = self.inner.storage.finish_room_message(
+                mid,
+                &RoomMessageFinish {
+                    status: RoomMessageStatus::Cancelled,
+                    content_md: String::new(),
+                    mentions: Vec::new(),
+                    attachment: None,
+                    duration_sec: 0.0,
+                    input_tokens: 0,
+                    cache_read_tokens: 0,
+                    output_tokens: 0,
+                    error: "Cancelled".to_string(),
+                },
+            ) {
+                self.inner.events.emit(
+                    "room.message.finished",
+                    json!({ "room_id": room_id, "message": finished }),
+                    room_id,
+                );
+            }
+        }
+    }
+
     pub(crate) fn resource_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self
             .inner
@@ -4269,13 +4336,11 @@ impl ParleyEngine {
         if self.inner.storage.get_room(&room_id)?.is_none() {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         }
-        // Deleting / rewinding messages also takes back the relay that the pause was holding.
-        self.clear_quota_pause(&room_id);
-        self.clear_auto_relay_cap_pause(&room_id);
 
-        // Fast fail if any member or arbiter routing in this room is actively running, then acquire
-        // per-member locks in canonical `Vendor::ALL` order via `try_lock_owned` so no concurrent
-        // turn can start or overwrite a reset native session while we delete messages.
+        // Fast fail if any member, arbiter routing, or handoff/orchestration in this room is
+        // actively running, then acquire per-member locks in canonical `Vendor::ALL` order via
+        // `try_lock_owned` so no concurrent turn can start or overwrite a reset native session
+        // while we delete messages.
         if ctrl.has_active_entry_route() {
             return Err(ParleyError::InvalidInput(
                 "Cannot delete messages while the arbiter is planning a turn in this room; stop it first."
@@ -4301,6 +4366,12 @@ impl ParleyEngine {
                 }
             }
         }
+        if ctrl.is_busy() {
+            return Err(ParleyError::InvalidInput(
+                "Cannot delete messages while this room is still running or deciding the next handoff; stop it first."
+                    .to_string(),
+            ));
+        }
         let _member_guards = member_guards;
 
         if ctrl.is_deleting() {
@@ -4311,6 +4382,9 @@ impl ParleyEngine {
         if self.inner.storage.get_room(&room_id)?.is_none() {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         }
+        // Deleting / rewinding messages also takes back the relay that the pause was holding.
+        self.clear_quota_pause(&room_id);
+        self.clear_auto_relay_cap_pause(&room_id);
         let Some(target) = self.inner.storage.get_room_message(req.msg_id)? else {
             return Err(ParleyError::NotFound(format!(
                 "Message `{}` not found",
@@ -4685,6 +4759,7 @@ impl ParleyEngine {
             return;
         };
         let iso = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let prev_ctx = member.last_turn_context_tokens;
         member.last_active_at = Some(iso.clone());
         member.last_turn_context_tokens = post_tokens;
         let _ = self.inner.storage.update_room_member(
@@ -4692,9 +4767,24 @@ impl ParleyEngine {
             Vendor::Claude,
             &RoomMemberUpdateFields {
                 last_turn_context_tokens: Some(post_tokens),
-                last_active_at: Some(iso),
+                last_active_at: Some(iso.clone()),
                 ..Default::default()
             },
+        );
+        crate::usage_log::append_usage_event(
+            cfg,
+            "compaction",
+            json!({
+                "room_id": room_id,
+                "vendor": "claude",
+                "trigger": "native_idle",
+                "mode": "native",
+                "context_before": prev_ctx,
+                "context_after": post_tokens,
+                "freed_tokens": prev_ctx.saturating_sub(post_tokens),
+                "session_id": member.native_session_id,
+                "boundary_at": iso,
+            }),
         );
     }
 
@@ -5533,10 +5623,38 @@ impl ParleyEngine {
             .collect()
     }
 
+    fn arbiter_backend_label_from_cfg(&self) -> String {
+        let arb_cfg = self.config_snapshot().arbiter.sanitized();
+        match arb_cfg.mode {
+            crate::config::ArbiterMode::Off => "off".to_string(),
+            crate::config::ArbiterMode::Cli => {
+                if arb_cfg.cli.model.trim().is_empty() {
+                    format!("cli:{}", arb_cfg.cli.vendor.as_str())
+                } else {
+                    format!(
+                        "cli:{}:{}",
+                        arb_cfg.cli.vendor.as_str(),
+                        arb_cfg.cli.model.trim()
+                    )
+                }
+            }
+            crate::config::ArbiterMode::Api => {
+                let m = if arb_cfg.api.model.trim().is_empty() {
+                    arb_cfg.api.provider.default_model()
+                } else {
+                    arb_cfg.api.model.trim()
+                };
+                format!("api:{}:{}", arb_cfg.api.provider.as_str(), m)
+            }
+        }
+    }
+
     fn build_recent_message_summaries(
         &self,
         msgs: &[RoomMessageRecord],
         enabled: &[Vendor],
+        head_chars: usize,
+        tail_chars: usize,
     ) -> Vec<RecentMessageSummary> {
         msgs.iter()
             .filter(|m| {
@@ -5556,7 +5674,11 @@ impl ParleyEngine {
                     sender: m.sender.as_str().to_string(),
                     mode: m.mode,
                     status: m.status,
-                    content_excerpt: truncate_arbiter_excerpt(&m.content_md, 300),
+                    content_excerpt: truncate_arbiter_excerpt_head_tail(
+                        &m.content_md,
+                        head_chars,
+                        tail_chars,
+                    ),
                     mentions,
                     has_choice_block: contains_choice_block(&m.content_md),
                     changed_files: m
@@ -5693,29 +5815,7 @@ impl ParleyEngine {
 
             let route_cancel = ctrl.register_entry_route(user_msg.msg_id);
             ctrl.active_orchestrations.fetch_add(1, Ordering::SeqCst);
-            let arb_cfg = self.config_snapshot().arbiter.sanitized();
-            let routing_backend = match arb_cfg.mode {
-                crate::config::ArbiterMode::Off => "off".to_string(),
-                crate::config::ArbiterMode::Cli => {
-                    if arb_cfg.cli.model.trim().is_empty() {
-                        format!("cli:{}", arb_cfg.cli.vendor.as_str())
-                    } else {
-                        format!(
-                            "cli:{}:{}",
-                            arb_cfg.cli.vendor.as_str(),
-                            arb_cfg.cli.model.trim()
-                        )
-                    }
-                }
-                crate::config::ArbiterMode::Api => {
-                    let m = if arb_cfg.api.model.trim().is_empty() {
-                        arb_cfg.api.provider.default_model()
-                    } else {
-                        arb_cfg.api.model.trim()
-                    };
-                    format!("api:{}:{}", arb_cfg.api.provider.as_str(), m)
-                }
-            };
+            let routing_backend = self.arbiter_backend_label_from_cfg();
             self.inner.events.emit(
                 "room.arbiter.decision",
                 json!({
@@ -5785,7 +5885,7 @@ impl ParleyEngine {
 
         // Interrupt any queued auto-chat rounds from prior turns without killing an in-flight reply.
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        ctrl.auto_chat_round.store(0, Ordering::SeqCst);
+        self.supersede_auto_chat_round(&room_id, &ctrl);
 
         // 1. Persist user message.
         let user_msg = self.inner.storage.insert_room_message(&NewRoomMessage {
@@ -5828,7 +5928,8 @@ impl ParleyEngine {
 
         // 2. Create queued placeholder messages for every target vendor so UI shows them immediately,
         //    and pre-register cancel handles before `tokio::spawn` so instant Stop never races.
-        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 300);
+        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 420);
+        let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         let mut triggered_messages = Vec::new();
         for vendor in &targets {
             let placeholder = self.inner.storage.insert_room_message(&NewRoomMessage {
@@ -5883,6 +5984,7 @@ impl ParleyEngine {
                 files_bg,
                 timeout_bg,
                 false,
+                user_requested_readonly,
             )
             .await;
         });
@@ -6036,7 +6138,8 @@ impl ParleyEngine {
             .into_iter()
             .filter(|m| m.msg_id != user_msg.msg_id)
             .collect();
-        let recent_messages = self.build_recent_message_summaries(&recent_raw, &enabled_members);
+        let recent_messages =
+            self.build_recent_message_summaries(&recent_raw, &enabled_members, 180, 240);
         let has_repo = !room.repo_path.trim().is_empty();
         let is_git = if has_repo {
             fast_git_workspace_status(Path::new(&room.repo_path)).0
@@ -6088,6 +6191,23 @@ impl ParleyEngine {
         let meta = outcome.meta;
         let allow_write = decision.allows_write();
         let eff_collab = decision.effective_collab_mode();
+        crate::usage_log::append_usage_event(
+            &self.config_snapshot(),
+            "arbiter",
+            json!({
+                "phase": "entry",
+                "room_id": room_id,
+                "user_msg_id": user_msg.msg_id,
+                "backend_label": meta.backend_label,
+                "latency_ms": meta.latency_ms,
+                "used_fallback": meta.used_fallback,
+                "action": decision.action.as_str(),
+                "decision": decision.action.as_str(),
+                "allow_write": allow_write,
+                "targets": decision.targets.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+                "error": meta.error,
+            }),
+        );
 
         // Enforce non-empty `explicit_targets` as a HARD constraint so arbiter can never silently
         // override user `@mention` or `req.targets` (e.g. UI `ask_member`).
@@ -6193,7 +6313,7 @@ impl ParleyEngine {
         // 4. Bump generation (stopping stale prior auto-chat rounds without killing kept turns),
         //    emit `phase: "entry"`, create queued placeholders, and hand off to orchestration.
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        ctrl.auto_chat_round.store(0, Ordering::SeqCst);
+        self.supersede_auto_chat_round(&room_id, &ctrl);
 
         let target_labels = targets
             .iter()
@@ -6227,6 +6347,7 @@ impl ParleyEngine {
         let ev_payload = json!({
             "room_id": room_id,
             "phase": "entry",
+            "active": false,
             "user_msg_id": user_msg.msg_id,
             "summary": summary,
             "reason": decision.reason,
@@ -6282,7 +6403,8 @@ impl ParleyEngine {
             return;
         }
 
-        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 300);
+        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 420);
+        let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         // Transfer the `active_orchestrations` count to `run_room_orchestration`.
         orch_guard.armed = false;
         self.run_room_orchestration(
@@ -6301,6 +6423,7 @@ impl ParleyEngine {
             focus_files,
             timeout_sec,
             true,
+            user_requested_readonly,
         )
         .await;
     }
@@ -6433,7 +6556,7 @@ impl ParleyEngine {
             let _ = self.compact_room_member(&room_id, vendor, true).await?;
         }
         let my_generation = ctrl.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        ctrl.auto_chat_round.store(0, Ordering::SeqCst);
+        self.supersede_auto_chat_round(&room_id, &ctrl);
 
         let placeholder = self.inner.storage.insert_room_message(&NewRoomMessage {
             room_id: room_id.clone(),
@@ -6458,7 +6581,8 @@ impl ParleyEngine {
         let ctrl_bg = ctrl.clone();
         let room_id_bg = room_id.clone();
         let initial_pairs = vec![(vendor, placeholder.msg_id)];
-        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 300);
+        let user_excerpt = truncate_arbiter_excerpt(&user_msg.content_md, 420);
+        let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         let retry_arbiter_managed =
             room.collab_mode == RoomCollabMode::Auto && self.inner.arbiter.is_enabled();
 
@@ -6479,6 +6603,7 @@ impl ParleyEngine {
                 Vec::new(),
                 None,
                 retry_arbiter_managed,
+                user_requested_readonly,
             )
             .await;
         });
@@ -6854,51 +6979,41 @@ impl ParleyEngine {
             .unwrap_or(0)
     }
 
+    /// Execute a single batch of vendor turns (either sequentially or in parallel with shared-folder
+    /// read lock pre-acquisition and mid-batch arbiter stop-loss). Shared by both the initial batch
+    /// and handoff-triggered autonomous `StartParallelDev` / `StartSequentialDev` dev batches.
+    ///
+    /// Returns `(completed_messages, ran_serially)`.
     #[allow(clippy::too_many_arguments)]
-    async fn run_room_orchestration(
+    async fn run_room_batch(
         &self,
-        room_id: String,
-        ctrl: Arc<RoomControl>,
+        room_id: &str,
+        ctrl: &Arc<RoomControl>,
         my_generation: u64,
-        trigger_msg_id: i64,
-        user_msg_excerpt: String,
+        ceiling_msg_id: i64,
+        user_msg_excerpt: &str,
         retry_since_msg_id: Option<i64>,
-        initial_pairs: Vec<(Vendor, i64)>,
+        batch_pairs: Vec<(Vendor, i64)>,
         mode: RoomTurnMode,
         parallel_shared_write: bool,
         serial_override: bool,
+        auto_round: u8,
         effective_collab_mode: Option<RoomCollabMode>,
-        initial_focus_notes: HashMap<Vendor, String>,
-        focus_files: Vec<String>,
+        focus_notes: &HashMap<Vendor, String>,
+        fallback_focus_note: Option<&str>,
+        focus_files: &[String],
         timeout_sec: Option<u64>,
         arbiter_managed: bool,
-    ) {
-        struct OrchExitGuard {
-            engine: ParleyEngine,
-            ctrl: Arc<RoomControl>,
-        }
-        impl Drop for OrchExitGuard {
-            fn drop(&mut self) {
-                self.ctrl
-                    .active_orchestrations
-                    .fetch_sub(1, Ordering::SeqCst);
-                self.engine.notify_state_change();
-            }
-        }
-        let _orch_exit_guard = OrchExitGuard {
-            engine: self.clone(),
-            ctrl: ctrl.clone(),
-        };
-
-        let mut completed_initial: Vec<RoomMessageRecord> = Vec::new();
-        let concurrent_shared_write = parallel_shared_write && initial_pairs.len() > 1;
-        let serial_initial = serial_override
+    ) -> (Vec<RoomMessageRecord>, bool) {
+        let mut completed: Vec<RoomMessageRecord> = Vec::new();
+        let concurrent_shared_write = parallel_shared_write && batch_pairs.len() > 1;
+        let run_serial = serial_override
             || (mode == RoomTurnMode::Write
                 && !parallel_shared_write
                 && self
                     .inner
                     .storage
-                    .get_room(&room_id)
+                    .get_room(room_id)
                     .ok()
                     .flatten()
                     .map(|r| {
@@ -6912,11 +7027,11 @@ impl ParleyEngine {
                     })
                     .unwrap_or(false));
 
-        if serial_initial {
-            let mut running_ceiling = trigger_msg_id;
-            for (idx, (vendor, msg_id)) in initial_pairs.into_iter().enumerate() {
-                // Only skip queued `serial_initial` items when THIS message was explicitly
-                // cancelled (e.g. `stop_room`, `stop_room_member`, `CancelAndRestart`, `delete_room`),
+        if run_serial {
+            let mut running_ceiling = ceiling_msg_id;
+            for (idx, (vendor, msg_id)) in batch_pairs.into_iter().enumerate() {
+                // Only skip queued serial items when THIS message was explicitly cancelled
+                // (e.g. `stop_room`, `stop_room_member`, `CancelAndRestart`, `delete_room`),
                 // NOT when a subsequent `KeepAndQueue` send merely bumped `ctrl.generation`.
                 if ctrl.is_msg_cancelled(msg_id) || ctrl.is_deleting() {
                     ctrl.unregister_cancel(msg_id);
@@ -6931,30 +7046,34 @@ impl ParleyEngine {
                         self.inner.events.emit(
                             "room.message.finished",
                             json!({ "room_id": room_id, "message": finished }),
-                            &room_id,
+                            room_id,
                         );
                     }
                     continue;
                 }
                 if idx > 0 {
-                    running_ceiling = running_ceiling.max(self.latest_done_room_msg_id(&room_id));
+                    running_ceiling = running_ceiling.max(self.latest_done_room_msg_id(room_id));
                 }
-                let focus_note = initial_focus_notes.get(&vendor).map(String::as_str);
+                let focus_note = focus_notes
+                    .get(&vendor)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or(fallback_focus_note);
                 if let Some(done_msg) = self
                     .execute_single_room_turn(
-                        &room_id,
-                        &ctrl,
+                        room_id,
+                        ctrl,
                         vendor,
                         msg_id,
                         running_ceiling,
                         retry_since_msg_id,
                         mode,
                         false,
-                        0,
+                        auto_round,
                         effective_collab_mode,
                         focus_note,
-                        &user_msg_excerpt,
-                        &focus_files,
+                        user_msg_excerpt,
+                        focus_files,
                         timeout_sec,
                         PreAcquiredTurnResources::default(),
                     )
@@ -6963,7 +7082,7 @@ impl ParleyEngine {
                     if done_msg.status == RoomMessageStatus::Done {
                         running_ceiling = running_ceiling.max(done_msg.msg_id);
                     }
-                    completed_initial.push(done_msg);
+                    completed.push(done_msg);
                 }
             }
         } else {
@@ -6973,10 +7092,10 @@ impl ParleyEngine {
             // writer cannot wedge between Sibling 1 and Sibling 2 and stall `BatchSnapshotGate`.
             let mut pre_resources: HashMap<Vendor, PreAcquiredTurnResources> = HashMap::new();
             let shared_ro_folder: Option<PathBuf> =
-                if initial_pairs.len() > 1 && mode == RoomTurnMode::Readonly {
+                if batch_pairs.len() > 1 && mode == RoomTurnMode::Readonly {
                     self.inner
                         .storage
-                        .get_room(&room_id)
+                        .get_room(room_id)
                         .ok()
                         .flatten()
                         .and_then(|r| {
@@ -6999,7 +7118,7 @@ impl ParleyEngine {
                                 Some(
                                     self.config_snapshot()
                                         .rooms_dir()
-                                        .join(&room_id)
+                                        .join(room_id)
                                         .join("workspace"),
                                 )
                             } else {
@@ -7015,7 +7134,7 @@ impl ParleyEngine {
                 let mut eligible_members: HashMap<Vendor, (OwnedMutexGuard<()>, Arc<AtomicBool>)> =
                     HashMap::new();
                 for v in Vendor::ALL {
-                    let Some(&(_, mid)) = initial_pairs.iter().find(|(iv, _)| *iv == v) else {
+                    let Some(&(_, mid)) = batch_pairs.iter().find(|(iv, _)| *iv == v) else {
                         continue;
                     };
                     let cancel_flag = ctrl.get_or_register_cancel(mid, v);
@@ -7092,16 +7211,20 @@ impl ParleyEngine {
             }
 
             let mut remaining_in_batch: HashMap<Vendor, i64> =
-                initial_pairs.iter().copied().collect();
+                batch_pairs.iter().copied().collect();
             let mut stop_loss_cancelled: HashSet<Vendor> = HashSet::new();
             let mut join_set: JoinSet<(Vendor, i64, Option<RoomMessageRecord>)> = JoinSet::new();
-            for (vendor, msg_id) in initial_pairs {
+            for (vendor, msg_id) in batch_pairs {
                 let eng = self.clone();
-                let rid = room_id.clone();
+                let rid = room_id.to_string();
                 let ctrl_c = ctrl.clone();
-                let files_c = focus_files.clone();
-                let focus_c = initial_focus_notes.get(&vendor).cloned();
-                let excerpt_c = user_msg_excerpt.clone();
+                let files_c = focus_files.to_vec();
+                let focus_c = focus_notes
+                    .get(&vendor)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .or_else(|| fallback_focus_note.map(str::to_string));
+                let excerpt_c = user_msg_excerpt.to_string();
                 let pre = pre_resources.remove(&vendor).unwrap_or_default();
                 join_set.spawn(async move {
                     let msg = eng
@@ -7110,11 +7233,11 @@ impl ParleyEngine {
                             &ctrl_c,
                             vendor,
                             msg_id,
-                            trigger_msg_id,
+                            ceiling_msg_id,
                             retry_since_msg_id,
                             mode,
                             concurrent_shared_write,
-                            0,
+                            auto_round,
                             effective_collab_mode,
                             focus_c.as_deref(),
                             &excerpt_c,
@@ -7143,6 +7266,7 @@ impl ParleyEngine {
                 if arbiter_managed
                     && self.inner.arbiter.is_enabled()
                     && ctrl.generation.load(Ordering::SeqCst) == my_generation
+                    && !ctrl.has_active_entry_route()
                     && !remaining_in_batch.is_empty()
                     && done_msg.status == RoomMessageStatus::Done
                     && is_blocker
@@ -7158,17 +7282,34 @@ impl ParleyEngine {
                     if !sibling_metas.is_empty() {
                         let inflight_siblings = self.build_inflight_summaries(&sibling_metas);
                         let sl_snap = StopLossSnapshot {
-                            room_id: room_id.clone(),
+                            room_id: room_id.to_string(),
                             trigger_vendor: finished_vendor,
                             trigger_msg_id: done_msg.msg_id,
                             trigger_has_choice_block: has_choice,
-                            trigger_content_excerpt: truncate_arbiter_excerpt(
+                            trigger_content_excerpt: truncate_arbiter_excerpt_head_tail(
                                 &done_msg.content_md,
+                                500,
                                 700,
                             ),
                             inflight_siblings,
-                            user_message_excerpt: user_msg_excerpt.clone(),
+                            user_message_excerpt: user_msg_excerpt.to_string(),
                         };
+                        self.inner.events.emit(
+                            "room.arbiter.decision",
+                            json!({
+                                "room_id": room_id,
+                                "phase": "stop_loss_checking",
+                                "active": true,
+                                "trigger_vendor": finished_vendor.as_str(),
+                                "trigger_msg_id": done_msg.msg_id,
+                                "summary": "裁判正在评估是否止损…",
+                                "reason": "",
+                                "used_fallback": false,
+                                "backend_label": self.arbiter_backend_label_from_cfg(),
+                                "latency_ms": 0,
+                            }),
+                            room_id,
+                        );
                         let sl_fut = self.inner.arbiter.decide_stop_loss(&sl_snap);
                         tokio::pin!(sl_fut);
                         let sl_outcome = loop {
@@ -7178,15 +7319,52 @@ impl ParleyEngine {
                                 _ = tokio::time::sleep(Duration::from_millis(25)) => {
                                     if ctrl.generation.load(Ordering::SeqCst) != my_generation
                                         || ctrl.is_deleting()
+                                        || ctrl.has_active_entry_route()
                                     {
                                         break None;
                                     }
                                 }
                             }
                         };
+                        let emit_stop_loss_cancelled = || {
+                            self.inner.events.emit(
+                                "room.arbiter.decision",
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "stop_loss_cancelled",
+                                    "active": false,
+                                    "trigger_vendor": finished_vendor.as_str(),
+                                    "trigger_msg_id": done_msg.msg_id,
+                                    "summary": "",
+                                    "reason": "cancelled",
+                                    "used_fallback": false,
+                                    "backend_label": "",
+                                    "latency_ms": 0,
+                                }),
+                                room_id,
+                            );
+                        };
                         if let Some(sl_outcome) = sl_outcome {
+                            crate::usage_log::append_usage_event(
+                                &self.config_snapshot(),
+                                "arbiter",
+                                json!({
+                                    "phase": "stop_loss",
+                                    "room_id": room_id,
+                                    "trigger_vendor": finished_vendor.as_str(),
+                                    "trigger_msg_id": done_msg.msg_id,
+                                    "backend_label": sl_outcome.meta.backend_label,
+                                    "latency_ms": sl_outcome.meta.latency_ms,
+                                    "used_fallback": sl_outcome.meta.used_fallback,
+                                    "action": if sl_outcome.decision.cancel_vendors.is_empty() { "keep" } else { "cancel" },
+                                    "decision": if sl_outcome.decision.cancel_vendors.is_empty() { "keep" } else { "cancel" },
+                                    "cancel_vendors": sl_outcome.decision.cancel_vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+                                    "error": sl_outcome.meta.error,
+                                }),
+                            );
                             if ctrl.generation.load(Ordering::SeqCst) == my_generation
                                 && !ctrl.is_deleting()
+                                && !ctrl.has_active_entry_route()
                             {
                                 let mut cancelled_vendors: Vec<Vendor> = Vec::new();
                                 let mut cancelled_msg_ids: Vec<i64> = Vec::new();
@@ -7212,7 +7390,7 @@ impl ParleyEngine {
                                                 )
                                             };
                                             self.append_arbiter_card_step(
-                                                &room_id,
+                                                room_id,
                                                 sib_mid,
                                                 cancel_v,
                                                 "裁判直接止损：已取消当前回合",
@@ -7247,6 +7425,8 @@ impl ParleyEngine {
                                 let payload = json!({
                                     "room_id": room_id,
                                     "phase": "stop_loss",
+                                    "active": false,
+                                    "decision": if cancelled_msg_ids.is_empty() { "keep" } else { "cancel" },
                                     "summary": summary,
                                     "reason": sl_outcome.decision.reason,
                                     "used_fallback": sl_outcome.meta.used_fallback,
@@ -7259,15 +7439,84 @@ impl ParleyEngine {
                                 });
                                 let capsule = (!cancelled_msg_ids.is_empty())
                                     .then(|| ("stop_loss", summary.clone()));
-                                self.emit_arbiter_decision(&room_id, payload, capsule);
+                                self.emit_arbiter_decision(room_id, payload, capsule);
+                            } else {
+                                emit_stop_loss_cancelled();
                             }
+                        } else {
+                            emit_stop_loss_cancelled();
                         }
                     }
                 }
 
-                completed_initial.push(done_msg);
+                completed.push(done_msg);
             }
         }
+        (completed, run_serial)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_room_orchestration(
+        &self,
+        room_id: String,
+        ctrl: Arc<RoomControl>,
+        my_generation: u64,
+        trigger_msg_id: i64,
+        user_msg_excerpt: String,
+        retry_since_msg_id: Option<i64>,
+        initial_pairs: Vec<(Vendor, i64)>,
+        mode: RoomTurnMode,
+        parallel_shared_write: bool,
+        serial_override: bool,
+        effective_collab_mode: Option<RoomCollabMode>,
+        initial_focus_notes: HashMap<Vendor, String>,
+        focus_files: Vec<String>,
+        timeout_sec: Option<u64>,
+        arbiter_managed: bool,
+        user_requested_readonly: bool,
+    ) {
+        struct OrchExitGuard {
+            engine: ParleyEngine,
+            ctrl: Arc<RoomControl>,
+        }
+        impl Drop for OrchExitGuard {
+            fn drop(&mut self) {
+                self.ctrl
+                    .active_orchestrations
+                    .fetch_sub(1, Ordering::SeqCst);
+                self.engine.notify_state_change();
+            }
+        }
+        let _orch_exit_guard = OrchExitGuard {
+            engine: self.clone(),
+            ctrl: ctrl.clone(),
+        };
+
+        let mut current_mode = mode;
+        let mut current_collab = effective_collab_mode;
+        let mut dev_batch_transitions: u8 = 0;
+
+        let (completed_initial, serial_initial) = self
+            .run_room_batch(
+                &room_id,
+                &ctrl,
+                my_generation,
+                trigger_msg_id,
+                &user_msg_excerpt,
+                retry_since_msg_id,
+                initial_pairs,
+                current_mode,
+                parallel_shared_write,
+                serial_override,
+                0,
+                current_collab,
+                &initial_focus_notes,
+                None,
+                &focus_files,
+                timeout_sec,
+                arbiter_managed,
+            )
+            .await;
 
         // Bounded auto-chat / arbiter handoff loop.
         // Every responder sees ALL completed replies up to the latest finished message in the
@@ -7288,12 +7537,13 @@ impl ParleyEngine {
         let mut claude_auto_rounds: u32 = 0;
         let mut braked: Option<QuotaObservation> = None;
         let mut claude_relay_capped: Option<(u32, u32)> = None;
+        let mut paused_mode: Option<RoomTurnMode> = None;
 
         if arbiter_managed && self.inner.arbiter.is_enabled() {
-            // Arbiter-managed handoff & anti-rework loop.
+            // Arbiter-managed handoff, autonomous Discuss -> Write Dev upgrade, & anti-rework loop.
             // Hard guardrails (90% Claude 5h quota brake + `claude_auto_relay_max_rounds` cap +
-            // `room.auto_chat_max_rounds` + user choice pause + stop fence + ping-pong / soft cap
-            // when `max_rounds == 0`) remain strictly enforced in code.
+            // `room.auto_chat_max_rounds` + user choice pause + `user_requested_readonly` +
+            // stop fence + ping-pong / soft cap when `max_rounds == 0`) remain strictly enforced.
             const ARBITER_UNLIMITED_SOFT_CAP: u8 = 12;
             let mut handoff_history: Vec<Vendor> = Vec::new();
             let mut last_batch: Vec<RoomMessageRecord> = completed_initial
@@ -7305,7 +7555,9 @@ impl ParleyEngine {
 
             if !waiting_for_user_choice && !last_batch.is_empty() {
                 loop {
-                    if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting()
+                    if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                        || ctrl.is_deleting()
+                        || ctrl.has_active_entry_route()
                     {
                         break;
                     }
@@ -7349,20 +7601,22 @@ impl ParleyEngine {
                     }
 
                     let batch_summaries =
-                        self.build_recent_message_summaries(&last_batch, &enabled);
+                        self.build_recent_message_summaries(&last_batch, &enabled, 400, 600);
                     let raw_recent = self
                         .inner
                         .storage
                         .list_room_messages(&room_id, 14, None)
                         .unwrap_or_default();
                     let recent_summaries =
-                        self.build_recent_message_summaries(&raw_recent, &enabled);
+                        self.build_recent_message_summaries(&raw_recent, &enabled, 180, 240);
                     let has_raw_mentions = batch_summaries.iter().any(|m| !m.mentions.is_empty());
 
                     let handoff_snap = HandoffSnapshot {
                         room_id: room_id.clone(),
                         has_repo: !room.repo_path.trim().is_empty(),
-                        collab_mode: effective_collab_mode.unwrap_or(room.collab_mode),
+                        collab_mode: current_collab.unwrap_or(room.collab_mode),
+                        current_mode,
+                        user_requested_readonly,
                         enabled_vendors: enabled.clone(),
                         current_round: round,
                         max_rounds: room.auto_chat_max_rounds,
@@ -7370,6 +7624,47 @@ impl ParleyEngine {
                         batch_messages: batch_summaries,
                         recent_messages: recent_summaries,
                         blocked_vendors: blocked_vendors.clone(),
+                    };
+
+                    if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                        || ctrl.is_deleting()
+                        || ctrl.has_active_entry_route()
+                    {
+                        break;
+                    }
+
+                    let checking_round = round;
+                    self.inner.events.emit(
+                        "room.arbiter.decision",
+                        json!({
+                            "room_id": room_id,
+                            "phase": "handoff_checking",
+                            "active": true,
+                            "round": checking_round,
+                            "summary": "裁判正在决定下一步交接…",
+                            "reason": "",
+                            "used_fallback": false,
+                            "backend_label": self.arbiter_backend_label_from_cfg(),
+                            "latency_ms": 0,
+                        }),
+                        &room_id,
+                    );
+                    let emit_handoff_cancelled = |reason: &str| {
+                        self.inner.events.emit(
+                            "room.arbiter.decision",
+                            json!({
+                                "room_id": room_id,
+                                "phase": "handoff_cancelled",
+                                "active": false,
+                                "round": checking_round,
+                                "summary": "",
+                                "reason": reason,
+                                "used_fallback": false,
+                                "backend_label": "",
+                                "latency_ms": 0,
+                            }),
+                            &room_id,
+                        );
                     };
 
                     let handoff_fut = self.inner.arbiter.decide_handoff(&handoff_snap);
@@ -7381,6 +7676,7 @@ impl ParleyEngine {
                             _ = tokio::time::sleep(Duration::from_millis(25)) => {
                                 if ctrl.generation.load(Ordering::SeqCst) != my_generation
                                     || ctrl.is_deleting()
+                                    || ctrl.has_active_entry_route()
                                 {
                                     break None;
                                 }
@@ -7388,14 +7684,36 @@ impl ParleyEngine {
                         }
                     };
                     let Some(outcome) = outcome else {
+                        emit_handoff_cancelled("cancelled");
                         break;
                     };
-                    if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting()
-                    {
-                        break;
-                    }
                     let decision = outcome.decision;
                     let meta = outcome.meta;
+                    crate::usage_log::append_usage_event(
+                        &self.config_snapshot(),
+                        "arbiter",
+                        json!({
+                            "phase": "handoff",
+                            "room_id": room_id,
+                            "round": checking_round,
+                            "backend_label": meta.backend_label,
+                            "latency_ms": meta.latency_ms,
+                            "used_fallback": meta.used_fallback,
+                            "action": decision.decision.as_str(),
+                            "decision": decision.decision.as_str(),
+                            "next_vendor": decision.next_vendor.map(|v| v.as_str()),
+                            "next_vendors": decision.next_vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+                            "allow_write": decision.allow_write,
+                            "error": meta.error,
+                        }),
+                    );
+                    if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                        || ctrl.is_deleting()
+                        || ctrl.has_active_entry_route()
+                    {
+                        emit_handoff_cancelled("cancelled");
+                        break;
+                    }
 
                     // Pick the most relevant reply_to_id for the next turn (or pause notice).
                     let latest_batch_msg_id = last_batch
@@ -7406,8 +7724,11 @@ impl ParleyEngine {
 
                     let record_claude_pause = |is_quota: bool,
                                                reply_id: i64,
+                                               pause_mode: RoomTurnMode,
                                                braked_slot: &mut Option<QuotaObservation>,
-                                               cap_slot: &mut Option<(u32, u32)>| {
+                                               cap_slot: &mut Option<(u32, u32)>,
+                                               paused_mode_slot: &mut Option<RoomTurnMode>| {
+                        *paused_mode_slot = Some(pause_mode);
                         if is_quota {
                             let q = cur_quota.unwrap_or_default();
                             *braked_slot = Some(q);
@@ -7419,7 +7740,7 @@ impl ParleyEngine {
                                     util: q.five_hour_end,
                                     resets_at: q.resets_at,
                                     observed_at: now_unix,
-                                    write: mode == RoomTurnMode::Write,
+                                    write: pause_mode == RoomTurnMode::Write,
                                 },
                             );
                             crate::usage_log::append_usage_event(
@@ -7443,7 +7764,7 @@ impl ParleyEngine {
                                     "resets_at": q.resets_at,
                                     "skipped_vendor": "claude",
                                     "reply_to_msg_id": reply_id,
-                                    "mode": mode,
+                                    "mode": pause_mode,
                                 }),
                                 &room_id,
                             );
@@ -7454,7 +7775,7 @@ impl ParleyEngine {
                                 room_id: room_id.clone(),
                                 rounds: claude_auto_rounds,
                                 cap: claude_cap,
-                                write: mode == RoomTurnMode::Write,
+                                write: pause_mode == RoomTurnMode::Write,
                             });
                             self.inner.events.emit(
                                 "room.auto_chat.state",
@@ -7466,37 +7787,376 @@ impl ParleyEngine {
                                     "cap": claude_cap,
                                     "skipped_vendor": "claude",
                                     "reply_to_msg_id": reply_id,
-                                    "mode": mode,
+                                    "mode": pause_mode,
                                 }),
                                 &room_id,
                             );
                         }
                     };
 
-                    match (decision.decision, decision.next_vendor) {
-                        (HandoffAction::Handoff, Some(next_vendor))
-                            if enabled.contains(&next_vendor) =>
+                    match decision.decision {
+                        HandoffAction::StartParallelDev | HandoffAction::StartSequentialDev
+                            if !user_requested_readonly =>
                         {
-                            // Hard guardrails re-checked in code right before dispatch.
-                            if next_vendor == Vendor::Claude {
+                            if current_mode == RoomTurnMode::Write || dev_batch_transitions >= 1 {
+                                let summary =
+                                    "裁判收尾：已完成本轮开发切换，避免重复发起批量开发".to_string();
+                                self.emit_arbiter_decision(
+                                    &room_id,
+                                    json!({
+                                        "room_id": room_id,
+                                        "phase": "handoff",
+                                        "active": false,
+                                        "summary": summary,
+                                        "reason": "dev_batch_transition_cap",
+                                        "used_fallback": meta.used_fallback,
+                                        "backend_label": meta.backend_label,
+                                        "latency_ms": meta.latency_ms,
+                                        "decision": "done",
+                                        "next_vendor": serde_json::Value::Null,
+                                        "next_vendors": [],
+                                        "allow_write": false,
+                                        "focus_note": "",
+                                        "round": round,
+                                    }),
+                                    Some(("handoff", summary)),
+                                );
+                                break;
+                            }
+                            let mut batch_targets: Vec<Vendor> = Vec::new();
+                            for &v in &decision.next_vendors {
+                                if enabled.contains(&v) && !batch_targets.contains(&v) {
+                                    batch_targets.push(v);
+                                }
+                            }
+                            if batch_targets.is_empty() {
+                                if let Some(nv) = decision.next_vendor {
+                                    if enabled.contains(&nv) {
+                                        batch_targets.push(nv);
+                                    }
+                                }
+                            }
+                            if batch_targets.is_empty() {
+                                let summary = if decision.reason.is_empty() {
+                                    "裁判收尾：无可执行成员，已停止".to_string()
+                                } else {
+                                    format!("裁判收尾：{}", decision.reason)
+                                };
+                                self.emit_arbiter_decision(
+                                    &room_id,
+                                    json!({
+                                        "room_id": room_id,
+                                        "phase": "handoff",
+                                        "active": false,
+                                        "summary": summary,
+                                        "reason": decision.reason,
+                                        "used_fallback": meta.used_fallback,
+                                        "backend_label": meta.backend_label,
+                                        "latency_ms": meta.latency_ms,
+                                        "decision": "done",
+                                        "next_vendor": serde_json::Value::Null,
+                                        "next_vendors": [],
+                                        "allow_write": false,
+                                        "focus_note": "",
+                                        "round": round,
+                                    }),
+                                    Some(("handoff", summary)),
+                                );
+                                break;
+                            }
+                            if batch_targets.contains(&Vendor::Claude) {
                                 if claude_quota_blocked {
+                                    emit_handoff_cancelled("claude_quota");
                                     record_claude_pause(
                                         true,
                                         latest_batch_msg_id,
+                                        RoomTurnMode::Write,
                                         &mut braked,
                                         &mut claude_relay_capped,
+                                        &mut paused_mode,
                                     );
                                     break;
                                 }
                                 if claude_cap_blocked {
+                                    emit_handoff_cancelled("claude_auto_relay_cap");
                                     record_claude_pause(
                                         false,
                                         latest_batch_msg_id,
+                                        RoomTurnMode::Write,
                                         &mut braked,
                                         &mut claude_relay_capped,
+                                        &mut paused_mode,
                                     );
                                     break;
                                 }
+                            }
+
+                            let is_parallel_dev =
+                                decision.decision == HandoffAction::StartParallelDev;
+                            let next_round = round.saturating_add(1);
+                            let effective_ceiling = batch_max_msg_id
+                                .max(latest_batch_msg_id)
+                                .max(self.latest_done_room_msg_id(&room_id));
+                            let mut batch_pairs: Vec<(Vendor, i64)> = Vec::new();
+                            let mut aborted_mid_insert = false;
+                            for &v in &batch_targets {
+                                if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                    || ctrl.is_deleting()
+                                {
+                                    aborted_mid_insert = true;
+                                    break;
+                                }
+                                let Ok(placeholder) =
+                                    self.inner.storage.insert_room_message(&NewRoomMessage {
+                                        room_id: room_id.clone(),
+                                        sender: RoomSender::Vendor(v),
+                                        status: RoomMessageStatus::Queued,
+                                        mode: RoomTurnMode::Write,
+                                        content_md: String::new(),
+                                        mentions: Vec::new(),
+                                        reply_to_msg_id: Some(latest_batch_msg_id),
+                                        auto_round: next_round,
+                                        attachment: None,
+                                    })
+                                else {
+                                    continue;
+                                };
+                                let flag = ctrl.get_or_register_cancel(placeholder.msg_id, v);
+                                if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                    || ctrl.is_deleting()
+                                {
+                                    flag.store(true, Ordering::SeqCst);
+                                    self.inner.events.emit(
+                                        "room.message.created",
+                                        json!({ "room_id": room_id, "message": placeholder }),
+                                        &room_id,
+                                    );
+                                    batch_pairs.push((v, placeholder.msg_id));
+                                    aborted_mid_insert = true;
+                                    break;
+                                }
+                                self.inner.events.emit(
+                                    "room.message.created",
+                                    json!({ "room_id": room_id, "message": placeholder }),
+                                    &room_id,
+                                );
+                                batch_pairs.push((v, placeholder.msg_id));
+                            }
+                            if aborted_mid_insert
+                                || batch_pairs.is_empty()
+                                || ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                self.cancel_aborted_placeholders(&room_id, &ctrl, &batch_pairs);
+                                emit_handoff_cancelled("cancelled");
+                                break;
+                            }
+
+                            round = next_round;
+                            dev_batch_transitions = dev_batch_transitions.saturating_add(1);
+                            handoff_history.clear();
+                            if batch_targets.contains(&Vendor::Claude) {
+                                braked = None;
+                                claude_relay_capped = None;
+                                paused_mode = None;
+                                self.clear_auto_relay_cap_pause(&room_id);
+                                self.clear_quota_pause(&room_id);
+                                claude_auto_rounds = claude_auto_rounds.saturating_add(1);
+                            }
+                            current_mode = RoomTurnMode::Write;
+                            current_collab = Some(if is_parallel_dev {
+                                RoomCollabMode::ParallelDev
+                            } else {
+                                RoomCollabMode::SequentialDev
+                            });
+
+                            let names = batch_targets
+                                .iter()
+                                .map(|v| v.display_name())
+                                .collect::<Vec<_>>()
+                                .join(if is_parallel_dev { ", " } else { " → " });
+                            let prefix = if is_parallel_dev {
+                                format!("裁判转入并行开发（{names}）")
+                            } else {
+                                format!("裁判转入顺序接力开发（{names}）")
+                            };
+                            let summary = if decision.reason.is_empty() {
+                                prefix
+                            } else {
+                                format!("{prefix} — {}", decision.reason)
+                            };
+                            let focus_notes_json: serde_json::Map<String, serde_json::Value> =
+                                decision
+                                    .focus_notes
+                                    .iter()
+                                    .map(|(v, n)| (v.as_str().to_string(), json!(n)))
+                                    .collect();
+                            let target_strs: Vec<&str> =
+                                batch_targets.iter().map(|v| v.as_str()).collect();
+                            ctrl.auto_chat_round.store(round, Ordering::SeqCst);
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                let _ = ctrl.auto_chat_round.compare_exchange(
+                                    round,
+                                    0,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                                self.cancel_aborted_placeholders(&room_id, &ctrl, &batch_pairs);
+                                emit_handoff_cancelled("cancelled");
+                                break;
+                            }
+                            self.emit_arbiter_decision(
+                                &room_id,
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "handoff",
+                                    "active": false,
+                                    "summary": summary,
+                                    "reason": decision.reason,
+                                    "used_fallback": meta.used_fallback,
+                                    "backend_label": meta.backend_label,
+                                    "latency_ms": meta.latency_ms,
+                                    "decision": decision.decision.as_str(),
+                                    "next_vendor": batch_targets[0].as_str(),
+                                    "next_vendors": target_strs,
+                                    "allow_write": true,
+                                    "focus_note": decision.focus_note,
+                                    "focus_notes": focus_notes_json,
+                                    "round": round,
+                                }),
+                                Some(("handoff", summary.clone())),
+                            );
+                            self.inner.events.emit(
+                                "room.auto_chat.state",
+                                json!({
+                                    "room_id": room_id,
+                                    "active": true,
+                                    "round": round,
+                                    "max_rounds": room.auto_chat_max_rounds,
+                                    "next_vendor": batch_targets[0].as_str(),
+                                    "next_vendors": batch_targets.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+                                    "mode": current_mode,
+                                }),
+                                &room_id,
+                            );
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                if ctrl.auto_chat_round.load(Ordering::SeqCst) == 0 {
+                                    self.inner.events.emit(
+                                        "room.auto_chat.state",
+                                        json!({
+                                            "room_id": room_id,
+                                            "active": false,
+                                            "round": 0,
+                                            "reason": "superseded",
+                                        }),
+                                        &room_id,
+                                    );
+                                }
+                                self.cancel_aborted_placeholders(&room_id, &ctrl, &batch_pairs);
+                                break;
+                            }
+
+                            let fallback_focus = (!decision.focus_note.trim().is_empty())
+                                .then_some(decision.focus_note.as_str());
+                            let (batch_completed, _) = self
+                                .run_room_batch(
+                                    &room_id,
+                                    &ctrl,
+                                    my_generation,
+                                    effective_ceiling,
+                                    &user_msg_excerpt,
+                                    None,
+                                    batch_pairs,
+                                    RoomTurnMode::Write,
+                                    is_parallel_dev,
+                                    !is_parallel_dev,
+                                    round,
+                                    current_collab,
+                                    &decision.focus_notes,
+                                    fallback_focus,
+                                    &[],
+                                    timeout_sec,
+                                    arbiter_managed,
+                                )
+                                .await;
+
+                            for m in &batch_completed {
+                                batch_max_msg_id = batch_max_msg_id.max(m.msg_id);
+                            }
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                break;
+                            }
+                            let done_msgs: Vec<RoomMessageRecord> = batch_completed
+                                .into_iter()
+                                .filter(|m| {
+                                    m.status == RoomMessageStatus::Done
+                                        && m.msg_id > ctrl.stopped_through()
+                                })
+                                .collect();
+                            if done_msgs.is_empty()
+                                || done_msgs
+                                    .iter()
+                                    .any(|m| contains_choice_block(&m.content_md))
+                            {
+                                break;
+                            }
+                            last_batch = done_msgs;
+                        }
+                        HandoffAction::Handoff
+                            if decision
+                                .next_vendor
+                                .is_some_and(|nv| enabled.contains(&nv)) =>
+                        {
+                            let next_vendor = decision.next_vendor.expect("checked above");
+                            // Monotonic mode upgrade: allow `Readonly -> Write` when requested and
+                            // not forbidden by user, NEVER downgrade an existing `Write` session.
+                            let upgraded_to_write = current_mode == RoomTurnMode::Readonly
+                                && decision.allow_write
+                                && !user_requested_readonly;
+                            let next_mode = if upgraded_to_write {
+                                RoomTurnMode::Write
+                            } else {
+                                current_mode
+                            };
+
+                            // Hard guardrails re-checked in code right before dispatch.
+                            if next_vendor == Vendor::Claude {
+                                if claude_quota_blocked {
+                                    emit_handoff_cancelled("claude_quota");
+                                    record_claude_pause(
+                                        true,
+                                        latest_batch_msg_id,
+                                        next_mode,
+                                        &mut braked,
+                                        &mut claude_relay_capped,
+                                        &mut paused_mode,
+                                    );
+                                    break;
+                                }
+                                if claude_cap_blocked {
+                                    emit_handoff_cancelled("claude_auto_relay_cap");
+                                    record_claude_pause(
+                                        false,
+                                        latest_batch_msg_id,
+                                        next_mode,
+                                        &mut braked,
+                                        &mut claude_relay_capped,
+                                        &mut paused_mode,
+                                    );
+                                    break;
+                                }
+                            }
+
+                            // Reset loop detection on a `Readonly -> Write` upgrade so prior
+                            // Discuss reconciliation handoffs never block post-upgrade dev handoffs.
+                            if upgraded_to_write {
+                                handoff_history.clear();
                             }
 
                             // When `auto_chat_max_rounds == 0` (unlimited), guard against
@@ -7518,6 +8178,7 @@ impl ParleyEngine {
                                         json!({
                                             "room_id": room_id,
                                             "phase": "handoff",
+                                            "active": false,
                                             "summary": summary,
                                             "reason": "ping_pong_guard",
                                             "used_fallback": meta.used_fallback,
@@ -7525,6 +8186,8 @@ impl ParleyEngine {
                                             "latency_ms": meta.latency_ms,
                                             "decision": "done",
                                             "next_vendor": serde_json::Value::Null,
+                                            "next_vendors": [],
+                                            "allow_write": false,
                                             "focus_note": "",
                                             "round": round,
                                         }),
@@ -7533,7 +8196,6 @@ impl ParleyEngine {
                                     break;
                                 }
                             }
-                            handoff_history.push(next_vendor);
 
                             let reply_to_id = last_batch
                                 .iter()
@@ -7547,60 +8209,18 @@ impl ParleyEngine {
                                 .map(|m| m.msg_id)
                                 .unwrap_or(latest_batch_msg_id);
 
-                            round = round.saturating_add(1);
-                            if next_vendor == Vendor::Claude {
-                                braked = None;
-                                claude_relay_capped = None;
-                                self.clear_auto_relay_cap_pause(&room_id);
-                                self.clear_quota_pause(&room_id);
-                                claude_auto_rounds = claude_auto_rounds.saturating_add(1);
-                            }
-
-                            let summary = if decision.reason.is_empty() {
-                                format!("裁判交接：转交 {}", next_vendor.display_name())
-                            } else {
-                                format!(
-                                    "裁判交接：转交 {} — {}",
-                                    next_vendor.display_name(),
-                                    decision.reason
-                                )
-                            };
-                            self.emit_arbiter_decision(
-                                &room_id,
-                                json!({
-                                    "room_id": room_id,
-                                    "phase": "handoff",
-                                    "summary": summary,
-                                    "reason": decision.reason,
-                                    "used_fallback": meta.used_fallback,
-                                    "backend_label": meta.backend_label,
-                                    "latency_ms": meta.latency_ms,
-                                    "decision": "handoff",
-                                    "next_vendor": next_vendor.as_str(),
-                                    "focus_note": decision.focus_note,
-                                    "round": round,
-                                }),
-                                Some(("handoff", summary.clone())),
-                            );
-
-                            ctrl.auto_chat_round.store(round, Ordering::SeqCst);
-                            self.inner.events.emit(
-                                "room.auto_chat.state",
-                                json!({
-                                    "room_id": room_id,
-                                    "active": true,
-                                    "round": round,
-                                    "max_rounds": room.auto_chat_max_rounds,
-                                    "next_vendor": next_vendor.as_str(),
-                                }),
-                                &room_id,
-                            );
-
+                            let next_round = round.saturating_add(1);
+                            let auto_mode = next_mode;
                             // Always refresh ceiling_id to include the latest finished room message.
                             let effective_ceiling = batch_max_msg_id
                                 .max(reply_to_id)
                                 .max(self.latest_done_room_msg_id(&room_id));
-                            let auto_mode = mode;
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                emit_handoff_cancelled("cancelled");
+                                break;
+                            }
                             let Ok(placeholder) =
                                 self.inner.storage.insert_room_message(&NewRoomMessage {
                                     room_id: room_id.clone(),
@@ -7610,18 +8230,139 @@ impl ParleyEngine {
                                     content_md: String::new(),
                                     mentions: Vec::new(),
                                     reply_to_msg_id: Some(reply_to_id),
-                                    auto_round: round,
+                                    auto_round: next_round,
                                     attachment: None,
                                 })
                             else {
+                                emit_handoff_cancelled("cancelled");
                                 break;
                             };
-                            ctrl.get_or_register_cancel(placeholder.msg_id, next_vendor);
+                            let flag = ctrl.get_or_register_cancel(placeholder.msg_id, next_vendor);
                             self.inner.events.emit(
                                 "room.message.created",
                                 json!({ "room_id": room_id, "message": placeholder }),
                                 &room_id,
                             );
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                flag.store(true, Ordering::SeqCst);
+                                self.cancel_aborted_placeholders(
+                                    &room_id,
+                                    &ctrl,
+                                    &[(next_vendor, placeholder.msg_id)],
+                                );
+                                emit_handoff_cancelled("cancelled");
+                                break;
+                            }
+
+                            handoff_history.push(next_vendor);
+                            round = next_round;
+                            if next_vendor == Vendor::Claude {
+                                braked = None;
+                                claude_relay_capped = None;
+                                paused_mode = None;
+                                self.clear_auto_relay_cap_pause(&room_id);
+                                self.clear_quota_pause(&room_id);
+                                claude_auto_rounds = claude_auto_rounds.saturating_add(1);
+                            }
+                            if upgraded_to_write {
+                                current_mode = RoomTurnMode::Write;
+                                current_collab = Some(RoomCollabMode::SequentialDev);
+                            }
+
+                            let summary = if upgraded_to_write {
+                                if decision.reason.is_empty() {
+                                    format!("裁判转入可写开发：交由 {}", next_vendor.display_name())
+                                } else {
+                                    format!(
+                                        "裁判转入可写开发：交由 {} — {}",
+                                        next_vendor.display_name(),
+                                        decision.reason
+                                    )
+                                }
+                            } else if decision.reason.is_empty() {
+                                format!("裁判交接：转交 {}", next_vendor.display_name())
+                            } else {
+                                format!(
+                                    "裁判交接：转交 {} — {}",
+                                    next_vendor.display_name(),
+                                    decision.reason
+                                )
+                            };
+                            ctrl.auto_chat_round.store(round, Ordering::SeqCst);
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                let _ = ctrl.auto_chat_round.compare_exchange(
+                                    round,
+                                    0,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                                self.cancel_aborted_placeholders(
+                                    &room_id,
+                                    &ctrl,
+                                    &[(next_vendor, placeholder.msg_id)],
+                                );
+                                emit_handoff_cancelled("cancelled");
+                                break;
+                            }
+                            self.emit_arbiter_decision(
+                                &room_id,
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "handoff",
+                                    "active": false,
+                                    "summary": summary,
+                                    "reason": decision.reason,
+                                    "used_fallback": meta.used_fallback,
+                                    "backend_label": meta.backend_label,
+                                    "latency_ms": meta.latency_ms,
+                                    "decision": "handoff",
+                                    "next_vendor": next_vendor.as_str(),
+                                    "next_vendors": [next_vendor.as_str()],
+                                    "allow_write": auto_mode == RoomTurnMode::Write,
+                                    "focus_note": decision.focus_note,
+                                    "round": round,
+                                }),
+                                Some(("handoff", summary.clone())),
+                            );
+                            self.inner.events.emit(
+                                "room.auto_chat.state",
+                                json!({
+                                    "room_id": room_id,
+                                    "active": true,
+                                    "round": round,
+                                    "max_rounds": room.auto_chat_max_rounds,
+                                    "next_vendor": next_vendor.as_str(),
+                                    "next_vendors": [next_vendor.as_str()],
+                                    "mode": auto_mode,
+                                }),
+                                &room_id,
+                            );
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                if ctrl.auto_chat_round.load(Ordering::SeqCst) == 0 {
+                                    self.inner.events.emit(
+                                        "room.auto_chat.state",
+                                        json!({
+                                            "room_id": room_id,
+                                            "active": false,
+                                            "round": 0,
+                                            "reason": "superseded",
+                                        }),
+                                        &room_id,
+                                    );
+                                }
+                                self.cancel_aborted_placeholders(
+                                    &room_id,
+                                    &ctrl,
+                                    &[(next_vendor, placeholder.msg_id)],
+                                );
+                                break;
+                            }
 
                             let focus_opt = (!decision.focus_note.trim().is_empty())
                                 .then_some(decision.focus_note.as_str());
@@ -7641,7 +8382,7 @@ impl ParleyEngine {
                                     auto_mode,
                                     false,
                                     round,
-                                    effective_collab_mode,
+                                    current_collab,
                                     focus_opt,
                                     turn_excerpt,
                                     &[],
@@ -7673,25 +8414,42 @@ impl ParleyEngine {
                             // avoiding both false-negatives (no literal `@Claude`) and false-positives
                             // (arbiter legitimately choosing `Done`/`AskUser` when `@Claude` was in text).
                             if decision.blocked_target == Some(Vendor::Claude) {
+                                let pause_mode = if (decision.allow_write
+                                    || decision.blocked_write_intent)
+                                    && !user_requested_readonly
+                                {
+                                    RoomTurnMode::Write
+                                } else {
+                                    current_mode
+                                };
                                 if claude_quota_blocked {
+                                    emit_handoff_cancelled("claude_quota");
                                     record_claude_pause(
                                         true,
                                         latest_batch_msg_id,
+                                        pause_mode,
                                         &mut braked,
                                         &mut claude_relay_capped,
+                                        &mut paused_mode,
                                     );
                                     break;
                                 } else if claude_cap_blocked {
+                                    emit_handoff_cancelled("claude_auto_relay_cap");
                                     record_claude_pause(
                                         false,
                                         latest_batch_msg_id,
+                                        pause_mode,
                                         &mut braked,
                                         &mut claude_relay_capped,
+                                        &mut paused_mode,
                                     );
                                     break;
                                 }
                             }
-                            let action_str = decision.decision.as_str();
+                            let action_str = match decision.decision {
+                                HandoffAction::AskUser => "ask_user",
+                                _ => "done",
+                            };
                             let summary = match decision.decision {
                                 HandoffAction::AskUser => {
                                     if decision.reason.is_empty() {
@@ -7715,6 +8473,7 @@ impl ParleyEngine {
                                 json!({
                                     "room_id": room_id,
                                     "phase": "handoff",
+                                    "active": false,
                                     "summary": summary,
                                     "reason": decision.reason,
                                     "used_fallback": meta.used_fallback,
@@ -7722,6 +8481,8 @@ impl ParleyEngine {
                                     "latency_ms": meta.latency_ms,
                                     "decision": action_str,
                                     "next_vendor": serde_json::Value::Null,
+                                    "next_vendors": [],
+                                    "allow_write": false,
                                     "focus_note": "",
                                     "round": round,
                                 }),
@@ -7793,6 +8554,7 @@ impl ParleyEngine {
                         let q = q.unwrap_or_default();
                         braked = Some(q);
                         claude_relay_capped = None;
+                        paused_mode = Some(mode);
                         self.clear_auto_relay_cap_pause(&room_id);
                         self.set_quota_pause(
                             &room_id,
@@ -7835,6 +8597,7 @@ impl ParleyEngine {
                     if claude_cap > 0 && claude_auto_rounds >= claude_cap {
                         braked = None;
                         claude_relay_capped = Some((claude_auto_rounds, claude_cap));
+                        paused_mode = Some(mode);
                         self.set_auto_relay_cap_pause(AutoRelayCapPauseState {
                             room_id: room_id.clone(),
                             rounds: claude_auto_rounds,
@@ -7860,15 +8623,69 @@ impl ParleyEngine {
                     }
                 }
 
-                round = round.saturating_add(1);
+                let next_round = round.saturating_add(1);
+                // Refresh ceiling_id to include EVERY completed reply in the room so queued members
+                // never miss a sibling's reply that finished while they waited (Bug 3 fix).
+                let effective_ceiling = ceiling_id
+                    .max(reply_to_id)
+                    .max(self.latest_done_room_msg_id(&room_id));
+                let auto_mode = mode;
+                if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting() {
+                    break;
+                }
+                let Ok(placeholder) = self.inner.storage.insert_room_message(&NewRoomMessage {
+                    room_id: room_id.clone(),
+                    sender: RoomSender::Vendor(next_vendor),
+                    status: RoomMessageStatus::Queued,
+                    mode: auto_mode,
+                    content_md: String::new(),
+                    mentions: Vec::new(),
+                    reply_to_msg_id: Some(reply_to_id),
+                    auto_round: next_round,
+                    attachment: None,
+                }) else {
+                    break;
+                };
+                let flag = ctrl.get_or_register_cancel(placeholder.msg_id, next_vendor);
+                self.inner.events.emit(
+                    "room.message.created",
+                    json!({ "room_id": room_id, "message": placeholder }),
+                    &room_id,
+                );
+                if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting() {
+                    flag.store(true, Ordering::SeqCst);
+                    self.cancel_aborted_placeholders(
+                        &room_id,
+                        &ctrl,
+                        &[(next_vendor, placeholder.msg_id)],
+                    );
+                    break;
+                }
+
+                round = next_round;
                 if next_vendor == Vendor::Claude {
                     braked = None;
                     claude_relay_capped = None;
+                    paused_mode = None;
                     self.clear_auto_relay_cap_pause(&room_id);
                     self.clear_quota_pause(&room_id);
                     claude_auto_rounds = claude_auto_rounds.saturating_add(1);
                 }
                 ctrl.auto_chat_round.store(round, Ordering::SeqCst);
+                if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting() {
+                    let _ = ctrl.auto_chat_round.compare_exchange(
+                        round,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    self.cancel_aborted_placeholders(
+                        &room_id,
+                        &ctrl,
+                        &[(next_vendor, placeholder.msg_id)],
+                    );
+                    break;
+                }
                 self.inner.events.emit(
                     "room.auto_chat.state",
                     json!({
@@ -7880,32 +8697,26 @@ impl ParleyEngine {
                     }),
                     &room_id,
                 );
-
-                // Refresh ceiling_id to include EVERY completed reply in the room so queued members
-                // never miss a sibling's reply that finished while they waited (Bug 3 fix).
-                let effective_ceiling = ceiling_id
-                    .max(reply_to_id)
-                    .max(self.latest_done_room_msg_id(&room_id));
-                let auto_mode = mode;
-                let Ok(placeholder) = self.inner.storage.insert_room_message(&NewRoomMessage {
-                    room_id: room_id.clone(),
-                    sender: RoomSender::Vendor(next_vendor),
-                    status: RoomMessageStatus::Queued,
-                    mode: auto_mode,
-                    content_md: String::new(),
-                    mentions: Vec::new(),
-                    reply_to_msg_id: Some(reply_to_id),
-                    auto_round: round,
-                    attachment: None,
-                }) else {
+                if ctrl.generation.load(Ordering::SeqCst) != my_generation || ctrl.is_deleting() {
+                    if ctrl.auto_chat_round.load(Ordering::SeqCst) == 0 {
+                        self.inner.events.emit(
+                            "room.auto_chat.state",
+                            json!({
+                                "room_id": room_id,
+                                "active": false,
+                                "round": 0,
+                                "reason": "superseded",
+                            }),
+                            &room_id,
+                        );
+                    }
+                    self.cancel_aborted_placeholders(
+                        &room_id,
+                        &ctrl,
+                        &[(next_vendor, placeholder.msg_id)],
+                    );
                     break;
-                };
-                ctrl.get_or_register_cancel(placeholder.msg_id, next_vendor);
-                self.inner.events.emit(
-                    "room.message.created",
-                    json!({ "room_id": room_id, "message": placeholder }),
-                    &room_id,
-                );
+                }
 
                 let Some(done_msg) = self
                     .execute_single_room_turn(
@@ -7972,7 +8783,7 @@ impl ParleyEngine {
                     "paused_reason": "claude_quota",
                     "five_hour": q.five_hour_end,
                     "resets_at": q.resets_at,
-                    "mode": mode,
+                    "mode": paused_mode.unwrap_or(current_mode),
                 })
             } else if let Some((rounds, cap)) = active_capped {
                 json!({
@@ -7983,7 +8794,7 @@ impl ParleyEngine {
                     "paused_reason": "claude_auto_relay_cap",
                     "rounds": rounds,
                     "cap": cap,
-                    "mode": mode,
+                    "mode": paused_mode.unwrap_or(current_mode),
                 })
             } else {
                 json!({
@@ -7991,6 +8802,7 @@ impl ParleyEngine {
                     "active": false,
                     "round": round,
                     "reason": "completed",
+                    "mode": current_mode,
                 })
             };
             self.inner.events.emit("room.auto_chat.state", ev, &room_id);
@@ -8791,7 +9603,7 @@ impl ParleyEngine {
 
             // Live streaming state for deduplicating token deltas vs final assistant blocks + persisting steps.
             struct ActiveThinkingStep {
-                step_id: i64,
+                step: RoomStepRecord,
                 text: String,
                 last_db_flush: Instant,
             }
@@ -8800,6 +9612,10 @@ impl ParleyEngine {
             ctrl.attach_turn_stream_buf(msg_id, streamed_buf.clone());
             let active_thinking: Arc<Mutex<Option<ActiveThinkingStep>>> =
                 Arc::new(Mutex::new(None));
+            let agy_cp_tracker: Arc<Mutex<crate::runners::agy::AgyCheckpointTracker>> =
+                Arc::new(Mutex::new(Default::default()));
+            let agy_checkpoints: Arc<Mutex<Vec<crate::runners::agy::AgyCheckpointCompaction>>> =
+                Arc::new(Mutex::new(Vec::new()));
 
             let events_cb = self.inner.events.clone();
             let storage_cb = self.inner.storage.clone();
@@ -8808,16 +9624,44 @@ impl ParleyEngine {
             let streamed_buf_cb = streamed_buf.clone();
             let step_counter_cb = step_counter.clone();
             let active_thinking_cb = active_thinking.clone();
+            let agy_cp_tracker_cb = agy_cp_tracker.clone();
+            let agy_checkpoints_cb = agy_checkpoints.clone();
 
             let on_line: Arc<dyn Fn(usize, &str) + Send + Sync> =
                 Arc::new(move |_line_no, raw_line| {
+                    if vendor == Vendor::Agy {
+                        if let Some(comp) = agy_cp_tracker_cb
+                            .lock()
+                            .expect("agy_cp_tracker lock")
+                            .observe_line(raw_line)
+                        {
+                            agy_checkpoints_cb
+                                .lock()
+                                .expect("agy_checkpoints lock")
+                                .push(comp);
+                        }
+                    }
                     let flush_active_thinking =
                         |slot: &Arc<Mutex<Option<ActiveThinkingStep>>>,
-                         storage: &crate::storage::Storage| {
+                         storage: &crate::storage::Storage,
+                         events: &crate::events::EventBus| {
                             let mut guard = slot.lock().expect("active_thinking lock");
-                            if let Some(active) = guard.take() {
+                            if let Some(mut active) = guard.take() {
                                 let preview = thinking_preview(&active.text, 240);
-                                let _ = storage.update_room_step_detail(active.step_id, &preview);
+                                if preview != active.step.detail {
+                                    let _ = storage.update_room_step_detail(active.step.id, &preview);
+                                    active.step.detail = preview;
+                                    events.emit_ephemeral(
+                                        "room.message.step",
+                                        json!({
+                                            "room_id": rid_cb,
+                                            "msg_id": msg_id,
+                                            "vendor": vendor.as_str(),
+                                            "step": active.step,
+                                        }),
+                                        &rid_cb,
+                                    );
+                                }
                             }
                         };
 
@@ -8828,6 +9672,20 @@ impl ParleyEngine {
                                 let mut guard =
                                     active_thinking_cb.lock().expect("active_thinking lock");
                                 if let Some(active) = guard.as_mut() {
+                                    let mut separated_block = false;
+                                    if !active.text.is_empty() && !delta.is_empty() {
+                                        if active.text.ends_with('\n') || delta.starts_with('\n') {
+                                            separated_block = true;
+                                        } else if !active.text.ends_with(char::is_whitespace)
+                                            && !delta.starts_with(char::is_whitespace)
+                                            && (active.text.ends_with([
+                                                '.', '。', '!', '！', '?', '？', ':', '：', ';', '；',
+                                            ]) || delta.chars().count() >= 12)
+                                        {
+                                            active.text.push('\n');
+                                            separated_block = true;
+                                        }
+                                    }
                                     active.text.push_str(&delta);
                                     if active.text.len() > 8192 {
                                         let keep_from = active.text.len() - 4096;
@@ -8839,11 +9697,26 @@ impl ParleyEngine {
                                             .unwrap_or(0);
                                         active.text.drain(..cut);
                                     }
-                                    if active.last_db_flush.elapsed() >= Duration::from_millis(400)
+                                    if (separated_block && !delta.trim().is_empty())
+                                        || active.last_db_flush.elapsed()
+                                            >= Duration::from_millis(400)
                                     {
                                         let preview = thinking_preview(&active.text, 240);
-                                        let _ = storage_cb
-                                            .update_room_step_detail(active.step_id, &preview);
+                                        if preview != active.step.detail {
+                                            let _ = storage_cb
+                                                .update_room_step_detail(active.step.id, &preview);
+                                            active.step.detail = preview;
+                                            events_cb.emit_ephemeral(
+                                                "room.message.step",
+                                                json!({
+                                                    "room_id": rid_cb,
+                                                    "msg_id": msg_id,
+                                                    "vendor": vendor.as_str(),
+                                                    "step": active.step,
+                                                }),
+                                                &rid_cb,
+                                            );
+                                        }
                                         active.last_db_flush = Instant::now();
                                     }
                                 } else if !delta.trim().is_empty() {
@@ -8857,7 +9730,6 @@ impl ParleyEngine {
                                         "Thinking",
                                         &preview,
                                     ) {
-                                        let step_id = step.id;
                                         events_cb.emit_ephemeral(
                                             "room.message.step",
                                             json!({
@@ -8869,7 +9741,7 @@ impl ParleyEngine {
                                             &rid_cb,
                                         );
                                         *guard = Some(ActiveThinkingStep {
-                                            step_id,
+                                            step,
                                             text: delta,
                                             last_db_flush: Instant::now(),
                                         });
@@ -8877,7 +9749,7 @@ impl ParleyEngine {
                                 }
                             }
                             RoomStreamChunk::TextDelta(delta) => {
-                                flush_active_thinking(&active_thinking_cb, &storage_cb);
+                                flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
                                 saw_delta_cb.store(true, Ordering::SeqCst);
                                 {
                                     let mut buf =
@@ -8896,7 +9768,7 @@ impl ParleyEngine {
                                 );
                             }
                             RoomStreamChunk::AssistantBlockText(block) => {
-                                flush_active_thinking(&active_thinking_cb, &storage_cb);
+                                flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
                                 if !saw_delta_cb.load(Ordering::SeqCst) {
                                     let sep = {
                                         let mut buf =
@@ -8923,7 +9795,7 @@ impl ParleyEngine {
                                 label,
                                 detail,
                             } => {
-                                flush_active_thinking(&active_thinking_cb, &storage_cb);
+                                flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
                                 let step_no =
                                     (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
                                 if let Ok(step) = storage_cb
@@ -9090,12 +9962,26 @@ impl ParleyEngine {
                 .await;
 
                 // Always flush any trailing coalesced thinking step, even when the runner errors.
-                if let Some(active) = active_thinking.lock().expect("active_thinking lock").take() {
+                if let Some(mut active) = active_thinking.lock().expect("active_thinking lock").take()
+                {
                     let preview = thinking_preview(&active.text, 240);
-                    let _ = self
-                        .inner
-                        .storage
-                        .update_room_step_detail(active.step_id, &preview);
+                    if preview != active.step.detail {
+                        let _ = self
+                            .inner
+                            .storage
+                            .update_room_step_detail(active.step.id, &preview);
+                        active.step.detail = preview;
+                        self.inner.events.emit_ephemeral(
+                            "room.message.step",
+                            json!({
+                                "room_id": room_id,
+                                "msg_id": msg_id,
+                                "vendor": vendor.as_str(),
+                                "step": active.step,
+                            }),
+                            room_id,
+                        );
+                    }
                 }
 
                 let (run_res, returned_permit) = run_outcome
@@ -9155,6 +10041,9 @@ impl ParleyEngine {
                             retried = true;
                             saw_delta.store(false, Ordering::SeqCst);
                             streamed_buf.lock().expect("streamed_buf lock").clear();
+                            *agy_cp_tracker.lock().expect("agy_cp_tracker lock") =
+                                Default::default();
+                            agy_checkpoints.lock().expect("agy_checkpoints lock").clear();
                             self.push_info_step(
                                 room_id,
                                 msg_id,
@@ -9185,6 +10074,9 @@ impl ParleyEngine {
                             retried = true;
                             saw_delta.store(false, Ordering::SeqCst);
                             streamed_buf.lock().expect("streamed_buf lock").clear();
+                            *agy_cp_tracker.lock().expect("agy_cp_tracker lock") =
+                                Default::default();
+                            agy_checkpoints.lock().expect("agy_checkpoints lock").clear();
                             self.push_info_step(
                                 room_id,
                                 msg_id,
@@ -11204,6 +12096,25 @@ impl ParleyEngine {
                 }
             }
 
+            // Record the Claude 5-hour quota info step BEFORE `finish_room_message` so the
+            // snapshotted `finished.steps` emitted in `room.message.finished` includes it live.
+            if vendor == Vendor::Claude {
+                if let Some(q) = t_res.quota {
+                    self.push_info_step(
+                        room_id,
+                        msg_id,
+                        vendor,
+                        &step_counter,
+                        "Claude 5-hour quota",
+                        &format!(
+                            "{:.0}% → {:.0}% of the five-hour window during this turn.",
+                            q.five_hour_start * 100.0,
+                            q.five_hour_end * 100.0
+                        ),
+                    );
+                }
+            }
+
             let ai_mentions = resolve_auto_chat_targets(&content_md, vendor, &enabled_members);
 
             let finished = self.inner.storage.finish_room_message(
@@ -11304,19 +12215,27 @@ impl ParleyEngine {
                     }),
                 ),
             );
-            if vendor == Vendor::Claude {
-                if let Some(q) = t_res.quota {
-                    self.push_info_step(
-                        room_id,
-                        msg_id,
-                        vendor,
-                        &step_counter,
-                        "Claude 5-hour quota",
-                        &format!(
-                            "{:.0}% → {:.0}% of the five-hour window during this turn.",
-                            q.five_hour_start * 100.0,
-                            q.five_hour_end * 100.0
-                        ),
+            if vendor == Vendor::Agy {
+                let checkpoints = agy_checkpoints
+                    .lock()
+                    .expect("agy_checkpoints lock")
+                    .clone();
+                for comp in checkpoints {
+                    crate::usage_log::append_usage_event(
+                        &cfg,
+                        "compaction",
+                        json!({
+                            "room_id": room_id,
+                            "msg_id": msg_id,
+                            "vendor": "agy",
+                            "trigger": "native_checkpoint",
+                            "mode": "native",
+                            "context_before": comp.pre_tokens,
+                            "context_after": comp.post_tokens,
+                            "freed_tokens": comp.pre_tokens.saturating_sub(comp.post_tokens),
+                            "duration_sec": (comp.duration_sec * 10.0).round() / 10.0,
+                            "session_id": session_after,
+                        }),
                     );
                 }
             }

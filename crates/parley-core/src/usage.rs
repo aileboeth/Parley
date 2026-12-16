@@ -6,7 +6,7 @@
 //! Never reads third-party OAuth credentials (`.credentials.json`, `~/.codex/auth.json`) and
 //! never issues outbound HTTP requests to Anthropic or ChatGPT usage endpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -295,6 +295,8 @@ pub struct ClaudeQuotaCache {
     pub five_hour: Option<ClaudeQuotaWindowCache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seven_day: Option<ClaudeQuotaWindowCache>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_costs: BTreeMap<String, f64>,
 }
 
 /// Canonical legacy/default path to Parley's local Claude quota cache
@@ -377,6 +379,9 @@ fn read_claude_quota_cache_at_path_unlocked(path: &Path) -> Option<ClaudeQuotaCa
     parsed.observed_at = normalize_epoch_secs(parsed.observed_at);
     parsed.five_hour = parsed.five_hour.and_then(normalize_window_cache);
     parsed.seven_day = parsed.seven_day.and_then(normalize_window_cache);
+    parsed
+        .session_costs
+        .retain(|k, v| !k.trim().is_empty() && v.is_finite() && *v >= 0.0);
     Some(parsed)
 }
 
@@ -564,9 +569,33 @@ fn write_claude_quota_cache_for_mode_unlocked(
     let existing_plan = existing.as_ref().map(|e| e.plan.as_str()).unwrap_or("");
     let plan_changed = !incoming_plan.is_empty() && incoming_plan != existing_plan;
 
+    let mut session_costs: BTreeMap<String, f64> = existing
+        .as_ref()
+        .map(|e| e.session_costs.clone())
+        .unwrap_or_default();
+    let mut costs_changed = false;
+    for (sid, &cost) in &cache.session_costs {
+        let sid_trimmed = sid.trim();
+        if sid_trimmed.is_empty() || !cost.is_finite() || cost < 0.0 {
+            continue;
+        }
+        let rounded = (cost * 1_000_000.0).round() / 1_000_000.0;
+        let prev = session_costs.get(sid_trimmed).copied();
+        if prev.is_none_or(|p| rounded > p + 1e-9) {
+            session_costs.insert(sid_trimmed.to_string(), rounded);
+            costs_changed = true;
+        }
+    }
+
     let path = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
     let any_accepted = fh_accepted || sd_accepted || existing.is_none();
-    if existing.is_some() && !fh_accepted && !sd_accepted && !plan_changed && path.is_file() {
+    if existing.is_some()
+        && !fh_accepted
+        && !sd_accepted
+        && !plan_changed
+        && !costs_changed
+        && path.is_file()
+    {
         return Ok(());
     }
     let ex_ref = existing.as_ref();
@@ -615,6 +644,7 @@ fn write_claude_quota_cache_for_mode_unlocked(
         plan,
         five_hour,
         seven_day,
+        session_costs,
     };
 
     let serialized = serde_json::to_string_pretty(&merged)?;
@@ -671,6 +701,7 @@ fn build_observation_cache(obs: QuotaObservation, source: &str) -> Option<Claude
             observed_at,
         }),
         seven_day: None,
+        session_costs: BTreeMap::new(),
     })
 }
 

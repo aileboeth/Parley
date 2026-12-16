@@ -29,7 +29,7 @@ use super::room_modal::{
 use super::settings::{default_login_cmd, SettingsTab};
 use super::terminal;
 use super::theme::{self, c};
-use super::{ChatMsg, Completion, Load, RenameTarget, RoomView, Workbench};
+use super::{AutoState, ChatMsg, Completion, Load, RenameTarget, RoomView, Workbench};
 
 /// Width of the message column.
 pub(crate) const COL: f32 = 780.;
@@ -396,8 +396,8 @@ impl Workbench {
         let room_id = room.room_id.clone();
         let replying = self.replying_in(&room_id);
         let auto = self.auto.get(&room_id).cloned();
-        let routing = self.is_room_arbiter_routing(&room_id);
-        let running = !replying.is_empty() || auto.is_some() || routing;
+        let arbiter_phase = self.room_arbiter_active_phase(&room_id);
+        let running = !replying.is_empty() || auto.is_some() || arbiter_phase.is_some();
 
         let renaming_header = self
             .renaming_room
@@ -548,88 +548,68 @@ impl Workbench {
 
         bar = bar.child(div().flex_1().min_w(px(4.)));
 
-        if let Some(a) = &auto {
-            let next = a.next_vendor.map(format::member_name).unwrap_or("");
-            let auto_label = if a.max_rounds > 0 {
-                match l {
-                    Lang::Zh if !next.is_empty() => format!("自动 {}/{} · {next}", a.round, a.max_rounds.max(a.round)),
-                    Lang::Zh => format!("自动互聊 {}/{}", a.round, a.max_rounds.max(a.round)),
-                    Lang::En if !next.is_empty() => format!("Auto {}/{} · {next}", a.round, a.max_rounds.max(a.round)),
-                    Lang::En => format!("Auto {}/{}", a.round, a.max_rounds.max(a.round)),
-                }
-            } else {
-                match l {
-                    Lang::Zh if !next.is_empty() => format!("自动 第{}轮 · {next}", a.round),
-                    Lang::Zh => format!("自动互聊 第{}轮", a.round),
-                    Lang::En if !next.is_empty() => format!("Auto #{} · {next}", a.round),
-                    Lang::En => format!("Auto #{}", a.round),
-                }
-            };
-            bar = bar.child(
-                div()
-                    .id("auto-status-pill")
-                    .flex()
-                    .flex_shrink(1.)
-                    .min_w(px(0.))
-                    .max_w(px(if narrow { 132. } else { 180. }))
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .px(px(8.))
-                    .rounded(px(theme::p().R_CONTROL))
-                    .bg(c(theme::p().BLUE_TINT))
-                    .text_color(c(theme::p().BLUE_INK))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .tooltip(tip(auto_label.clone()))
-                    .child(icon("repeat", 13., theme::p().BLUE_INK))
-                    .child(div().min_w(px(0.)).truncate().child(auto_label)),
-            );
-        } else if !replying.is_empty() {
-            let reply_full = match l {
-                Lang::Zh => format!("{} 位回复中", replying.len()),
-                Lang::En => format!("{} replying", replying.len()),
-            };
-            let reply_label = if narrow {
-                format!("{}", replying.len())
-            } else {
-                reply_full.clone()
-            };
-            bar = bar.child(
-                div()
-                    .id("replying-indicator")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .mr(px(2.))
-                    .text_size(px(theme::p().TEXT_SM))
-                    .text_color(c(theme::p().BLUE_INK))
-                    .tooltip(tip(reply_full))
-                    .child(live_dot())
-                    .child(reply_label),
-            );
-        } else if routing {
-            let routing_full = l.t("裁判正在规划本轮调度…", "Arbiter is planning this turn…");
-            let routing_label = if narrow {
-                l.t("调度中…", "Routing…")
-            } else {
-                l.t("裁判调度中…", "Arbiter routing…")
-            };
-            bar = bar.child(
-                div()
-                    .id("arbiter-routing-indicator")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .mr(px(2.))
-                    .text_size(px(theme::p().TEXT_SM))
-                    .text_color(c(theme::p().BLUE_INK))
-                    .tooltip(tip(routing_full))
-                    .child(live_dot())
-                    .child(routing_label),
-            );
+        match select_header_status_indicator(
+            auto.as_ref(),
+            replying.len(),
+            arbiter_phase,
+            narrow,
+            l,
+        ) {
+            Some(HeaderStatusIndicator::Arbiter { label, tooltip }) => {
+                bar = bar.child(
+                    div()
+                        .id("arbiter-routing-indicator")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .mr(px(2.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().BLUE_INK))
+                        .tooltip(tip(tooltip))
+                        .child(live_dot())
+                        .child(label),
+                );
+            }
+            Some(HeaderStatusIndicator::Auto { label }) => {
+                bar = bar.child(
+                    div()
+                        .id("auto-status-pill")
+                        .flex()
+                        .flex_shrink(1.)
+                        .min_w(px(0.))
+                        .max_w(px(if narrow { 132. } else { 200. }))
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(theme::p().R_CONTROL))
+                        .bg(c(theme::p().BLUE_TINT))
+                        .text_color(c(theme::p().BLUE_INK))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .tooltip(tip(label.clone()))
+                        .child(icon("repeat", 13., theme::p().BLUE_INK))
+                        .child(div().min_w(px(0.)).truncate().child(label)),
+                );
+            }
+            Some(HeaderStatusIndicator::Replying { label, tooltip }) => {
+                bar = bar.child(
+                    div()
+                        .id("replying-indicator")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .mr(px(2.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().BLUE_INK))
+                        .tooltip(tip(tooltip))
+                        .child(live_dot())
+                        .child(label),
+                );
+            }
+            None => {}
         }
 
         // Members: click opens Quick Member Popover (toggle enable, pick model/effort, compact/reset).
@@ -2259,8 +2239,12 @@ impl Workbench {
                 if att.kind == "arbiter_decision" {
                     let (capsule_text, full_tip, is_stop_loss) =
                         format_arbiter_capsule(&att.summary, &rec.content_md, l);
+                    let is_write_upgrade =
+                        !is_stop_loss && is_write_upgrade_capsule(&att.summary, &rec.content_md);
                     let (bg, line, fg) = if is_stop_loss {
                         (theme::p().AMBER_TINT, theme::p().AMBER_LINE, theme::p().AMBER_INK)
+                    } else if is_write_upgrade {
+                        (theme::p().GREEN_TINT, theme::p().GREEN_LINE, theme::p().GREEN_INK)
                     } else {
                         (theme::p().SUBTLE, theme::p().BORDER_SOFT, theme::p().MUTED)
                     };
@@ -2367,7 +2351,7 @@ impl Workbench {
             let confirming_rewind = self.confirm == Some((id, "rewind_here"));
             let deleting = self.busy.contains(&(id, "delete"));
             let rewinding = self.busy.contains(&(id, "rewind"));
-            let room_busy = self.active.values().any(|(r, _)| r == &rv.room.room_id);
+            let room_busy = self.is_room_busy(&rv.room.room_id);
             let turn_active = rv.has_active_descendant(id);
             let archived = rv.room.archived;
 
@@ -2497,7 +2481,7 @@ impl Workbench {
                                 .child(l.t("从此分叉", "Fork")),
                         )
                     })
-                    .when(!archived && !turn_active, |d| {
+                    .when(!archived && !turn_active && !room_busy, |d| {
                         d.child(
                             small_btn("del-turn", true)
                                 .h(px(22.))
@@ -2869,6 +2853,7 @@ impl Workbench {
         let copied = self.is_copied(&copy_key);
         let confirming_del = self.confirm == Some((id, "delete_msg"));
         let deleting = self.busy.contains(&(id, "delete"));
+        let room_busy = self.is_room_busy(&rv.room.room_id);
 
         let mut acts = div()
             .flex()
@@ -2956,7 +2941,7 @@ impl Workbench {
                 }
             }
 
-            if !rv.room.archived {
+            if !rv.room.archived && !room_busy {
                 acts = acts.child(
                     small_btn("del-msg", true)
                         .text_color(c(theme::p().RED_TEXT))
@@ -3259,13 +3244,13 @@ impl Workbench {
             || trimmed_low.starts_with("/compact ");
         let dirty = self.repo_dirty.get(&rv.room.repo_path).copied().unwrap_or(0);
         let room_active = self.active.values().any(|(r, _)| r == &rv.room.room_id);
-        let room_routing = self.is_room_arbiter_routing(&rv.room.room_id);
-        let status_strip = if room_routing {
+        let room_arbiter_phase = self.room_arbiter_active_phase(&rv.room.room_id);
+        let status_strip = if let Some(phase) = room_arbiter_phase {
             let note = self
                 .last_arbiter_note
                 .get(&rv.room.room_id)
-                .filter(|n| n.phase == "routing");
-            let line = l.t("裁判正在规划本轮调度…", "Arbiter is planning this turn…");
+                .filter(|n| n.phase == phase);
+            let line = arbiter_checking_status_line(phase, l);
             let mut full_tip = line.to_string();
             if let Some(n) = note {
                 if !n.backend_label.trim().is_empty() {
@@ -3323,7 +3308,12 @@ impl Workbench {
                     })),
             )
         } else if room_active {
-            self.last_arbiter_note.get(&rv.room.room_id).map(|note| {
+            self.last_arbiter_note
+                .get(&rv.room.room_id)
+                .filter(|note| {
+                    !(note.phase == "stop_loss" && note.decision.eq_ignore_ascii_case("keep"))
+                })
+                .map(|note| {
                 let text_src = if !note.summary.trim().is_empty() {
                     note.summary.as_str()
                 } else {
@@ -3331,6 +3321,11 @@ impl Workbench {
                 };
                 let (line, mut full_tip, is_sl) =
                     format_arbiter_capsule(&note.phase, text_src, l);
+                let is_write_upgrade = !is_sl
+                    && (matches!(
+                        note.decision.as_str(),
+                        "start_parallel_dev" | "start_sequential_dev"
+                    ) || is_write_upgrade_capsule(&note.phase, text_src));
                 if !note.reason.trim().is_empty() && note.reason.trim() != full_tip.trim() {
                     full_tip.push('\n');
                     full_tip.push_str(note.reason.trim());
@@ -3349,6 +3344,8 @@ impl Workbench {
                 }
                 let (bg, border, fg) = if is_sl {
                     (theme::p().AMBER_TINT, theme::p().AMBER_LINE, theme::p().AMBER_INK)
+                } else if is_write_upgrade {
+                    (theme::p().GREEN_TINT, theme::p().GREEN_LINE, theme::p().GREEN_INK)
                 } else {
                     (theme::p().SUBTLE, theme::p().BORDER_SOFT, theme::p().MUTED)
                 };
@@ -4051,6 +4048,7 @@ fn activity_pill(m: &ChatMsg, l: Lang) -> impl IntoElement {
         rec.steps.last().map(|s| s.kind.as_str()),
         Some("command") | Some("tool")
     );
+    let is_tool_err = is_tool_error_detail(rec.steps.last(), detail.as_deref());
     let show_step_count = n > 0 && !(is_waiting && n == 1);
     let mut pill = div()
         .id(("activity-pill", rec.msg_id as usize))
@@ -4094,7 +4092,11 @@ fn activity_pill(m: &ChatMsg, l: Lang) -> impl IntoElement {
                 div()
                     .min_w(px(0.))
                     .truncate()
-                    .text_color(c(theme::p().MUTED))
+                    .text_color(c(if is_tool_err {
+                        theme::p().RED_TEXT
+                    } else {
+                        theme::p().MUTED
+                    }))
                     .when(mono, |d| d.font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)))
                     .child(text),
             )
@@ -4131,11 +4133,26 @@ fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
         }));
     }
     for s in steps.iter().skip(skip) {
-        let label = match s.kind.as_str() {
-            "thinking" if s.label.eq_ignore_ascii_case("thinking") || s.label.eq_ignore_ascii_case("reasoning") => l.t("思考", "Thinking").to_string(),
-            _ => format::one_line(&s.label, 80),
+        let (label, detail_opt) = match s.kind.as_str() {
+            "thinking" if s.label.eq_ignore_ascii_case("thinking") || s.label.eq_ignore_ascii_case("reasoning") => (
+                l.t("思考", "Thinking").to_string(),
+                (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
+            ),
+            "info" => {
+                let (lbl, det) = format_info_step_labels(s, l);
+                (
+                    format::one_line(&lbl, 80),
+                    det.map(|d| format::one_line(&d, 160)).filter(|d| !d.is_empty()),
+                )
+            }
+            "command" => (format::one_line(&s.label, 80), None),
+            _ => (
+                format::one_line(&s.label, 80),
+                (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
+            ),
         };
         let mono = matches!(s.kind.as_str(), "command" | "tool");
+        let is_tool_err = is_tool_error_detail(Some(s), detail_opt.as_deref());
         col = col.child(
             div()
                 .flex()
@@ -4145,9 +4162,29 @@ fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
                 .py(px(3.))
                 .min_w(px(0.))
                 .child(icon(step_icon(&s.kind), 13., theme::p().ICON))
-                .child(div().flex_none().max_w(px(260.)).truncate().text_color(c(theme::p().TEXT_2)).when(mono && s.kind == "command", |d| d.font_family(theme::p().FONT_MONO)).child(label))
-                .when(!s.detail.trim().is_empty() && s.kind != "command", |d| {
-                    d.child(div().flex_1().min_w(px(0.)).truncate().text_color(c(theme::p().FAINT)).when(mono, |d| d.font_family(theme::p().FONT_MONO)).child(format::one_line(&s.detail, 160)))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(260.))
+                        .truncate()
+                        .text_color(c(theme::p().TEXT_2))
+                        .when(mono && s.kind == "command", |d| d.font_family(theme::p().FONT_MONO))
+                        .child(label),
+                )
+                .when_some(detail_opt, |d, det| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(c(if is_tool_err {
+                                theme::p().RED_TEXT
+                            } else {
+                                theme::p().FAINT
+                            }))
+                            .when(mono, |d| d.font_family(theme::p().FONT_MONO))
+                            .child(det),
+                    )
                 }),
         );
     }
@@ -4417,6 +4454,82 @@ pub(crate) fn is_waiting_queue_step(step: &RoomStepRecord) -> bool {
         || detail_low.starts_with("queued")
 }
 
+/// Format `(label, optional_detail)` for known `"info"` steps (e.g. Agy native context
+/// compaction checkpoint, Claude 5-hour quota) in both Zh and En.
+fn format_info_step_labels(s: &RoomStepRecord, l: Lang) -> (String, Option<String>) {
+    let label_trim = s.label.trim();
+    let detail_trim = s.detail.trim();
+
+    if label_trim.eq_ignore_ascii_case("Native context compaction")
+        || label_trim == "上下文自动压缩"
+        || detail_trim.eq_ignore_ascii_case("Native context compaction")
+    {
+        return match l {
+            Lang::Zh => {
+                let det = if detail_trim.eq_ignore_ascii_case(
+                    "Antigravity checkpoint compacted session context.",
+                ) {
+                    Some("Antigravity 已自动压缩会话上下文".to_string())
+                } else if detail_trim.is_empty()
+                    || detail_trim.eq_ignore_ascii_case("Native context compaction")
+                    || detail_trim == "上下文自动压缩"
+                {
+                    None
+                } else {
+                    Some(detail_trim.to_string())
+                };
+                ("上下文自动压缩".to_string(), det)
+            }
+            Lang::En => {
+                let det = if detail_trim.is_empty()
+                    || detail_trim.eq_ignore_ascii_case("Native context compaction")
+                    || detail_trim == "上下文自动压缩"
+                {
+                    None
+                } else {
+                    Some(detail_trim.to_string())
+                };
+                ("Native context compaction".to_string(), det)
+            }
+        };
+    }
+
+    if label_trim.eq_ignore_ascii_case("Claude 5-hour quota") {
+        return match l {
+            Lang::Zh => {
+                let det = if let Some(range) =
+                    detail_trim.strip_suffix(" of the five-hour window during this turn.")
+                {
+                    Some(format!("本轮 5 小时窗口 {}", range.trim()))
+                } else if !detail_trim.is_empty() {
+                    Some(detail_trim.to_string())
+                } else {
+                    None
+                };
+                ("Claude 5 小时额度".to_string(), det)
+            }
+            Lang::En => (
+                "Claude 5-hour quota".to_string(),
+                (!detail_trim.is_empty()).then(|| detail_trim.to_string()),
+            ),
+        };
+    }
+
+    // Orchestrator info steps commonly put Zh in `label` and En in `detail`.
+    if l == Lang::En
+        && !detail_trim.is_empty()
+        && !label_trim.is_ascii()
+        && (detail_trim.is_ascii() || detail_trim.starts_with("Arbiter "))
+    {
+        return (detail_trim.to_string(), None);
+    }
+
+    (
+        label_trim.to_string(),
+        (!detail_trim.is_empty()).then(|| detail_trim.to_string()),
+    )
+}
+
 /// Build `(glyph_name, label, detail, is_waiting, tooltip)` for an active message's activity pill.
 fn format_activity_pill_content(
     status: RoomMessageStatus,
@@ -4445,19 +4558,41 @@ fn format_activity_pill_content(
                 l.t("运行", "Run").to_string(),
                 Some(format::one_line(&s.label, 80)),
                 false,
-                None,
+                (!s.label.trim().is_empty()).then(|| s.label.trim().to_string()),
             ),
-            "tool" => (
-                "running",
-                s.label.clone(),
-                Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty()),
-                false,
-                None,
-            ),
+            "tool" => {
+                let lbl = format::one_line(&s.label, 60);
+                let det = Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty());
+                let full_tip = if !s.detail.trim().is_empty() {
+                    Some(format!("{}: {}", s.label.trim(), s.detail.trim()))
+                } else {
+                    None
+                };
+                ("running", lbl, det, false, full_tip)
+            }
             "info" => {
                 let waiting = status == RoomMessageStatus::Queued || is_waiting_queue_step(s);
                 let label_trim = s.label.trim();
                 let detail_trim = s.detail.trim();
+                let is_known_localized = label_trim.eq_ignore_ascii_case("Native context compaction")
+                    || label_trim == "上下文自动压缩"
+                    || detail_trim.eq_ignore_ascii_case("Native context compaction")
+                    || label_trim.eq_ignore_ascii_case("Claude 5-hour quota");
+                if is_known_localized {
+                    let (lbl, det) = format_info_step_labels(s, l);
+                    let full_tip = match (&lbl, &det) {
+                        (a, Some(b)) if !b.is_empty() => Some(format!("{a} — {b}")),
+                        (a, _) if !a.is_empty() => Some(a.clone()),
+                        _ => None,
+                    };
+                    return (
+                        "running",
+                        format::one_line(&lbl, 80),
+                        det.map(|d| format::one_line(&d, 80)).filter(|d| !d.is_empty()),
+                        false,
+                        full_tip,
+                    );
+                }
                 // Orchestrator commonly puts Zh in `label` and En in `detail` for orchestrator info steps.
                 let primary = if l == Lang::En
                     && !detail_trim.is_empty()
@@ -4486,15 +4621,184 @@ fn format_activity_pill_content(
     }
 }
 
+/// Bilingual live status line for active async arbiter checks (`routing`, `stop_loss_checking`,
+/// `handoff_checking`).
+pub(crate) fn arbiter_checking_status_line(phase: &str, l: Lang) -> &'static str {
+    match phase {
+        "stop_loss_checking" => l.t(
+            "裁判正在评估是否止损…",
+            "Arbiter is checking whether to stop-loss…",
+        ),
+        "handoff_checking" => l.t(
+            "裁判正在决定下一步交接…",
+            "Arbiter is deciding the next handoff…",
+        ),
+        _ => l.t("裁判正在规划本轮调度…", "Arbiter is planning this turn…"),
+    }
+}
+
+fn is_tool_error_detail(step: Option<&RoomStepRecord>, detail: Option<&str>) -> bool {
+    step.is_some_and(|s| s.kind == "tool")
+        && detail.is_some_and(|d| d.starts_with("[error]"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HeaderStatusIndicator {
+    Arbiter {
+        label: String,
+        tooltip: String,
+    },
+    Auto {
+        label: String,
+    },
+    Replying {
+        label: String,
+        tooltip: String,
+    },
+}
+
+fn select_header_status_indicator(
+    auto: Option<&AutoState>,
+    replying_count: usize,
+    arbiter_phase: Option<&str>,
+    narrow: bool,
+    l: Lang,
+) -> Option<HeaderStatusIndicator> {
+    if replying_count == 0 {
+        if let Some(phase) = arbiter_phase {
+            let (base_label, base_full) = arbiter_header_indicator_labels(phase, narrow, l);
+            let (label, tooltip) = match (phase, auto) {
+                ("handoff_checking", Some(a)) if a.round > 0 => {
+                    let round_tag = if a.max_rounds > 0 {
+                        match l {
+                            Lang::Zh => format!("第{}/{}轮", a.round, a.max_rounds.max(a.round)),
+                            Lang::En => format!("{}/{}", a.round, a.max_rounds.max(a.round)),
+                        }
+                    } else {
+                        match l {
+                            Lang::Zh => format!("第{}轮", a.round),
+                            Lang::En => format!("#{}", a.round),
+                        }
+                    };
+                    let lbl = if narrow {
+                        base_label.to_string()
+                    } else {
+                        format!("{round_tag} · {base_label}")
+                    };
+                    (lbl, format!("{round_tag} · {base_full}"))
+                }
+                _ => (base_label.to_string(), base_full.to_string()),
+            };
+            return Some(HeaderStatusIndicator::Arbiter { label, tooltip });
+        }
+    }
+    if let Some(a) = auto {
+        return Some(HeaderStatusIndicator::Auto {
+            label: format_auto_status_label(a, l),
+        });
+    }
+    if replying_count > 0 {
+        let reply_full = match l {
+            Lang::Zh => format!("{replying_count} 位回复中"),
+            Lang::En => format!("{replying_count} replying"),
+        };
+        let reply_label = if narrow {
+            format!("{replying_count}")
+        } else {
+            reply_full.clone()
+        };
+        return Some(HeaderStatusIndicator::Replying {
+            label: reply_label,
+            tooltip: reply_full,
+        });
+    }
+    None
+}
+
+fn arbiter_header_indicator_labels(phase: &str, narrow: bool, l: Lang) -> (&'static str, &'static str) {
+    let full = arbiter_checking_status_line(phase, l);
+    let label = match (phase, narrow) {
+        ("stop_loss_checking", true) => l.t("止损评估…", "Stop-loss…"),
+        ("stop_loss_checking", false) => l.t("裁判评估止损…", "Checking stop-loss…"),
+        ("handoff_checking", true) => l.t("交接决策…", "Handoff…"),
+        ("handoff_checking", false) => l.t("裁判决定交接…", "Deciding handoff…"),
+        (_, true) => l.t("调度中…", "Routing…"),
+        (_, false) => l.t("裁判调度中…", "Arbiter routing…"),
+    };
+    (label, full)
+}
+
+fn format_auto_status_label(a: &AutoState, l: Lang) -> String {
+    let next = if !a.next_vendors.is_empty() {
+        let sep = match l {
+            Lang::Zh => "、",
+            Lang::En => ", ",
+        };
+        a.next_vendors
+            .iter()
+            .map(|v| format::member_name(*v))
+            .collect::<Vec<_>>()
+            .join(sep)
+    } else {
+        a.next_vendor
+            .map(format::member_name)
+            .unwrap_or("")
+            .to_string()
+    };
+    if a.max_rounds > 0 {
+        match l {
+            Lang::Zh if !next.is_empty() => format!("自动 {}/{} · {next}", a.round, a.max_rounds.max(a.round)),
+            Lang::Zh => format!("自动互聊 {}/{}", a.round, a.max_rounds.max(a.round)),
+            Lang::En if !next.is_empty() => format!("Auto {}/{} · {next}", a.round, a.max_rounds.max(a.round)),
+            Lang::En => format!("Auto {}/{}", a.round, a.max_rounds.max(a.round)),
+        }
+    } else {
+        match l {
+            Lang::Zh if !next.is_empty() => format!("自动 第{}轮 · {next}", a.round),
+            Lang::Zh => format!("自动互聊 第{}轮", a.round),
+            Lang::En if !next.is_empty() => format!("Auto #{} · {next}", a.round),
+            Lang::En => format!("Auto #{}", a.round),
+        }
+    }
+}
+
+/// Returns true when an arbiter capsule represents an autonomous `Discuss -> Write Dev` upgrade
+/// (`StartParallelDev`, `StartSequentialDev`, or single-vendor writable handoff).
+pub(crate) fn is_write_upgrade_capsule(summary: &str, content: &str) -> bool {
+    let sum = summary.trim();
+    let body = content.trim();
+    let body_low = body.to_ascii_lowercase();
+    sum.eq_ignore_ascii_case("start_parallel_dev")
+        || sum.eq_ignore_ascii_case("start_sequential_dev")
+        || body.starts_with("裁判转入并行开发")
+        || body.starts_with("裁判转入顺序接力开发")
+        || body.starts_with("裁判转入可写开发")
+        || body_low.starts_with("arbiter switched to parallel")
+        || body_low.starts_with("arbiter switched to sequential")
+        || body_low.starts_with("arbiter switched to writable")
+}
+
 /// Format a timeline `arbiter_decision` system message into `(display_line, tooltip, is_stop_loss)`.
 pub(crate) fn format_arbiter_capsule(summary: &str, content: &str, l: Lang) -> (String, String, bool) {
     let sum = summary.trim();
     let body = content.trim();
+    let body_low = body.to_ascii_lowercase();
+    let known_non_stop_loss_phase = sum.eq_ignore_ascii_case("handoff")
+        || sum.eq_ignore_ascii_case("entry")
+        || sum.eq_ignore_ascii_case("routing")
+        || sum.eq_ignore_ascii_case("start_parallel_dev")
+        || sum.eq_ignore_ascii_case("start_sequential_dev");
     let is_stop_loss = sum.eq_ignore_ascii_case("stop_loss")
         || sum.contains("止损")
-        || body.contains("止损")
-        || body.to_ascii_lowercase().contains("stop-loss")
-        || body.to_ascii_lowercase().contains("stop_loss");
+        || body.starts_with("裁判止损")
+        || body.starts_with("裁判直接止损")
+        || body.starts_with("裁判 · 止损")
+        || body_low.starts_with("arbiter · stop-loss")
+        || body_low.starts_with("arbiter stop-loss")
+        || (!known_non_stop_loss_phase
+            && (body.contains("止损")
+                || body_low.contains("stop-loss")
+                || body_low.contains("stop_loss")));
 
     let phase_prefix = match (sum, l) {
         ("routing", Lang::Zh) => Some("裁判 · 调度"),
@@ -4505,6 +4809,8 @@ pub(crate) fn format_arbiter_capsule(summary: &str, content: &str, l: Lang) -> (
         ("stop_loss", Lang::En) => Some("Arbiter · Stop-loss"),
         ("handoff", Lang::Zh) => Some("裁判 · 接力"),
         ("handoff", Lang::En) => Some("Arbiter · Handoff"),
+        ("start_parallel_dev" | "start_sequential_dev", Lang::Zh) => Some("裁判 · 开发"),
+        ("start_parallel_dev" | "start_sequential_dev", Lang::En) => Some("Arbiter · Dev"),
         _ => None,
     };
 
@@ -4786,5 +5092,267 @@ mod tests {
 
         let (line_en, _, _) = format_arbiter_capsule("handoff", "Done, no rework needed", Lang::En);
         assert!(line_en.starts_with("Arbiter · Handoff"));
+    }
+
+    #[test]
+    fn arbiter_write_upgrade_capsules_and_checking_lines_render_cleanly() {
+        assert_eq!(
+            arbiter_checking_status_line("stop_loss_checking", Lang::Zh),
+            "裁判正在评估是否止损…"
+        );
+        assert_eq!(
+            arbiter_checking_status_line("handoff_checking", Lang::Zh),
+            "裁判正在决定下一步交接…"
+        );
+        assert!(arbiter_checking_status_line("stop_loss_checking", Lang::En).contains("stop-loss"));
+        assert!(arbiter_checking_status_line("handoff_checking", Lang::En).contains("handoff"));
+
+        for text in [
+            "裁判转入并行开发（Claude Code, Antigravity） — 方案已对齐，无需止损",
+            "裁判转入顺序接力开发（Claude Code → Antigravity） — 先改核心再补资源",
+            "裁判转入可写开发：交由 Claude Code — 方案确认，直接实现",
+        ] {
+            let (line, tip, is_sl) = format_arbiter_capsule("handoff", text, Lang::Zh);
+            assert!(!is_sl, "handoff write-upgrade should not be tagged stop-loss: {text}");
+            assert!(is_write_upgrade_capsule("handoff", text));
+            assert!(line.starts_with("裁判转入"));
+            assert_eq!(tip, text);
+            // English UI also avoids double-prefixing Zh capsule text.
+            let (line_en, _, is_sl_en) = format_arbiter_capsule("handoff", text, Lang::En);
+            assert!(!is_sl_en);
+            assert!(line_en.starts_with("裁判转入"));
+        }
+
+        let single = AutoState {
+            round: 1,
+            max_rounds: 0,
+            next_vendor: Some(Vendor::Claude),
+            next_vendors: vec![Vendor::Claude],
+        };
+        assert_eq!(format_auto_status_label(&single, Lang::Zh), "自动 第1轮 · Claude");
+        assert_eq!(format_auto_status_label(&single, Lang::En), "Auto #1 · Claude");
+
+        let multi = AutoState {
+            round: 2,
+            max_rounds: 0,
+            next_vendor: Some(Vendor::Claude),
+            next_vendors: vec![Vendor::Claude, Vendor::Agy],
+        };
+        assert_eq!(
+            format_auto_status_label(&multi, Lang::Zh),
+            "自动 第2轮 · Claude、Antigravity"
+        );
+        assert_eq!(
+            format_auto_status_label(&multi, Lang::En),
+            "Auto #2 · Claude, Antigravity"
+        );
+    }
+
+    #[test]
+    fn agy_tool_checkpoint_and_claude_quota_steps_render_bilingually() {
+        let tool_read = RoomStepRecord {
+            id: 1,
+            msg_id: 46,
+            step_no: 1,
+            kind: "tool".into(),
+            label: "read_file".into(),
+            detail: "src/main.rs".into(),
+            ts: String::new(),
+        };
+        let (g, lbl, det, wait, tip) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[tool_read], Lang::Zh);
+        assert_eq!(g, "running");
+        assert_eq!(lbl, "read_file");
+        assert_eq!(det.as_deref(), Some("src/main.rs"));
+        assert!(!wait);
+        assert_eq!(tip.as_deref(), Some("read_file: src/main.rs"));
+
+        let tool_cmd = RoomStepRecord {
+            id: 2,
+            msg_id: 46,
+            step_no: 2,
+            kind: "tool".into(),
+            label: "run_command".into(),
+            detail: "[error] cargo test failed".into(),
+            ts: String::new(),
+        };
+        let (_, lbl_en, det_en, _, _) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[tool_cmd], Lang::En);
+        assert_eq!(lbl_en, "run_command");
+        assert_eq!(det_en.as_deref(), Some("[error] cargo test failed"));
+
+        let checkpoint = RoomStepRecord {
+            id: 3,
+            msg_id: 46,
+            step_no: 3,
+            kind: "info".into(),
+            label: "Native context compaction".into(),
+            detail: "Antigravity checkpoint compacted session context.".into(),
+            ts: String::new(),
+        };
+        let (cg_zh, cl_zh, cd_zh, cw_zh, ctip_zh) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[checkpoint.clone()], Lang::Zh);
+        assert_eq!(cg_zh, "running");
+        assert_eq!(cl_zh, "上下文自动压缩");
+        assert_eq!(cd_zh.as_deref(), Some("Antigravity 已自动压缩会话上下文"));
+        assert!(!cw_zh);
+        assert!(ctip_zh.as_deref().unwrap_or("").contains("上下文自动压缩"));
+
+        let (_, cl_en, cd_en, _, _) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[checkpoint], Lang::En);
+        assert_eq!(cl_en, "Native context compaction");
+        assert_eq!(
+            cd_en.as_deref(),
+            Some("Antigravity checkpoint compacted session context.")
+        );
+
+        let quota = RoomStepRecord {
+            id: 4,
+            msg_id: 48,
+            step_no: 9,
+            kind: "info".into(),
+            label: "Claude 5-hour quota".into(),
+            detail: "47% → 48% of the five-hour window during this turn.".into(),
+            ts: String::new(),
+        };
+        let (ql_zh, qd_zh) = format_info_step_labels(&quota, Lang::Zh);
+        assert_eq!(ql_zh, "Claude 5 小时额度");
+        assert_eq!(qd_zh.as_deref(), Some("本轮 5 小时窗口 47% → 48%"));
+        let (ql_en, qd_en) = format_info_step_labels(&quota, Lang::En);
+        assert_eq!(ql_en, "Claude 5-hour quota");
+        assert_eq!(
+            qd_en.as_deref(),
+            Some("47% → 48% of the five-hour window during this turn.")
+        );
+    }
+
+    #[test]
+    fn header_indicator_prefers_arbiter_over_finished_auto_round_when_idle() {
+        let auto = AutoState {
+            round: 1,
+            max_rounds: 0,
+            next_vendor: Some(Vendor::Claude),
+            next_vendors: vec![Vendor::Claude, Vendor::Agy],
+        };
+
+        // Round 1 just finished (`replying_count == 0`) and entered `handoff_checking`:
+        // must surface the arbiter indicator instead of shadowing it with the finished round pill.
+        let zh_wide = select_header_status_indicator(
+            Some(&auto),
+            0,
+            Some("handoff_checking"),
+            false,
+            Lang::Zh,
+        );
+        assert_eq!(
+            zh_wide,
+            Some(HeaderStatusIndicator::Arbiter {
+                label: "第1轮 · 裁判决定交接…".into(),
+                tooltip: "第1轮 · 裁判正在决定下一步交接…".into(),
+            })
+        );
+
+        let zh_narrow = select_header_status_indicator(
+            Some(&auto),
+            0,
+            Some("handoff_checking"),
+            true,
+            Lang::Zh,
+        );
+        assert_eq!(
+            zh_narrow,
+            Some(HeaderStatusIndicator::Arbiter {
+                label: "交接决策…".into(),
+                tooltip: "第1轮 · 裁判正在决定下一步交接…".into(),
+            })
+        );
+
+        let bounded_auto = AutoState {
+            max_rounds: 3,
+            ..auto.clone()
+        };
+        let en_wide = select_header_status_indicator(
+            Some(&bounded_auto),
+            0,
+            Some("handoff_checking"),
+            false,
+            Lang::En,
+        );
+        assert_eq!(
+            en_wide,
+            Some(HeaderStatusIndicator::Arbiter {
+                label: "1/3 · Deciding handoff…".into(),
+                tooltip: "1/3 · Arbiter is deciding the next handoff…".into(),
+            })
+        );
+
+        // While members are actively replying in round 1, keep the auto-status pill.
+        assert_eq!(
+            select_header_status_indicator(Some(&auto), 2, Some("stop_loss_checking"), false, Lang::Zh),
+            Some(HeaderStatusIndicator::Auto {
+                label: "自动 第1轮 · Claude、Antigravity".into(),
+            })
+        );
+
+        // Round 0 routing / handoff without active auto state renders the arbiter indicator.
+        assert_eq!(
+            select_header_status_indicator(None, 0, Some("routing"), false, Lang::Zh),
+            Some(HeaderStatusIndicator::Arbiter {
+                label: "裁判调度中…".into(),
+                tooltip: "裁判正在规划本轮调度…".into(),
+            })
+        );
+
+        // Normal non-auto replying renders the replying indicator.
+        assert_eq!(
+            select_header_status_indicator(None, 2, None, false, Lang::En),
+            Some(HeaderStatusIndicator::Replying {
+                label: "2 replying".into(),
+                tooltip: "2 replying".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn activity_pill_tool_error_and_write_upgrade_phase_tags_stay_aligned() {
+        let tool_err = RoomStepRecord {
+            id: 1,
+            msg_id: 46,
+            step_no: 2,
+            kind: "tool".into(),
+            label: "run_command".into(),
+            detail: "[error] exit code 1".into(),
+            ts: String::new(),
+        };
+        let (_, _, det, _, _) =
+            format_activity_pill_content(RoomMessageStatus::Streaming, &[tool_err.clone()], Lang::Zh);
+        assert!(is_tool_error_detail(Some(&tool_err), det.as_deref()));
+
+        let tool_ok = RoomStepRecord {
+            detail: "src/main.rs".into(),
+            ..tool_err.clone()
+        };
+        assert!(!is_tool_error_detail(Some(&tool_ok), Some("src/main.rs")));
+
+        let info_err = RoomStepRecord {
+            kind: "info".into(),
+            ..tool_err
+        };
+        assert!(!is_tool_error_detail(Some(&info_err), Some("[error] info")));
+
+        // `start_parallel_dev` and `start_sequential_dev` summary tags stay non-stop-loss even
+        // when the body mentions "止损" / "stop-loss", matching `is_write_upgrade_capsule`.
+        for phase in ["start_parallel_dev", "start_sequential_dev"] {
+            let zh_body = "裁判转入并行开发（Claude, Antigravity） — 方案已对齐，无需止损";
+            let (_, _, is_sl_zh) = format_arbiter_capsule(phase, zh_body, Lang::Zh);
+            assert!(!is_sl_zh, "{phase} must not be classified as stop-loss");
+            assert!(is_write_upgrade_capsule(phase, zh_body));
+
+            let en_body = "Proceed directly; no stop-loss needed";
+            let (line_en, _, is_sl_en) = format_arbiter_capsule(phase, en_body, Lang::En);
+            assert!(!is_sl_en, "{phase} English body must not be classified as stop-loss");
+            assert!(is_write_upgrade_capsule(phase, en_body));
+            assert!(line_en.starts_with("Arbiter · Dev"));
+        }
     }
 }

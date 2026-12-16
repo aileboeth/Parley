@@ -361,6 +361,34 @@ impl Workbench {
         );
     }
 
+    fn set_arbiter_timeout_sec(&mut self, sec: u64, cx: &mut Context<Self>) {
+        if self.settings.arbiter_saving {
+            return;
+        }
+        if Self::engine(cx).settings().arbiter.timeout_sec == sec {
+            return;
+        }
+        self.settings.arbiter_cli_dropdown = None;
+        self.invalidate_arbiter_test();
+        self.update_arbiter_settings(
+            GlobalSettingsUpdate {
+                arbiter: Some(ArbiterConfigUpdate {
+                    mode: None,
+                    cli: None,
+                    api: None,
+                    timeout_sec: Some(sec),
+                }),
+                ..Default::default()
+            },
+            |wb, res, _| {
+                if let Err(e) = res {
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+            cx,
+        );
+    }
+
     fn set_arbiter_cli_vendor(&mut self, vendor: Vendor, cx: &mut Context<Self>) {
         if self.settings.arbiter_saving {
             return;
@@ -1638,6 +1666,45 @@ impl Workbench {
                 ),
             );
 
+        let arbiter_timeout_sec = arb.timeout_sec;
+        let timeout_row = (mode != ArbiterMode::Off).then(|| {
+            let mut seg = segmented();
+            for &sec in &ARBITER_TIMEOUT_PRESETS {
+                seg = seg.child(
+                    segment(
+                        ("arb-timeout", sec as usize),
+                        format!("{sec}s"),
+                        arbiter_timeout_sec == sec,
+                    )
+                    .on_click(cx.listener(move |wb, _, _, cx| wb.set_arbiter_timeout_sec(sec, cx))),
+                );
+            }
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().TEXT_2))
+                        .child(l.t("决策超时", "Timeout")),
+                )
+                .child(div().flex().child(seg))
+                .when_some(custom_arbiter_timeout_hint(arbiter_timeout_sec, l), |d, hint| {
+                    d.child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .child(hint),
+                    )
+                })
+        });
+
         match mode {
             ArbiterMode::Off => {
                 body = body.child(
@@ -1854,6 +1921,7 @@ impl Workbench {
                 }
 
                 body = body
+                    .when_some(timeout_row, |d, row| d.child(row))
                     .child(
                         div()
                             .px(px(10.))
@@ -2045,6 +2113,7 @@ impl Workbench {
                     .child(base_url_row)
                     .child(model_row)
                     .child(key_row)
+                    .when_some(timeout_row, |d, row| d.child(row))
                     .child(action_row);
             }
         }
@@ -3028,6 +3097,7 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
 
 const IDLE_TIMEOUT_PRESETS: [u64; 4] = [180, 300, 600, 0];
 const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
+const ARBITER_TIMEOUT_PRESETS: [u64; 4] = [15, 30, 45, 60];
 const CLAUDE_AUTO_RELAY_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
 
 fn format_settings_vendor_quota_line(
@@ -3179,6 +3249,16 @@ fn should_clear_api_key_after_save(
 
 fn custom_idle_timeout_hint(sec: u64, l: Lang) -> Option<String> {
     if IDLE_TIMEOUT_PRESETS.contains(&sec) {
+        return None;
+    }
+    Some(match l {
+        Lang::Zh => format!("当前自定义：{sec} 秒（来自 config.toml）"),
+        Lang::En => format!("Custom: {sec}s (from config.toml)"),
+    })
+}
+
+fn custom_arbiter_timeout_hint(sec: u64, l: Lang) -> Option<String> {
+    if ARBITER_TIMEOUT_PRESETS.contains(&sec) {
         return None;
     }
     Some(match l {
@@ -3423,5 +3503,22 @@ mod tests {
         assert!(!should_clear_api_key_after_save(true, "sk-new-draft", "sk-123"));
         assert!(!should_clear_api_key_after_save(false, "", ""));
         assert!(!should_clear_api_key_after_save(false, "sk-new", ""));
+    }
+
+    #[test]
+    fn arbiter_timeout_presets_and_custom_hint_cover_all_cases() {
+        assert_eq!(ARBITER_TIMEOUT_PRESETS, [15, 30, 45, 60]);
+        for sec in ARBITER_TIMEOUT_PRESETS {
+            assert_eq!(custom_arbiter_timeout_hint(sec, Lang::Zh), None);
+            assert_eq!(custom_arbiter_timeout_hint(sec, Lang::En), None);
+        }
+        assert_eq!(
+            custom_arbiter_timeout_hint(20, Lang::Zh).as_deref(),
+            Some("当前自定义：20 秒（来自 config.toml）")
+        );
+        assert_eq!(
+            custom_arbiter_timeout_hint(20, Lang::En).as_deref(),
+            Some("Custom: 20s (from config.toml)")
+        );
     }
 }

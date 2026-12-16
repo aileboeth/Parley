@@ -256,7 +256,15 @@ SELECT
     (SELECT COUNT(*) FROM room_messages m WHERE m.room_id = r.room_id) AS message_count,
     COALESCE(
         (SELECT m.content_md FROM room_messages m
-         WHERE m.room_id = r.room_id AND m.content_md != ''
+         WHERE m.room_id = r.room_id
+           AND m.content_md != ''
+           AND NOT (
+               m.sender_type = 'system'
+               AND (
+                   COALESCE(m.attachment_json, '') LIKE '%"kind":"arbiter_decision"%'
+                   OR COALESCE(m.attachment_json, '') LIKE '%"kind": "arbiter_decision"%'
+               )
+           )
          ORDER BY m.msg_id DESC LIMIT 1),
         ''
     ) AS last_message_preview

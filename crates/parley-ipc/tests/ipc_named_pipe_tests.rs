@@ -1175,6 +1175,7 @@ async fn named_pipe_ipc_arbiter_config_dpapi_secret_test_and_auto_collab_mode() 
     let initial = client.call("config.get", Value::Null).await.unwrap();
     assert_eq!(initial["agy_auto_rollover_ratio"].as_f64().unwrap(), 0.0);
     assert_eq!(initial["arbiter"]["mode"], "off");
+    assert_eq!(initial["arbiter"]["timeout_sec"], 30);
     assert_eq!(initial["arbiter"]["has_api_key"], false);
     assert!(initial["arbiter"].get("api_key").is_none());
 

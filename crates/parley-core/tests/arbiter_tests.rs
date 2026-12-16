@@ -13,16 +13,16 @@ use parley_core::arbiter::{
     clear_arbiter_api_key, dpapi_protect, dpapi_unprotect, extract_json_object,
     has_arbiter_api_key, load_arbiter_api_key, parse_entry_decision, parse_handoff_decision,
     parse_stop_loss_decision, save_arbiter_api_key, scrub_arbiter_text, test_arbiter_connection,
-    ArbiterFuture, ArbiterService, ArbiterTestRequest, ClaudeArbiterRequest,
-    ClaudeArbiterTransport, EntryAction, EntryDecision, EntrySnapshot, HandoffAction,
-    HandoffSnapshot, InflightAction, InflightTurnSummary, MockArbiterTransport,
+    user_request_forbids_write, ArbiterFuture, ArbiterService, ArbiterTestRequest,
+    ClaudeArbiterRequest, ClaudeArbiterTransport, EntryAction, EntryDecision, EntrySnapshot,
+    HandoffAction, HandoffSnapshot, InflightAction, InflightTurnSummary, MockArbiterTransport,
     RecentMessageSummary, StopLossSnapshot,
 };
 use parley_core::config::{
-    default_agy_auto_rollover_ratio, default_claude_autocompact_tokens, ArbiterApiConfig,
-    ArbiterApiConfigUpdate, ArbiterApiProvider, ArbiterCliConfig, ArbiterCliConfigUpdate,
-    ArbiterConfig, ArbiterConfigUpdate, ArbiterMode, ParleyConfig,
-    CURRENT_GLOBAL_CONFIG_VERSION,
+    default_agy_auto_rollover_ratio, default_arbiter_timeout_sec,
+    default_claude_autocompact_tokens, ArbiterApiConfig, ArbiterApiConfigUpdate,
+    ArbiterApiProvider, ArbiterCliConfig, ArbiterCliConfigUpdate, ArbiterConfig,
+    ArbiterConfigUpdate, ArbiterMode, ParleyConfig, CURRENT_GLOBAL_CONFIG_VERSION,
 };
 use parley_core::models::Vendor;
 use parley_core::rooms::models::{RoomCollabMode, RoomEditMode, RoomMessageStatus, RoomTurnMode};
@@ -39,6 +39,7 @@ use tempfile::TempDir;
 fn native_context_defaults_and_config_roundtrip() {
     assert_eq!(default_agy_auto_rollover_ratio(), 0.0);
     assert_eq!(default_claude_autocompact_tokens(), 0);
+    assert_eq!(default_arbiter_timeout_sec(), 30);
 
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("parley-home");
@@ -46,7 +47,7 @@ fn native_context_defaults_and_config_roundtrip() {
     assert_eq!(cfg.agy_auto_rollover_ratio, 0.0);
     assert_eq!(cfg.claude_autocompact_tokens, 0);
     assert_eq!(cfg.arbiter.mode, ArbiterMode::Off);
-    assert_eq!(cfg.arbiter.timeout_sec, 15);
+    assert_eq!(cfg.arbiter.timeout_sec, 30);
     assert!(!cfg.arbiter.is_enabled());
 
     // Saving default 0.0 must reload as 0.0 (must NOT be clamped up to 0.30).
@@ -447,20 +448,43 @@ fn entry_decision_parser_validation_and_fallback() {
         Some("Focus on UI form")
     );
 
-    // Pure-discussion room (has_repo=false) downgrades ParallelDev -> Discuss.
+    // Room without bound repo (has_repo=false) uses default workspace / user-named external paths
+    // and now preserves ParallelDev / SequentialDev / Single(allow_write=true) without downgrading.
     let mut no_repo_snap = snap.clone();
     no_repo_snap.has_repo = false;
-    let downgraded = parse_entry_decision(raw, &no_repo_snap).unwrap();
-    assert_eq!(downgraded.action, EntryAction::Discuss);
-    assert!(!downgraded.allows_write());
+    no_repo_snap.is_git_repo = false;
+    let no_repo_parallel = parse_entry_decision(raw, &no_repo_snap).unwrap();
+    assert_eq!(no_repo_parallel.action, EntryAction::ParallelDev);
+    assert!(no_repo_parallel.allows_write());
+    assert_eq!(
+        no_repo_parallel.effective_collab_mode(),
+        RoomCollabMode::ParallelDev
+    );
+    assert_eq!(
+        no_repo_parallel.reason,
+        "Both can build in parallel worktrees"
+    );
 
-    // Single action truncates targets to 1 and respects allow_write.
+    let no_repo_seq = parse_entry_decision(
+        r#"{"action":"sequential_dev","targets":["claude","codex"],"reason":"relay edits"}"#,
+        &no_repo_snap,
+    )
+    .unwrap();
+    assert_eq!(no_repo_seq.action, EntryAction::SequentialDev);
+    assert!(no_repo_seq.allows_write());
+
+    // Single action truncates targets to 1 and respects allow_write even when has_repo=false.
     let single_raw =
         r#"{"action":"single","targets":["codex","claude"],"allow_write":true,"reason":"one"}"#;
     let single = parse_entry_decision(single_raw, &snap).unwrap();
     assert_eq!(single.action, EntryAction::Single);
     assert_eq!(single.targets, vec![Vendor::Codex]);
     assert!(single.allows_write());
+
+    let single_no_repo = parse_entry_decision(single_raw, &no_repo_snap).unwrap();
+    assert_eq!(single_no_repo.action, EntryAction::Single);
+    assert_eq!(single_no_repo.targets, vec![Vendor::Codex]);
+    assert!(single_no_repo.allows_write());
 
     // Malformed reply fails parse; fallback stays read-only with empty inflight_actions.
     assert!(parse_entry_decision("not json at all", &snap).is_err());
@@ -508,6 +532,8 @@ fn stop_loss_and_handoff_decision_parsers_enforce_safety_bounds() {
         room_id: "rm_2".to_string(),
         has_repo: true,
         collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Write,
+        user_requested_readonly: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
         current_round: 1,
         max_rounds: 3,
@@ -589,6 +615,8 @@ fn prompt_builders_include_constraints_and_truncate_utf8_cleanly() {
         room_id: "rm_p".to_string(),
         has_repo: true,
         collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         current_round: 1,
         max_rounds: 3,
@@ -1100,21 +1128,100 @@ fn config_version_v2_migrates_legacy_agy_rollover_and_resets_vendor_provider_def
     .unwrap();
     assert!((ParleyConfig::new(legacy_custom).agy_auto_rollover_ratio - 0.72).abs() < 1e-4);
 
-    // 1d. Saving writes `config_version = 2` under `[runtime]`, and an explicit 0.85 in a v2
+    // 1d. Saving writes `config_version = 3` under `[runtime]`, and an explicit 0.85 in a v3
     //     config is preserved without re-migrating.
-    let v2_home = tmp.path().join("v2-home");
-    let mut v2_cfg = ParleyConfig::new(v2_home.clone());
-    v2_cfg.agy_auto_rollover_ratio = 0.85;
-    v2_cfg.save_global_overrides().unwrap();
-    let v2_toml = std::fs::read_to_string(v2_cfg.global_config_path()).unwrap();
+    assert_eq!(CURRENT_GLOBAL_CONFIG_VERSION, 3);
+    let v3_home = tmp.path().join("v3-home");
+    let mut v3_cfg = ParleyConfig::new(v3_home.clone());
+    assert_eq!(v3_cfg.arbiter.timeout_sec, 30);
+    v3_cfg.agy_auto_rollover_ratio = 0.85;
+    v3_cfg.save_global_overrides().unwrap();
+    let v3_toml = std::fs::read_to_string(v3_cfg.global_config_path()).unwrap();
     assert!(
-        v2_toml.contains(&format!(
+        v3_toml.contains(&format!(
             "config_version = {CURRENT_GLOBAL_CONFIG_VERSION}"
         )),
-        "expected config_version = {CURRENT_GLOBAL_CONFIG_VERSION} in config.toml:\n{v2_toml}"
+        "expected config_version = {CURRENT_GLOBAL_CONFIG_VERSION} in config.toml:\n{v3_toml}"
     );
-    let v2_reloaded = ParleyConfig::new(v2_home);
-    assert!((v2_reloaded.agy_auto_rollover_ratio - 0.85).abs() < 1e-4);
+    let v3_reloaded = ParleyConfig::new(v3_home);
+    assert!((v3_reloaded.agy_auto_rollover_ratio - 0.85).abs() < 1e-4);
+    assert_eq!(v3_reloaded.arbiter.timeout_sec, 30);
+
+    // 1e. Safe v2 -> v3 migration:
+    //     - v2 config with uneditable legacy `timeout_sec = 15` migrates to 30s.
+    //     - v2 config with explicit `agy_auto_rollover_ratio = 0.85` MUST still be preserved
+    //       (guard is `config_version < 2`, NOT `< CURRENT_GLOBAL_CONFIG_VERSION`).
+    let v2_legacy_timeout = tmp.path().join("v2-legacy-timeout");
+    std::fs::create_dir_all(&v2_legacy_timeout).unwrap();
+    std::fs::write(
+        v2_legacy_timeout.join("config.toml"),
+        "[runtime]\nconfig_version = 2\nagy_auto_rollover_ratio = 0.85\n\n[arbiter]\nmode = \"cli\"\ntimeout_sec = 15\n",
+    )
+    .unwrap();
+    let v2_migrated = ParleyConfig::new(v2_legacy_timeout);
+    assert_eq!(
+        v2_migrated.arbiter.timeout_sec, 30,
+        "v2 timeout_sec=15 must migrate to 30"
+    );
+    assert!(
+        (v2_migrated.agy_auto_rollover_ratio - 0.85).abs() < 1e-4,
+        "explicit v2 agy_auto_rollover_ratio=0.85 must NOT be wiped by v2->v3 bump"
+    );
+
+    // 1f. v2 config with explicit non-15 timeout (e.g. 20s) is preserved verbatim.
+    let v2_custom_timeout = tmp.path().join("v2-custom-timeout");
+    std::fs::create_dir_all(&v2_custom_timeout).unwrap();
+    std::fs::write(
+        v2_custom_timeout.join("config.toml"),
+        "[runtime]\nconfig_version = 2\n\n[arbiter]\nmode = \"cli\"\ntimeout_sec = 20\n",
+    )
+    .unwrap();
+    assert_eq!(ParleyConfig::new(v2_custom_timeout).arbiter.timeout_sec, 20);
+
+    // 1g. v3 config with explicit `timeout_sec = 15` is preserved verbatim (user chose 15s preset).
+    let v3_explicit_15 = tmp.path().join("v3-explicit-15");
+    std::fs::create_dir_all(&v3_explicit_15).unwrap();
+    std::fs::write(
+        v3_explicit_15.join("config.toml"),
+        "[runtime]\nconfig_version = 3\n\n[arbiter]\nmode = \"cli\"\ntimeout_sec = 15\n",
+    )
+    .unwrap();
+    assert_eq!(ParleyConfig::new(v3_explicit_15).arbiter.timeout_sec, 15);
+
+    // 1h. v2 config (`timeout_sec = 15`) -> loads migrated 30 -> user explicitly selects 15 via
+    //     `apply_arbiter_update(timeout_sec: Some(15))` -> `save_global_overrides()` writes v3 ->
+    //     reloads as 15 (must NOT re-migrate to 30).
+    let v2_roundtrip_15 = tmp.path().join("v2-roundtrip-15");
+    std::fs::create_dir_all(&v2_roundtrip_15).unwrap();
+    std::fs::write(
+        v2_roundtrip_15.join("config.toml"),
+        "[runtime]\nconfig_version = 2\n\n[arbiter]\nmode = \"cli\"\ntimeout_sec = 15\n",
+    )
+    .unwrap();
+    let mut rt_cfg = ParleyConfig::new(v2_roundtrip_15.clone());
+    assert_eq!(rt_cfg.arbiter.timeout_sec, 30);
+    rt_cfg
+        .apply_arbiter_update(ArbiterConfigUpdate {
+            timeout_sec: Some(15),
+            ..Default::default()
+        })
+        .unwrap();
+    rt_cfg.save_global_overrides().unwrap();
+    let rt_reloaded = ParleyConfig::new(v2_roundtrip_15);
+    assert_eq!(rt_reloaded.arbiter.timeout_sec, 15);
+
+    // 1i. Unversioned legacy config with BOTH `agy_auto_rollover_ratio = 0.85` AND
+    //     `[arbiter] timeout_sec = 15` migrates BOTH to `0.0` and `30`.
+    let unversioned_both = tmp.path().join("unversioned-both");
+    std::fs::create_dir_all(&unversioned_both).unwrap();
+    std::fs::write(
+        unversioned_both.join("config.toml"),
+        "[runtime]\nagy_auto_rollover_ratio = 0.85\n\n[arbiter]\nmode = \"cli\"\ntimeout_sec = 15\n",
+    )
+    .unwrap();
+    let unv_loaded = ParleyConfig::new(unversioned_both);
+    assert_eq!(unv_loaded.agy_auto_rollover_ratio, 0.0);
+    assert_eq!(unv_loaded.arbiter.timeout_sec, 30);
 
     // 2. Switching `arbiter.cli.vendor` / `arbiter.api.provider` in `apply_arbiter_update` resets
     //    stale cross-vendor models and URLs to the new vendor/provider defaults.
@@ -1479,6 +1586,8 @@ fn resilient_json_extraction_and_schema_key_selection() {
         room_id: "rm_j".to_string(),
         has_repo: true,
         collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Write,
+        user_requested_readonly: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         current_round: 1,
         max_rounds: 3,
@@ -1563,6 +1672,8 @@ fn entry_explicit_targets_hard_constraint_and_handoff_blocked_target_and_unlimit
         room_id: "rm_u".to_string(),
         has_repo: true,
         collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Write,
+        user_requested_readonly: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         current_round: 2,
         max_rounds: 0,
@@ -1606,4 +1717,882 @@ fn entry_explicit_targets_hard_constraint_and_handoff_blocked_target_and_unlimit
     .unwrap();
     assert_eq!(legit_done.decision, HandoffAction::Done);
     assert_eq!(legit_done.blocked_target, None);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Post-v0.1.4 Live-Run Fixes: Issue A (!has_repo + Clamp Notes),
+//    Issue B (Autonomous Discuss -> Write Dev & Guardrails),
+//    Live Bugs #48 #2 & #48 #8 (Head+Tail Excerpts, Nuanced Anti-Rework, Same-Language)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn issue_a_user_readonly_detection_and_entry_policy_clamp_notes() {
+    // 1. Zh / En unambiguous read-only phrase detection.
+    for ro in [
+        "这次只讨论方案，先别写",
+        "仅讨论接口设计",
+        "请只分析日志原因",
+        "仅分析性能瓶颈",
+        "只给方案就行",
+        "不要改代码，看看问题",
+        "别改代码！",
+        "先别改，先说清楚",
+        "不要修改文件",
+        "不要改文件",
+        "别动代码",
+        "保持只读模式",
+        "Let's only discuss the architecture first.",
+        "Discuss only, thanks!",
+        "Please just discuss trade-offs",
+        "DO NOT EDIT any files",
+        "Don't edit src/main.rs",
+        "Please don\u{2019}t modify anything yet",
+        "Do not modify the repo",
+        "No code changes for now",
+        "Make no file edits!",
+        "Keep this read-only only",
+    ] {
+        assert!(
+            user_request_forbids_write(ro),
+            "expected read-only phrase to trigger guard: {ro}"
+        );
+    }
+
+    for writable in [
+        "",
+        "开始吧，按讨论好的方案写代码",
+        "确认范围，开始实现魔刀千刃",
+        "Discuss briefly then implement the fix",
+        "Please do not editorialize in the commit message; implement login",
+        "修复这个 bug 并跑测试",
+    ] {
+        assert!(
+            !user_request_forbids_write(writable),
+            "false positive read-only match on: {writable}"
+        );
+    }
+
+    // 2. Entry parser clamps explicit user read-only prompts and appends concise clamp note
+    //    (even when LLM emitted a very long reason, keeping total <= 300 chars).
+    let long_llm_reason = "并行开发可以拆分 Java 和资源目录，互不冲突。".repeat(14);
+    let zh_ro_snap = EntrySnapshot {
+        room_id: "rm_ro".to_string(),
+        room_title: "魔刀千刃".to_string(),
+        has_repo: false,
+        is_git_repo: false,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        user_message: "先只讨论一下架构，不要改代码".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let raw_parallel = serde_json::json!({
+        "action": "parallel_dev",
+        "targets": ["claude", "agy"],
+        "reason": long_llm_reason,
+    })
+    .to_string();
+    let clamped = parse_entry_decision(&raw_parallel, &zh_ro_snap).unwrap();
+    assert_eq!(clamped.action, EntryAction::Discuss);
+    assert!(!clamped.allows_write());
+    assert!(
+        clamped.reason.contains("规则限制") && clamped.reason.contains("只读"),
+        "expected Zh clamp note in reason, got: {}",
+        clamped.reason
+    );
+    assert!(
+        clamped.reason.chars().count() <= 300,
+        "clamped reason exceeded 300 chars: {}",
+        clamped.reason.chars().count()
+    );
+
+    // 3. Single(allow_write=true) + English read-only request -> clamps allow_write=false + note.
+    let en_ro_snap = EntrySnapshot {
+        room_id: "rm_ro_en".to_string(),
+        room_title: "Arch".to_string(),
+        has_repo: false,
+        is_git_repo: false,
+        edit_mode: RoomEditMode::Direct,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "Please don't edit files, only discuss".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let clamped_single = parse_entry_decision(
+        r#"{"action":"single","targets":["claude"],"allow_write":true,"reason":"Claude can patch it"}"#,
+        &en_ro_snap,
+    )
+    .unwrap();
+    assert_eq!(clamped_single.action, EntryAction::Single);
+    assert!(!clamped_single.allows_write());
+    assert!(
+        clamped_single.reason.contains("policy clamp"),
+        "expected En clamp note in reason, got: {}",
+        clamped_single.reason
+    );
+
+    // 4. Entry prompt no longer claims `has_repo=true` is required for writes and explains
+    //    default workspace + non-overlapping focus_notes guidance.
+    let (sys_e, _) = build_entry_prompt(&zh_ro_snap);
+    assert!(
+        !sys_e.contains("requires has_repo=true"),
+        "build_entry_prompt must not require has_repo=true:\n{sys_e}"
+    );
+    assert!(
+        !sys_e.contains("and has_repo=true"),
+        "build_entry_prompt must not require has_repo=true for single write:\n{sys_e}"
+    );
+    assert!(sys_e.contains("default workspace"));
+    assert!(sys_e.contains("non-overlapping file ownership"));
+    assert!(sys_e.contains("same language as user_message"));
+}
+
+#[test]
+fn issue_b_handoff_autonomous_write_upgrade_and_hard_guardrails() {
+    // Serde & as_str coverage for new HandoffAction variants.
+    assert_eq!(
+        HandoffAction::StartParallelDev.as_str(),
+        "start_parallel_dev"
+    );
+    assert_eq!(
+        HandoffAction::StartSequentialDev.as_str(),
+        "start_sequential_dev"
+    );
+    assert_eq!(
+        serde_json::to_string(&HandoffAction::StartParallelDev).unwrap(),
+        "\"start_parallel_dev\""
+    );
+    assert_eq!(
+        serde_json::to_string(&HandoffAction::StartSequentialDev).unwrap(),
+        "\"start_sequential_dev\""
+    );
+
+    let base_snap = HandoffSnapshot {
+        room_id: "rm_dev".to_string(),
+        has_repo: false, // Issue A + B together: no bound repo still allows write dev!
+        collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: false,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        current_round: 1,
+        max_rounds: 0,
+        user_message_excerpt: "确认方案后直接开始实现魔刀千刃".to_string(),
+        batch_messages: vec![RecentMessageSummary {
+            msg_id: 41,
+            sender: "claude".to_string(),
+            mode: RoomTurnMode::Readonly,
+            status: RoomMessageStatus::Done,
+            content_excerpt: "已对齐契约，可以开始分工写代码".to_string(),
+            mentions: vec![],
+            has_choice_block: false,
+            changed_files: vec![],
+        }],
+        recent_messages: vec![],
+        blocked_vendors: vec![],
+    };
+
+    // 1. Happy path: Discuss -> StartParallelDev with focus_notes (strips disabled Codex).
+    let par = parse_handoff_decision(
+        r#"{
+            "decision": "start_parallel_dev",
+            "next_vendors": ["claude", "codex", "agy", "claude"],
+            "focus_notes": {
+                "claude": "负责 Java 代码与 Gradle 构建",
+                "agy": "负责贴图与音效资源，不碰 Java 文件",
+                "codex": "disabled vendor ignored"
+            },
+            "reason": "契约已对齐，转入并行开发"
+        }"#,
+        &base_snap,
+    )
+    .unwrap();
+    assert_eq!(par.decision, HandoffAction::StartParallelDev);
+    assert_eq!(par.next_vendor, None);
+    assert_eq!(par.next_vendors, vec![Vendor::Claude, Vendor::Agy]);
+    assert!(par.allow_write);
+    assert_eq!(par.blocked_target, None);
+    assert_eq!(par.focus_notes.len(), 2);
+    assert_eq!(
+        par.focus_notes.get(&Vendor::Claude).map(String::as_str),
+        Some("负责 Java 代码与 Gradle 构建")
+    );
+    assert_eq!(
+        par.focus_notes.get(&Vendor::Agy).map(String::as_str),
+        Some("负责贴图与音效资源，不碰 Java 文件")
+    );
+
+    // 2. Happy path: StartSequentialDev via synonym + `"targets"` fallback key.
+    let seq = parse_handoff_decision(
+        r#"{
+            "decision": "sequential_dev",
+            "targets": ["agy", "claude"],
+            "focus_note": "先补齐资源再编译验证",
+            "reason": "存在共享文件依赖，改为顺序接力开发"
+        }"#,
+        &base_snap,
+    )
+    .unwrap();
+    assert_eq!(seq.decision, HandoffAction::StartSequentialDev);
+    assert_eq!(seq.next_vendor, None);
+    assert_eq!(seq.next_vendors, vec![Vendor::Agy, Vendor::Claude]);
+    assert!(seq.allow_write);
+    assert_eq!(seq.focus_note, "先补齐资源再编译验证");
+    assert!(seq.focus_notes.is_empty());
+
+    // 3. Happy path: single-vendor Handoff with allow_write=true upgrades Readonly -> Write.
+    let single_upgrade = parse_handoff_decision(
+        r#"{
+            "decision": "handoff",
+            "next_vendor": "claude",
+            "allow_write": true,
+            "focus_note": "直接修改 ModaoRenderer.java 并构建",
+            "reason": "单成员收尾更快"
+        }"#,
+        &base_snap,
+    )
+    .unwrap();
+    assert_eq!(single_upgrade.decision, HandoffAction::Handoff);
+    assert_eq!(single_upgrade.next_vendor, Some(Vendor::Claude));
+    assert!(single_upgrade.next_vendors.is_empty());
+    assert!(single_upgrade.allow_write);
+
+    // 4. Existing Write relay with omitted allow_write still parses cleanly as Handoff
+    //    (orchestrator preserves monotonic Write mode).
+    let mut write_snap = base_snap.clone();
+    write_snap.current_mode = RoomTurnMode::Write;
+    let write_relay = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","focus_note":"重新构建 jar","reason":"Agy 补齐音效后交回构建"}"#,
+        &write_snap,
+    )
+    .unwrap();
+    assert_eq!(write_relay.decision, HandoffAction::Handoff);
+    assert_eq!(write_relay.next_vendor, Some(Vendor::Claude));
+    assert!(!write_relay.allow_write);
+
+    // 5. Hard Guardrail 1: Choice card in batch blocks StartParallelDev / StartSequentialDev /
+    //    writable Handoff -> forces AskUser with allow_write=false and annotated reason.
+    let mut choice_snap = base_snap.clone();
+    choice_snap.batch_messages[0].has_choice_block = true;
+    for raw_choice in [
+        r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"reason":"start coding"}"#,
+        r#"{"decision":"start_sequential_dev","next_vendors":["claude","agy"],"reason":"start relay"}"#,
+        r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"start single"}"#,
+    ] {
+        let dec = parse_handoff_decision(raw_choice, &choice_snap).unwrap();
+        assert_eq!(dec.decision, HandoffAction::AskUser);
+        assert_eq!(dec.next_vendor, None);
+        assert!(dec.next_vendors.is_empty());
+        assert!(!dec.allow_write);
+        assert!(dec.focus_notes.is_empty());
+        assert!(
+            dec.reason.contains("选项卡") || dec.reason.contains("choice card"),
+            "expected choice-card clamp note in reason, got: {}",
+            dec.reason
+        );
+    }
+
+    // 6. Hard Guardrail 2: user_requested_readonly flag or read-only user prompt downgrades
+    //    batch dev -> Done and strips allow_write=false on single Handoff.
+    let mut ro_flag_snap = base_snap.clone();
+    ro_flag_snap.user_requested_readonly = true;
+    let ro_par = parse_handoff_decision(
+        r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"reason":"准备开始写代码"}"#,
+        &ro_flag_snap,
+    )
+    .unwrap();
+    assert_eq!(ro_par.decision, HandoffAction::Done);
+    assert!(!ro_par.allow_write);
+    assert!(ro_par.next_vendors.is_empty());
+    assert!(
+        ro_par.reason.contains("只读"),
+        "expected readonly clamp note, got: {}",
+        ro_par.reason
+    );
+
+    let ro_handoff = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"agy","allow_write":true,"focus_note":"补充设计","reason":"需要对齐细节"}"#,
+        &ro_flag_snap,
+    )
+    .unwrap();
+    assert_eq!(ro_handoff.decision, HandoffAction::Handoff);
+    assert_eq!(ro_handoff.next_vendor, Some(Vendor::Agy));
+    assert!(!ro_handoff.allow_write);
+    assert!(
+        ro_handoff.reason.contains("只读"),
+        "expected readonly strip clamp note, got: {}",
+        ro_handoff.reason
+    );
+
+    let mut ro_text_snap = base_snap.clone();
+    ro_text_snap.user_message_excerpt = "Only discuss the design, do not edit files.".to_string();
+    let ro_seq = parse_handoff_decision(
+        r#"{"decision":"start_sequential_dev","next_vendors":["claude","agy"],"reason":"implement"}"#,
+        &ro_text_snap,
+    )
+    .unwrap();
+    assert_eq!(ro_seq.decision, HandoffAction::Done);
+    assert!(!ro_seq.allow_write);
+    assert!(ro_seq.next_vendors.is_empty());
+    assert!(ro_seq.reason.contains("policy clamp"));
+
+    // 7. Hard Guardrail 3: ANY enabled requested vendor in blocked_vendors triggers
+    //    blocked_target = Some(first_blocked) + Done + empty next_vendors (no partial dispatch!).
+    let mut blocked_snap = base_snap.clone();
+    blocked_snap.blocked_vendors = vec![Vendor::Claude];
+    let blocked_batch = parse_handoff_decision(
+        r#"{"decision":"start_parallel_dev","next_vendors":["agy","claude"],"focus_notes":{"agy":"assets","claude":"java"},"reason":"parallel dev"}"#,
+        &blocked_snap,
+    )
+    .unwrap();
+    assert_eq!(blocked_batch.decision, HandoffAction::Done);
+    assert_eq!(blocked_batch.blocked_target, Some(Vendor::Claude));
+    assert!(blocked_batch.next_vendors.is_empty());
+    assert!(!blocked_batch.allow_write);
+    assert!(blocked_batch.focus_notes.is_empty());
+    assert!(
+        blocked_batch.reason.contains("配额") || blocked_batch.reason.contains("quota"),
+        "expected blocked clamp note, got: {}",
+        blocked_batch.reason
+    );
+
+    // Disabled-only target while Claude is blocked -> Done with blocked_target == None.
+    let disabled_batch = parse_handoff_decision(
+        r#"{"decision":"start_parallel_dev","next_vendors":["codex"],"reason":"codex only"}"#,
+        &blocked_snap,
+    )
+    .unwrap();
+    assert_eq!(disabled_batch.decision, HandoffAction::Done);
+    assert_eq!(disabled_batch.blocked_target, None);
+    assert!(disabled_batch.next_vendors.is_empty());
+
+    // Blocked target on writable Handoff when user_requested_readonly=true must NOT emit
+    // contradictory "kept handoff read-only" text alongside stopping.
+    let mut ro_blocked_snap = blocked_snap.clone();
+    ro_blocked_snap.user_requested_readonly = true;
+    let ro_blocked = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"need claude"}"#,
+        &ro_blocked_snap,
+    )
+    .unwrap();
+    assert_eq!(ro_blocked.decision, HandoffAction::Done);
+    assert_eq!(ro_blocked.blocked_target, Some(Vendor::Claude));
+    assert!(!ro_blocked.reason.contains("保持只读交接"));
+}
+
+#[test]
+fn live_bugs_48_2_and_48_8_prompts_preserve_head_tail_nuanced_rework_and_same_language() {
+    // 1. Stop-loss prompt requires same-language reason and preserves head + tail of long excerpts.
+    let head_mark = "HEAD_SUMMARY_MARKER_ALPHA";
+    let tail_mark = "TAIL_CHOICES_MARKER_OMEGA_parley-choices";
+    let long_body = format!("{head_mark} {} {tail_mark}", "中间详细实现说明".repeat(220));
+    let sl_snap = StopLossSnapshot {
+        room_id: "rm_sl".to_string(),
+        trigger_vendor: Vendor::Claude,
+        trigger_msg_id: 37,
+        trigger_has_choice_block: true,
+        trigger_content_excerpt: long_body.clone(),
+        inflight_siblings: vec![],
+        user_message_excerpt: "请实现魔刀千刃".to_string(),
+    };
+    let (sys_s, usr_s) = build_stop_loss_prompt(&sl_snap);
+    assert!(
+        sys_s.contains("same language as user_message"),
+        "stop-loss prompt missing same-language rule:\n{sys_s}"
+    );
+    assert!(usr_s.contains(head_mark), "stop-loss prompt lost head excerpt");
+    assert!(
+        usr_s.contains(tail_mark),
+        "stop-loss prompt lost tail excerpt (choice block / mentions)"
+    );
+
+    // 2. Handoff prompt requires same-language reason, exposes current_mode & user_requested_readonly,
+    //    documents autonomous write upgrades, has nuanced mutual-mention rule, and preserves
+    //    head + tail of 1000-char & raw long batch messages without re-chopping at 260 chars.
+    let pre_truncated_1000 = format!(
+        "{head_mark} {} \n…\n {} {tail_mark}",
+        "前文方案".repeat(80),
+        "尾部落盘问题 @claude @agy ".repeat(18)
+    );
+    assert!(pre_truncated_1000.chars().count() <= 1050);
+
+    let ho_snap = HandoffSnapshot {
+        room_id: "rm_ho".to_string(),
+        has_repo: false,
+        collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: true,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        current_round: 1,
+        max_rounds: 0,
+        user_message_excerpt: "只讨论方案，不要改代码".to_string(),
+        batch_messages: vec![
+            RecentMessageSummary {
+                msg_id: 41,
+                sender: "claude".to_string(),
+                mode: RoomTurnMode::Readonly,
+                status: RoomMessageStatus::Done,
+                content_excerpt: pre_truncated_1000,
+                mentions: vec![Vendor::Agy],
+                has_choice_block: false,
+                changed_files: vec![],
+            },
+            RecentMessageSummary {
+                msg_id: 42,
+                sender: "agy".to_string(),
+                mode: RoomTurnMode::Readonly,
+                status: RoomMessageStatus::Done,
+                content_excerpt: long_body,
+                mentions: vec![Vendor::Claude],
+                has_choice_block: false,
+                changed_files: vec![],
+            },
+        ],
+        recent_messages: vec![],
+        blocked_vendors: vec![],
+    };
+
+    let (sys_h, usr_h) = build_handoff_prompt(&ho_snap);
+    assert!(
+        sys_h.contains("same language as user_message"),
+        "handoff prompt missing same-language rule:\n{sys_h}"
+    );
+    assert!(sys_h.contains("start_parallel_dev"));
+    assert!(sys_h.contains("start_sequential_dev"));
+    assert!(sys_h.contains("allow_write"));
+    assert!(sys_h.contains("focus_notes"));
+    assert!(
+        !sys_h.contains("If siblings mutually @mentioned each other or one sibling already answered/resolved what another asked, return `done`!"),
+        "old blunt mutual-mention rule must be replaced:\n{sys_h}"
+    );
+    assert!(
+        sys_h.contains("conflicting contracts") && sys_h.contains("thank-yous"),
+        "nuanced mutual-mention rule missing from handoff prompt:\n{sys_h}"
+    );
+    assert!(usr_h.contains("current_mode=readonly"));
+    assert!(usr_h.contains("user_requested_readonly=true"));
+    // Both #41 (<=1050 chars) and #42 (raw >1800 chars) must keep head AND tail markers!
+    assert_eq!(
+        usr_h.matches(head_mark).count(),
+        2,
+        "expected both batch messages to preserve head markers"
+    );
+    assert_eq!(
+        usr_h.matches(tail_mark).count(),
+        2,
+        "expected both batch messages to preserve tail markers (not re-chopped to 260 chars)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Deep Audit Polish Regression Tests (#68 #1–#9 & #70 #1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_68_1_user_request_forbids_write_eliminates_false_positives_while_keeping_true_positives() {
+    // False-positive regressions: MUST return `false`.
+    for writable in [
+        // Negated read-only (ZH & EN)
+        "不要只讨论，直接写代码",
+        "别再只给方案了，开始改",
+        "别只分析，直接改",
+        "不要再只讨论了，开始实现吧",
+        "不要一直只分析，动手修掉",
+        "Don't just discuss, implement it",
+        "Don't only discuss—write the code",
+        "Do not only discuss, start coding",
+        "Let's not just discuss this, let's build it",
+        "We shouldn't just discuss; let's implement",
+        // Idiomatic `不仅/不只` ("not only X, also implement")
+        "不仅讨论方案，直接实现",
+        "不仅分析问题，顺手修掉",
+        "不只讨论，还要写代码",
+        "不只给方案，直接改代码",
+        "不仅只讨论，还要补测试",
+        // Historical / meta-mentions / repair / bare `只读模式`
+        "之前卡在只读模式了，现在直接改代码",
+        "修复只读模式判断 bug",
+        "刚才说先别改，现在可以改了",
+        "之前说不要改代码，现在开始改吧",
+        "退出只读模式，直接写代码",
+        "解除只读模式",
+        "不要用只读模式，直接改代码",
+        "别保持只读模式，可以写代码了",
+        "为什么进入只读模式了？",
+        "只读模式",
+        "Earlier I said do not edit, now implement it",
+        "Fix the read-only only check in arbiter.rs",
+        "Fix the do not edit false positive",
+        // Quoted & backtick spans
+        "修复 `user_request_forbids_write` 里对 `只讨论` 和 `do not edit` 的误判",
+        "把日志里 \"不要改代码\" 的判断修一下",
+        "修复「只读模式」提示文案",
+        "修复“先别改”误判问题",
+        "Fix 'don't edit' detection bug in arbiter.rs",
+        "```rust\n// do not edit\n```\n实现登录功能",
+        // Scoped negative constraints paired with positive edit requests
+        "Do not edit config.rs, fix arbiter.rs instead",
+        "Don't modify existing tests, refactor the parser",
+        "Do not edit `config.rs`, fix `arbiter.rs` instead",
+        "Do not edit config.rs but fix arbiter.rs",
+        "Do not edit config.rs and fix arbiter.rs",
+        "Fix arbiter.rs, don't edit config.rs",
+        "不要改文件头注释，改下面逻辑",
+        "改下面逻辑，不要改文件头注释",
+        "不要修改文件 config.rs，改 arbiter.rs",
+        "不要改代码风格，直接修 bug",
+        "先别改 config.rs，先改 arbiter.rs",
+    ] {
+        assert!(
+            !user_request_forbids_write(writable),
+            "false positive read-only match on: {writable}"
+        );
+    }
+
+    // Subtle true positives: MUST still return `true`.
+    for readonly in [
+        "保持只读模式",
+        "请用只读模式分析一下",
+        "进入只读模式",
+        "只读模式即可",
+        "在只读模式下讨论设计",
+        "不要改文件头注释，先讨论一下修复方案",
+        "Don't edit config.rs, only discuss the fix",
+        "Don't edit src/main.rs",
+        "Don't edit config.rs and tests.rs",
+        "Don't edit any files, fix arbiter.rs instead",
+        "不要只讨论架构，先别改代码",
+        "之前只讨论了，这次还是只讨论",
+        "别写代码只讨论",
+        "测试一下不要改代码",
+        "排查一下只分析原因",
+        "先别改代码",
+        "先别改，先说清楚",
+    ] {
+        assert!(
+            user_request_forbids_write(readonly),
+            "missed genuine read-only request: {readonly}"
+        );
+    }
+}
+
+#[test]
+fn audit_68_2_3_5_6_handoff_write_guard_blocked_intent_choice_guard_and_single_norm() {
+    let base_ro = HandoffSnapshot {
+        room_id: "rm_audit".to_string(),
+        has_repo: true,
+        collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: false,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        current_round: 1,
+        max_rounds: 3,
+        user_message_excerpt: "实现功能".to_string(),
+        batch_messages: vec![RecentMessageSummary {
+            msg_id: 10,
+            sender: "claude".to_string(),
+            mode: RoomTurnMode::Readonly,
+            status: RoomMessageStatus::Done,
+            content_excerpt: "方案已对齐".to_string(),
+            mentions: vec![],
+            has_choice_block: false,
+            changed_files: vec![],
+        }],
+        recent_messages: vec![],
+        blocked_vendors: vec![],
+    };
+
+    // #68 #2: `build_handoff_prompt` explicitly forbids start_parallel_dev / start_sequential_dev
+    // when current_mode=write and stays well under Codex's 3900-byte budget.
+    let (sys_h, _) = build_handoff_prompt(&base_ro);
+    assert!(
+        sys_h.contains("current_mode=write") && sys_h.contains("NEVER emit `start_parallel_dev`"),
+        "handoff prompt must forbid batch dev in write mode:\n{sys_h}"
+    );
+    assert!(
+        sys_h.len() < 3900,
+        "handoff system prompt exceeded 3900 bytes: {}",
+        sys_h.len()
+    );
+
+    // #68 #2: When current_mode == Write, multi-vendor StartParallelDev / StartSequentialDev
+    // clamps cleanly to Done with a clamp note (and does NOT falsely set blocked_target).
+    let mut write_snap = base_ro.clone();
+    write_snap.current_mode = RoomTurnMode::Write;
+    write_snap.blocked_vendors = vec![Vendor::Claude];
+    for raw in [
+        r#"{"decision":"start_parallel_dev","next_vendors":["claude","agy"],"reason":"继续并行开发"}"#,
+        r#"{"decision":"start_sequential_dev","next_vendors":["claude","agy"],"reason":"继续顺序开发"}"#,
+    ] {
+        let dec = parse_handoff_decision(raw, &write_snap).unwrap();
+        assert_eq!(dec.decision, HandoffAction::Done);
+        assert!(dec.next_vendors.is_empty());
+        assert_eq!(dec.next_vendor, None);
+        assert!(!dec.allow_write);
+        assert_eq!(dec.blocked_target, None);
+        assert!(!dec.blocked_write_intent);
+        assert!(
+            dec.reason.contains("规则限制") && dec.reason.contains("可写"),
+            "expected write-mode clamp note, got: {}",
+            dec.reason
+        );
+    }
+
+    // #68 #2: In current_mode == Write, single-vendor StartParallelDev clamps to single-vendor
+    // writable Handoff (promoting focus_notes[v] into focus_note) when non-blocked.
+    let write_single = parse_handoff_decision(
+        r#"{"decision":"start_parallel_dev","next_vendors":["agy"],"focus_notes":{"agy":"修复音效资源"},"reason":"只需 Agy 收尾"}"#,
+        &write_snap,
+    )
+    .unwrap();
+    assert_eq!(write_single.decision, HandoffAction::Handoff);
+    assert_eq!(write_single.next_vendor, Some(Vendor::Agy));
+    assert!(write_single.next_vendors.is_empty());
+    assert!(write_single.allow_write);
+    assert_eq!(write_single.focus_note, "修复音效资源");
+    assert!(write_single.focus_notes.is_empty());
+    assert!(write_single.reason.contains("单成员交接"));
+
+    // #68 #6: In current_mode == Readonly, single-vendor StartParallelDev / StartSequentialDev
+    // (including duplicates or disabled sibling) normalizes to single-vendor writable Handoff.
+    for raw in [
+        r#"{"decision":"start_parallel_dev","next_vendors":["claude"],"focus_notes":{"claude":"实现核心类"},"reason":"单成员开发"}"#,
+        r#"{"decision":"start_parallel_dev","next_vendors":["claude","codex"],"focus_notes":{"claude":"实现核心类"},"reason":"单成员开发"}"#,
+        r#"{"decision":"start_sequential_dev","next_vendors":["claude","claude"],"focus_notes":{"claude":"实现核心类"},"reason":"单成员开发"}"#,
+    ] {
+        let dec = parse_handoff_decision(raw, &base_ro).unwrap();
+        assert_eq!(dec.decision, HandoffAction::Handoff);
+        assert_eq!(dec.next_vendor, Some(Vendor::Claude));
+        assert!(dec.next_vendors.is_empty());
+        assert!(dec.allow_write);
+        assert_eq!(dec.focus_note, "实现核心类");
+        assert!(dec.focus_notes.is_empty());
+    }
+
+    // #68 #3 & #70 #1: Blocked write-upgrade sets `blocked_write_intent = true` while keeping
+    // `allow_write = false` on downgraded `Done`, populates `blocked_targets`, and prefers
+    // `Vendor::Claude` for `blocked_target` when multiple targets are blocked.
+    let mut multi_blocked = base_ro.clone();
+    multi_blocked.blocked_vendors = vec![Vendor::Agy, Vendor::Claude];
+    let blk_par = parse_handoff_decision(
+        r#"{"decision":"start_parallel_dev","next_vendors":["agy","claude"],"reason":"并行开发"}"#,
+        &multi_blocked,
+    )
+    .unwrap();
+    assert_eq!(blk_par.decision, HandoffAction::Done);
+    assert!(!blk_par.allow_write);
+    assert_eq!(blk_par.blocked_target, Some(Vendor::Claude));
+    assert_eq!(blk_par.blocked_targets, vec![Vendor::Agy, Vendor::Claude]);
+    assert!(blk_par.blocked_write_intent);
+
+    // Writable single Handoff targeting blocked Claude -> blocked_write_intent = true, allow_write = false.
+    let blk_ho_write = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"交由 Claude 编码"}"#,
+        &multi_blocked,
+    )
+    .unwrap();
+    assert_eq!(blk_ho_write.decision, HandoffAction::Done);
+    assert!(!blk_ho_write.allow_write);
+    assert_eq!(blk_ho_write.blocked_target, Some(Vendor::Claude));
+    assert_eq!(blk_ho_write.blocked_targets, vec![Vendor::Claude]);
+    assert!(blk_ho_write.blocked_write_intent);
+    let ser_blk = serde_json::to_string(&blk_ho_write).unwrap();
+    assert!(ser_blk.contains("\"blocked_write_intent\":true"));
+    assert!(ser_blk.contains("\"blocked_targets\":[\"claude\"]"));
+
+    // Read-only single Handoff targeting blocked Claude -> blocked_write_intent = false.
+    let blk_ho_ro = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","allow_write":false,"reason":"请 Claude 评审"}"#,
+        &multi_blocked,
+    )
+    .unwrap();
+    assert_eq!(blk_ho_ro.decision, HandoffAction::Done);
+    assert!(!blk_ho_ro.allow_write);
+    assert_eq!(blk_ho_ro.blocked_target, Some(Vendor::Claude));
+    assert!(!blk_ho_ro.blocked_write_intent);
+    let ser_ro = serde_json::to_string(&blk_ho_ro).unwrap();
+    assert!(!ser_ro.contains("blocked_write_intent"));
+
+    // Read-only user request strips write intent before blocked check -> blocked_write_intent = false.
+    let mut ro_blocked = multi_blocked.clone();
+    ro_blocked.user_requested_readonly = true;
+    let blk_ro_clamped = parse_handoff_decision(
+        r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"请 Claude 编码"}"#,
+        &ro_blocked,
+    )
+    .unwrap();
+    assert_eq!(blk_ro_clamped.decision, HandoffAction::Done);
+    assert_eq!(blk_ro_clamped.blocked_target, Some(Vendor::Claude));
+    assert!(!blk_ro_clamped.blocked_write_intent);
+
+    // #68 #5: Choice-card Guardrail 1 clamps ANY Handoff (even with omitted/false `allow_write`
+    // in both Write and Readonly modes) to AskUser.
+    for mode in [RoomTurnMode::Write, RoomTurnMode::Readonly] {
+        let mut choice_snap = base_ro.clone();
+        choice_snap.current_mode = mode;
+        choice_snap.batch_messages[0].has_choice_block = true;
+        let dec = parse_handoff_decision(
+            r#"{"decision":"handoff","next_vendor":"agy","reason":"continue"}"#,
+            &choice_snap,
+        )
+        .unwrap();
+        assert_eq!(dec.decision, HandoffAction::AskUser);
+        assert_eq!(dec.next_vendor, None);
+        assert!(dec.next_vendors.is_empty());
+        assert!(!dec.allow_write);
+        assert!(dec.reason.contains("choice card"));
+    }
+}
+
+#[test]
+fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bounds() {
+    // #68 #4: Sequential clamps in `parse_entry_decision` preserve BOTH clamp notes even on long
+    // CJK (>=280 chars) and ASCII (>=260 chars) reasons, without duplicating `规则限制：` / `policy clamp:`.
+    let zh_snap = EntrySnapshot {
+        room_id: "rm_c4".to_string(),
+        room_title: "Clamp".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "@Claude @Codex 这次只讨论方案，不要改代码".to_string(),
+        explicit_targets: vec![Vendor::Claude, Vendor::Codex],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let long_zh_reason = "这是一段很长的中文裁判理由用于验证连续规则限制不会被截断抹除。".repeat(12);
+    let raw_zh = serde_json::json!({
+        "action": "single",
+        "allow_write": true,
+        "targets": ["claude"],
+        "reason": long_zh_reason,
+    })
+    .to_string();
+    let dec_zh = parse_entry_decision(&raw_zh, &zh_snap).unwrap();
+    assert_eq!(dec_zh.action, EntryAction::Discuss);
+    assert!(!dec_zh.allows_write());
+    assert_eq!(dec_zh.targets, vec![Vendor::Claude, Vendor::Codex]);
+    assert_eq!(dec_zh.reason.matches("规则限制：").count(), 1, "{}", dec_zh.reason);
+    assert!(dec_zh.reason.contains("已关闭写入权限"), "{}", dec_zh.reason);
+    assert!(dec_zh.reason.contains("已保留用户显式 @ 指定的全部成员"), "{}", dec_zh.reason);
+    assert!(dec_zh.reason.chars().count() <= 300);
+
+    let en_snap = EntrySnapshot {
+        room_id: "rm_c4_en".to_string(),
+        room_title: "Clamp EN".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "@Claude @Codex Only discuss the architecture".to_string(),
+        explicit_targets: vec![Vendor::Claude, Vendor::Codex],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let long_en_reason = "Detailed explanation of why a single writer could handle this task cleanly. ".repeat(5);
+    let raw_en = serde_json::json!({
+        "action": "single",
+        "allow_write": true,
+        "targets": ["claude"],
+        "reason": long_en_reason,
+    })
+    .to_string();
+    let dec_en = parse_entry_decision(&raw_en, &en_snap).unwrap();
+    assert_eq!(dec_en.action, EntryAction::Discuss);
+    assert_eq!(dec_en.reason.matches("policy clamp:").count(), 1, "{}", dec_en.reason);
+    assert!(dec_en.reason.contains("write disabled"), "{}", dec_en.reason);
+    assert!(dec_en.reason.contains("preserved all explicit @mentions"), "{}", dec_en.reason);
+    assert!(dec_en.reason.chars().count() <= 300);
+
+    // #68 #6 (entry): 1-target `ParallelDev` normalizes cleanly to writable `Single`.
+    let single_par_snap = EntrySnapshot {
+        room_id: "rm_p1".to_string(),
+        room_title: "SinglePar".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "Implement the parser".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let dec_p1 = parse_entry_decision(
+        r#"{"action":"parallel_dev","targets":["claude"],"focus_notes":{"claude":"Own parser","codex":"Non-target leak"},"reason":"Claude handles it"}"#,
+        &single_par_snap,
+    )
+    .unwrap();
+    assert_eq!(dec_p1.action, EntryAction::Single);
+    assert_eq!(dec_p1.targets, vec![Vendor::Claude]);
+    assert!(dec_p1.allows_write());
+
+    // #68 #7: Non-target `focus_notes` are stripped in `parse_entry_decision` even when vendor is enabled.
+    assert_eq!(dec_p1.focus_notes.len(), 1);
+    assert_eq!(
+        dec_p1.focus_notes.get(&Vendor::Claude).map(String::as_str),
+        Some("Own parser")
+    );
+    assert!(!dec_p1.focus_notes.contains_key(&Vendor::Codex));
+
+    // #68 #8: `is_zh` prefers `contains_cjk(reason)` when `reason` is non-empty, falling back to
+    // `contains_cjk(user_message)` only when `reason` is empty.
+    let mixed_en_snap = EntrySnapshot {
+        room_id: "rm_mix".to_string(),
+        room_title: "Mixed".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Isolated,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
+        user_message: "Only discuss the 魔刀千刃 spec".to_string(),
+        explicit_targets: vec![],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+    };
+    let dec_mixed_en = parse_entry_decision(
+        r#"{"action":"parallel_dev","targets":["claude","codex"],"reason":"Split implementation"}"#,
+        &mixed_en_snap,
+    )
+    .unwrap();
+    assert!(
+        dec_mixed_en.reason.contains("; policy clamp:") && !dec_mixed_en.reason.contains("规则限制"),
+        "English reason with CJK identifier in prompt must use English clamp note: {}",
+        dec_mixed_en.reason
+    );
+
+    let dec_empty_zh = parse_entry_decision(
+        r#"{"action":"parallel_dev","targets":["claude","codex"],"reason":""}"#,
+        &zh_snap,
+    )
+    .unwrap();
+    assert!(
+        dec_empty_zh.reason.starts_with("规则限制："),
+        "empty reason with CJK user_message must fall back to Chinese clamp note: {}",
+        dec_empty_zh.reason
+    );
+
+    // #68 #9: `truncate_chars` off-by-one fixed: unclamped reasons and focus_notes never exceed
+    // MAX_REASON_CHARS (300) or MAX_FOCUS_NOTE_CHARS (500).
+    let over_reason = "a".repeat(350);
+    let over_focus = "中".repeat(550);
+    let raw_over = serde_json::json!({
+        "action": "single",
+        "targets": ["claude"],
+        "allow_write": true,
+        "focus_notes": { "claude": over_focus },
+        "reason": over_reason,
+    })
+    .to_string();
+    let dec_over = parse_entry_decision(&raw_over, &single_par_snap).unwrap();
+    assert_eq!(dec_over.reason.chars().count(), 300);
+    assert!(dec_over.reason.ends_with('…'));
+    assert_eq!(
+        dec_over.focus_notes.get(&Vendor::Claude).unwrap().chars().count(),
+        500
+    );
+    assert!(dec_over.focus_notes.get(&Vendor::Claude).unwrap().ends_with('…'));
+
+    let fb_over = EntryDecision::fallback(&single_par_snap, "x".repeat(400));
+    assert_eq!(fb_over.reason.chars().count(), 300);
+    assert!(fb_over.reason.ends_with('…'));
 }

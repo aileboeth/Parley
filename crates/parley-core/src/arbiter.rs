@@ -57,7 +57,14 @@ const MAX_ARBITER_HTTP_BYTES: u64 = 1024 * 1024;
 const MAX_JSON_SCAN_BUDGET_BYTES: usize = 2_000_000;
 const MAX_FOCUS_NOTE_CHARS: usize = 500;
 const MAX_REASON_CHARS: usize = 300;
-const MAX_EXCERPT_CHARS: usize = 700;
+const MAX_ENTRY_USER_HEAD_CHARS: usize = 500;
+const MAX_ENTRY_USER_TAIL_CHARS: usize = 400;
+const MAX_STOP_LOSS_TRIGGER_HEAD_CHARS: usize = 520;
+const MAX_STOP_LOSS_TRIGGER_TAIL_CHARS: usize = 730;
+const MAX_HANDOFF_BATCH_HEAD_CHARS: usize = 420;
+const MAX_HANDOFF_BATCH_TAIL_CHARS: usize = 630;
+const MAX_RECENT_MSG_HEAD_CHARS: usize = 200;
+const MAX_RECENT_MSG_TAIL_CHARS: usize = 250;
 
 /// Stable empty working directory shared by serialized local CLI arbiter calls
 /// (`<parley_home>/data/arbiter-cwd`). Reusing a single empty directory prevents
@@ -518,6 +525,8 @@ pub enum HandoffAction {
     Done,
     Handoff,
     AskUser,
+    StartParallelDev,
+    StartSequentialDev,
 }
 
 impl HandoffAction {
@@ -526,6 +535,8 @@ impl HandoffAction {
             HandoffAction::Done => "done",
             HandoffAction::Handoff => "handoff",
             HandoffAction::AskUser => "ask_user",
+            HandoffAction::StartParallelDev => "start_parallel_dev",
+            HandoffAction::StartSequentialDev => "start_sequential_dev",
         }
     }
 }
@@ -535,6 +546,10 @@ pub struct HandoffSnapshot {
     pub room_id: String,
     pub has_repo: bool,
     pub collab_mode: RoomCollabMode,
+    #[serde(default)]
+    pub current_mode: RoomTurnMode,
+    #[serde(default)]
+    pub user_requested_readonly: bool,
     pub enabled_vendors: Vec<Vendor>,
     pub current_round: u8,
     pub max_rounds: u8,
@@ -547,18 +562,42 @@ pub struct HandoffSnapshot {
     pub blocked_vendors: Vec<Vendor>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffDecision {
     pub decision: HandoffAction,
     #[serde(default)]
     pub next_vendor: Option<Vendor>,
-    /// Populated when the LLM selected `handoff` for an enabled vendor present in
-    /// `snapshot.blocked_vendors` (while `decision` is safely downgraded to `Done` and
-    /// `next_vendor` to `None`) so the orchestrator can trigger exact quota/cap pauses.
+    /// Ordered target vendors for `StartParallelDev` / `StartSequentialDev`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_vendors: Vec<Vendor>,
+    /// Always `true` for `StartParallelDev` / `StartSequentialDev`; optional `true` on single
+    /// `Handoff` to upgrade a `Readonly` discussion turn into a `Write` turn.
+    #[serde(default)]
+    pub allow_write: bool,
+    /// Populated when the LLM selected a handoff / dev batch targeting an enabled vendor present
+    /// in `snapshot.blocked_vendors` (while `decision` is safely downgraded to `Done` and target
+    /// fields are cleared) so the orchestrator can trigger exact quota/cap pauses.
+    /// Prefers `Vendor::Claude` when multiple requested targets are blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_target: Option<Vendor>,
+    /// All enabled requested targets present in `snapshot.blocked_vendors`, preserving request order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_targets: Vec<Vendor>,
+    /// `true` when a blocked target aborted a write-upgrade intent (`StartParallelDev`,
+    /// `StartSequentialDev`, or writable `Handoff` with `allow_write == true` and not read-only
+    /// clamped) while `decision` was downgraded to `Done` and `allow_write` remains `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked_write_intent: bool,
     #[serde(default)]
     pub focus_note: String,
+    /// Per-vendor focus instructions for multi-vendor dev batches (`StartParallelDev` /
+    /// `StartSequentialDev`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub focus_notes: HashMap<Vendor, String>,
     #[serde(default)]
     pub reason: String,
 }
@@ -569,8 +608,13 @@ impl HandoffDecision {
         Self {
             decision: HandoffAction::Done,
             next_vendor: None,
+            next_vendors: Vec::new(),
+            allow_write: false,
             blocked_target: None,
+            blocked_targets: Vec::new(),
+            blocked_write_intent: false,
             focus_note: String::new(),
+            focus_notes: HashMap::new(),
             reason: truncate_chars(reason.into().trim(), MAX_REASON_CHARS),
         }
     }
@@ -645,17 +689,1019 @@ fn fenced_block_re() -> &'static Regex {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in s.chars() {
-        if count >= max_chars {
-            out.push('…');
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_head_tail_chars(s: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = s.chars().count();
+    let limit = head_chars.saturating_add(tail_chars);
+    if total <= limit {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(head_chars).collect();
+    let tail: String = s.chars().skip(total.saturating_sub(tail_chars)).collect();
+    format!("{head}\n…\n{tail}")
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{F900}'..='\u{FAFF}').contains(&c)
+    })
+}
+
+fn prefer_zh_clamp_note(reason: &str, user_message: &str) -> bool {
+    if !reason.trim().is_empty() {
+        contains_cjk(reason)
+    } else {
+        contains_cjk(user_message)
+    }
+}
+
+fn append_clamp_note(reason: &mut String, note: &str) {
+    let clean_note = note.trim();
+    if clean_note.is_empty() {
+        return;
+    }
+    if reason.trim().is_empty() {
+        *reason = truncate_chars(clean_note, MAX_REASON_CHARS);
+        return;
+    }
+    let sep = if contains_cjk(clean_note) { "；" } else { "; " };
+    let reserved = clean_note.chars().count() + sep.chars().count();
+    if reserved >= MAX_REASON_CHARS {
+        *reason = truncate_chars(clean_note, MAX_REASON_CHARS);
+        return;
+    }
+    let base_budget = MAX_REASON_CHARS.saturating_sub(reserved);
+    let base = truncate_chars(reason.trim(), base_budget);
+    *reason = format!("{base}{sep}{clean_note}");
+}
+
+/// Replace fenced code blocks, inline backtick spans, and quoted spans (`"..."`, `“...”`,
+/// `「...」`, `『...』`, and non-contraction `'...'`) with `" __span__ "` so mentions of
+/// phrases inside code/quotes never trigger read-only detection while preserving the presence
+/// of a quoted target (e.g. ``Do not edit `config.rs`, fix `arbiter.rs` instead``).
+fn strip_quoted_and_code_spans(text: &str) -> String {
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            _ => c,
+        })
+        .collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+
+    while i < len {
+        // 1. Fenced code block ```...```
+        if i + 2 < len && chars[i] == '`' && chars[i + 1] == '`' && chars[i + 2] == '`' {
+            let mut j = i + 3;
+            let mut closed = None;
+            while j + 2 < len {
+                if chars[j] == '`' && chars[j + 1] == '`' && chars[j + 2] == '`' {
+                    closed = Some(j + 3);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                out.push_str(" __span__ ");
+                i = end;
+                continue;
+            }
+        }
+
+        // 2. Inline backtick span `...`
+        if chars[i] == '`' {
+            let mut j = i + 1;
+            while j < len && chars[j] != '`' && chars[j] != '\n' {
+                j += 1;
+            }
+            if j < len && chars[j] == '`' && j > i + 1 {
+                out.push_str(" __span__ ");
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // 3. Double-quoted and CJK-bracket-quoted spans
+        let pair_close = match chars[i] {
+            '"' => Some('"'),
+            '\u{201C}' => Some('\u{201D}'), // “...”
+            '\u{300C}' => Some('\u{300D}'), // 「...」
+            '\u{300E}' => Some('\u{300F}'), // 『...』
+            _ => None,
+        };
+        if let Some(close_ch) = pair_close {
+            let mut j = i + 1;
+            let mut escaped = false;
+            let mut found = None;
+            while j < len && chars[j] != '\n' {
+                if escaped {
+                    escaped = false;
+                } else if close_ch == '"' && chars[j] == '\\' {
+                    escaped = true;
+                } else if chars[j] == close_ch {
+                    found = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                out.push_str(" __span__ ");
+                i = end;
+                continue;
+            }
+        }
+
+        // 4. Single-quoted span '...' (ignoring English contractions/possessives like `don't`, `let's`, `users'`)
+        if chars[i] == '\'' {
+            let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+            if !prev_alnum {
+                let mut j = i + 1;
+                let mut found = None;
+                while j < len && chars[j] != '\n' {
+                    if chars[j] == '\'' {
+                        let inner_prev = chars[j - 1].is_ascii_alphanumeric();
+                        let inner_next = j + 1 < len && chars[j + 1].is_ascii_alphanumeric();
+                        if !(inner_prev && inner_next) {
+                            found = Some(j + 1);
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(end) = found {
+                    out.push_str(" __span__ ");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_prompt_clauses(text: &str) -> Vec<String> {
+    let stripped = strip_quoted_and_code_spans(text).to_lowercase();
+    let chars: Vec<char> = stripped.chars().collect();
+    let len = chars.len();
+    let mut raw_clauses = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let ch = chars[i];
+        let is_split = match ch {
+            '\n' | '\r' | ',' | ';' | '!' | '?' | '，' | '。' | '；' | '！' | '？' | '、'
+            | '\u{2014}' | '\u{2013}' => true,
+            '.' => {
+                // Keep dots inside filenames/identifiers/versions (e.g. `config.rs`, `v0.1.4`).
+                let prev_id = i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+                let next_id =
+                    i + 1 < len && (chars[i + 1].is_ascii_alphanumeric() || chars[i + 1] == '_');
+                !(prev_id && next_id)
+            }
+            '-' if i + 1 < len
+                && chars[i + 1] == '-'
+                && (i == 0 || chars[i - 1].is_whitespace())
+                && (i + 2 >= len || chars[i + 2].is_whitespace()) =>
+            {
+                i += 1;
+                true
+            }
+            _ => false,
+        };
+        if is_split {
+            let clean = collapse_whitespace(&cur);
+            if !clean.is_empty() {
+                raw_clauses.push(clean);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    let clean = collapse_whitespace(&cur);
+    if !clean.is_empty() {
+        raw_clauses.push(clean);
+    }
+
+    // Further split on clear contrastive conjunctions (` but `, `而是`, `但是`, `不过`) so
+    // single-sentence contrasts like "Do not edit config.rs but fix arbiter.rs" cleanly separate.
+    let mut clauses = Vec::new();
+    for clause in raw_clauses {
+        let mut rest = clause.as_str();
+        while !rest.is_empty() {
+            let mut best: Option<(usize, usize)> = None;
+            for sep in [" but ", "而是", "但是", "不过"] {
+                if let Some(pos) = rest.find(sep) {
+                    if best.map_or(true, |(bpos, _)| pos < bpos) {
+                        best = Some((pos, sep.len()));
+                    }
+                }
+            }
+            if let Some((pos, sep_len)) = best {
+                let left = rest[..pos].trim();
+                if !left.is_empty() {
+                    clauses.push(left.to_string());
+                }
+                rest = rest[pos + sep_len..].trim();
+            } else {
+                let rem = rest.trim();
+                if !rem.is_empty() {
+                    clauses.push(rem.to_string());
+                }
+                break;
+            }
+        }
+    }
+    clauses
+}
+
+fn find_ascii_phrase_positions(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_ascii_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .map_or(true, |c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            matches.push((start, end));
+        }
+        offset = start + 1;
+        while offset < haystack.len() && !haystack.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    matches
+}
+
+fn find_all_substring_positions(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        matches.push((start, end));
+        offset = start + needle.len().max(1);
+    }
+    matches
+}
+
+fn zh_prefix_negates_phrase(prefix: &str) -> bool {
+    let mut rem = prefix.trim();
+    // Strip trailing adverbial modifiers between a negator and the matched read-only phrase
+    // (e.g. `不要再只讨论`, `别一直只分析`, `不要停留在只给方案`).
+    const ADVERBS: &[&str] = &[
+        "再继续",
+        "一直都",
+        "每次都",
+        "停留在",
+        "局限于",
+        "光顾着",
+        "只顾着",
+        "一味地",
+        "总是",
+        "老是",
+        "一直",
+        "每次",
+        "继续",
+        "一味",
+        "只顾",
+        "限于",
+        "再",
+        "总",
+        "老",
+        "光",
+        "还",
+        "去",
+        "在",
+        "着",
+    ];
+    for _ in 0..4 {
+        let mut stripped = false;
+        for adv in ADVERBS {
+            if let Some(next) = rem.strip_suffix(adv) {
+                rem = next.trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
             break;
         }
-        out.push(ch);
-        count += 1;
     }
-    out
+    if rem.is_empty() {
+        return false;
+    }
+    const NEGATORS: &[&str] = &[
+        "不要", "别再", "不是", "不再", "不用", "不必", "无需", "无须", "不能", "不可", "不想",
+        "不该", "不仅", "不只", "停止", "取消", "退出", "解除", "拒绝", "关闭", "关掉", "别", "勿",
+        "莫", "非",
+    ];
+    if NEGATORS.iter().any(|n| rem.ends_with(n)) {
+        return true;
+    }
+    // Catch bare `不` directly before `只讨论` / `仅讨论` / `只分析` / `仅分析` / `只给方案`
+    // (idioms `不只...` / `不仅...`), while sparing suggestive `要不` ("how about").
+    rem.ends_with('不') && !rem.ends_with("要不") && !rem.ends_with("不如")
+}
+
+fn zh_prefix_is_historical_or_meta(prefix: &str) -> bool {
+    const ALWAYS_HISTORICAL_OR_META: &[&str] = &[
+        "之前", "刚才", "刚刚", "原本", "本来", "以前", "上次", "先前", "此前", "起初", "一开始",
+        "卡在", "困在", "退出", "解除", "关闭", "关掉", "取消", "离开", "脱离", "误判", "误触",
+        "为什么", "为啥", "怎么会",
+    ];
+    if ALWAYS_HISTORICAL_OR_META.iter().any(|p| prefix.contains(p)) {
+        return true;
+    }
+    // Repair prefixes immediately preceding (or within 2 chars of) the matched phrase
+    // (e.g. `修复只读模式判断 bug`, `去掉只讨论限制`, `修掉先别改误判`).
+    // Deliberately excludes `测试`/`排查`/`检查` so prompts like `测试一下不要改代码` or
+    // `排查一下只分析原因` remain read-only unless paired with a meta suffix (`判断`/`逻辑`).
+    let trimmed = prefix.trim();
+    const REPAIR_PREFIXES: &[&str] = &[
+        "修复一下", "修一下", "修复", "修掉", "去掉", "移除", "解决", "优化", "改进",
+    ];
+    for rep in REPAIR_PREFIXES {
+        if let Some(pos) = trimmed.rfind(rep) {
+            let between = trimmed[pos + rep.len()..].trim();
+            if between.chars().count() <= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn zh_suffix_is_meta(suffix: &str) -> bool {
+    let trimmed = suffix.trim_start();
+    const META_SUFFIXES: &[&str] = &[
+        "判断", "检测", "逻辑", "规则", "误判", "误触", "开关", "限制", "提示", "文案", "状态",
+        "bug", "guard", "check", "flag", "regex", "filter",
+    ];
+    META_SUFFIXES.iter().any(|m| {
+        trimmed.starts_with(m)
+            || trimmed
+                .strip_prefix('的')
+                .is_some_and(|rest| rest.trim_start().starts_with(m))
+    })
+}
+
+fn zh_readonly_mode_is_affirmative(prefix: &str, suffix: &str) -> bool {
+    if zh_prefix_is_historical_or_meta(prefix) || zh_suffix_is_meta(suffix) {
+        return false;
+    }
+    let p = prefix.trim();
+    let s = suffix.trim();
+
+    // Check affirmative directive prefix right before `只读模式` (and ensure that directive itself
+    // is not negated, e.g. `不要保持只读模式` / `别用只读模式`).
+    const AFFIRMATIVE_PREFIXES: &[&str] = &[
+        "切换到", "限制在", "保持", "维持", "继续", "坚持", "使用", "进入", "开启", "启用", "切到",
+        "切回", "转为", "改成", "改为", "设为", "限于", "用", "按", "以", "走", "先", "请", "纯",
+        "在",
+    ];
+    for ap in AFFIRMATIVE_PREFIXES {
+        if let Some(before) = p.strip_suffix(ap) {
+            if !zh_prefix_negates_phrase(before) && !zh_prefix_is_historical_or_meta(before) {
+                // `在只读模式` alone is only affirmative when paired with an analysis/discuss suffix
+                // (avoids `卡在只读模式` / `一直处在只读模式`).
+                if *ap == "在" {
+                    if ["下讨论", "下分析", "下先看", "下看看"]
+                        .iter()
+                        .any(|suf| s.starts_with(suf))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+
+    // Check affirmative directive suffix right after `只读模式` (e.g. `只读模式即可`, `只读模式讨论`).
+    const AFFIRMATIVE_SUFFIXES: &[&str] = &[
+        "即可", "就行", "就好", "讨论", "分析", "先看", "看看", "为主", "下讨论", "下分析",
+    ];
+    if AFFIRMATIVE_SUFFIXES.iter().any(|suf| s.starts_with(suf)) && !zh_prefix_negates_phrase(p) {
+        return true;
+    }
+
+    false
+}
+
+fn is_generic_zh_edit_tail(phrase: &str, tail: &str) -> bool {
+    let mut rem = tail.trim();
+    if rem.is_empty() {
+        return true;
+    }
+    // Strip trailing modal/politeness particles.
+    const PARTICLES: &[&str] = &[
+        "了", "吧", "哦", "啊", "呀", "呢", "哈", "嘛", "呗", "噢", "就行", "就好", "即可", "先",
+        "谢谢", "感谢",
+    ];
+    if PARTICLES.contains(&rem) {
+        return true;
+    }
+    if rem.starts_with("任何") || rem.starts_with("里的任何") || rem.starts_with("中的任何")
+    {
+        return true;
+    }
+    if phrase == "先别改" {
+        const GENERIC_ZH_TARGETS: &[&str] = &[
+            "任何代码", "任何文件", "任何东西", "源代码", "代码", "文件", "项目", "仓库", "源码",
+            "这里", "这些", "东西",
+        ];
+        for gt in GENERIC_ZH_TARGETS {
+            if let Some(after) = rem.strip_prefix(gt) {
+                let after = after.trim();
+                if after.is_empty() || PARTICLES.contains(&after) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Check if stripping one trailing particle empties `rem`.
+    for pt in PARTICLES {
+        if let Some(before) = rem.strip_suffix(pt) {
+            rem = before.trim();
+            if rem.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn en_words(s: &str) -> Vec<&str> {
+    s.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-' && c != '_')
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn en_prefix_negates_discuss_only(prefix: &str) -> bool {
+    let mut words = en_words(prefix);
+    while let Some(&last) = words.last() {
+        if matches!(
+            last,
+            "always" | "keep" | "still" | "merely" | "simply" | "ever"
+        ) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    if matches!(
+        last,
+        "don't"
+            | "doesn't"
+            | "didn't"
+            | "shouldn't"
+            | "can't"
+            | "cannot"
+            | "won't"
+            | "couldn't"
+            | "mustn't"
+            | "not"
+            | "never"
+            | "stop"
+            | "quit"
+            | "avoid"
+            | "without"
+            | "beyond"
+    ) {
+        return true;
+    }
+    if words.len() >= 2 {
+        let pair = (words[words.len() - 2], last);
+        if matches!(
+            pair,
+            ("do", "not")
+                | ("does", "not")
+                | ("did", "not")
+                | ("should", "not")
+                | ("can", "not")
+                | ("will", "not")
+                | ("must", "not")
+                | ("instead", "of")
+                | ("rather", "than")
+                | ("more", "than")
+                | ("no", "longer")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn en_prefix_is_historical_or_meta(prefix: &str, allow_negators: bool) -> bool {
+    let words = en_words(prefix);
+    for (i, &w) in words.iter().enumerate() {
+        if matches!(
+            w,
+            "earlier"
+                | "previously"
+                | "said"
+                | "fix"
+                | "fixing"
+                | "debug"
+                | "debugging"
+                | "test"
+                | "testing"
+                | "remove"
+                | "removing"
+                | "disable"
+                | "disabling"
+                | "exit"
+                | "exiting"
+                | "leave"
+                | "leaving"
+        ) {
+            return true;
+        }
+        if allow_negators && matches!(w, "not" | "never" | "don't") {
+            return true;
+        }
+        if i + 1 < words.len() {
+            let pair = (w, words[i + 1]);
+            if matches!(
+                pair,
+                ("used", "to")
+                    | ("stuck", "in")
+                    | ("false", "positive")
+                    | ("false", "positives")
+                    | ("no", "longer")
+            ) {
+                return true;
+            }
+            if allow_negators && pair == ("do", "not") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn en_suffix_is_meta(suffix: &str) -> bool {
+    let words = en_words(suffix);
+    words.first().is_some_and(|&w| {
+        matches!(
+            w,
+            "bug"
+                | "bugs"
+                | "check"
+                | "checks"
+                | "guard"
+                | "rule"
+                | "rules"
+                | "logic"
+                | "detection"
+                | "filter"
+                | "flag"
+                | "phrase"
+                | "match"
+                | "matching"
+        )
+    }) || (words.len() >= 2 && words[0] == "false" && words[1].starts_with("positive"))
+}
+
+fn is_generic_en_edit_target(tail: &str) -> bool {
+    let clean =
+        tail.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '!' || c == '?');
+    if clean.is_empty() {
+        return true;
+    }
+    const GENERIC_OBJECTS: &[&str] = &[
+        "any files",
+        "any file",
+        "all files",
+        "the files",
+        "files",
+        "any code",
+        "the code",
+        "code",
+        "the codebase",
+        "codebase",
+        "the source code",
+        "source code",
+        "the source",
+        "source",
+        "the repo",
+        "repo",
+        "the repository",
+        "repository",
+        "the project",
+        "project",
+        "the workspace",
+        "workspace",
+        "local files",
+        "disk",
+        "anything",
+        "nothing",
+    ];
+    const TEMPORAL_OR_FILLER: &[&str] = &[
+        "",
+        "yet",
+        "now",
+        "for now",
+        "right now",
+        "first",
+        "here",
+        "please",
+        "thanks",
+        "thank you",
+        "at all",
+        "at this stage",
+        "for the moment",
+        "in the repo",
+        "in this repo",
+        "in the project",
+        "in this project",
+        "in the workspace",
+        "in this workspace",
+        "yet please",
+        "for now please",
+    ];
+    if TEMPORAL_OR_FILLER.contains(&clean) {
+        return true;
+    }
+    for obj in GENERIC_OBJECTS {
+        if let Some(rest) = clean.strip_prefix(obj) {
+            if rest.is_empty() || rest.starts_with(' ') {
+                let rem = rest.trim();
+                if TEMPORAL_OR_FILLER.contains(&rem) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn clause_has_positive_edit_directive(clause: &str) -> bool {
+    // Exclude clauses that themselves carry a read-only / no-edit directive.
+    const SKIP_MARKERS: &[&str] = &[
+        "only discuss",
+        "discuss only",
+        "just discuss",
+        "do not edit",
+        "don't edit",
+        "do not modify",
+        "don't modify",
+        "no code changes",
+        "no file edits",
+        "只讨论",
+        "仅讨论",
+        "只分析",
+        "仅分析",
+        "只给方案",
+        "不要改",
+        "别改",
+        "先别改",
+        "不要修改",
+        "别动",
+    ];
+    if SKIP_MARKERS.iter().any(|m| clause.contains(m)) {
+        return false;
+    }
+
+    // 1. Check English imperative edit verbs.
+    let words = en_words(clause);
+    let has_discuss_framing = words.iter().any(|&w| {
+        matches!(
+            w,
+            "discuss"
+                | "discussing"
+                | "explain"
+                | "explaining"
+                | "analyze"
+                | "analyzing"
+                | "analyse"
+                | "plan"
+                | "planning"
+                | "propose"
+                | "suggest"
+                | "review"
+                | "describe"
+        )
+    });
+    if !has_discuss_framing {
+        const EN_EDIT_VERBS: &[&str] = &[
+            "fix",
+            "implement",
+            "refactor",
+            "rewrite",
+            "update",
+            "patch",
+            "modify",
+            "edit",
+            "change",
+            "add",
+            "create",
+            "write",
+            "remove",
+            "delete",
+            "rename",
+            "migrate",
+            "wire",
+            "build",
+            "apply",
+            "replace",
+            "adjust",
+        ];
+        for (idx, &w) in words.iter().enumerate() {
+            if !EN_EDIT_VERBS.contains(&w) {
+                continue;
+            }
+            let negated_earlier = words[..idx].iter().any(|&pw| {
+                matches!(
+                    pw,
+                    "not"
+                        | "no"
+                        | "never"
+                        | "don't"
+                        | "doesn't"
+                        | "didn't"
+                        | "can't"
+                        | "cannot"
+                        | "won't"
+                        | "shouldn't"
+                        | "without"
+                        | "avoid"
+                )
+            });
+            if negated_earlier {
+                continue;
+            }
+            let allowed_prefix = idx == 0
+                || matches!(
+                    words[idx - 1],
+                    "please"
+                        | "just"
+                        | "only"
+                        | "instead"
+                        | "directly"
+                        | "now"
+                        | "let's"
+                        | "lets"
+                        | "can"
+                        | "should"
+                        | "must"
+                        | "will"
+                        | "go"
+                        | "and"
+                        | "then"
+                        | "also"
+                        | "still"
+                        | "rather"
+                        | "actually"
+                        | "you"
+                        | "we"
+                );
+            if allowed_prefix {
+                return true;
+            }
+        }
+    }
+
+    // 2. Check Chinese imperative edit verbs/phrases (excluding plan/proposal nouns,
+    //    discussion-framed clauses without an immediate action override, and negated/deferred
+    //    edits like `修复方案` or `等确认后再改`).
+    const ZH_DISCUSS_FRAMING: &[&str] = &["讨论", "分析", "先看", "看看", "先说", "解释", "聊聊"];
+    const ZH_ACTION_OVERRIDE: &[&str] = &["直接", "顺手", "动手", "立刻", "马上", "现在"];
+    let zh_discuss_only_clause = ZH_DISCUSS_FRAMING.iter().any(|m| clause.contains(m))
+        && !ZH_ACTION_OVERRIDE.iter().any(|m| clause.contains(m));
+    if !zh_discuss_only_clause {
+        const ZH_EDIT_VERBS: &[&str] = &[
+            "写代码", "修改", "修复", "修掉", "修一下", "实现", "重构", "重写", "编写", "补齐",
+            "补上", "添加", "加上", "新增", "删掉", "删除", "移除", "更新", "替换", "动手", "改",
+            "修",
+        ];
+        const ZH_PLAN_NOUNS: &[&str] = &["方案", "建议", "思路", "计划", "报告", "说明", "方向"];
+        const ZH_DEFER_OR_NEG: &[&str] = &[
+            "不要", "先别", "别", "不", "未", "勿", "莫", "等", "待", "之后再", "以后再", "稍后再",
+            "再考虑",
+        ];
+        for verb in ZH_EDIT_VERBS {
+            for (start, end) in find_all_substring_positions(clause, verb) {
+                let after = clause[end..].trim_start();
+                // Skip single-char `修`/`改` when part of a compound noun/plan phrase like
+                // `修复方案`, `修改建议`, `改动计划`, `改进方案`.
+                if *verb == "修" && (after.starts_with('复') || after.starts_with('改')) {
+                    continue;
+                }
+                let after_skip_1: &str = after
+                    .chars()
+                    .next()
+                    .map(|c| &after[c.len_utf8()..])
+                    .unwrap_or("");
+                if ZH_PLAN_NOUNS
+                    .iter()
+                    .any(|n| after.starts_with(n) || (*verb == "改" && after_skip_1.starts_with(n)))
+                {
+                    continue;
+                }
+                let before = clause[..start].trim_end();
+                // Look back up to 4 chars for a negator or deferral (`等...再`).
+                let recent_before: String = before
+                    .chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if ZH_DEFER_OR_NEG.iter().any(|d| recent_before.contains(d)) {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn prompt_has_positive_edit_for_scoped_constraint(
+    clauses: &[String],
+    constraint_idx: usize,
+    tail_after_constraint: &str,
+) -> bool {
+    for (idx, clause) in clauses.iter().enumerate() {
+        if idx != constraint_idx && clause_has_positive_edit_directive(clause) {
+            return true;
+        }
+    }
+    // Also handle same-clause coordination like `Do not edit config.rs and fix arbiter.rs`.
+    if let Some(pos) = tail_after_constraint.find(" and ") {
+        let rhs = tail_after_constraint[pos + 5..].trim();
+        if clause_has_positive_edit_directive(rhs) {
+            return true;
+        }
+    }
+    if let Some(pos) = tail_after_constraint.find(" instead ") {
+        let rhs = tail_after_constraint[pos + 9..].trim();
+        if clause_has_positive_edit_directive(rhs) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the user's prompt unambiguously forbids code/file edits
+/// (Chinese or English explicit read-only / discuss-only phrases), while avoiding
+/// false positives on quoted/backtick spans, negations (`不要只讨论` / `Don't just discuss`),
+/// `"不仅/不只"` idioms, historical/repair meta-mentions (`修复只读模式判断 bug` /
+/// `刚才说先别改，现在可以改了`), and scoped target exclusions paired with a positive
+/// edit request (`Do not edit config.rs, fix arbiter.rs instead`).
+pub fn user_request_forbids_write(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let clauses = split_prompt_clauses(trimmed);
+    if clauses.is_empty() {
+        return false;
+    }
+
+    const ZH_DISCUSS_ONLY: &[&str] = &["只讨论", "仅讨论", "只分析", "仅分析", "只给方案"];
+    const ZH_NO_EDIT: &[&str] = &[
+        "不要修改文件",
+        "不要改文件",
+        "不要改代码",
+        "别改代码",
+        "别动代码",
+        "先别改",
+    ];
+    const EN_DISCUSS_ONLY: &[&str] = &["only discuss", "discuss only", "just discuss"];
+    const EN_NO_EDIT: &[&str] = &["do not edit", "don't edit", "do not modify", "don't modify"];
+    const EN_GLOBAL_RO: &[&str] = &["no code changes", "no file edits", "read-only only"];
+
+    for (idx, clause) in clauses.iter().enumerate() {
+        // 1. ZH discuss/analyze/plan-only directives
+        for phrase in ZH_DISCUSS_ONLY {
+            for (start, end) in find_all_substring_positions(clause, phrase) {
+                let prefix = &clause[..start];
+                let suffix = &clause[end..];
+                if !zh_prefix_negates_phrase(prefix)
+                    && !zh_prefix_is_historical_or_meta(prefix)
+                    && !zh_suffix_is_meta(suffix)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 2. ZH explicit do-not-edit directives (with scoped target + positive edit awareness)
+        for phrase in ZH_NO_EDIT {
+            for (start, end) in find_all_substring_positions(clause, phrase) {
+                let prefix = &clause[..start];
+                let suffix = &clause[end..];
+                if zh_prefix_negates_phrase(prefix)
+                    || zh_prefix_is_historical_or_meta(prefix)
+                    || zh_suffix_is_meta(suffix)
+                {
+                    continue;
+                }
+                if is_generic_zh_edit_tail(phrase, suffix) {
+                    return true;
+                }
+                if !prompt_has_positive_edit_for_scoped_constraint(&clauses, idx, suffix) {
+                    return true;
+                }
+            }
+        }
+
+        // 3. ZH `只读模式` requires an affirmative directive (never bare/meta/historical/negated)
+        for (start, end) in find_all_substring_positions(clause, "只读模式") {
+            if zh_readonly_mode_is_affirmative(&clause[..start], &clause[end..]) {
+                return true;
+            }
+        }
+
+        // 4. EN discuss-only directives
+        for phrase in EN_DISCUSS_ONLY {
+            for (start, end) in find_ascii_phrase_positions(clause, phrase) {
+                let prefix = &clause[..start];
+                let suffix = &clause[end..];
+                if !en_prefix_negates_discuss_only(prefix)
+                    && !en_prefix_is_historical_or_meta(prefix, false)
+                    && !en_suffix_is_meta(suffix)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 5. EN do-not-edit / do-not-modify directives (scoped exclusion + positive edit aware)
+        for phrase in EN_NO_EDIT {
+            for (start, end) in find_ascii_phrase_positions(clause, phrase) {
+                let prefix = &clause[..start];
+                let suffix = &clause[end..];
+                if en_prefix_is_historical_or_meta(prefix, true) || en_suffix_is_meta(suffix) {
+                    continue;
+                }
+                if is_generic_en_edit_target(suffix) {
+                    return true;
+                }
+                if !prompt_has_positive_edit_for_scoped_constraint(&clauses, idx, suffix) {
+                    return true;
+                }
+            }
+        }
+
+        // 6. EN global read-only phrases
+        for phrase in EN_GLOBAL_RO {
+            for (start, end) in find_ascii_phrase_positions(clause, phrase) {
+                let prefix = &clause[..start];
+                let suffix = &clause[end..];
+                if !en_prefix_is_historical_or_meta(prefix, true) && !en_suffix_is_meta(suffix) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
@@ -881,8 +1927,34 @@ fn parse_handoff_action(raw: &str) -> Option<HandoffAction> {
         "ask_user" | "ask-user" | "askuser" | "wait_user" | "needs_user" => {
             Some(HandoffAction::AskUser)
         }
+        "start_parallel_dev"
+        | "start-parallel-dev"
+        | "startparalleldev"
+        | "parallel_dev"
+        | "parallel-dev"
+        | "start_parallel"
+        | "start-parallel" => Some(HandoffAction::StartParallelDev),
+        "start_sequential_dev"
+        | "start-sequential-dev"
+        | "startsequentialdev"
+        | "sequential_dev"
+        | "sequential-dev"
+        | "start_sequential"
+        | "start-sequential" => Some(HandoffAction::StartSequentialDev),
         _ => None,
     }
+}
+
+fn parse_vendor_array(obj: &serde_json::Map<String, Value>, key: &str) -> Vec<Vendor> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(parse_vendor_lossy)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn dedup_vendors_in_allowed(vendors: impl IntoIterator<Item = Vendor>, allowed: &[Vendor]) -> Vec<Vendor> {
@@ -931,24 +2003,44 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
         ParleyError::InvalidInput(format!("Unknown arbiter entry action `{action_str}`"))
     })?;
 
-    if !snapshot.has_repo
-        && matches!(
-            action,
-            EntryAction::ParallelDev | EntryAction::SequentialDev
-        )
-    {
-        action = EntryAction::Discuss;
-    }
-
     let explicit_allowed = dedup_vendors_in_allowed(
         snapshot.explicit_targets.iter().copied(),
         &snapshot.enabled_vendors,
     );
-    let requested_single_write = snapshot.has_repo
-        && obj
-            .get("allow_write")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let mut requested_single_write = obj
+        .get("allow_write")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let raw_reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let is_zh = prefer_zh_clamp_note(raw_reason, &snapshot.user_message);
+    let mut clamp_notes: Vec<&'static str> = Vec::new();
+
+    // Hard guardrail: explicit user read-only request overrides write actions.
+    if user_request_forbids_write(&snapshot.user_message) {
+        if matches!(
+            action,
+            EntryAction::ParallelDev | EntryAction::SequentialDev
+        ) {
+            action = EntryAction::Discuss;
+            clamp_notes.push(if is_zh {
+                "用户明确要求只读，已转为只读讨论"
+            } else {
+                "user requested read-only, downgraded to discuss"
+            });
+        } else if action == EntryAction::Single && requested_single_write {
+            requested_single_write = false;
+            clamp_notes.push(if is_zh {
+                "用户明确要求只读，已关闭写入权限"
+            } else {
+                "user requested read-only, write disabled"
+            });
+        }
+    }
 
     let targets = if !explicit_allowed.is_empty() {
         // Explicit user `@mentions` / target overrides are a hard constraint: never drop or
@@ -960,19 +2052,15 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
             } else {
                 EntryAction::Discuss
             };
+            clamp_notes.push(if is_zh {
+                "已保留用户显式 @ 指定的全部成员"
+            } else {
+                "preserved all explicit @mentions"
+            });
         }
         explicit_allowed.clone()
     } else {
-        let parsed_targets: Vec<Vendor> = obj
-            .get("targets")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(parse_vendor_lossy)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let parsed_targets = parse_vendor_array(obj, "targets");
 
         let mut resolved = dedup_vendors_in_allowed(parsed_targets, &snapshot.enabled_vendors);
         if resolved.is_empty() {
@@ -984,9 +2072,29 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
         resolved
     };
 
+    // Normalize 1-target `ParallelDev` to writable `Single` so a single-vendor dev turn
+    // never pretends to be a parallel multi-vendor batch.
+    if action == EntryAction::ParallelDev && targets.len() == 1 {
+        action = EntryAction::Single;
+        requested_single_write = true;
+    }
+
+    let reason = if clamp_notes.is_empty() {
+        truncate_chars(raw_reason, MAX_REASON_CHARS)
+    } else {
+        let combined = if is_zh {
+            format!("规则限制：{}", clamp_notes.join("；"))
+        } else {
+            format!("policy clamp: {}", clamp_notes.join("; "))
+        };
+        let mut r = raw_reason.to_string();
+        append_clamp_note(&mut r, &combined);
+        r
+    };
+
     let allow_write = match action {
         EntryAction::Discuss => false,
-        EntryAction::ParallelDev | EntryAction::SequentialDev => snapshot.has_repo,
+        EntryAction::ParallelDev | EntryAction::SequentialDev => true,
         EntryAction::Single => requested_single_write,
     };
 
@@ -1014,19 +2122,12 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
         for (k, v) in map {
             if let (Some(vendor), Some(note)) = (parse_vendor_lossy(k), v.as_str()) {
                 let clean = note.trim();
-                if !clean.is_empty() && snapshot.enabled_vendors.contains(&vendor) {
+                if !clean.is_empty() && targets.contains(&vendor) {
                     focus_notes.insert(vendor, truncate_chars(clean, MAX_FOCUS_NOTE_CHARS));
                 }
             }
         }
     }
-
-    let reason = obj
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(|s| truncate_chars(s, MAX_REASON_CHARS))
-        .unwrap_or_default();
 
     Ok(EntryDecision {
         action,
@@ -1114,10 +2215,29 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
         ParleyError::InvalidInput(format!("Unknown arbiter handoff decision `{decision_str}`"))
     })?;
 
-    let mut next_vendor = obj
+    let raw_next_vendor = obj
         .get("next_vendor")
         .and_then(Value::as_str)
         .and_then(parse_vendor_lossy);
+    let raw_next_vendors = {
+        let primary = parse_vendor_array(obj, "next_vendors");
+        if !primary.is_empty() {
+            primary
+        } else {
+            let fallback_targets = parse_vendor_array(obj, "targets");
+            if !fallback_targets.is_empty() {
+                fallback_targets
+            } else if let Some(v) = raw_next_vendor {
+                vec![v]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    let raw_allow_write = obj
+        .get("allow_write")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut focus_note = obj
         .get("focus_note")
@@ -1126,48 +2246,272 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
         .map(|s| truncate_chars(s, MAX_FOCUS_NOTE_CHARS))
         .unwrap_or_default();
 
-    let mut reason = obj
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(|s| truncate_chars(s, MAX_REASON_CHARS))
-        .unwrap_or_default();
-
-    let mut blocked_target = None;
-    if decision == HandoffAction::Handoff {
-        match next_vendor {
-            Some(v)
-                if snapshot.enabled_vendors.contains(&v)
-                    && !snapshot.blocked_vendors.contains(&v) =>
-            {
-                next_vendor = Some(v);
-            }
-            other => {
-                if let Some(v) = other {
-                    if snapshot.enabled_vendors.contains(&v)
-                        && snapshot.blocked_vendors.contains(&v)
-                    {
-                        blocked_target = Some(v);
-                    }
-                }
-                decision = HandoffAction::Done;
-                next_vendor = None;
-                focus_note.clear();
-                if reason.is_empty() {
-                    reason = "Requested handoff target is disabled or quota-blocked; stopping."
-                        .to_string();
+    let mut raw_focus_notes = HashMap::new();
+    if let Some(map) = obj.get("focus_notes").and_then(Value::as_object) {
+        for (k, v) in map {
+            if let (Some(vendor), Some(note)) = (parse_vendor_lossy(k), v.as_str()) {
+                let clean = note.trim();
+                if !clean.is_empty() && snapshot.enabled_vendors.contains(&vendor) {
+                    raw_focus_notes.insert(vendor, truncate_chars(clean, MAX_FOCUS_NOTE_CHARS));
                 }
             }
         }
-    } else {
-        next_vendor = None;
+    }
+
+    let raw_reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let mut reason = raw_reason.to_string();
+
+    let is_zh = prefer_zh_clamp_note(raw_reason, &snapshot.user_message_excerpt);
+    let has_choice_block = snapshot.batch_messages.iter().any(|m| m.has_choice_block);
+    let forbids_write = snapshot.user_requested_readonly
+        || user_request_forbids_write(&snapshot.user_message_excerpt);
+
+    let mut next_vendor: Option<Vendor> = None;
+    let mut next_vendors: Vec<Vendor> = Vec::new();
+    let mut allow_write = false;
+    let mut blocked_target: Option<Vendor> = None;
+    let mut blocked_targets: Vec<Vendor> = Vec::new();
+    let mut blocked_write_intent = false;
+    let mut focus_notes: HashMap<Vendor, String> = HashMap::new();
+    let mut clamped = false;
+
+    // Guardrail 1: Choice-card guard — never hand off or launch write dev while any message
+    // in the just-completed batch contains an unanswered `parley-choices` card.
+    if has_choice_block
+        && matches!(
+            decision,
+            HandoffAction::StartParallelDev
+                | HandoffAction::StartSequentialDev
+                | HandoffAction::Handoff
+        )
+    {
+        decision = HandoffAction::AskUser;
+        focus_note.clear();
+        append_clamp_note(
+            &mut reason,
+            if is_zh {
+                "规则限制：存在待用户确认的选项卡，已转为等待用户选择"
+            } else {
+                "policy clamp: unanswered choice card present, clamped to ask_user"
+            },
+        );
+        return Ok(HandoffDecision {
+            decision,
+            next_vendor,
+            next_vendors,
+            allow_write,
+            blocked_target,
+            blocked_targets,
+            blocked_write_intent,
+            focus_note,
+            focus_notes,
+            reason,
+        });
+    }
+
+    // Guardrail 2: Explicit user read-only request forbids batch dev transitions and strips
+    // `allow_write` from single-vendor handoffs.
+    let mut effective_allow_write = raw_allow_write;
+    let mut stripped_handoff_write = false;
+    if forbids_write {
+        if matches!(
+            decision,
+            HandoffAction::StartParallelDev | HandoffAction::StartSequentialDev
+        ) {
+            decision = HandoffAction::Done;
+            focus_note.clear();
+            append_clamp_note(
+                &mut reason,
+                if is_zh {
+                    "规则限制：用户明确要求只读，已取消自动转入开发"
+                } else {
+                    "policy clamp: user requested read-only, cancelled write dev transition"
+                },
+            );
+            return Ok(HandoffDecision {
+                decision,
+                next_vendor,
+                next_vendors,
+                allow_write,
+                blocked_target,
+                blocked_targets,
+                blocked_write_intent,
+                focus_note,
+                focus_notes,
+                reason,
+            });
+        } else if decision == HandoffAction::Handoff && effective_allow_write {
+            effective_allow_write = false;
+            stripped_handoff_write = true;
+        }
+    }
+
+    // Guardrail 3: Per-action target validation, write-mode batch guard, single-vendor
+    // normalization, enabled/blocked checks, and focus sanitization.
+    match decision {
+        HandoffAction::StartParallelDev | HandoffAction::StartSequentialDev => {
+            let enabled_requested =
+                dedup_vendors_in_allowed(raw_next_vendors, &snapshot.enabled_vendors);
+            if enabled_requested.is_empty() {
+                decision = HandoffAction::Done;
+                focus_note.clear();
+                append_clamp_note(
+                    &mut reason,
+                    if is_zh {
+                        "规则限制：未指定有效的已启用成员，已停止"
+                    } else {
+                        "policy clamp: no enabled target vendors specified; stopping"
+                    },
+                );
+                clamped = true;
+            } else if snapshot.current_mode == RoomTurnMode::Write && enabled_requested.len() > 1 {
+                decision = HandoffAction::Done;
+                focus_note.clear();
+                append_clamp_note(
+                    &mut reason,
+                    if is_zh {
+                        "规则限制：当前已处于可写开发模式，禁止重复发起批量开发，已停止"
+                    } else {
+                        "policy clamp: already in write mode, batch dev transition forbidden; stopping"
+                    },
+                );
+                clamped = true;
+            } else {
+                let blocked_in_req: Vec<Vendor> = enabled_requested
+                    .iter()
+                    .copied()
+                    .filter(|v| snapshot.blocked_vendors.contains(v))
+                    .collect();
+                if !blocked_in_req.is_empty() {
+                    blocked_target = if blocked_in_req.contains(&Vendor::Claude) {
+                        Some(Vendor::Claude)
+                    } else {
+                        blocked_in_req.first().copied()
+                    };
+                    blocked_targets = blocked_in_req;
+                    blocked_write_intent = true;
+                    decision = HandoffAction::Done;
+                    focus_note.clear();
+                    append_clamp_note(
+                        &mut reason,
+                        if is_zh {
+                            "规则限制：目标成员受配额或上限限制，已暂停自动转入开发"
+                        } else {
+                            "policy clamp: requested dev target is quota/cap-blocked; stopping"
+                        },
+                    );
+                    clamped = true;
+                } else if enabled_requested.len() == 1 {
+                    let v = enabled_requested[0];
+                    decision = HandoffAction::Handoff;
+                    next_vendor = Some(v);
+                    allow_write = true;
+                    if focus_note.is_empty() {
+                        if let Some(note) = raw_focus_notes.remove(&v) {
+                            focus_note = note;
+                        }
+                    }
+                    if snapshot.current_mode == RoomTurnMode::Write {
+                        append_clamp_note(
+                            &mut reason,
+                            if is_zh {
+                                "规则限制：当前已处于可写模式，已转为单成员交接"
+                            } else {
+                                "policy clamp: already in write mode, clamped to single-vendor handoff"
+                            },
+                        );
+                        clamped = true;
+                    }
+                } else {
+                    allow_write = true;
+                    for v in &enabled_requested {
+                        if let Some(note) = raw_focus_notes.remove(v) {
+                            focus_notes.insert(*v, note);
+                        }
+                    }
+                    next_vendors = enabled_requested;
+                }
+            }
+        }
+        HandoffAction::Handoff => {
+            let candidate = raw_next_vendor.or_else(|| raw_next_vendors.first().copied());
+            match candidate {
+                Some(v)
+                    if snapshot.enabled_vendors.contains(&v)
+                        && !snapshot.blocked_vendors.contains(&v) =>
+                {
+                    next_vendor = Some(v);
+                    allow_write = effective_allow_write;
+                    if focus_note.is_empty() {
+                        if let Some(note) = raw_focus_notes.remove(&v) {
+                            focus_note = note;
+                        }
+                    }
+                    if stripped_handoff_write {
+                        append_clamp_note(
+                            &mut reason,
+                            if is_zh {
+                                "规则限制：用户明确要求只读，已保持只读交接"
+                            } else {
+                                "policy clamp: user requested read-only, kept handoff read-only"
+                            },
+                        );
+                        clamped = true;
+                    }
+                }
+                other => {
+                    if let Some(v) = other {
+                        if snapshot.enabled_vendors.contains(&v)
+                            && snapshot.blocked_vendors.contains(&v)
+                        {
+                            blocked_target = Some(v);
+                            blocked_targets.push(v);
+                            blocked_write_intent = effective_allow_write;
+                        }
+                    }
+                    decision = HandoffAction::Done;
+                    focus_note.clear();
+                    append_clamp_note(
+                        &mut reason,
+                        if blocked_target.is_some() {
+                            if is_zh {
+                                "规则限制：目标成员受配额或上限限制，已暂停自动交接"
+                            } else {
+                                "policy clamp: requested handoff target is quota/cap-blocked; stopping"
+                            }
+                        } else if is_zh {
+                            "规则限制：目标成员未启用或无效，已停止交接"
+                        } else {
+                            "policy clamp: requested handoff target is disabled or invalid; stopping"
+                        },
+                    );
+                    clamped = true;
+                }
+            }
+        }
+        HandoffAction::Done | HandoffAction::AskUser => {
+            focus_note.clear();
+        }
+    }
+
+    if !clamped {
+        reason = truncate_chars(raw_reason, MAX_REASON_CHARS);
     }
 
     Ok(HandoffDecision {
         decision,
         next_vendor,
+        next_vendors,
+        allow_write,
         blocked_target,
+        blocked_targets,
+        blocked_write_intent,
         focus_note,
+        focus_notes,
         reason,
     })
 }
@@ -1225,7 +2569,12 @@ fn format_inflight_lines(turns: &[InflightTurnSummary]) -> String {
         .join("\n")
 }
 
-fn format_recent_msg_lines(msgs: &[RecentMessageSummary], max_items: usize) -> String {
+fn format_recent_msg_lines(
+    msgs: &[RecentMessageSummary],
+    max_items: usize,
+    head_chars: usize,
+    tail_chars: usize,
+) -> String {
     if msgs.is_empty() {
         return "(none)".to_string();
     }
@@ -1255,7 +2604,7 @@ fn format_recent_msg_lines(msgs: &[RecentMessageSummary], max_items: usize) -> S
                 m.mode.as_str(),
                 m.status.as_str(),
                 tag_str,
-                truncate_chars(m.content_excerpt.trim(), 260)
+                truncate_head_tail_chars(m.content_excerpt.trim(), head_chars, tail_chars)
             )
         })
         .collect::<Vec<_>>()
@@ -1270,10 +2619,11 @@ RULES:
 - Do NOT use any tools, shell commands, or file operations.
 - Output ONLY a single raw JSON object (no markdown fences, no commentary).
 - Choose the lightest, cleanest execution mode and target vendor(s):
-  - \"discuss\": read-only parallel opinions/analysis/planning (no edits).
-  - \"parallel_dev\": concurrent coding across independent tasks/worktrees (requires has_repo=true).
-  - \"sequential_dev\": ordered relay coding when edits depend on each other or share files (requires has_repo=true).
-  - \"single\": one vendor handles a focused request (set allow_write=true only if user asks for code edits and has_repo=true).
+  - \"discuss\": read-only parallel opinions/analysis/planning (no edits). Always use this when the user asks only to discuss/analyze/plan without editing files.
+  - \"parallel_dev\": concurrent coding across independent tasks.
+  - \"sequential_dev\": ordered relay coding when edits depend on each other or share files.
+  - \"single\": one vendor handles a focused request (set allow_write=true when the user asks for code/file edits, false for read-only questions).
+- Workspace context: `has_repo=false` means the room uses its default workspace folder (and agents can still edit external paths explicitly named by the user) — it does NOT forbid write modes. Per-vendor git worktrees are only active when `has_repo=true && is_git_repo=true && edit_mode=isolated`. When `!has_repo || !is_git_repo || edit_mode=direct`, only choose `parallel_dev` if you assign clear non-overlapping file ownership per vendor in `focus_notes`; otherwise prefer `sequential_dev`.
 - For any currently running inflight_turns:
   - \"cancel_and_restart\": new user message contradicts, redirects, or supersedes that running turn.
   - \"keep_and_queue\": running turn is still valuable; queue the new turn after it.
@@ -1299,8 +2649,17 @@ JSON schema:
         vendor_list_str(&snapshot.enabled_vendors),
         vendor_list_str(&snapshot.explicit_targets),
         format_inflight_lines(&snapshot.inflight_turns),
-        format_recent_msg_lines(&snapshot.recent_messages, 8),
-        truncate_chars(snapshot.user_message.trim(), MAX_EXCERPT_CHARS),
+        format_recent_msg_lines(
+            &snapshot.recent_messages,
+            8,
+            MAX_RECENT_MSG_HEAD_CHARS,
+            MAX_RECENT_MSG_TAIL_CHARS,
+        ),
+        truncate_head_tail_chars(
+            snapshot.user_message.trim(),
+            MAX_ENTRY_USER_HEAD_CHARS,
+            MAX_ENTRY_USER_TAIL_CHARS,
+        ),
     );
 
     (system, user)
@@ -1317,7 +2676,7 @@ RULES:
 - Put a sibling vendor in `cancel_vendors` ONLY if its continued execution would be wasted, redundant, or invalidated until the user replies.
 - Return `\"cancel_vendors\": []` if running siblings are doing independent useful work that should complete.
 - Only include vendors currently listed in `inflight_siblings`.
-- Keep `reason` concise (<= 1 sentence).
+- Keep `reason` concise (<= 1 sentence, same language as user_message).
 
 JSON schema:
 {\"cancel_vendors\":[\"agy\"],\"reason\":\"short reason\"}".to_string();
@@ -1327,11 +2686,15 @@ JSON schema:
          Early finished vendor: {} (msg#{}, has_choice_block={})\n\
          Early reply excerpt:\n{}\n\
          Still-running siblings:\n{}",
-        truncate_chars(snapshot.user_message_excerpt.trim(), 300),
+        truncate_head_tail_chars(snapshot.user_message_excerpt.trim(), 200, 200),
         snapshot.trigger_vendor.as_str(),
         snapshot.trigger_msg_id,
         snapshot.trigger_has_choice_block,
-        truncate_chars(snapshot.trigger_content_excerpt.trim(), MAX_EXCERPT_CHARS),
+        truncate_head_tail_chars(
+            snapshot.trigger_content_excerpt.trim(),
+            MAX_STOP_LOSS_TRIGGER_HEAD_CHARS,
+            MAX_STOP_LOSS_TRIGGER_TAIL_CHARS,
+        ),
         format_inflight_lines(&snapshot.inflight_siblings),
     );
 
@@ -1345,14 +2708,19 @@ You are Parley's post-batch handoff & anti-rework arbiter.
 RULES:
 - Do NOT use any tools, shell commands, or file operations.
 - Output ONLY a single raw JSON object (no markdown fences, no commentary).
-- Decide whether the room should stop (`done`), wait for user input (`ask_user`), or hand off to ONE next vendor (`handoff`).
-- ANTI-REWORK: If siblings mutually @mentioned each other or one sibling already answered/resolved what another asked, return `done`! Do NOT bounce work back and forth without genuinely new, concrete work remaining.
+- Choose one of five decisions:
+  - \"done\": all requested work is complete, or no genuinely new concrete work remains.
+  - \"ask_user\": any message has `HAS_CHOICE_BLOCK`, open questions need user input, or ambiguity blocks proceeding.
+  - \"handoff\": hand off to ONE `next_vendor` with a sharp 1-2 sentence `focus_note` stating exactly what new work to do (and what NOT to repeat). Set `\"allow_write\": true` when upgrading a `current_mode=readonly` discussion into single-vendor code/file edits (only if `user_requested_readonly=false` and zero open user questions remain). When already in `current_mode=write`, edits stay writable.
+  - \"start_parallel_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into concurrent write-mode coding across `next_vendors` (enabled, non-blocked vendors) ONCE members aligned on a concrete plan, zero `HAS_CHOICE_BLOCK` or open user questions remain, `user_requested_readonly=false`, and the user wants implementation. You MUST assign clear non-overlapping file ownership per vendor in `focus_notes` (especially when `has_repo=false` or using a shared workspace).
+  - \"start_sequential_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into ordered write-mode relay across `next_vendors` when edits share files or depend on each other, once aligned with zero open user questions / `HAS_CHOICE_BLOCK` and `user_requested_readonly=false`.
+- Workspace & read-only guardrails: `has_repo=false` uses the room's default workspace (and external paths named by the user) and does NOT forbid write upgrades. When `user_requested_readonly=true` (or the user explicitly asked only to discuss/analyze/plan without edits), NEVER emit `start_parallel_dev`, `start_sequential_dev`, or `allow_write=true`. When `current_mode=write`, NEVER emit `start_parallel_dev` or `start_sequential_dev` (use `handoff` for single-vendor follow-up, `done`, or `ask_user`).
+- ANTI-REWORK: Distinguish hollow mutual echoes from genuine unresolved disagreements. If siblings merely exchanged thank-yous, acknowledgments, or one sibling already answered/resolved what another asked, return `done` (do NOT bounce work back and forth without genuinely new, concrete work remaining). However, if siblings mutually @mentioned each other with conflicting contracts, filenames, interfaces, or open technical questions that have NOT yet been aligned, hand off ONE turn (`handoff`) to reconcile the contract before closing or coding.
 - Never pick a vendor in `blocked_vendors` or outside `enabled_vendors`.
-- When returning `handoff`, provide a sharp 1-2 sentence `focus_note` telling `next_vendor` exactly what new work to do (and what NOT to repeat).
-- Keep `reason` concise (<= 1 sentence).
+- Keep `reason` concise (<= 1 sentence, same language as user_message).
 
 JSON schema:
-{\"decision\":\"done|handoff|ask_user\",\"next_vendor\":\"codex\",\"focus_note\":\"concrete next step\",\"reason\":\"short reason\"}".to_string();
+{\"decision\":\"done|handoff|ask_user|start_parallel_dev|start_sequential_dev\",\"next_vendor\":\"codex\",\"next_vendors\":[\"claude\",\"agy\"],\"allow_write\":false,\"focus_note\":\"concrete next step\",\"focus_notes\":{\"claude\":\"file ownership & task\",\"agy\":\"non-overlapping task\"},\"reason\":\"short reason\"}".to_string();
 
     let round_label = if snapshot.max_rounds == 0 {
         format!("round {} (unlimited)", snapshot.current_round)
@@ -1361,20 +2729,32 @@ JSON schema:
     };
 
     let user = format!(
-        "Room mode: {} (has_repo={}, {})\n\
+        "Room mode: {} (current_mode={}, has_repo={}, user_requested_readonly={}, {})\n\
          Enabled vendors: {}\n\
          Blocked vendors (cannot select): {}\n\
          User request: {}\n\
          Just-completed batch messages:\n{}\n\
          Earlier context:\n{}",
         snapshot.collab_mode.as_str(),
+        snapshot.current_mode.as_str(),
         snapshot.has_repo,
+        snapshot.user_requested_readonly,
         round_label,
         vendor_list_str(&snapshot.enabled_vendors),
         vendor_list_str(&snapshot.blocked_vendors),
-        truncate_chars(snapshot.user_message_excerpt.trim(), 400),
-        format_recent_msg_lines(&snapshot.batch_messages, 6),
-        format_recent_msg_lines(&snapshot.recent_messages, 6),
+        truncate_head_tail_chars(snapshot.user_message_excerpt.trim(), 250, 250),
+        format_recent_msg_lines(
+            &snapshot.batch_messages,
+            6,
+            MAX_HANDOFF_BATCH_HEAD_CHARS,
+            MAX_HANDOFF_BATCH_TAIL_CHARS,
+        ),
+        format_recent_msg_lines(
+            &snapshot.recent_messages,
+            6,
+            MAX_RECENT_MSG_HEAD_CHARS,
+            MAX_RECENT_MSG_TAIL_CHARS,
+        ),
     );
 
     (system, user)

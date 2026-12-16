@@ -52,7 +52,23 @@ process.stdin.on('end', () => {
     if (!payload || typeof payload !== 'object') process.exit(0);
 
     const rl = payload.rate_limits || payload.rateLimits;
-    if (!rl || typeof rl !== 'object') process.exit(0);
+    const costObj = payload.cost && typeof payload.cost === 'object' ? payload.cost : null;
+    const sid = String(payload.session_id || payload.sessionId || '').trim();
+    const parseCost = (v) => {
+      if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0) return null;
+      return Math.round(n * 1e6) / 1e6;
+    };
+    const inCost = sid
+      ? parseCost(
+          costObj && costObj.total_cost_usd != null ? costObj.total_cost_usd
+            : costObj && costObj.totalCostUSD != null ? costObj.totalCostUSD
+            : payload.total_cost_usd != null ? payload.total_cost_usd
+            : payload.totalCostUSD
+        )
+      : null;
+    if ((!rl || typeof rl !== 'object') && inCost === null) process.exit(0);
 
     const normResets = (val) => {
       if (val === null || val === undefined || val === '' || typeof val === 'boolean') return 0;
@@ -109,9 +125,9 @@ process.stdin.on('end', () => {
       };
     };
 
-    const inFive = parseWindow(rl.five_hour || rl.fiveHour);
-    const inSeven = parseWindow(rl.seven_day || rl.sevenDay);
-    if (!inFive && !inSeven) process.exit(0);
+    const inFive = rl && typeof rl === 'object' ? parseWindow(rl.five_hour || rl.fiveHour) : null;
+    const inSeven = rl && typeof rl === 'object' ? parseWindow(rl.seven_day || rl.sevenDay) : null;
+    if (!inFive && !inSeven && inCost === null) process.exit(0);
 
     const cachePath = process.env.PARLEY_CLAUDE_QUOTA_CACHE
       || path.resolve(__dirname, '..', 'data', 'claude-quota-cache.json');
@@ -230,7 +246,40 @@ process.stdin.on('end', () => {
 
     const fiveRes = mergeWin(existing.five_hour, inFive, 5 * 3600);
     const sevenRes = mergeWin(existing.seven_day, inSeven, 7 * 24 * 3600);
-    if (hadExisting && !fiveRes.changed && !sevenRes.changed) {
+
+    const sessionCosts = {};
+    if (existing.session_costs && typeof existing.session_costs === 'object' && !Array.isArray(existing.session_costs)) {
+      for (const [k, v] of Object.entries(existing.session_costs)) {
+        const c = parseCost(v);
+        if (k && c !== null) sessionCosts[k] = c;
+      }
+    }
+    let costChanged = false;
+    if (inCost !== null && sid) {
+      const prev = sessionCosts[sid];
+      if (prev === undefined || inCost > prev + 1e-9) {
+        delete sessionCosts[sid];
+        sessionCosts[sid] = inCost;
+        costChanged = true;
+      } else {
+        delete sessionCosts[sid];
+        sessionCosts[sid] = prev;
+      }
+      const keys = Object.keys(sessionCosts);
+      let excess = keys.length - 16;
+      if (excess > 0) {
+        for (const k of keys) {
+          if (excess <= 0) break;
+          if (k !== sid) {
+            delete sessionCosts[k];
+            excess -= 1;
+            costChanged = true;
+          }
+        }
+      }
+    }
+
+    if (hadExisting && !fiveRes.changed && !sevenRes.changed && !costChanged) {
       process.exit(0);
     }
 
@@ -248,6 +297,7 @@ process.stdin.on('end', () => {
     };
     if (fiveRes.win) out.five_hour = fiveRes.win;
     if (sevenRes.win) out.seven_day = sevenRes.win;
+    if (Object.keys(sessionCosts).length > 0) out.session_costs = sessionCosts;
 
     const dir = path.dirname(cachePath);
     fs.mkdirSync(dir, { recursive: true });
@@ -360,11 +410,31 @@ def main():
     if not isinstance(payload, dict):
         return
     rl = payload.get("rate_limits") or payload.get("rateLimits")
-    if not isinstance(rl, dict):
+    sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+    def parse_cost(v):
+        if v is None or v == "" or isinstance(v, bool):
+            return None
+        try:
+            n = float(v)
+            if not math.isfinite(n) or n < 0:
+                return None
+            return round(n, 6)
+        except Exception:
+            return None
+    cost_obj = payload.get("cost") if isinstance(payload.get("cost"), dict) else {}
+    raw_cost = cost_obj.get("total_cost_usd")
+    if raw_cost is None:
+        raw_cost = cost_obj.get("totalCostUSD")
+    if raw_cost is None:
+        raw_cost = payload.get("total_cost_usd")
+    if raw_cost is None:
+        raw_cost = payload.get("totalCostUSD")
+    in_cost = parse_cost(raw_cost) if sid else None
+    if not isinstance(rl, dict) and in_cost is None:
         return
-    in_five = parse_window(rl.get("five_hour") or rl.get("fiveHour"))
-    in_seven = parse_window(rl.get("seven_day") or rl.get("sevenDay"))
-    if in_five is None and in_seven is None:
+    in_five = parse_window(rl.get("five_hour") or rl.get("fiveHour")) if isinstance(rl, dict) else None
+    in_seven = parse_window(rl.get("seven_day") or rl.get("sevenDay")) if isinstance(rl, dict) else None
+    if in_five is None and in_seven is None and in_cost is None:
         return
 
     cache_path = os.environ.get("PARLEY_CLAUDE_QUOTA_CACHE") or os.path.abspath(
@@ -477,7 +547,34 @@ def main():
 
     five_hour, fh_changed = merge_win(existing.get("five_hour"), in_five, 5 * 3600)
     seven_day, sd_changed = merge_win(existing.get("seven_day"), in_seven, 7 * 24 * 3600)
-    if had_existing and not fh_changed and not sd_changed:
+
+    session_costs = {}
+    if isinstance(existing.get("session_costs"), dict):
+        for k, v in existing["session_costs"].items():
+            c = parse_cost(v)
+            if k and c is not None:
+                session_costs[str(k)] = c
+    cost_changed = False
+    if in_cost is not None and sid:
+        prev = session_costs.get(sid)
+        if prev is None or in_cost > prev + 1e-9:
+            session_costs.pop(sid, None)
+            session_costs[sid] = in_cost
+            cost_changed = True
+        else:
+            session_costs.pop(sid, None)
+            session_costs[sid] = prev
+        excess = len(session_costs) - 16
+        if excess > 0:
+            for k in list(session_costs.keys()):
+                if excess <= 0:
+                    break
+                if k != sid:
+                    session_costs.pop(k, None)
+                    excess -= 1
+                    cost_changed = True
+
+    if had_existing and not fh_changed and not sd_changed and not cost_changed:
         return
 
     in_plan = str(payload.get("plan") or payload.get("subscription_type") or "").strip()
@@ -496,6 +593,8 @@ def main():
         out["five_hour"] = five_hour
     if seven_day is not None:
         out["seven_day"] = seven_day
+    if session_costs:
+        out["session_costs"] = session_costs
 
     parent = os.path.dirname(cache_path)
     os.makedirs(parent, exist_ok=True)
@@ -547,9 +646,28 @@ try {
     return $null
   }
 
+  function Parse-Cost($val) {
+    if ($null -eq $val -or ($val -is [bool]) -or [string]::IsNullOrWhiteSpace([string]$val)) { return $null }
+    $n = 0.0
+    if ([double]::TryParse([string]$val, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
+      if (-not [double]::IsNaN($n) -and -not [double]::IsInfinity($n) -and $n -ge 0.0) {
+        return [Math]::Round($n, 6)
+      }
+    }
+    return $null
+  }
+
   $rl = Get-Prop $payload 'rate_limits'
   if ($null -eq $rl) { $rl = Get-Prop $payload 'rateLimits' }
-  if ($null -eq $rl) { exit 0 }
+  $sid = ([string](Get-Prop $payload 'session_id')).Trim()
+  if ([string]::IsNullOrEmpty($sid)) { $sid = ([string](Get-Prop $payload 'sessionId')).Trim() }
+  $costObj = Get-Prop $payload 'cost'
+  $rawCost = Get-Prop $costObj 'total_cost_usd'
+  if ($null -eq $rawCost) { $rawCost = Get-Prop $costObj 'totalCostUSD' }
+  if ($null -eq $rawCost) { $rawCost = Get-Prop $payload 'total_cost_usd' }
+  if ($null -eq $rawCost) { $rawCost = Get-Prop $payload 'totalCostUSD' }
+  $inCost = if (-not [string]::IsNullOrEmpty($sid)) { Parse-Cost $rawCost } else { $null }
+  if ($null -eq $rl -and $null -eq $inCost) { exit 0 }
 
   function Norm-Resets($val) {
     if ($null -eq $val -or ($val -is [bool])) { return [int64]0 }
@@ -617,13 +735,13 @@ try {
     }
   }
 
-  $fObj = Get-Prop $rl 'five_hour'
-  if ($null -eq $fObj) { $fObj = Get-Prop $rl 'fiveHour' }
-  $sObj = Get-Prop $rl 'seven_day'
-  if ($null -eq $sObj) { $sObj = Get-Prop $rl 'sevenDay' }
+  $fObj = if ($null -ne $rl) { Get-Prop $rl 'five_hour' } else { $null }
+  if ($null -eq $fObj -and $null -ne $rl) { $fObj = Get-Prop $rl 'fiveHour' }
+  $sObj = if ($null -ne $rl) { Get-Prop $rl 'seven_day' } else { $null }
+  if ($null -eq $sObj -and $null -ne $rl) { $sObj = Get-Prop $rl 'sevenDay' }
   $inFive = Parse-Window $fObj
   $inSeven = Parse-Window $sObj
-  if ($null -eq $inFive -and $null -eq $inSeven) { exit 0 }
+  if ($null -eq $inFive -and $null -eq $inSeven -and $null -eq $inCost) { exit 0 }
 
   $cachePath = $env:PARLEY_CLAUDE_QUOTA_CACHE
   if ([string]::IsNullOrWhiteSpace($cachePath)) {
@@ -744,7 +862,43 @@ try {
 
   $fiveRes = Merge-Win (Get-Prop $existing 'five_hour') $inFive (5 * 3600)
   $sevenRes = Merge-Win (Get-Prop $existing 'seven_day') $inSeven (7 * 24 * 3600)
-  if ($hadExisting -and -not $fiveRes.changed -and -not $sevenRes.changed) { exit 0 }
+
+  $sessionCosts = [ordered]@{}
+  $exCosts = Get-Prop $existing 'session_costs'
+  if ($exCosts -is [System.Management.Automation.PSCustomObject]) {
+    foreach ($p in $exCosts.PSObject.Properties) {
+      $c = Parse-Cost $p.Value
+      if (-not [string]::IsNullOrEmpty($p.Name) -and $null -ne $c) {
+        $sessionCosts[$p.Name] = $c
+      }
+    }
+  }
+  $costChanged = $false
+  if ($null -ne $inCost -and -not [string]::IsNullOrEmpty($sid)) {
+    if (-not $sessionCosts.Contains($sid) -or $inCost -gt ([double]$sessionCosts[$sid] + 1e-9)) {
+      if ($sessionCosts.Contains($sid)) { $sessionCosts.Remove($sid) }
+      $sessionCosts[$sid] = $inCost
+      $costChanged = $true
+    } else {
+      $prevCost = $sessionCosts[$sid]
+      $sessionCosts.Remove($sid)
+      $sessionCosts[$sid] = $prevCost
+    }
+    while ($sessionCosts.Count -gt 16) {
+      $removed = $false
+      foreach ($k in @($sessionCosts.Keys)) {
+        if ($k -ne $sid) {
+          $sessionCosts.Remove($k)
+          $costChanged = $true
+          $removed = $true
+          break
+        }
+      }
+      if (-not $removed) { break }
+    }
+  }
+
+  if ($hadExisting -and -not $fiveRes.changed -and -not $sevenRes.changed -and -not $costChanged) { exit 0 }
 
   $fiveHour = $fiveRes.win
   $sevenDay = $sevenRes.win
@@ -770,6 +924,7 @@ try {
   }
   if ($null -ne $fiveHour) { $out['five_hour'] = $fiveHour }
   if ($null -ne $sevenDay) { $out['seven_day'] = $sevenDay }
+  if ($sessionCosts.Count -gt 0) { $out['session_costs'] = $sessionCosts }
 
   $parent = Split-Path -Parent $cachePath
   if (-not [string]::IsNullOrEmpty($parent)) {

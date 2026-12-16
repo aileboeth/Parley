@@ -272,16 +272,62 @@ impl RoomView {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AutoState {
     pub round: u8,
     pub max_rounds: u8,
     pub next_vendor: Option<Vendor>,
+    pub next_vendors: Vec<Vendor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArbiterCheckState {
+    /// Async `decide_stop_loss` evaluation for an optional `trigger_msg_id`.
+    StopLossChecking(Option<i64>),
+    /// Async `decide_handoff` evaluation for an optional `round`.
+    HandoffChecking(Option<u8>),
+}
+
+impl ArbiterCheckState {
+    pub fn phase(&self) -> &'static str {
+        match self {
+            Self::StopLossChecking(_) => "stop_loss_checking",
+            Self::HandoffChecking(_) => "handoff_checking",
+        }
+    }
+}
+
+/// Active async arbiter state per room.
+///
+/// Tracks entry `routing` independently of post-batch `check` (`stop_loss_checking` /
+/// `handoff_checking`) so an overlapping Turn 1 check can never clobber or prematurely
+/// clear a newer Turn 2 `decide_entry` routing phase.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArbiterActiveState {
+    /// Async `decide_entry` routing for an optional `user_msg_id` (`Some(...)` when active).
+    pub routing: Option<Option<i64>>,
+    /// Post-batch async check (`stop_loss_checking` or `handoff_checking`).
+    pub check: Option<ArbiterCheckState>,
+}
+
+impl ArbiterActiveState {
+    pub fn phase(&self) -> Option<&'static str> {
+        if self.routing.is_some() {
+            Some("routing")
+        } else {
+            self.check.as_ref().map(ArbiterCheckState::phase)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routing.is_none() && self.check.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ArbiterLiveNote {
     pub phase: String,
+    pub decision: String,
     pub summary: String,
     pub reason: String,
     pub backend_label: String,
@@ -398,8 +444,8 @@ pub struct Workbench {
     pub(crate) auto: HashMap<String, AutoState>,
     /// Latest live `room.arbiter.decision` metadata per room (supplementing persisted timeline capsules).
     pub(crate) last_arbiter_note: HashMap<String, ArbiterLiveNote>,
-    /// Rooms currently running async `decide_entry` routing (`room_id -> active user_msg_id`).
-    pub(crate) arbiter_routing: HashMap<String, Option<i64>>,
+    /// Rooms currently running an async arbiter decision (`routing`, `stop_loss_checking`, or `handoff_checking`).
+    pub(crate) arbiter_routing: HashMap<String, ArbiterActiveState>,
     /// In-flight `send_room_message` calls expected to enter async arbiter routing (count per room).
     pub(crate) pending_arbiter_sends: HashMap<String, usize>,
     /// Rooms whose auto-relay paused because Claude's five-hour quota passed the brake.
@@ -1362,6 +1408,7 @@ impl Workbench {
                         round: r.auto_chat_round,
                         max_rounds: r.auto_chat_max_rounds,
                         next_vendor: None,
+                        next_vendors: Vec::new(),
                     });
                 }
                 (r.active_run_count > 0).then(|| r.room_id.clone())
@@ -1980,7 +2027,9 @@ impl Workbench {
             "room.message.created" | "room.message.finished" | "room.message.updated" => {
                 let Some(rec) = p.get("message").cloned().and_then(|m| serde_json::from_value::<RoomMessageRecord>(m).ok()) else { return };
                 if kind == "room.message.created" && rec.sender == RoomSender::User {
+                    self.auto.remove(&room_id);
                     self.last_arbiter_note.remove(&room_id);
+                    clear_arbiter_check(&mut self.arbiter_routing, &room_id);
                 }
                 if kind == "room.message.created"
                     && (rec.sender == RoomSender::User
@@ -2104,8 +2153,10 @@ impl Workbench {
                 }
             }
             "room.messages.deleted" => {
+                self.auto.remove(&room_id);
                 self.auto_relay_cap_paused.remove(&room_id);
                 self.last_arbiter_note.remove(&room_id);
+                clear_arbiter_check(&mut self.arbiter_routing, &room_id);
                 let ids: Vec<i64> = p
                     .get("deleted_msg_ids")
                     .and_then(Value::as_array)
@@ -2186,26 +2237,34 @@ impl Workbench {
             "room.arbiter.decision" => {
                 if !room_id.is_empty() {
                     let user_msg_id = p.get("user_msg_id").and_then(Value::as_i64);
-                    let note = ArbiterLiveNote {
-                        phase: p.get("phase").and_then(Value::as_str).unwrap_or("").to_string(),
-                        summary: p.get("summary").and_then(Value::as_str).unwrap_or("").to_string(),
-                        reason: p.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
-                        backend_label: p.get("backend_label").and_then(Value::as_str).unwrap_or("").to_string(),
-                        latency_ms: p.get("latency_ms").and_then(Value::as_u64).unwrap_or(0),
-                        used_fallback: p.get("used_fallback").and_then(Value::as_bool).unwrap_or(false),
-                    };
-                    let routing_transition = matches!(
+                    let trigger_msg_id = p.get("trigger_msg_id").and_then(Value::as_i64);
+                    let round = p.get("round").and_then(Value::as_u64).map(|r| r as u8);
+                    let note = parse_arbiter_decision_note(p);
+                    let active_transition = matches!(
                         note.phase.as_str(),
-                        "routing" | "routing_cancelled" | "entry"
+                        "routing"
+                            | "routing_cancelled"
+                            | "entry"
+                            | "stop_loss_checking"
+                            | "stop_loss_cancelled"
+                            | "stop_loss"
+                            | "handoff_checking"
+                            | "handoff_cancelled"
+                            | "handoff"
                     );
+                    let room_has_active_msgs = self.active.values().any(|(r, _)| r == &room_id);
                     apply_arbiter_decision_event(
                         &mut self.arbiter_routing,
                         &mut self.last_arbiter_note,
+                        &mut self.auto,
                         &room_id,
                         user_msg_id,
+                        trigger_msg_id,
+                        round,
+                        room_has_active_msgs,
                         note,
                     );
-                    if here || routing_transition {
+                    if here || active_transition {
                         cx.notify();
                     }
                 }
@@ -2213,11 +2272,7 @@ impl Workbench {
             "room.auto_chat.state" => {
                 let active = p.get("active").and_then(Value::as_bool).unwrap_or(false);
                 if active {
-                    let st = AutoState {
-                        round: p.get("round").and_then(Value::as_u64).unwrap_or(0) as u8,
-                        max_rounds: p.get("max_rounds").and_then(Value::as_u64).unwrap_or(0) as u8,
-                        next_vendor: p.get("next_vendor").and_then(Value::as_str).and_then(|s| s.parse().ok()),
-                    };
+                    let st = parse_auto_state_payload(p);
                     // `quota_paused` stays: other members may relay on after Claude was skipped,
                     // and the skipped Claude turn still needs the user's "继续".
                     self.auto.insert(room_id, st);
@@ -2246,6 +2301,7 @@ impl Workbench {
                         self.auto_relay_cap_paused.remove(&room_id);
                     }
                     self.auto.remove(&room_id);
+                    clear_arbiter_check(&mut self.arbiter_routing, &room_id);
                     if !self.active.values().any(|(r, _)| r == &room_id)
                         && !self.is_room_arbiter_routing(&room_id)
                     {
@@ -3009,9 +3065,28 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn is_room_arbiter_routing(&self, room_id: &str) -> bool {
-        self.arbiter_routing.contains_key(room_id)
+    pub(crate) fn room_arbiter_active_phase(&self, room_id: &str) -> Option<&'static str> {
+        if self
+            .arbiter_routing
+            .get(room_id)
+            .is_some_and(|st| st.routing.is_some())
             || self.pending_arbiter_sends.get(room_id).copied().unwrap_or(0) > 0
+        {
+            return Some("routing");
+        }
+        self.arbiter_routing
+            .get(room_id)
+            .and_then(ArbiterActiveState::phase)
+    }
+
+    pub(crate) fn is_room_arbiter_routing(&self, room_id: &str) -> bool {
+        self.room_arbiter_active_phase(room_id).is_some()
+    }
+
+    pub(crate) fn is_room_busy(&self, room_id: &str) -> bool {
+        self.active.values().any(|(r, _)| r == room_id)
+            || self.auto.contains_key(room_id)
+            || self.is_room_arbiter_routing(room_id)
     }
 
     fn request_uses_arbiter_routing(&self, req: &SendRoomMessageRequest, cx: &App) -> bool {
@@ -3169,9 +3244,7 @@ impl Workbench {
         }
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let l = self.lang;
-        if self.active.values().any(|(r, _)| r == &room_id)
-            || self.is_room_arbiter_routing(&room_id)
-        {
+        if self.is_room_busy(&room_id) {
             self.notify_user(
                 Tone::Warn,
                 l.t(
@@ -3243,6 +3316,17 @@ impl Workbench {
         }
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let l = self.lang;
+        if self.is_room_busy(&room_id) {
+            self.notify_user(
+                Tone::Warn,
+                l.t(
+                    "当前群里有成员正在回复或裁判正在决策，请先停止后再删除消息。",
+                    "A member is replying or the arbiter is deciding; stop first before deleting messages.",
+                ),
+            );
+            cx.notify();
+            return;
+        }
         self.busy.insert((msg_id, "delete"));
         self.auto_relay_cap_paused.remove(&room_id);
         let engine = Self::engine(cx);
@@ -3298,9 +3382,7 @@ impl Workbench {
         let Some(ix) = rv.index_of(msg_id) else { return };
         let room_id = rv.room.room_id.clone();
 
-        if self.active.values().any(|(r, _)| r == &room_id)
-            || self.is_room_arbiter_routing(&room_id)
-        {
+        if self.is_room_busy(&room_id) {
             self.notify_user(
                 Tone::Warn,
                 l.t(
@@ -3399,9 +3481,11 @@ impl Workbench {
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         let room_check = room_id.clone();
         let engine = Self::engine(cx);
+        self.auto.remove(&room_id);
         self.quota_paused.remove(&room_id);
         self.auto_relay_cap_paused.remove(&room_id);
         self.last_arbiter_note.remove(&room_id);
+        clear_arbiter_check(&mut self.arbiter_routing, &room_id);
         self.busy.insert((msg_id, "retry"));
         self.run_async(
             cx,
@@ -4097,26 +4181,138 @@ impl Render for Workbench {
     }
 }
 
+fn parse_auto_state_payload(p: &Value) -> AutoState {
+    let next_vendor = p
+        .get("next_vendor")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Vendor>().ok());
+    let mut next_vendors: Vec<Vendor> = p
+        .get("next_vendors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut list = Vec::new();
+            for v in arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| s.parse::<Vendor>().ok())
+            {
+                if !list.contains(&v) {
+                    list.push(v);
+                }
+            }
+            list
+        })
+        .unwrap_or_default();
+    if next_vendors.is_empty() {
+        if let Some(v) = next_vendor {
+            next_vendors.push(v);
+        }
+    }
+    AutoState {
+        round: p.get("round").and_then(Value::as_u64).unwrap_or(0) as u8,
+        max_rounds: p.get("max_rounds").and_then(Value::as_u64).unwrap_or(0) as u8,
+        next_vendor: next_vendor.or_else(|| next_vendors.first().copied()),
+        next_vendors,
+    }
+}
+
+fn clear_arbiter_check(
+    arbiter_active: &mut HashMap<String, ArbiterActiveState>,
+    room_id: &str,
+) {
+    if let Some(st) = arbiter_active.get_mut(room_id) {
+        st.check = None;
+        if st.is_empty() {
+            arbiter_active.remove(room_id);
+        }
+    }
+}
+
+fn parse_arbiter_decision_note(p: &Value) -> ArbiterLiveNote {
+    let phase = p
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut decision = p
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if phase == "stop_loss" && decision.is_empty() {
+        let has_cancelled_ids = p
+            .get("cancelled_msg_ids")
+            .and_then(Value::as_array)
+            .map(|arr| !arr.is_empty());
+        let has_cancel_vendors = p
+            .get("cancel_vendors")
+            .and_then(Value::as_array)
+            .map(|arr| !arr.is_empty());
+        decision = match has_cancelled_ids.or(has_cancel_vendors) {
+            Some(false) => "keep".to_string(),
+            Some(true) => "cancel".to_string(),
+            None => String::new(),
+        };
+    }
+    ArbiterLiveNote {
+        phase,
+        decision,
+        summary: p
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        reason: p
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        backend_label: p
+            .get("backend_label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        latency_ms: p.get("latency_ms").and_then(Value::as_u64).unwrap_or(0),
+        used_fallback: p
+            .get("used_fallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_arbiter_decision_event(
-    arbiter_routing: &mut HashMap<String, Option<i64>>,
+    arbiter_active: &mut HashMap<String, ArbiterActiveState>,
     last_arbiter_note: &mut HashMap<String, ArbiterLiveNote>,
+    auto: &mut HashMap<String, AutoState>,
     room_id: &str,
     user_msg_id: Option<i64>,
+    trigger_msg_id: Option<i64>,
+    round: Option<u8>,
+    room_has_active_msgs: bool,
     note: ArbiterLiveNote,
 ) {
     match note.phase.as_str() {
         "routing" => {
-            arbiter_routing.insert(room_id.to_string(), user_msg_id);
+            arbiter_active.entry(room_id.to_string()).or_default().routing = Some(user_msg_id);
             last_arbiter_note.insert(room_id.to_string(), note);
         }
         "routing_cancelled" => {
-            let matches_current = match (arbiter_routing.get(room_id), user_msg_id) {
-                (Some(Some(cur)), Some(ev_id)) => *cur == ev_id,
+            let matches_current = match (
+                arbiter_active.get(room_id).and_then(|s| s.routing),
+                user_msg_id,
+            ) {
+                (Some(Some(cur)), Some(ev_id)) => cur == ev_id,
                 (Some(_), _) => true,
                 (None, _) => false,
             };
             if matches_current {
-                arbiter_routing.remove(room_id);
+                if let Some(st) = arbiter_active.get_mut(room_id) {
+                    st.routing = None;
+                    if st.is_empty() {
+                        arbiter_active.remove(room_id);
+                    }
+                }
                 if last_arbiter_note
                     .get(room_id)
                     .is_some_and(|n| n.phase == "routing")
@@ -4126,18 +4322,144 @@ fn apply_arbiter_decision_event(
             }
         }
         "entry" => {
-            let clear_routing = match (arbiter_routing.get(room_id), user_msg_id) {
-                (Some(Some(cur)), Some(ev_id)) => ev_id >= *cur,
+            let clear_routing = match (
+                arbiter_active.get(room_id).and_then(|s| s.routing),
+                user_msg_id,
+            ) {
+                (Some(Some(cur)), Some(ev_id)) => ev_id >= cur,
                 (Some(_), _) => true,
                 (None, _) => false,
             };
             if clear_routing {
-                arbiter_routing.remove(room_id);
+                if let Some(st) = arbiter_active.get_mut(room_id) {
+                    st.routing = None;
+                }
             }
-            last_arbiter_note.insert(room_id.to_string(), note);
+            // Defensively drop any stale prior-turn auto-relay state when a new turn enters.
+            auto.remove(room_id);
+            let routing_still_active = arbiter_active
+                .get(room_id)
+                .is_some_and(|s| s.routing.is_some());
+            if !routing_still_active {
+                clear_arbiter_check(arbiter_active, room_id);
+                last_arbiter_note.insert(room_id.to_string(), note);
+            }
+        }
+        "stop_loss_checking" => {
+            let entry = arbiter_active.entry(room_id.to_string()).or_default();
+            entry.check = Some(ArbiterCheckState::StopLossChecking(trigger_msg_id));
+            if entry.routing.is_none() {
+                last_arbiter_note.insert(room_id.to_string(), note);
+            }
+        }
+        "stop_loss_cancelled" => {
+            let matches_current = match (
+                arbiter_active.get(room_id).and_then(|s| s.check.as_ref()),
+                trigger_msg_id,
+            ) {
+                (Some(ArbiterCheckState::StopLossChecking(Some(cur))), Some(ev_id)) => *cur == ev_id,
+                (Some(ArbiterCheckState::StopLossChecking(_)), _) => true,
+                _ => false,
+            };
+            if matches_current {
+                clear_arbiter_check(arbiter_active, room_id);
+                if last_arbiter_note
+                    .get(room_id)
+                    .is_some_and(|n| n.phase == "stop_loss_checking")
+                {
+                    last_arbiter_note.remove(room_id);
+                }
+            }
+        }
+        "stop_loss" => {
+            let clear_checking = match (
+                arbiter_active.get(room_id).and_then(|s| s.check.as_ref()),
+                trigger_msg_id,
+            ) {
+                (Some(ArbiterCheckState::StopLossChecking(Some(cur))), Some(ev_id)) => ev_id >= *cur,
+                (Some(ArbiterCheckState::StopLossChecking(_)), _) => true,
+                _ => false,
+            };
+            if clear_checking {
+                clear_arbiter_check(arbiter_active, room_id);
+            }
+            let routing_active = arbiter_active
+                .get(room_id)
+                .is_some_and(|s| s.routing.is_some());
+            if !routing_active {
+                let is_keep = note.decision.eq_ignore_ascii_case("keep");
+                if is_keep || !room_has_active_msgs {
+                    if last_arbiter_note
+                        .get(room_id)
+                        .is_some_and(|n| n.phase == "stop_loss_checking")
+                    {
+                        last_arbiter_note.remove(room_id);
+                    }
+                } else {
+                    last_arbiter_note.insert(room_id.to_string(), note);
+                }
+            }
+        }
+        "handoff_checking" => {
+            let entry = arbiter_active.entry(room_id.to_string()).or_default();
+            entry.check = Some(ArbiterCheckState::HandoffChecking(round));
+            if entry.routing.is_none() {
+                last_arbiter_note.insert(room_id.to_string(), note);
+            }
+        }
+        "handoff_cancelled" => {
+            let matches_current = match (
+                arbiter_active.get(room_id).and_then(|s| s.check.as_ref()),
+                round,
+            ) {
+                (Some(ArbiterCheckState::HandoffChecking(Some(cur))), Some(ev_r)) => *cur == ev_r,
+                (Some(ArbiterCheckState::HandoffChecking(_)), _) => true,
+                _ => false,
+            };
+            if matches_current {
+                clear_arbiter_check(arbiter_active, room_id);
+                if last_arbiter_note
+                    .get(room_id)
+                    .is_some_and(|n| n.phase == "handoff_checking")
+                {
+                    last_arbiter_note.remove(room_id);
+                }
+            }
+        }
+        "handoff" => {
+            let clear_checking = match (
+                arbiter_active.get(room_id).and_then(|s| s.check.as_ref()),
+                round,
+            ) {
+                (Some(ArbiterCheckState::HandoffChecking(Some(cur))), Some(ev_r)) => ev_r >= *cur,
+                (Some(ArbiterCheckState::HandoffChecking(_)), _) => true,
+                _ => false,
+            };
+            if clear_checking {
+                clear_arbiter_check(arbiter_active, room_id);
+            }
+            let terminal_idle = matches!(note.decision.as_str(), "done" | "ask_user");
+            if terminal_idle {
+                auto.remove(room_id);
+            }
+            let routing_active = arbiter_active
+                .get(room_id)
+                .is_some_and(|s| s.routing.is_some());
+            if !routing_active {
+                if terminal_idle && !room_has_active_msgs {
+                    last_arbiter_note.remove(room_id);
+                } else {
+                    last_arbiter_note.insert(room_id.to_string(), note);
+                }
+            }
         }
         _ => {
-            last_arbiter_note.insert(room_id.to_string(), note);
+            let routing_active = arbiter_active
+                .get(room_id)
+                .is_some_and(|s| s.routing.is_some());
+            if !routing_active {
+                last_arbiter_note.insert(room_id.to_string(), note);
+            }
         }
     }
 }
@@ -4147,9 +4469,10 @@ mod tests {
     use super::{
         apply_arbiter_decision_event, apply_claude_quota_event_to_pauses, apply_usage_result,
         format_completion_notification, mention_token, merge_model_catalog_snapshot,
-        merge_vendor_catalog_if_fresher, notice_renders_in_timeline,
-        should_poll_claude_pty_on_tick, slash_token, sync_auto_relay_cap_from_engine,
-        sync_quota_pause_from_engine, ArbiterLiveNote, Load,
+        merge_vendor_catalog_if_fresher, notice_renders_in_timeline, parse_arbiter_decision_note,
+        parse_auto_state_payload, should_poll_claude_pty_on_tick, slash_token,
+        sync_auto_relay_cap_from_engine, sync_quota_pause_from_engine, ArbiterActiveState,
+        ArbiterCheckState, ArbiterLiveNote, AutoState, Load,
     };
     use crate::ui::Lang;
     use parley_core::{
@@ -4415,37 +4738,505 @@ mod tests {
 
     #[test]
     fn arbiter_routing_decision_lifecycle_handles_cancel_and_superseded_sends() {
-        let mk = |phase: &str, summary: &str| ArbiterLiveNote {
+        let mk = |phase: &str, decision: &str, summary: &str| ArbiterLiveNote {
             phase: phase.to_string(),
+            decision: decision.to_string(),
             summary: summary.to_string(),
             reason: String::new(),
             backend_label: "cli:agy".to_string(),
             latency_ms: 0,
             used_fallback: false,
         };
-        let mut routing: HashMap<String, Option<i64>> = HashMap::new();
+        let sample_auto = || AutoState {
+            round: 1,
+            max_rounds: 0,
+            next_vendor: Some(Vendor::Claude),
+            next_vendors: vec![Vendor::Claude, Vendor::Agy],
+        };
+        let mut active: HashMap<String, ArbiterActiveState> = HashMap::new();
         let mut notes: HashMap<String, ArbiterLiveNote> = HashMap::new();
+        let mut auto: HashMap<String, AutoState> = HashMap::new();
 
         // 1. Start routing for msg 10.
-        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(10), mk("routing", "裁判正在规划本轮调度…"));
-        assert_eq!(routing.get("rm_1"), Some(&Some(10)));
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(10),
+            None,
+            None,
+            false,
+            mk("routing", "", "裁判正在规划本轮调度…"),
+        );
+        assert_eq!(active.get("rm_1").and_then(|s| s.routing), Some(Some(10)));
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
         assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
 
         // 2. Superseded by newer send msg 11; stale routing_cancelled for msg 10 must NOT clear msg 11.
-        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(11), mk("routing", "裁判正在规划本轮调度…"));
-        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(10), mk("routing_cancelled", ""));
-        assert_eq!(routing.get("rm_1"), Some(&Some(11)));
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(11),
+            None,
+            None,
+            false,
+            mk("routing", "", "裁判正在规划本轮调度…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(10),
+            None,
+            None,
+            false,
+            mk("routing_cancelled", "", ""),
+        );
+        assert_eq!(active.get("rm_1").and_then(|s| s.routing), Some(Some(11)));
         assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
 
         // 3. Matching routing_cancelled for msg 11 clears routing & live routing note.
-        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(11), mk("routing_cancelled", ""));
-        assert!(!routing.contains_key("rm_1"));
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(11),
+            None,
+            None,
+            false,
+            mk("routing_cancelled", "", ""),
+        );
+        assert!(!active.contains_key("rm_1"));
         assert!(!notes.contains_key("rm_1"));
 
-        // 4. Normal flow: routing (#12) -> entry (#12) clears routing and keeps entry note.
-        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(12), mk("routing", "裁判正在规划本轮调度…"));
-        apply_arbiter_decision_event(&mut routing, &mut notes, "rm_1", Some(12), mk("entry", "并行讨论"));
-        assert!(!routing.contains_key("rm_1"));
+        // 4. Normal flow: routing (#12) -> entry (#12) clears routing, drops any stale prior-turn `auto`,
+        //    and keeps entry note.
+        auto.insert("rm_1".into(), sample_auto());
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(12),
+            None,
+            None,
+            false,
+            mk("routing", "", "裁判正在规划本轮调度…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(12),
+            None,
+            None,
+            false,
+            mk("entry", "", "并行讨论"),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert!(!auto.contains_key("rm_1"));
         assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("entry"));
+
+        // 5a. Stop-loss checking while sibling active -> actual cancellation keeps stop_loss note.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(37),
+            None,
+            true,
+            mk("stop_loss_checking", "", "裁判正在评估是否止损…"),
+        );
+        assert_eq!(
+            active.get("rm_1").and_then(|s| s.check.as_ref()),
+            Some(&ArbiterCheckState::StopLossChecking(Some(37)))
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(37),
+            None,
+            true,
+            mk("stop_loss", "cancel", "裁判止损：已取消 Antigravity #38"),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("stop_loss"));
+
+        // 5b. No-op stop-loss (`decision == "keep"`) while sibling active clears `stop_loss_checking` note cleanly.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(39),
+            None,
+            true,
+            mk("stop_loss_checking", "", "裁判正在评估是否止损…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(39),
+            None,
+            true,
+            mk("stop_loss", "keep", "裁判止损：保留其余成员继续执行"),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert!(!notes.contains_key("rm_1"));
+
+        // 6. Handoff checking -> terminal `done` / `ask_user` clears active state, `auto`, and idle note.
+        auto.insert("rm_1".into(), sample_auto());
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff_checking", "", "裁判正在决定下一步交接…"),
+        );
+        assert_eq!(
+            active.get("rm_1").and_then(|s| s.check.as_ref()),
+            Some(&ArbiterCheckState::HandoffChecking(Some(1)))
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff", "done", "裁判收尾：无需继续接力"),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert!(!notes.contains_key("rm_1"));
+        assert!(!auto.contains_key("rm_1"));
+
+        auto.insert("rm_1".into(), sample_auto());
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff", "ask_user", "等待你确认"),
+        );
+        assert!(!auto.contains_key("rm_1"));
+        assert!(!notes.contains_key("rm_1"));
+
+        // 7. Handoff checking -> StartParallelDev (round increments 0 -> 1) clears checking & keeps note/auto.
+        auto.insert("rm_1".into(), sample_auto());
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(0),
+            false,
+            mk("handoff_checking", "", "裁判正在决定下一步交接…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff", "start_parallel_dev", "裁判转入并行开发（Claude Code, Antigravity）"),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert!(auto.contains_key("rm_1"));
+        assert_eq!(
+            notes.get("rm_1").map(|n| n.decision.as_str()),
+            Some("start_parallel_dev")
+        );
+
+        // 8. Stale handoff_cancelled must NOT clobber a newer routing phase from a fresh user send.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff_checking", "", "裁判正在决定下一步交接…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(50),
+            None,
+            None,
+            false,
+            mk("routing", "", "裁判正在规划本轮调度…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff_cancelled", "", ""),
+        );
+        assert_eq!(active.get("rm_1").and_then(|s| s.routing), Some(Some(50)));
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+    }
+
+    #[test]
+    fn overlapping_turn1_checks_never_clobber_or_clear_turn2_routing() {
+        let mk = |phase: &str, decision: &str, summary: &str| ArbiterLiveNote {
+            phase: phase.to_string(),
+            decision: decision.to_string(),
+            summary: summary.to_string(),
+            reason: String::new(),
+            backend_label: "cli:agy".to_string(),
+            latency_ms: 0,
+            used_fallback: false,
+        };
+        let mut active: HashMap<String, ArbiterActiveState> = HashMap::new();
+        let mut notes: HashMap<String, ArbiterLiveNote> = HashMap::new();
+        let mut auto: HashMap<String, AutoState> = HashMap::new();
+
+        // Turn 2 starts async entry routing for user_msg_id=20 while Turn 1 still runs.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(20),
+            None,
+            None,
+            true,
+            mk("routing", "", "裁判正在规划本轮调度…"),
+        );
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
+
+        // Turn 1 emits `stop_loss_checking` and then completes with `stop_loss`:
+        // Turn 2's active `Routing(Some(20))` and its live note must remain intact throughout.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(15),
+            None,
+            true,
+            mk("stop_loss_checking", "", "裁判正在评估是否止损…"),
+        );
+        assert_eq!(active.get("rm_1").and_then(|s| s.routing), Some(Some(20)));
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(15),
+            None,
+            true,
+            mk("stop_loss", "cancel", "裁判止损：已取消 Codex #16"),
+        );
+        assert_eq!(active.get("rm_1").and_then(|s| s.routing), Some(Some(20)));
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+
+        // Turn 1 also emits `handoff_checking` and `handoff` (`done`): still must not clear Turn 2 routing.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(0),
+            false,
+            mk("handoff_checking", "", "裁判正在决定下一步交接…"),
+        );
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(0),
+            false,
+            mk("handoff", "done", "裁判收尾"),
+        );
+        assert_eq!(active.get("rm_1").and_then(|s| s.routing), Some(Some(20)));
+        assert_eq!(active.get("rm_1").and_then(ArbiterActiveState::phase), Some("routing"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("routing"));
+
+        // Even if Turn 1 leaves a lingering check open when Turn 2's `entry` arrives, `entry` clears both.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff_checking", "", "裁判正在决定下一步交接…"),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            Some(20),
+            None,
+            None,
+            false,
+            mk("entry", "discuss", "并行讨论"),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("entry"));
+
+        // Late `handoff_cancelled` from Turn 1 after Turn 2 entered is a clean no-op.
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            None,
+            Some(1),
+            false,
+            mk("handoff_cancelled", "", ""),
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert_eq!(notes.get("rm_1").map(|n| n.phase.as_str()), Some("entry"));
+    }
+
+    #[test]
+    fn parse_arbiter_decision_note_infers_stop_loss_decision_fallback() {
+        let explicit_keep = parse_arbiter_decision_note(&serde_json::json!({
+            "phase": "stop_loss",
+            "decision": "keep",
+            "summary": "裁判止损：保留其余成员继续执行",
+            "cancelled_msg_ids": [],
+        }));
+        assert_eq!(explicit_keep.decision, "keep");
+
+        let explicit_cancel = parse_arbiter_decision_note(&serde_json::json!({
+            "phase": "stop_loss",
+            "decision": "cancel",
+            "summary": "裁判止损：已取消 Antigravity #42",
+            "cancelled_msg_ids": [42],
+        }));
+        assert_eq!(explicit_cancel.decision, "cancel");
+
+        let fallback_keep = parse_arbiter_decision_note(&serde_json::json!({
+            "phase": "stop_loss",
+            "summary": "裁判止损：保留其余成员继续执行",
+            "cancelled_msg_ids": [],
+            "cancel_vendors": [],
+        }));
+        assert_eq!(fallback_keep.decision, "keep");
+
+        let fallback_cancel = parse_arbiter_decision_note(&serde_json::json!({
+            "phase": "stop_loss",
+            "summary": "裁判止损：已取消 Antigravity #42",
+            "cancelled_msg_ids": [42],
+        }));
+        assert_eq!(fallback_cancel.decision, "cancel");
+
+        // Feeding fallback-inferred `keep` after `stop_loss_checking` clears the transient note.
+        let mut active: HashMap<String, ArbiterActiveState> = HashMap::new();
+        let mut notes: HashMap<String, ArbiterLiveNote> = HashMap::new();
+        let mut auto: HashMap<String, AutoState> = HashMap::new();
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(41),
+            None,
+            true,
+            parse_arbiter_decision_note(&serde_json::json!({
+                "phase": "stop_loss_checking",
+                "summary": "裁判正在评估是否止损…",
+            })),
+        );
+        apply_arbiter_decision_event(
+            &mut active,
+            &mut notes,
+            &mut auto,
+            "rm_1",
+            None,
+            Some(41),
+            None,
+            true,
+            fallback_keep,
+        );
+        assert!(!active.contains_key("rm_1"));
+        assert!(!notes.contains_key("rm_1"));
+    }
+
+    #[test]
+    fn auto_state_payload_parses_single_and_multi_vendor_batches() {
+        let single = serde_json::json!({
+            "round": 1,
+            "max_rounds": 0,
+            "next_vendor": "claude",
+        });
+        let st_single = parse_auto_state_payload(&single);
+        assert_eq!(st_single.round, 1);
+        assert_eq!(st_single.next_vendor, Some(Vendor::Claude));
+        assert_eq!(st_single.next_vendors, vec![Vendor::Claude]);
+
+        let multi = serde_json::json!({
+            "round": 2,
+            "max_rounds": 4,
+            "next_vendor": "claude",
+            "next_vendors": ["claude", "agy", "claude"],
+        });
+        let st_multi = parse_auto_state_payload(&multi);
+        assert_eq!(st_multi.round, 2);
+        assert_eq!(st_multi.max_rounds, 4);
+        assert_eq!(st_multi.next_vendor, Some(Vendor::Claude));
+        assert_eq!(st_multi.next_vendors, vec![Vendor::Claude, Vendor::Agy]);
     }
 }
