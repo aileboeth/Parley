@@ -2051,12 +2051,37 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
         ));
     }
 
-    if !ends_with_idle_prompt && (has_cursor_menu_item || has_modal_footer) {
+    if lower.contains("adding a new directory")
+        || (has_menu_structure
+            && lower.contains("no, start without it")
+            && lower.contains("yes, add it"))
+    {
         return Some((
-            "Claude Code interactive session is blocked by an unexpected modal/menu dialog."
-                .to_string(),
+            "Claude Code interactive session is blocked by an additional-directory trust dialog (\"Adding a new directory\").".to_string(),
             SessionErrorKind::Other,
         ));
+    }
+
+    if !ends_with_idle_prompt && (has_cursor_menu_item || has_modal_footer) {
+        let snippet: String = dialog_rows
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !is_box_separator_line(l))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let msg = if snippet.is_empty() {
+            "Claude Code interactive session is blocked by an unexpected modal/menu dialog."
+                .to_string()
+        } else {
+            let truncated: String = snippet.chars().take(160).collect();
+            format!(
+                "Claude Code interactive session is blocked by an unexpected modal/menu dialog: {truncated}"
+            )
+        };
+        return Some((msg, SessionErrorKind::Other));
     }
 
     None
@@ -3116,25 +3141,6 @@ struct PtyLaunchConfig {
     disable_all_tools: bool,
     system_prompt: Option<String>,
     claude_autocompact_tokens: u64,
-    add_dirs: Vec<PathBuf>,
-}
-
-fn normalize_sorted_add_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut normalized = crate::runners::dedup_normalized_dirs(dirs);
-    normalized.sort_by(|a, b| {
-        let ka = if cfg!(windows) {
-            a.to_string_lossy().to_ascii_lowercase()
-        } else {
-            a.to_string_lossy().to_string()
-        };
-        let kb = if cfg!(windows) {
-            b.to_string_lossy().to_ascii_lowercase()
-        } else {
-            b.to_string_lossy().to_string()
-        };
-        ka.cmp(&kb)
-    });
-    normalized
 }
 
 impl PtyLaunchConfig {
@@ -3144,6 +3150,11 @@ impl PtyLaunchConfig {
     /// unpooled `/compact` without room prompt) would strip the room protocol for subsequent turns,
     /// while normal resumed room turns share the byte-identical `frozen_system_prompt` and reuse
     /// the warm PID with zero restarts.
+    ///
+    /// Note: interactive ConPTY deliberately does NOT pass `--add-dir` (it always runs with
+    /// `--dangerously-skip-permissions` + Parley's `PreToolUse` hook, which never blocks `Read`,
+    /// whereas Claude Code 2.1.348 pops a blocking `"Adding a new directory"` trust modal for any
+    /// untrusted `--add-dir` path such as `<PARLEY_HOME>/data/rooms/<rid>/attachments`).
     fn matches_for_resume(&self, other: &Self) -> bool {
         self.cwd == other.cwd
             && self.model == other.model
@@ -3154,7 +3165,6 @@ impl PtyLaunchConfig {
             && self.disable_all_tools == other.disable_all_tools
             && self.system_prompt == other.system_prompt
             && self.claude_autocompact_tokens == other.claude_autocompact_tokens
-            && self.add_dirs == other.add_dirs
     }
 }
 
@@ -4023,12 +4033,6 @@ impl ClaudePtyPool {
             user_claude_dir.as_deref(),
         );
 
-        let launch_add_dirs = if req.disable_all_tools {
-            Vec::new()
-        } else {
-            normalize_sorted_add_dirs(&req.add_dirs)
-        };
-
         let desired_launch_cfg = PtyLaunchConfig {
             cwd: normalize_path(&req.cwd),
             model: req.model.trim().to_string(),
@@ -4039,7 +4043,6 @@ impl ClaudePtyPool {
             disable_all_tools: req.disable_all_tools,
             system_prompt: combined_system_prompt.clone(),
             claude_autocompact_tokens: cfg.claude_autocompact_tokens,
-            add_dirs: launch_add_dirs,
         };
 
         // Check pool for existing live session with matching resume launch config (Item #10:
@@ -4865,7 +4868,6 @@ impl ClaudePtyPool {
         let mut prev_cwd: Option<PathBuf> = None;
         let mut prev_model = String::new();
         let mut prev_effort = String::new();
-        let mut prev_add_dirs: Vec<PathBuf> = Vec::new();
 
         loop {
             let (session, active_guard, spawned_for_compact) = match acquired.take() {
@@ -4927,11 +4929,6 @@ impl ClaudePtyPool {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let effective_add_dirs = if !ctx.add_dirs.is_empty() {
-                        normalize_sorted_add_dirs(&ctx.add_dirs)
-                    } else {
-                        normalize_sorted_add_dirs(&prev_add_dirs)
-                    };
                     let desired_launch_cfg = PtyLaunchConfig {
                         cwd: normalize_path(&cwd),
                         model: model.clone(),
@@ -4942,7 +4939,6 @@ impl ClaudePtyPool {
                         disable_all_tools: false,
                         system_prompt: compact_system_prompt.clone(),
                         claude_autocompact_tokens: cfg.claude_autocompact_tokens,
-                        add_dirs: effective_add_dirs.clone(),
                     };
                     let synth_req = TurnRequest {
                         job_id: format!("compact_{sid}"),
@@ -4971,7 +4967,7 @@ impl ClaudePtyPool {
                         system_prompt: compact_system_prompt,
                         ephemeral_session: false,
                         image_paths: Vec::new(),
-                        add_dirs: effective_add_dirs,
+                        add_dirs: Vec::new(),
                         extra_headless_read_dirs: Vec::new(),
                         cancel: ctx.cancel.clone(),
                         on_stdout_line: None,
@@ -5025,7 +5021,6 @@ impl ClaudePtyPool {
                     prev_cwd = Some(session.launch_cfg.cwd.clone());
                     prev_model = session.launch_cfg.model.clone();
                     prev_effort = session.launch_cfg.effort.clone();
-                    prev_add_dirs = session.launch_cfg.add_dirs.clone();
                     drop(_turn_serial);
                     self.inner.remove_session_if_same(sid, &session);
                     session.force_terminate();
@@ -5631,12 +5626,11 @@ impl ClaudePtyPool {
             }
         }
 
-        if !launch_cfg.disable_all_tools {
-            for dir in &launch_cfg.add_dirs {
-                args.push("--add-dir".to_string());
-                args.push(dir.to_string_lossy().to_string());
-            }
-        }
+        // Intentionally omit `--add-dir` on interactive ConPTY launches: Claude Code 2.1.348+
+        // shows a blocking `"Adding a new directory"` trust modal for any untrusted `--add-dir`
+        // (such as per-room `data/rooms/<rid>/attachments/`), whereas interactive ConPTY already
+        // runs with `--dangerously-skip-permissions` + Parley's `PreToolUse` hook (which never
+        // blocks `Read`), so Claude can inspect room attachment images directly without `--add-dir`.
 
         args.push("--setting-sources".to_string());
         args.push(if use_user_setting_source {
@@ -6725,5 +6719,29 @@ mod tests {
             resolve_monotonic_session_cost_usd(Some(30.77), Some(30.77), None, Some(30.77), None, false),
             Some(30.77)
         );
+    }
+
+    #[test]
+    fn detect_blocking_pty_dialog_recognizes_add_dir_modal_and_attaches_snippet() {
+        let add_dir_screen = vec![
+            "Adding a new directory: D:\\agent\\Parley\\data\\rooms\\rm_1\\attachments".to_string(),
+            "This session hasn't worked here before. Is this a directory you created or one you trust?".to_string(),
+            "❯ No, start without it".to_string(),
+            "  Yes, add it".to_string(),
+            "enter to confirm · esc to exit".to_string(),
+        ];
+        let (msg, kind) = detect_blocking_pty_dialog(&add_dir_screen).expect("should detect add-dir modal");
+        assert!(matches!(kind, SessionErrorKind::Other));
+        assert!(msg.contains("Adding a new directory"), "got: {msg}");
+
+        let generic_screen = vec![
+            "Some future Claude Code popup".to_string(),
+            "❯ 1. Continue anyway".to_string(),
+            "  2. Cancel".to_string(),
+            "enter to confirm · esc to cancel".to_string(),
+        ];
+        let (gmsg, _) = detect_blocking_pty_dialog(&generic_screen).expect("should detect generic modal");
+        assert!(gmsg.contains("unexpected modal/menu dialog"), "got: {gmsg}");
+        assert!(gmsg.contains("Continue anyway"), "should include snippet for diagnostics: {gmsg}");
     }
 }

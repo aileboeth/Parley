@@ -423,7 +423,6 @@ impl Workbench {
         let replying = self.replying_in(&room_id);
         let auto = self.auto.get(&room_id).cloned();
         let arbiter_phase = self.room_arbiter_active_phase(&room_id);
-        let running = !replying.is_empty() || auto.is_some() || arbiter_phase.is_some();
 
         let renaming_header = self
             .renaming_room
@@ -763,25 +762,6 @@ impl Workbench {
                 .child(switch(auto_on, true))
                 .child(if narrow { l.t("互聊", "Auto") } else { l.t("自动互聊", "Auto-chat") }),
         );
-
-        if running {
-            let stopping = self.stopping_rooms.contains(&room_id);
-            bar = bar.child(vr()).child(
-                super::components::button_base("stop-room", BtnKind::Secondary)
-                    .pl(px(8.))
-                    .text_color(c(theme::p().RED_TEXT))
-                    .tooltip(tip(l.t("停止本群所有正在进行的回复和自动互聊（Ctrl+.）", "Stop every reply and auto-chat in this room (Ctrl+.)")))
-                    .on_click(cx.listener(|wb, _, _, cx| wb.stop_room(cx)))
-                    .child(glyph("stop", 14.))
-                    .child(if stopping {
-                        l.t("停止中…", "Stopping…")
-                    } else if narrow {
-                        l.t("停止", "Stop")
-                    } else {
-                        l.t("停止全部", "Stop all")
-                    }),
-            );
-        }
 
         bar.child(vr())
             .child(
@@ -3463,41 +3443,119 @@ impl Workbench {
         };
         let wide_hint = window.viewport_size().width >= px(1020.);
         let can_send = (!empty || draft_img_count > 0) && !archived && (is_slash_cmd || !targets.is_empty());
-        toolbar = toolbar
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("composer-send-hint")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(theme::p().TEXT_SM))
-                    .text_color(c(theme::p().FAINT))
-                    .tooltip(tip(composer_hint_tooltip(l)))
-                    .child(kbd("Enter"))
-                    .child(l.t("发送", "send"))
-                    .when(wide_hint, |d| {
-                        d.child("·")
-                            .child(kbd("Shift+Enter"))
-                            .child(l.t("换行", "newline"))
-                    }),
-            )
-            .child(
-                div()
-                    .id("send")
-                    .ml(px(4.))
-                    .size(px(30.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(theme::p().R_CONTROL))
-                    .bg(c(if can_send { theme::p().SEND } else { theme::p().SWITCH_OFF }))
-                    .tooltip(tip(l.t("发送（Enter）", "Send (Enter)")))
-                    .when(can_send, |d| d.cursor_pointer().hover(|s| s.bg(c(theme::p().SEND_HOVER))).on_click(cx.listener(|wb, _, _, cx| wb.send(cx))))
-                    .child(icon("send", 15., theme::p().ON_INK)),
-            );
+        let room_running =
+            room_active || self.auto.contains_key(&rv.room.room_id) || room_arbiter_phase.is_some();
+        let room_stopping = self.stopping_rooms.contains(&rv.room.room_id);
+        let action_mode = composer_action_mode(room_running, can_send);
+        let stop_btn = || {
+            div()
+                .id("composer-stop")
+                .ml(px(4.))
+                .size(px(30.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(c(if room_stopping { theme::p().SUBTLE } else { theme::p().RED_TINT }))
+                .border_1()
+                .border_color(c(if room_stopping { theme::p().BORDER } else { theme::p().RED_LINE }))
+                .tooltip(tip(if room_stopping {
+                    l.t("正在停止本群回复…", "Stopping active reply…")
+                } else {
+                    l.t(
+                        "停止本群所有正在进行的回复和自动互聊（Ctrl+.）",
+                        "Stop every reply and auto-chat in this room (Ctrl+.)",
+                    )
+                }))
+                .when(!room_stopping, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(c(theme::p().RED_LINE)))
+                        .on_click(cx.listener(|wb, _, _, cx| wb.stop_room(cx)))
+                })
+                .child(
+                    div()
+                        .size(px(10.))
+                        .rounded(px(2.5))
+                        .bg(c(if room_stopping { theme::p().MUTED } else { theme::p().RED_INK })),
+                )
+        };
+        let send_btn = || {
+            div()
+                .id("send")
+                .ml(px(4.))
+                .size(px(30.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme::p().R_CONTROL))
+                .bg(c(if can_send { theme::p().SEND } else { theme::p().SWITCH_OFF }))
+                .tooltip(tip(l.t("发送（Enter）", "Send (Enter)")))
+                .when(can_send, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(c(theme::p().SEND_HOVER)))
+                        .on_click(cx.listener(|wb, _, _, cx| wb.send(cx)))
+                })
+                .child(icon("send", 15., theme::p().ON_INK))
+        };
+        toolbar = toolbar.child(div().flex_1());
+        toolbar = match action_mode {
+            ComposerActionMode::StopOnly => toolbar
+                .child(
+                    div()
+                        .id("composer-stop-hint")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().FAINT))
+                        .child(kbd("Ctrl+."))
+                        .child(if room_stopping {
+                            l.t("停止中…", "stopping…")
+                        } else {
+                            l.t("停止", "stop")
+                        }),
+                )
+                .child(stop_btn()),
+            ComposerActionMode::StopAndSend => toolbar
+                .child(
+                    div()
+                        .id("composer-send-hint")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().FAINT))
+                        .tooltip(tip(composer_hint_tooltip(l)))
+                        .child(kbd("Enter"))
+                        .child(l.t("发送", "send")),
+                )
+                .child(stop_btn())
+                .child(send_btn()),
+            ComposerActionMode::Send => toolbar
+                .child(
+                    div()
+                        .id("composer-send-hint")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(theme::p().TEXT_SM))
+                        .text_color(c(theme::p().FAINT))
+                        .tooltip(tip(composer_hint_tooltip(l)))
+                        .child(kbd("Enter"))
+                        .child(l.t("发送", "send"))
+                        .when(wide_hint, |d| {
+                            d.child("·")
+                                .child(kbd("Shift+Enter"))
+                                .child(l.t("换行", "newline"))
+                        }),
+                )
+                .child(send_btn()),
+        };
 
         let shadow = if focused {
             theme::focus_ring()
@@ -6175,5 +6233,28 @@ mod tests {
         assert_eq!(mention_list_child_index(&slash_items, 1), 2);
         assert_eq!(mention_list_child_index(&slash_items, 2), 4);
         assert_eq!(mention_list_child_index(&slash_items, 3), 6);
+    }
+
+    #[test]
+    fn composer_action_mode_switches_between_send_stop_and_both() {
+        assert_eq!(composer_action_mode(false, false), ComposerActionMode::Send);
+        assert_eq!(composer_action_mode(false, true), ComposerActionMode::Send);
+        assert_eq!(composer_action_mode(true, false), ComposerActionMode::StopOnly);
+        assert_eq!(composer_action_mode(true, true), ComposerActionMode::StopAndSend);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposerActionMode {
+    Send,
+    StopOnly,
+    StopAndSend,
+}
+
+fn composer_action_mode(room_running: bool, can_send: bool) -> ComposerActionMode {
+    match (room_running, can_send) {
+        (true, false) => ComposerActionMode::StopOnly,
+        (true, true) => ComposerActionMode::StopAndSend,
+        (false, _) => ComposerActionMode::Send,
     }
 }

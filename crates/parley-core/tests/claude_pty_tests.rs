@@ -3428,8 +3428,10 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
         "Follow-up turn with matching frozen room prompt must reuse freshly compacted warm PTY PID"
     );
 
-    // Case 4c: unpooled `/compact` carrying `add_dirs` (e.g. room attachments dir) passes
-    // `--add-dir` to the resumed PTY AND is reused (same PID) by a follow-up turn with matching `add_dirs`!
+    // Case 4c: unpooled `/compact` carrying `add_dirs` (e.g. room attachments dir) deliberately
+    // omits `--add-dir` on interactive ConPTY (Claude Code 2.1.348 blocks on `"Adding a new directory"`
+    // trust modal for untrusted `--add-dir` paths, while `--dangerously-skip-permissions` already allows
+    // `Read`) AND is still reused (same PID) by a follow-up turn carrying `req.add_dirs`!
     runner.close_pty_session(&sp_sid);
     let att_dir = tmp.path().join("room_attachments");
     std::fs::create_dir_all(&att_dir).unwrap();
@@ -3462,8 +3464,8 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        add_dir_argv.contains(&"--add-dir"),
-        "Unpooled /compact with add_dirs must pass --add-dir: {:?}",
+        !add_dir_argv.contains(&"--add-dir"),
+        "Interactive ConPTY must NOT pass --add-dir (triggers blocking trust modal in Claude 2.1.348): {:?}",
         add_dir_argv
     );
     let add_dir_compact_pid = add_dir_startup["pid"].as_u64().unwrap();
@@ -3479,7 +3481,7 @@ fn pty_round2_regressions_mid_session_dialogs_user_fence_unpooled_compact_and_sy
     assert_eq!(
         serde_json::from_str::<Value>(&after_add_dir.raw_text).unwrap()["pid"].as_u64(),
         Some(add_dir_compact_pid),
-        "Follow-up turn with matching add_dirs must reuse freshly compacted warm PTY PID"
+        "Follow-up turn carrying add_dirs must still reuse freshly compacted warm PTY PID"
     );
 
     // -----------------------------------------------------------------------
