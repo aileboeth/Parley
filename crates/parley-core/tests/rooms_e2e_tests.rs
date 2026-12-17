@@ -17111,3 +17111,91 @@ async fn run_serial_arbiter_stop_loss_skips_cancelled_leg2_and_preserves_uncance
         h.engine.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn delete_room_and_delete_message_sweep_historical_sessions_and_subagents() {
+    let tmp = TempDir::new().unwrap();
+    let h = make_harness(
+        &tmp.path().join("h_del_hist"),
+        |cfg| {
+            cfg.isolate_claude_home = true;
+        },
+        &[],
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Claude, "11111111-1111-1111-1111-111111111111", "ok claude"))),
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Codex, "codex-cur-11111111", "ok codex"))),
+        Arc::new(|_req, _| Ok(ok_turn(Vendor::Agy, "agy-cur-11111111", "ok agy"))),
+    );
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Full Cleanup Room".to_string(),
+            repo_path: String::new(),
+            edit_mode: RoomEditMode::Isolated,
+            members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+            auto_chat_enabled: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Run 1 turn so current member sessions exist and room_data_dir is populated.
+    send_and_wait(&h.engine, &rid, "hello").await;
+    let cfg = h.engine.config_snapshot();
+    let room_data_dir = cfg.room_data_dir(&rid);
+    std::fs::create_dir_all(&room_data_dir).unwrap();
+
+    // Plant historical logs from earlier failed/reset turns (NOT stored in current room_members!):
+    // - An earlier Claude session
+    // - An earlier Agy Turn-1 cancelled session + child subagent conversation_id
+    // - An earlier Codex thread_id
+    std::fs::write(
+        room_data_dir.join("msg_500_claude.jsonl"),
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"22222222-2222-2222-2222-222222222222\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        room_data_dir.join("msg_501_agy.jsonl"),
+        concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"agy-orphan-501\"}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"agy-orphan-501\",\"step_type\":\"subagent\",\"subagent_info\":{\"subagents\":[{\"type_name\":\"research\",\"role\":\"helper\",\"conversation_id\":\"agy-child-sub-501\"}]}}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        room_data_dir.join("msg_502_codex.jsonl"),
+        "{\"type\":\"thread.started\",\"thread_id\":\"codex-orphan-502\"}\n",
+    )
+    .unwrap();
+
+    // Plant Claude auto-memory under the room's dedicated Parley default workspace project dir.
+    let default_ws = cfg.rooms_dir().join(&rid).join("workspace");
+    let room_slug = parley_core::runners::claude_pty::encode_claude_project_slug(&default_ws);
+    let claude_room_proj = cfg.claude_home().join("projects").join(&room_slug);
+    std::fs::create_dir_all(claude_room_proj.join("memory")).unwrap();
+    std::fs::write(claude_room_proj.join("memory").join("MEMORY.md"), "# temp\n").unwrap();
+
+    let del = h.engine.delete_room(&rid).await.unwrap();
+    assert!(del.deleted);
+    let cleaned_ids: Vec<&str> = del.cleanups.iter().map(|c| c.session_id.as_str()).collect();
+    for expected in [
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        "agy-cur-11111111",
+        "agy-orphan-501",
+        "agy-child-sub-501",
+        "codex-cur-11111111",
+        "codex-orphan-502",
+    ] {
+        assert!(
+            cleaned_ids.contains(&expected),
+            "delete_room must sweep {expected:?}; got {cleaned_ids:?}"
+        );
+    }
+    assert!(
+        !claude_room_proj.exists(),
+        "delete_room must recursively delete Claude's Parley room-workspace project dir (including memory/)"
+    );
+    assert!(!room_data_dir.exists(), "room_data_dir must be removed");
+    h.engine.shutdown().await;
+}

@@ -2956,3 +2956,207 @@ fn codex_reconnect_recovery_multistep_context_dedup_steps_and_add_dir() {
         "duplicate add_dirs must deduplicate: {argv:?}"
     );
 }
+
+#[test]
+fn claude_cleanup_session_and_room_workspace_purge_history_paste_cache_memory_and_costs() {
+    use parley_core::runners::claude::cleanup_parley_room_workspace_claude_artifacts;
+    use parley_core::runners::claude_pty::encode_claude_project_slug;
+    use parley_core::usage::{
+        read_claude_quota_cache_for_mode, write_claude_quota_cache_for_mode, ClaudeQuotaCache,
+        ClaudeQuotaWindowCache,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.isolate_claude_home = true;
+    cfg.ensure_dirs().unwrap();
+
+    let claude_home = cfg.claude_home();
+    let sid_del = "11111111-2222-3333-4444-555555555555";
+    let sid_keep = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+    let sid_stranded = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    let room_id = "rm_clean999";
+
+    let default_ws = cfg.rooms_dir().join(room_id).join("workspace");
+    std::fs::create_dir_all(&default_ws).unwrap();
+    let room_slug = encode_claude_project_slug(&default_ws);
+    let room_proj = claude_home.join("projects").join(&room_slug);
+    let other_proj = claude_home.join("projects").join("D--user-external-repo");
+    std::fs::create_dir_all(room_proj.join(sid_del).join("subagents")).unwrap();
+    std::fs::create_dir_all(room_proj.join("memory")).unwrap();
+    std::fs::create_dir_all(&other_proj).unwrap();
+
+    std::fs::write(room_proj.join(format!("{sid_del}.jsonl")), "{}\n").unwrap();
+    std::fs::write(
+        room_proj
+            .join(sid_del)
+            .join("subagents")
+            .join("agent-sub1.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    std::fs::write(room_proj.join(format!("{sid_stranded}.jsonl")), "{}\n").unwrap();
+    std::fs::write(room_proj.join("memory").join("MEMORY.md"), "# room mem\n").unwrap();
+    std::fs::write(
+        room_proj.join("sessions-index.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "entries": [
+                {"sessionId": sid_del, "summary": "delete me"},
+                {"sessionId": sid_keep, "summary": "keep me"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(other_proj.join(format!("{sid_keep}.jsonl")), "{}\n").unwrap();
+
+    // Debug + paste-cache + history.jsonl (one exclusive paste hash, one shared paste hash).
+    std::fs::create_dir_all(claude_home.join("debug")).unwrap();
+    std::fs::create_dir_all(claude_home.join("paste-cache")).unwrap();
+    std::fs::write(claude_home.join("debug").join(format!("{sid_del}.txt")), "dbg").unwrap();
+    std::fs::write(claude_home.join("debug").join(format!("{sid_stranded}.txt")), "dbg2").unwrap();
+    std::fs::write(claude_home.join("paste-cache").join("aaaa1111bbbb2222.txt"), "exclusive").unwrap();
+    std::fs::write(claude_home.join("paste-cache").join("cccc3333dddd4444.txt"), "shared").unwrap();
+    std::fs::write(claude_home.join("paste-cache").join("eeee5555ffff6666.txt"), "room_only").unwrap();
+
+    let ws_str = default_ws.to_string_lossy().to_string();
+    let hist_lines = [
+        serde_json::json!({
+            "display": "msg from sid_del",
+            "project": ws_str,
+            "sessionId": sid_del,
+            "pastedContents": {
+                "1": {"id": 1, "type": "text", "contentHash": "aaaa1111bbbb2222"},
+                "2": {"id": 2, "type": "text", "contentHash": "cccc3333dddd4444"}
+            }
+        }),
+        serde_json::json!({
+            "display": "stranded room msg",
+            "project": ws_str,
+            "sessionId": sid_stranded,
+            "pastedContents": {
+                "1": {"id": 1, "type": "text", "contentHash": "eeee5555ffff6666"}
+            }
+        }),
+        serde_json::json!({
+            "display": "external repo msg",
+            "project": "D:\\user\\external\\repo",
+            "sessionId": sid_keep,
+            "pastedContents": {
+                "1": {"id": 1, "type": "text", "contentHash": "cccc3333dddd4444"}
+            }
+        }),
+    ];
+    std::fs::write(
+        claude_home.join("history.jsonl"),
+        hist_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Quota cache with both deleted and surviving session costs.
+    let mut cache = ClaudeQuotaCache {
+        updated_at: "2026-12-17T00:00:00Z".to_string(),
+        observed_at: 1_797_400_000,
+        source: "statusline".to_string(),
+        plan: String::new(),
+        five_hour: Some(ClaudeQuotaWindowCache {
+            used_percentage: 25.0,
+            resets_at: 1_797_418_000,
+            observed_at: 1_797_400_000,
+        }),
+        seven_day: None,
+        session_costs: Default::default(),
+        instance_costs: Default::default(),
+    };
+    cache.session_costs.insert(sid_del.to_string(), 12.34);
+    cache.session_costs.insert(sid_stranded.to_string(), 4.56);
+    cache.session_costs.insert(sid_keep.to_string(), 7.89);
+    write_claude_quota_cache_for_mode(&cfg.parley_home, true, &cache).unwrap();
+
+    // 1. Single-session cleanup removes sid_del artifacts, debug, sessions-index entry,
+    //    history.jsonl row, exclusive paste-cache hash, and session_costs[sid_del], while
+    //    preserving shared paste-cache hash and sid_keep!
+    let runner = ClaudeRunner::new(cfg.clone());
+    let res = runner.cleanup_session(sid_del, None);
+    assert!(res.cleaned, "cleanup errors: {:?}", res.errors);
+    assert!(!room_proj.join(format!("{sid_del}.jsonl")).exists());
+    assert!(!room_proj.join(sid_del).exists());
+    assert!(!claude_home.join("debug").join(format!("{sid_del}.txt")).exists());
+    assert!(
+        !claude_home
+            .join("paste-cache")
+            .join("aaaa1111bbbb2222.txt")
+            .exists(),
+        "exclusive paste-cache entry must be removed"
+    );
+    assert!(
+        claude_home
+            .join("paste-cache")
+            .join("cccc3333dddd4444.txt")
+            .exists(),
+        "shared paste-cache entry referenced by sid_keep must stay"
+    );
+    let idx_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(room_proj.join("sessions-index.json")).unwrap())
+            .unwrap();
+    assert_eq!(idx_after["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(idx_after["entries"][0]["sessionId"], sid_keep);
+    let q_after = read_claude_quota_cache_for_mode(&cfg.parley_home, true).unwrap();
+    assert!(!q_after.session_costs.contains_key(sid_del));
+    assert_eq!(q_after.session_costs.get(sid_keep), Some(&7.89));
+    assert_eq!(q_after.five_hour.unwrap().used_percentage, 25.0);
+
+    // 2. Room workspace cleanup removes the ENTIRE room project dir (including memory/ and
+    //    stranded .jsonl), stranded debug/cost, and remaining room history + paste-cache,
+    //    without touching the external repo project dir or sid_keep!
+    let ws_res = cleanup_parley_room_workspace_claude_artifacts(&cfg, room_id);
+    assert!(ws_res.cleaned, "ws cleanup errors: {:?}", ws_res.errors);
+    assert!(!room_proj.exists(), "room project dir including memory/ must be deleted");
+    assert!(!claude_home.join("debug").join(format!("{sid_stranded}.txt")).exists());
+    assert!(
+        !claude_home
+            .join("paste-cache")
+            .join("eeee5555ffff6666.txt")
+            .exists(),
+        "room-only paste-cache file must be removed"
+    );
+    assert!(other_proj.join(format!("{sid_keep}.jsonl")).exists());
+    assert!(claude_home
+        .join("paste-cache")
+        .join("cccc3333dddd4444.txt")
+        .exists());
+    let hist_after = std::fs::read_to_string(claude_home.join("history.jsonl")).unwrap();
+    assert!(!hist_after.contains(sid_del));
+    assert!(!hist_after.contains(sid_stranded));
+    assert!(hist_after.contains(sid_keep));
+    let q_final = read_claude_quota_cache_for_mode(&cfg.parley_home, true).unwrap();
+    assert!(!q_final.session_costs.contains_key(sid_stranded));
+    assert_eq!(q_final.session_costs.get(sid_keep), Some(&7.89));
+}
+
+#[test]
+fn codex_cleanup_session_sweeps_leftover_rollout_jsonl_when_cli_absent() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    cfg.ensure_dirs().unwrap();
+    let sid = "019b1234-5678-7abc-def0-123456789abc";
+    let keep_sid = "019b9999-8888-7777-6666-555555555555";
+    let day_dir = cfg.codex_home().join("sessions").join("2026").join("12").join("16");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let target_rollout = day_dir.join(format!("rollout-2026-12-16T23-00-00-{sid}.jsonl"));
+    let other_rollout = day_dir.join(format!("rollout-2026-12-16T23-01-00-{keep_sid}.jsonl"));
+    std::fs::write(&target_rollout, "{}\n").unwrap();
+    std::fs::write(&other_rollout, "{}\n").unwrap();
+
+    let (removed, errors) = parley_core::runners::codex::cleanup_codex_leftover_rollouts(&cfg, sid);
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert!(!removed.is_empty(), "expected target rollout to be removed");
+    assert!(!target_rollout.exists(), "target rollout must be deleted");
+    assert!(other_rollout.exists(), "unrelated rollout must stay untouched");
+}

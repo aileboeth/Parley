@@ -67,6 +67,7 @@ use crate::rooms::storage::{
     clear_ro_overlay_marker, recover_marked_ro_overlay_worktree, write_ro_overlay_marker,
     NewRoomMessage, NewRoomRecord, RoomMemberUpdateFields, RoomMessageFinish, RoomUpdateFields,
 };
+use crate::runners::claude::cleanup_parley_room_workspace_claude_artifacts;
 use crate::runners::{CompactContext, QuotaObservation, SessionErrorKind, TurnRequest, TurnResult};
 use crate::safety::{
     is_protected_config_path, is_sensitive_path, scan_direct_paths, scan_secret_line,
@@ -4337,6 +4338,53 @@ impl ParleyEngine {
             deleted_branches = deleted;
         }
 
+        let mut cleanups = reset.cleanups;
+        let mut cleaned_sids: HashSet<String> = cleanups
+            .iter()
+            .filter(|c| !c.session_id.trim().is_empty())
+            .map(|c| c.session_id.trim().to_string())
+            .collect();
+
+        // Sweep EVERY historical native session recorded in this room's `msg_*_<vendor>.jsonl`
+        // logs (including earlier reset/failed/cancelled turns and Antigravity child subagents)
+        // BEFORE removing `room_data_dir`, plus Claude's dedicated Parley room-workspace project
+        // directory (`memory/`, stranded `.jsonl`, `history.jsonl`, `paste-cache`).
+        let room_data_dir = cfg.room_data_dir(room_id);
+        let hist_log_files = collect_room_jsonl_files(&room_data_dir);
+        if !hist_log_files.is_empty() {
+            let historical_sessions = tokio::task::spawn_blocking(move || {
+                discover_sessions_from_room_log_files(&hist_log_files)
+            })
+            .await
+            .unwrap_or_default();
+            let mut hist_handles = Vec::new();
+            for (vendor, sid) in historical_sessions {
+                if !cleaned_sids.insert(sid.clone()) {
+                    continue;
+                }
+                let runner_cleanup = self.inner.runners[&vendor].clone();
+                hist_handles.push(tokio::task::spawn_blocking(move || {
+                    runner_cleanup.cleanup_session(&sid, None)
+                }));
+            }
+            for h in hist_handles {
+                if let Ok(res) = h.await {
+                    cleanups.push(res);
+                }
+            }
+        }
+        let cfg_claude_ws = cfg.clone();
+        let rid_claude_ws = room_id.to_string();
+        if let Ok(ws_cleanup) = tokio::task::spawn_blocking(move || {
+            cleanup_parley_room_workspace_claude_artifacts(&cfg_claude_ws, &rid_claude_ws)
+        })
+        .await
+        {
+            if !ws_cleanup.removed.is_empty() || !ws_cleanup.errors.is_empty() {
+                cleanups.push(ws_cleanup);
+            }
+        }
+
         let deleted = self.inner.storage.delete_room(room_id)?;
         del_guard.disarm();
         {
@@ -4347,7 +4395,7 @@ impl ParleyEngine {
                 .remove(room_id);
         }
         let _ = std::fs::remove_dir_all(cfg.rooms_dir().join(room_id));
-        let _ = std::fs::remove_dir_all(cfg.room_data_dir(room_id));
+        let _ = std::fs::remove_dir_all(&room_data_dir);
         let _ = std::fs::remove_dir_all(cfg.spills_dir().join(room_id));
         let pruned_events = self
             .inner
@@ -4365,7 +4413,7 @@ impl ParleyEngine {
         Ok(RoomDeleteResult {
             room_id: room_id.to_string(),
             deleted,
-            cleanups: reset.cleanups,
+            cleanups,
             deleted_branches,
             pruned_events,
         })
@@ -4630,8 +4678,10 @@ impl ParleyEngine {
         // Reset every member whose warm native session had seen (or authored) any deleted message
         // and AWAIT full native session cleanup on disk (Claude .jsonl + Antigravity .db/brain/lock)
         // before returning so deleted room transcripts never linger inside vendor CLIs.
+        let mut already_cleaned_sids: HashSet<String> = HashSet::new();
         let mut cleanup_handles = Vec::new();
         for (vendor, old_sid, old_cwd) in stale_members {
+            already_cleaned_sids.insert(old_sid.clone());
             self.inner
                 .storage
                 .clear_room_member_session(&room_id, vendor)?;
@@ -4660,6 +4710,50 @@ impl ParleyEngine {
         // Clean up per-message disk artifacts strictly inside `room_data_dir`.
         let cfg = self.config_snapshot();
         let room_data_dir = cfg.room_data_dir(&room_id);
+
+        // Before unlinking the deleted messages' `msg_<id>_<vendor>.jsonl` logs, sweep any
+        // historical/orphaned native sessions (and Agy child subagents) referenced inside them
+        // that are not currently active on a surviving unaffected room member.
+        if room_data_dir.is_dir() {
+            let surviving_active_sids: HashSet<String> = self
+                .inner
+                .storage
+                .list_room_members(&room_id)?
+                .into_iter()
+                .filter(|m| !m.native_session_id.trim().is_empty())
+                .map(|m| m.native_session_id.trim().to_string())
+                .collect();
+            let mut deleted_log_files = Vec::new();
+            for m in &targets {
+                let id = m.msg_id;
+                for v in Vendor::ALL {
+                    let p = room_data_dir.join(format!("msg_{id}_{}.jsonl", v.as_str()));
+                    if p.is_file() {
+                        deleted_log_files.push((v, p));
+                    }
+                }
+            }
+            if !deleted_log_files.is_empty() {
+                let extra_sessions = tokio::task::spawn_blocking(move || {
+                    discover_sessions_from_room_log_files(&deleted_log_files)
+                })
+                .await
+                .unwrap_or_default();
+                let mut extra_handles = Vec::new();
+                for (vendor, sid) in extra_sessions {
+                    if surviving_active_sids.contains(&sid) || !already_cleaned_sids.insert(sid.clone()) {
+                        continue;
+                    }
+                    let runner_cleanup = self.inner.runners[&vendor].clone();
+                    extra_handles.push(tokio::task::spawn_blocking(move || {
+                        runner_cleanup.cleanup_session(&sid, None)
+                    }));
+                }
+                for h in extra_handles {
+                    let _ = h.await;
+                }
+            }
+        }
         // On rewind (`auto_revert_changes`), stage copies of the withdrawn user message's
         // surviving images into `staging_dir` BEFORE unlinking the room's attachment files.
         let restored_images = if auto_revert_changes && !target_restore_images.is_empty() {
@@ -14877,6 +14971,174 @@ fn validate_managed_worktree_path(
     }
 
     Ok(norm_cand)
+}
+
+/// Collect every `msg_*_<vendor>.jsonl` transcript file directly inside a room's `room_data_dir`.
+fn collect_room_jsonl_files(room_data_dir: &Path) -> Vec<(Vendor, PathBuf)> {
+    let mut out = Vec::new();
+    if !room_data_dir.is_dir() || is_symlink_or_reparse(room_data_dir) {
+        return out;
+    }
+    let Ok(entries) = std::fs::read_dir(room_data_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || is_symlink_or_reparse(&p) {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("msg_") {
+            continue;
+        }
+        let vendor = if name.ends_with("_claude.jsonl") {
+            Some(Vendor::Claude)
+        } else if name.ends_with("_agy.jsonl") {
+            Some(Vendor::Agy)
+        } else if name.ends_with("_codex.jsonl") {
+            Some(Vendor::Codex)
+        } else {
+            None
+        };
+        if let Some(v) = vendor {
+            out.push((v, p));
+        }
+    }
+    out
+}
+
+/// Extract all distinct `(Vendor, session_id)` pairs (including Antigravity subagent child
+/// `conversation_id`s) referenced inside room `msg_*_<vendor>.jsonl` transcript files.
+///
+/// Reads in bounded-memory streaming chunks and skips giant >512 KiB lines (e.g. embedded base64
+/// image blobs) because session/conversation IDs always appear in compact `init`, `step_update`,
+/// `thread.started`, or `result` lines.
+fn discover_sessions_from_room_log_files(files: &[(Vendor, PathBuf)]) -> Vec<(Vendor, String)> {
+    use std::io::BufRead;
+
+    const MAX_LINE_BYTES: usize = 512 * 1024;
+    let mut seen: HashSet<(Vendor, String)> = HashSet::new();
+    let mut out: Vec<(Vendor, String)> = Vec::new();
+    let mut push_sid = |vendor: Vendor, raw: &str| {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > 128 {
+            return;
+        }
+        if seen.insert((vendor, s.to_string())) {
+            out.push((vendor, s.to_string()));
+        }
+    };
+
+    for (vendor, path) in files {
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if buf.len() > MAX_LINE_BYTES {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let maybe_has_id = match vendor {
+                Vendor::Claude => {
+                    trimmed.contains("\"session_id\"") || trimmed.contains("\"sessionId\"")
+                }
+                Vendor::Agy => {
+                    trimmed.contains("\"conversation_id\"") || trimmed.contains("\"subagent_info\"")
+                }
+                Vendor::Codex => {
+                    trimmed.contains("\"thread_id\"") || trimmed.contains("\"session_id\"")
+                }
+            };
+            if !maybe_has_id {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            match vendor {
+                Vendor::Claude => {
+                    if let Some(sid) = obj
+                        .get("session_id")
+                        .or_else(|| obj.get("sessionId"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        push_sid(Vendor::Claude, sid);
+                    }
+                }
+                Vendor::Agy => {
+                    if let Some(cid) = obj
+                        .get("conversation_id")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        push_sid(Vendor::Agy, cid);
+                    }
+                    if let Some(su) = obj
+                        .get("step_update")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        if let Some(cid) = su
+                            .get("conversation_id")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            push_sid(Vendor::Agy, cid);
+                        }
+                        if let Some(subs) = su
+                            .get("subagent_info")
+                            .and_then(|si| si.get("subagents"))
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for sub in subs {
+                                if let Some(cid) = sub
+                                    .get("conversation_id")
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    push_sid(Vendor::Agy, cid);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(res) = obj.get("result").and_then(serde_json::Value::as_object) {
+                        if let Some(cid) = res
+                            .get("conversation_id")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            push_sid(Vendor::Agy, cid);
+                        }
+                    }
+                }
+                Vendor::Codex => {
+                    if let Some(sid) = obj
+                        .get("thread_id")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        push_sid(Vendor::Codex, sid);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

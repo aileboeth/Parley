@@ -699,6 +699,33 @@ pub fn write_claude_quota_cache(parley_home: &Path, cache: &ClaudeQuotaCache) ->
     write_claude_quota_cache_for_mode(parley_home, false, cache)
 }
 
+/// Remove a deleted Claude session's `session_costs` entry from the mode-scoped quota cache
+/// without disturbing `five_hour` / `seven_day` quota windows or other sessions.
+pub fn remove_claude_quota_cache_session_cost(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    session_id: &str,
+) -> Result<bool> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(false);
+    }
+    let _guard = claude_quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
+    let Some(mut existing) = read_claude_quota_cache_for_mode_unlocked(parley_home, isolate_claude_home)
+    else {
+        return Ok(false);
+    };
+    if existing.session_costs.remove(sid).is_none() {
+        return Ok(false);
+    }
+    let serialized = serde_json::to_string_pretty(&existing)?;
+    atomic_write_file(&path, format!("{serialized}\n").as_bytes())?;
+    Ok(true)
+}
+
 fn build_observation_cache(obs: QuotaObservation, source: &str) -> Option<ClaudeQuotaCache> {
     if !obs.five_hour_end.is_finite() {
         return None;

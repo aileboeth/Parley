@@ -11,11 +11,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::codex_sync::{prepare_codex_shadow_home, resolve_source_codex_home};
-use crate::config::{normalize_path, ParleyConfig};
+use crate::config::{normalize_path, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
-use crate::runners::claude::{ensure_loopback_no_proxy, sanitize_claude_env};
+use crate::runners::claude::{
+    ensure_loopback_no_proxy, is_symlink_or_reparse, sanitize_claude_env,
+};
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
     resolve_turn_timeouts, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
@@ -821,91 +823,159 @@ impl VendorRunner for CodexRunner {
                 stderr: String::new(),
             };
         }
-        let Some(exe) = self.binary() else {
-            return CleanupResult {
-                cleaned: false,
-                reason: "codex binary not found".to_string(),
-                session_id: sid.to_string(),
-                removed: Vec::new(),
-                errors: Vec::new(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-            };
-        };
-
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        sanitize_claude_env(&mut env);
-        ensure_loopback_no_proxy(&mut env);
-
         let cfg = self.cfg();
-        if should_use_codex_shadow_home(&cfg, None) {
-            env.retain(|k, _| !k.eq_ignore_ascii_case("CODEX_HOME"));
-            env.insert(
-                "CODEX_HOME".to_string(),
-                cfg.codex_home().to_string_lossy().to_string(),
-            );
+        let mut cli_ok = false;
+        let mut exit_code = None;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut reason = String::new();
+
+        if let Some(exe) = self.binary() {
+            let mut env: HashMap<String, String> = std::env::vars().collect();
+            sanitize_claude_env(&mut env);
+            ensure_loopback_no_proxy(&mut env);
+
+            if should_use_codex_shadow_home(&cfg, None) {
+                env.retain(|k, _| !k.eq_ignore_ascii_case("CODEX_HOME"));
+                env.insert(
+                    "CODEX_HOME".to_string(),
+                    cfg.codex_home().to_string_lossy().to_string(),
+                );
+            }
+
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            match run_process_in_job(RunProcessOptions {
+                cmd: ProcessCommand::Argv(vec![
+                    exe,
+                    "delete".to_string(),
+                    "--force".to_string(),
+                    "--".to_string(),
+                    sid.to_string(),
+                ]),
+                cwd: &cwd,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            }) {
+                Ok(res) if res.timed_out => {
+                    exit_code = Some(res.exit_code);
+                    reason = "codex delete timed out after 15s".to_string();
+                    stdout = res
+                        .stdout_lines
+                        .join("\n")
+                        .trim()
+                        .chars()
+                        .take(300)
+                        .collect();
+                    stderr = res.stderr_text.trim().chars().take(300).collect();
+                }
+                Ok(res) => {
+                    exit_code = Some(res.exit_code);
+                    cli_ok = res.exit_code == 0;
+                    stdout = res
+                        .stdout_lines
+                        .join("\n")
+                        .trim()
+                        .chars()
+                        .take(300)
+                        .collect();
+                    stderr = res.stderr_text.trim().chars().take(300).collect();
+                }
+                Err(e) => {
+                    reason = e.to_string();
+                }
+            }
+        } else {
+            reason = "codex binary not found".to_string();
         }
 
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        match run_process_in_job(RunProcessOptions {
-            cmd: ProcessCommand::Argv(vec![
-                exe,
-                "delete".to_string(),
-                "--force".to_string(),
-                "--".to_string(),
-                sid.to_string(),
-            ]),
-            cwd: &cwd,
-            env: &env,
-            stdin_text: None,
-            timeout_sec: 15.0,
-            log_path: None,
-            cancel: None,
-            on_stdout_line: None,
-        }) {
-            Ok(res) if res.timed_out => CleanupResult {
-                cleaned: false,
-                reason: "codex delete timed out after 15s".to_string(),
-                session_id: sid.to_string(),
-                removed: Vec::new(),
-                errors: vec!["codex delete timed out after 15s".to_string()],
-                exit_code: Some(res.exit_code),
-                stdout: res
-                    .stdout_lines
-                    .join("\n")
-                    .trim()
-                    .chars()
-                    .take(300)
-                    .collect(),
-                stderr: res.stderr_text.trim().chars().take(300).collect(),
-            },
-            Ok(res) => CleanupResult {
-                cleaned: res.exit_code == 0,
-                reason: String::new(),
-                session_id: sid.to_string(),
-                removed: Vec::new(),
-                errors: Vec::new(),
-                exit_code: Some(res.exit_code),
-                stdout: res
-                    .stdout_lines
-                    .join("\n")
-                    .trim()
-                    .chars()
-                    .take(300)
-                    .collect(),
-                stderr: res.stderr_text.trim().chars().take(300).collect(),
-            },
-            Err(e) => CleanupResult {
-                cleaned: false,
-                reason: e.to_string(),
-                session_id: sid.to_string(),
-                removed: Vec::new(),
-                errors: vec![e.to_string()],
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
+        // Sweep any leftover rollout `.jsonl` files matching `sid` under active & shadow
+        // `CODEX_HOME/sessions/` so deleted room transcripts never linger on disk even when
+        // `codex delete` is unavailable or returns non-zero.
+        let (removed, errors) = cleanup_codex_leftover_rollouts(&cfg, sid);
+        let cleaned = (cli_ok || !removed.is_empty()) && errors.is_empty();
+        CleanupResult {
+            cleaned,
+            reason: if cleaned { String::new() } else { reason },
+            session_id: sid.to_string(),
+            removed,
+            errors,
+            exit_code,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+pub fn cleanup_codex_leftover_rollouts(cfg: &ParleyConfig, sid: &str) -> (Vec<String>, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    if sid.len() < 8 || !is_safe_codex_session_id(sid) {
+        return (removed, errors);
+    }
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let shadow = normalize_path(&cfg.codex_home());
+    if let Some(src) = resolve_source_codex_home(&shadow) {
+        let norm = normalize_path(&src);
+        if norm.is_dir() && !is_symlink_or_reparse(&norm) {
+            homes.push(norm);
+        }
+    }
+    if shadow.is_dir() && !is_symlink_or_reparse(&shadow) && !homes.iter().any(|h| h == &shadow) {
+        homes.push(shadow);
+    }
+
+    for home in homes {
+        let sessions = home.join("sessions");
+        if !sessions.is_dir() || is_symlink_or_reparse(&sessions) {
+            continue;
+        }
+        sweep_codex_session_dir(&home, &sessions, sid, 0, &mut removed, &mut errors);
+    }
+    (removed, errors)
+}
+
+fn sweep_codex_session_dir(
+    home: &Path,
+    dir: &Path,
+    sid: &str,
+    depth: usize,
+    removed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    if depth > 5 || is_symlink_or_reparse(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_symlink_or_reparse(&p) {
+            continue;
+        }
+        let norm_p = normalize_path(&p);
+        if !norm_p.starts_with(home) {
+            continue;
+        }
+        if norm_p.is_dir() {
+            sweep_codex_session_dir(home, &norm_p, sid, depth + 1, removed, errors);
+        } else if norm_p.is_file() {
+            if let Some(name) = norm_p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".jsonl") && name.contains(sid) {
+                    match std::fs::remove_file(&norm_p) {
+                        Ok(()) => {
+                            if let Ok(rel) = norm_p.strip_prefix(home) {
+                                removed.push(to_posix_string(rel));
+                            }
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", norm_p.display())),
+                    }
+                }
+            }
         }
     }
 }

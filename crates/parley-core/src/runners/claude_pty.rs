@@ -1926,6 +1926,63 @@ fn is_survey_prompt_text(lower: &str) -> bool {
         || (lower.contains("1: bad") && (lower.contains("2: fine") || lower.contains("0: dismiss")))
 }
 
+/// Detect Claude Code's stale/large-session `--resume` confirmation menu
+/// (`> 1. Resume` / `2. Start a new conversation` / `enter to confirm · esc to resume`)
+/// so interactive `--resume` startup automatically selects Resume instead of failing as an
+/// unknown blocking dialog.
+///
+/// Strictly refuses workspace-trust, bypass-permissions, `--add-dir`, auth, and survey modals.
+/// Prefers `\r` when the cursor is visibly on `1. Resume` (harmless no-op if the prompt just
+/// dismissed into an empty idle input box), falling back to `\x1b` only when `esc to resume`
+/// is shown and option 1 is not visibly highlighted.
+pub fn detect_auto_resume_confirmation_dialog(screen_lines: &[String]) -> Option<&'static [u8]> {
+    let bottom = bottom_non_empty_rows(screen_lines, PTY_BOTTOM_WINDOW_ROWS);
+    if has_active_pty_status_bar(&bottom) {
+        return None;
+    }
+
+    let dialog_rows = bottom_non_empty_rows(screen_lines, 12);
+    if dialog_rows.is_empty() {
+        return None;
+    }
+    let lower = dialog_rows.join("\n").to_ascii_lowercase();
+    if is_survey_prompt_text(&lower)
+        || lower.contains("yes, i trust this folder")
+        || lower.contains("do you trust the files in this folder")
+        || lower.contains("quick safety check: is this a project you created")
+        || lower.contains("yes, i accept")
+        || lower.contains("bypass permissions mode")
+        || lower.contains("adding a new directory")
+        || lower.contains("select login method")
+        || lower.contains("not logged in")
+        || lower.contains("please run /login")
+        || lower.contains("sign in to claude")
+    {
+        return None;
+    }
+
+    if !lower.contains("start a new conversation") {
+        return None;
+    }
+    let has_resume_option = lower.contains("1. resume");
+    let has_esc_resume = lower.contains("esc to resume");
+    if !has_resume_option && !has_esc_resume {
+        return None;
+    }
+
+    let cursor_on_resume = dialog_rows.iter().any(|l| {
+        let lt = l.trim().to_ascii_lowercase();
+        lt.starts_with("> 1. resume") || lt.starts_with("❯ 1. resume")
+    });
+    if cursor_on_resume {
+        return Some(b"\r");
+    }
+    if has_esc_resume {
+        return Some(b"\x1b");
+    }
+    None
+}
+
 /// Detect unexpected interactive confirmation, auth, rate-limit, or modal/survey/menu dialogs
 /// that would otherwise hang PTY startup or swallow prompt input as menu selections.
 ///
@@ -6817,7 +6874,9 @@ impl ClaudePtyPool {
         };
 
         // Wait for interactive prompt readiness before registering in pool.
-        if let Some(startup_fail) = self.wait_for_startup_ready(&sess, req, turn_started) {
+        if let Some(startup_fail) =
+            self.wait_for_startup_ready(&sess, req, launch_as_resume, turn_started)
+        {
             sess.force_terminate();
             return Ok(Err(startup_fail));
         }
@@ -7369,6 +7428,7 @@ impl ClaudePtyPool {
         &self,
         session: &LivePtySession,
         req: &TurnRequest,
+        launch_as_resume: bool,
         turn_started: Instant,
     ) -> Option<TurnResult> {
         let mut deadline = Instant::now() + self.inner.options.startup_timeout;
@@ -7380,6 +7440,8 @@ impl ClaudePtyPool {
         }
         let extra_marker = self.inner.options.extra_ready_marker.as_deref();
         let mut ready_seen_at: Option<Instant> = None;
+        let mut resume_confirm_attempts: u32 = 0;
+        let mut last_resume_confirm_at: Option<Instant> = None;
 
         while Instant::now() < deadline {
             if req
@@ -7399,6 +7461,33 @@ impl ClaudePtyPool {
             }
 
             let lines = session.screen_lines();
+
+            // On `--resume`, Claude Code 2.1.348+ may show a stale/large-session confirmation
+            // picker (`> 1. Resume` / `2. Start a new conversation` / `esc to resume`).
+            // Automatically choose Resume up to 3 times before falling through to blocking-dialog
+            // failure so the room preserves session continuity cleanly.
+            if launch_as_resume {
+                if let Some(confirm_bytes) = detect_auto_resume_confirmation_dialog(&lines) {
+                    if resume_confirm_attempts < 3 {
+                        let ready_to_send = last_resume_confirm_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(600));
+                        if ready_to_send {
+                            let _ = session.write_atomic(confirm_bytes);
+                            resume_confirm_attempts += 1;
+                            last_resume_confirm_at = Some(Instant::now());
+                            ready_seen_at = None;
+                            if !req.ephemeral_session {
+                                let min_deadline = Instant::now() + Duration::from_secs(10);
+                                if min_deadline > deadline {
+                                    deadline = min_deadline;
+                                }
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(60));
+                        continue;
+                    }
+                }
+            }
 
             // Always check blocking confirmation dialogs BEFORE ready markers (dialogs also draw `❯`).
             if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&lines) {
@@ -8726,5 +8815,88 @@ mod tests {
 
         // Stale cache gated out by `select_headless_cache_quota_backfill` -> `None` clears brake!
         assert_eq!(merge_turn_quota(Some(pre), None, None), None);
+    }
+
+    #[test]
+    fn detect_auto_resume_confirmation_dialog_handles_claude_2_1_348_resume_picker_safely() {
+        // 1. Exact live Claude Code 2.1.348 stale/large-session resume dialog: cursor on `1. Resume`.
+        let live_screen = vec![
+            "Resume this conversation?".to_string(),
+            "> 1. Resume".to_string(),
+            "  2. Start a new conversation".to_string(),
+            "  Claude can look this one up if you refer to it later".to_string(),
+            "enter to confirm · esc to resume".to_string(),
+        ];
+        assert_eq!(
+            detect_auto_resume_confirmation_dialog(&live_screen),
+            Some(&b"\r"[..])
+        );
+
+        // 2. Same dialog with Unicode cursor `❯ 1. Resume`.
+        let unicode_cursor = vec![
+            "❯ 1. Resume".to_string(),
+            "  2. Start a new conversation".to_string(),
+            "enter to confirm · esc to resume".to_string(),
+        ];
+        assert_eq!(
+            detect_auto_resume_confirmation_dialog(&unicode_cursor),
+            Some(&b"\r"[..])
+        );
+
+        // 3. Cursor NOT on option 1, but `esc to resume` present -> MUST send Esc, NEVER Enter!
+        let cursor_on_two_with_esc = vec![
+            "  1. Resume".to_string(),
+            "❯ 2. Start a new conversation".to_string(),
+            "enter to confirm · esc to resume".to_string(),
+        ];
+        assert_eq!(
+            detect_auto_resume_confirmation_dialog(&cursor_on_two_with_esc),
+            Some(&b"\x1b"[..])
+        );
+
+        // 4. Cursor on option 2 WITHOUT `esc to resume` -> refuse (never confirm new conversation).
+        let cursor_on_two_no_esc = vec![
+            "  1. Resume".to_string(),
+            "❯ 2. Start a new conversation".to_string(),
+            "enter to confirm · esc to cancel".to_string(),
+        ];
+        assert_eq!(
+            detect_auto_resume_confirmation_dialog(&cursor_on_two_no_esc),
+            None
+        );
+
+        // 5. Active status bar present -> prose quoting the dialog MUST NOT trigger.
+        let active_prose = vec![
+            "> 1. Resume".to_string(),
+            "  2. Start a new conversation".to_string(),
+            "enter to confirm · esc to resume".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "❯ ".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ];
+        assert_eq!(detect_auto_resume_confirmation_dialog(&active_prose), None);
+
+        // 6. Security/trust/add-dir/login/survey dialogs MUST NEVER be auto-confirmed.
+        for forbidden in [
+            vec![
+                "Yes, I trust this folder".to_string(),
+                "> 1. Resume".to_string(),
+                "2. Start a new conversation".to_string(),
+                "enter to confirm · esc to resume".to_string(),
+            ],
+            vec![
+                "Adding a new directory".to_string(),
+                "> 1. Yes, add directory".to_string(),
+                "enter to confirm · esc to exit".to_string(),
+            ],
+            vec![
+                "Select login method".to_string(),
+                "> 1. Resume".to_string(),
+                "2. Start a new conversation".to_string(),
+            ],
+        ] {
+            assert_eq!(detect_auto_resume_confirmation_dialog(&forbidden), None);
+        }
     }
 }

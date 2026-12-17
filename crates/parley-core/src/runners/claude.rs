@@ -24,7 +24,7 @@ use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{ClaudeWritePermission, CleanupResult, Vendor, VendorDiagnostic};
 use crate::runners::claude_pty::{
-    cleanup_pty_session_artifacts, ClaudePtyPool, ClaudePtyPoolOptions,
+    cleanup_pty_session_artifacts, encode_claude_project_slug, ClaudePtyPool, ClaudePtyPoolOptions,
 };
 pub use crate::runners::claude_pty::ClaudePtySnapshot;
 use crate::runners::{
@@ -34,6 +34,7 @@ use crate::runners::{
 };
 use crate::usage::{
     claude_quota_cache_path_for_mode, quota_observation_from_claude_cache_for_mode,
+    remove_claude_quota_cache_session_cost,
 };
 use crate::win_job::{
     run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
@@ -3334,6 +3335,12 @@ impl VendorRunner for ClaudeRunner {
                     targets.push(p);
                 }
             }
+            for debug_name in [format!("{sid}.txt"), sid.to_string()] {
+                let p = home.join("debug").join(debug_name);
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    targets.push(p);
+                }
+            }
             let todos = home.join("todos");
             if todos.is_dir() && !is_symlink_or_reparse(&todos) {
                 if let Ok(entries) = std::fs::read_dir(&todos) {
@@ -3375,6 +3382,26 @@ impl VendorRunner for ClaudeRunner {
                 }
             }
 
+            // Prune `sessions-index.json` across project dirs that reference `sid`, and strip
+            // matching `sessionId` rows + orphaned `paste-cache/<hash>.txt` from `history.jsonl`.
+            if projects.is_dir() && !is_symlink_or_reparse(&projects) {
+                if let Ok(entries) = std::fs::read_dir(&projects) {
+                    for entry in entries.flatten() {
+                        let proj = entry.path();
+                        if proj.is_dir() && !is_symlink_or_reparse(&proj) {
+                            prune_claude_sessions_index(&proj, &home, sid, &mut removed, &mut errors);
+                        }
+                    }
+                }
+            }
+            let _ = prune_claude_history_and_paste_cache(
+                &home,
+                Some(sid),
+                None,
+                &mut removed,
+                &mut errors,
+            );
+
             // Remove now-empty project directory (non-recursive: silently skips non-empty dirs).
             for proj in touched_project_dirs {
                 if !is_symlink_or_reparse(&proj) && normalize_path(&proj).starts_with(&home) {
@@ -3382,6 +3409,10 @@ impl VendorRunner for ClaudeRunner {
                 }
             }
         }
+
+        // Remove stale per-session USD cost entries from Parley's quota caches.
+        let _ = remove_claude_quota_cache_session_cost(&cfg.parley_home, false, sid);
+        let _ = remove_claude_quota_cache_session_cost(&cfg.parley_home, true, sid);
 
         CleanupResult {
             cleaned: errors.is_empty(),
@@ -3405,6 +3436,425 @@ impl VendorRunner for ClaudeRunner {
 
     fn shutdown_nonblocking(&self) {
         self.shutdown_all_pty_nonblocking();
+    }
+}
+
+fn claude_history_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_safe_hex_hash(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_project_compare_key(path_str: &str) -> String {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let norm = normalize_path(Path::new(trimmed));
+    let mut s = to_posix_string(&norm);
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn extract_history_paste_hashes(val: &Value, out: &mut HashSet<String>) {
+    let Some(map) = val.get("pastedContents").and_then(Value::as_object) else {
+        return;
+    };
+    for entry in map.values() {
+        if let Some(h) = entry.get("contentHash").and_then(Value::as_str) {
+            if is_safe_hex_hash(h) {
+                out.insert(h.trim().to_string());
+            }
+        }
+    }
+}
+
+/// Remove entries matching `match_session_id` or `match_project_key` from `<home>/history.jsonl`
+/// and delete any `<home>/paste-cache/<hash>.txt` files referenced exclusively by removed rows.
+/// Returns all valid Claude session UUIDs observed on the removed lines.
+fn prune_claude_history_and_paste_cache(
+    home: &Path,
+    match_session_id: Option<&str>,
+    match_project_key: Option<&str>,
+    removed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) -> Vec<String> {
+    let mut discovered_sids = Vec::new();
+    let history_path = home.join("history.jsonl");
+    if !history_path.is_file() || is_symlink_or_reparse(&history_path) {
+        return discovered_sids;
+    }
+    let norm_hist = normalize_path(&history_path);
+    if !norm_hist.starts_with(home) {
+        return discovered_sids;
+    }
+
+    let _guard = claude_history_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(raw) = std::fs::read_to_string(&norm_hist) else {
+        return discovered_sids;
+    };
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut removed_count = 0usize;
+    let mut kept_hashes: HashSet<String> = HashSet::new();
+    let mut removed_hashes: HashSet<String> = HashSet::new();
+    let mut seen_sids: HashSet<String> = HashSet::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            kept_lines.push(line);
+            continue;
+        };
+        let row_sid = val
+            .get("sessionId")
+            .or_else(|| val.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let row_proj_key = val
+            .get("project")
+            .and_then(Value::as_str)
+            .map(normalize_project_compare_key)
+            .unwrap_or_default();
+
+        let matches_sid = match_session_id.is_some_and(|sid| !sid.is_empty() && row_sid == sid);
+        let matches_proj = match_project_key
+            .is_some_and(|pk| !pk.is_empty() && !row_proj_key.is_empty() && row_proj_key == pk);
+
+        if matches_sid || matches_proj {
+            removed_count += 1;
+            extract_history_paste_hashes(&val, &mut removed_hashes);
+            if !row_sid.is_empty()
+                && session_id_re().is_match(row_sid)
+                && seen_sids.insert(row_sid.to_string())
+            {
+                discovered_sids.push(row_sid.to_string());
+            }
+        } else {
+            extract_history_paste_hashes(&val, &mut kept_hashes);
+            kept_lines.push(line);
+        }
+    }
+
+    if removed_count == 0 {
+        return discovered_sids;
+    }
+
+    let mut rewritten = kept_lines.join("\n");
+    if !rewritten.is_empty() {
+        rewritten.push('\n');
+    }
+    match atomic_write_file(&norm_hist, rewritten.as_bytes()) {
+        Ok(()) => {
+            if let Ok(rel) = norm_hist.strip_prefix(home) {
+                removed.push(format!("{} (-{removed_count})", to_posix_string(rel)));
+            }
+        }
+        Err(e) => {
+            errors.push(format!("{}: {e}", norm_hist.display()));
+            return discovered_sids;
+        }
+    }
+
+    let paste_cache = home.join("paste-cache");
+    if paste_cache.is_dir() && !is_symlink_or_reparse(&paste_cache) {
+        for hash in removed_hashes {
+            if kept_hashes.contains(&hash) {
+                continue;
+            }
+            let p = paste_cache.join(format!("{hash}.txt"));
+            if !p.is_file() || is_symlink_or_reparse(&p) {
+                continue;
+            }
+            let norm_p = normalize_path(&p);
+            if !norm_p.starts_with(home) {
+                continue;
+            }
+            match std::fs::remove_file(&norm_p) {
+                Ok(()) => {
+                    if let Ok(rel) = norm_p.strip_prefix(home) {
+                        removed.push(to_posix_string(rel));
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", norm_p.display())),
+            }
+        }
+    }
+
+    discovered_sids
+}
+
+/// Remove `sid` from `<proj_dir>/sessions-index.json` (`entries` array) when present.
+fn prune_claude_sessions_index(
+    proj_dir: &Path,
+    home: &Path,
+    sid: &str,
+    removed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let idx_path = proj_dir.join("sessions-index.json");
+    if !idx_path.is_file() || is_symlink_or_reparse(&idx_path) {
+        return;
+    }
+    let norm_idx = normalize_path(&idx_path);
+    if !norm_idx.starts_with(home) {
+        return;
+    }
+    let _guard = claude_history_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(raw) = std::fs::read_to_string(&norm_idx) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(entries) = val.get_mut("entries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = entries.len();
+    entries.retain(|e| {
+        e.get("sessionId")
+            .or_else(|| e.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(sid)
+    });
+    if entries.len() == before {
+        return;
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+        match atomic_write_file(&norm_idx, format!("{pretty}\n").as_bytes()) {
+            Ok(()) => {
+                if let Ok(rel) = norm_idx.strip_prefix(home) {
+                    removed.push(to_posix_string(rel));
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", norm_idx.display())),
+        }
+    }
+}
+
+fn collect_claude_homes(cfg: &ParleyConfig) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(active) = resolve_active_claude_dir(&cfg.claude_home(), cfg.isolate_claude_home) {
+        let norm = normalize_path(&active);
+        if norm.is_dir() && !is_symlink_or_reparse(&norm) {
+            homes.push(norm);
+        }
+    }
+    let isolated = normalize_path(&cfg.claude_home());
+    if isolated.is_dir()
+        && !is_symlink_or_reparse(&isolated)
+        && !homes.iter().any(|h| h == &isolated)
+    {
+        homes.push(isolated);
+    }
+    homes
+}
+
+/// Completely delete Claude Code artifacts owned exclusively by a deleted Parley room's
+/// default workspace (`<parley_home>/rooms/<room_id>/workspace`):
+/// - The entire `projects/<encoded-room-workspace>` directory (including `memory/`,
+///   `sessions-index.json`, and any stranded historical `.jsonl` / subagent folders),
+/// - Every matching row in `history.jsonl` and its exclusively-referenced `paste-cache/<hash>.txt`,
+/// - Any auxiliary `file-history`/`session-env`/`tasks`/`debug`/`todos`/PTY hook files and
+///   `session_costs` entries for stranded session UUIDs discovered in that project dir or history.
+///
+/// Strictly scoped to Parley's own default room workspace; NEVER touches external user repos.
+pub fn cleanup_parley_room_workspace_claude_artifacts(
+    cfg: &ParleyConfig,
+    room_id: &str,
+) -> CleanupResult {
+    let rid = room_id.trim();
+    if rid.is_empty()
+        || rid.contains("..")
+        || !rid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return CleanupResult {
+            cleaned: false,
+            reason: format!("Refused: unsafe room_id {rid:?}"),
+            session_id: String::new(),
+            removed: Vec::new(),
+            errors: Vec::new(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
+
+    let default_ws = normalize_path(&cfg.rooms_dir().join(rid).join("workspace"));
+    let expected_slug = encode_claude_project_slug(&default_ws);
+    let room_slug_token = rid.replace('_', "-");
+    if expected_slug.is_empty()
+        || room_slug_token.is_empty()
+        || !expected_slug
+            .to_ascii_lowercase()
+            .contains(&room_slug_token.to_ascii_lowercase())
+    {
+        return CleanupResult {
+            cleaned: true,
+            reason: "skipped: workspace slug safety check".to_string(),
+            session_id: String::new(),
+            removed: Vec::new(),
+            errors: Vec::new(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
+    let ws_key = normalize_project_compare_key(&default_ws.to_string_lossy());
+    let homes = collect_claude_homes(cfg);
+
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    let mut stranded_sids: HashSet<String> = HashSet::new();
+
+    for home in &homes {
+        let projects = home.join("projects");
+        if projects.is_dir() && !is_symlink_or_reparse(&projects) {
+            if let Ok(entries) = std::fs::read_dir(&projects) {
+                for entry in entries.flatten() {
+                    let proj = entry.path();
+                    if !proj.is_dir() || is_symlink_or_reparse(&proj) {
+                        continue;
+                    }
+                    let Some(name) = proj.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let slug_matches = if cfg!(windows) {
+                        name.eq_ignore_ascii_case(&expected_slug)
+                    } else {
+                        name == expected_slug
+                    };
+                    if !slug_matches {
+                        continue;
+                    }
+                    let norm_proj = normalize_path(&proj);
+                    if !norm_proj.starts_with(home) {
+                        continue;
+                    }
+                    // Harvest any stranded UUID session IDs before wiping the project dir.
+                    if let Ok(sub_entries) = std::fs::read_dir(&norm_proj) {
+                        for se in sub_entries.flatten() {
+                            if let Some(fname) = se.file_name().to_str() {
+                                let stem = fname.strip_suffix(".jsonl").unwrap_or(fname);
+                                if session_id_re().is_match(stem) {
+                                    stranded_sids.insert(stem.to_string());
+                                }
+                            }
+                        }
+                    }
+                    match remove_dir_no_symlinks(&norm_proj) {
+                        Ok(()) => {
+                            if let Ok(rel) = norm_proj.strip_prefix(home) {
+                                removed.push(to_posix_string(rel));
+                            }
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", norm_proj.display())),
+                    }
+                }
+            }
+        }
+
+        for sid in prune_claude_history_and_paste_cache(
+            home,
+            None,
+            Some(&ws_key),
+            &mut removed,
+            &mut errors,
+        ) {
+            stranded_sids.insert(sid);
+        }
+    }
+
+    // Clean any auxiliary files, PTY artifacts, and quota cache entries for stranded UUIDs.
+    for sid in &stranded_sids {
+        cleanup_pty_session_artifacts(&cfg.parley_home, sid);
+        let _ = remove_claude_quota_cache_session_cost(&cfg.parley_home, false, sid);
+        let _ = remove_claude_quota_cache_session_cost(&cfg.parley_home, true, sid);
+        for home in &homes {
+            let mut aux_targets: Vec<PathBuf> = Vec::new();
+            for sub in ["file-history", "session-env", "tasks"] {
+                let p = home.join(sub).join(sid);
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    aux_targets.push(p);
+                }
+            }
+            for debug_name in [format!("{sid}.txt"), sid.clone()] {
+                let p = home.join("debug").join(debug_name);
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    aux_targets.push(p);
+                }
+            }
+            let todos = home.join("todos");
+            if todos.is_dir() && !is_symlink_or_reparse(&todos) {
+                if let Ok(entries) = std::fs::read_dir(&todos) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            if name == sid.as_str()
+                                || name.starts_with(&format!("{sid}-"))
+                                || name.starts_with(&format!("{sid}."))
+                            {
+                                aux_targets.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            for p in aux_targets {
+                if is_symlink_or_reparse(&p) {
+                    continue;
+                }
+                let norm_p = normalize_path(&p);
+                if !norm_p.starts_with(home) {
+                    continue;
+                }
+                let res = if norm_p.is_dir() {
+                    remove_dir_no_symlinks(&norm_p)
+                } else {
+                    std::fs::remove_file(&norm_p)
+                };
+                match res {
+                    Ok(()) => {
+                        if let Ok(rel) = norm_p.strip_prefix(home) {
+                            removed.push(to_posix_string(rel));
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", norm_p.display())),
+                }
+            }
+        }
+    }
+
+    CleanupResult {
+        cleaned: errors.is_empty(),
+        reason: String::new(),
+        session_id: format!("room:{rid}"),
+        removed,
+        errors,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
     }
 }
 
