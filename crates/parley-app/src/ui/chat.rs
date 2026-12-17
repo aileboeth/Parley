@@ -2293,10 +2293,16 @@ impl Workbench {
                         .into_any_element();
                 }
                 if att.kind == "arbiter_decision" {
+                    let arbiter_choices = m.choices();
+                    let capsule_md = if arbiter_choices.is_some() {
+                        super::choices::extract_choices_from_markdown(&rec.content_md, false).0
+                    } else {
+                        rec.content_md.clone()
+                    };
                     let (capsule_text, full_tip, is_stop_loss) =
-                        format_arbiter_capsule(&att.summary, &rec.content_md, l);
+                        format_arbiter_capsule(&att.summary, &capsule_md, l);
                     let is_write_upgrade =
-                        !is_stop_loss && is_write_upgrade_capsule(&att.summary, &rec.content_md);
+                        !is_stop_loss && is_write_upgrade_capsule(&att.summary, &capsule_md);
                     let (bg, line, fg) = if is_stop_loss {
                         (theme::p().AMBER_TINT, theme::p().AMBER_LINE, theme::p().AMBER_INK)
                     } else if is_write_upgrade {
@@ -2304,31 +2310,51 @@ impl Workbench {
                     } else {
                         (theme::p().SUBTLE, theme::p().BORDER_SOFT, theme::p().MUTED)
                     };
+                    let capsule = div()
+                        .id(("arbiter-capsule", id as usize))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .max_w(px(660.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(theme::p().R_CONTROL + 4.))
+                        .bg(c(bg))
+                        .border_1()
+                        .border_color(c(line))
+                        .text_size(px(theme::p().TEXT_XS))
+                        .text_color(c(fg))
+                        .tooltip(tip(full_tip))
+                        .child(icon("brain", 12., fg))
+                        .child(div().min_w(px(0.)).truncate().child(capsule_text));
+                    if let Some(ext) = arbiter_choices.as_ref() {
+                        return div()
+                            .id(("msg", id as usize))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .py(px(6.))
+                            .child(capsule)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(660.))
+                                    .child(self.render_choice_card(
+                                        id,
+                                        super::choices::ChoiceCardOwner::Arbiter,
+                                        ext,
+                                        cx,
+                                    )),
+                            )
+                            .into_any_element();
+                    }
                     return div()
                         .id(("msg", id as usize))
                         .flex()
                         .items_center()
                         .justify_center()
                         .py(px(6.))
-                        .child(
-                            div()
-                                .id(("arbiter-capsule", id as usize))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .max_w(px(660.))
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(theme::p().R_CONTROL + 4.))
-                                .bg(c(bg))
-                                .border_1()
-                                .border_color(c(line))
-                                .text_size(px(theme::p().TEXT_XS))
-                                .text_color(c(fg))
-                                .tooltip(tip(full_tip))
-                                .child(icon("brain", 12., fg))
-                                .child(div().min_w(px(0.)).truncate().child(capsule_text)),
-                        )
+                        .child(capsule)
                         .into_any_element();
                 }
                 if att.kind == "fork_summary" {
@@ -2818,7 +2844,12 @@ impl Workbench {
                 );
             }
             if let (Some(v), Some(ext)) = (vendor, choice_extract.as_ref()) {
-                body = body.child(self.render_choice_card(id, v, ext, cx));
+                body = body.child(self.render_choice_card(
+                    id,
+                    super::choices::ChoiceCardOwner::Vendor(v),
+                    ext,
+                    cx,
+                ));
             }
         } else if !active && rec.status == RoomMessageStatus::Done && vendor.is_some() && rec.attachment.is_none() {
             body = body.child(div().mt(px(3.)).text_color(c(theme::p().FAINT)).child(l.t("（没有文字回复）", "(no text reply)")));
@@ -3350,7 +3381,7 @@ impl Workbench {
             if let (Some(v), Some(_)) = (vendor, choice_extract.as_ref()) {
                 col = col.child(self.render_choice_card(
                     id,
-                    v,
+                    super::choices::ChoiceCardOwner::Vendor(v),
                     &super::choices::ChoiceExtract::Streaming,
                     cx,
                 ));
@@ -4612,6 +4643,11 @@ impl Workbench {
         let copied_path = self.is_copied(&copy_path_key);
         let copied_body = self.is_copied(&copy_body_key);
 
+        let display_spec = spec
+            .strip_prefix("file:///")
+            .or_else(|| spec.strip_prefix("file://"))
+            .unwrap_or(&spec)
+            .to_string();
         let (title_path, abs_path, range_label, copy_body_text, body_el): (
             String,
             Option<String>,
@@ -4620,7 +4656,7 @@ impl Workbench {
             AnyElement,
         ) = match &fd.preview {
             Load::Loading => (
-                spec.clone(),
+                display_spec.clone(),
                 None,
                 None,
                 None,
@@ -4631,7 +4667,7 @@ impl Workbench {
                     .into_any_element(),
             ),
             Load::Failed(e) => (
-                spec.clone(),
+                display_spec,
                 None,
                 None,
                 None,

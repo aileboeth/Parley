@@ -2775,6 +2775,9 @@ pub(crate) struct JsonlTurnAccumulator {
     pub compact_post_tokens: Option<u64>,
     pub fatal_error: Option<(String, SessionErrorKind)>,
     pub fatal_error_at: Option<Instant>,
+    /// Deduplication keys for `<task-notification>` records (Claude emits the same notification
+    /// across `queue-operation` enqueue/dequeue and synthetic `user` lines).
+    pub seen_task_notifications: HashSet<String>,
 }
 
 impl JsonlTurnAccumulator {
@@ -3226,7 +3229,12 @@ impl JsonlTurnAccumulator {
                 let trimmed_user_text = user_text.trim();
                 let is_task_notification = trimmed_user_text.contains("<task-notification>");
                 if is_task_notification {
-                    emit_task_notification_step(&effective_sid, trimmed_user_text, &mut emit);
+                    emit_task_notification_step(
+                        &effective_sid,
+                        trimmed_user_text,
+                        &mut self.seen_task_notifications,
+                        &mut emit,
+                    );
                 }
                 let is_synthetic_user_text = trimmed_user_text.is_empty()
                     || trimmed_user_text.starts_with("[Request interrupted by user")
@@ -3255,7 +3263,12 @@ impl JsonlTurnAccumulator {
                         .or_else(|| obj.get("text"))
                         .and_then(Value::as_str)
                         .unwrap_or(s);
-                    emit_task_notification_step(&effective_sid, text, &mut emit);
+                    emit_task_notification_step(
+                        &effective_sid,
+                        text,
+                        &mut self.seen_task_notifications,
+                        &mut emit,
+                    );
                 }
             }
             Some("cost-state") => {
@@ -3612,36 +3625,60 @@ fn emit_subagent_progress_step<F>(
     }
 }
 
-fn emit_task_notification_step<F>(effective_sid: &str, text: &str, emit: &mut F)
-where
+fn extract_xml_tag_value<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)?;
+    let after = &text[start + open.len()..];
+    after
+        .find(&close)
+        .map(|end| after[..end].trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn emit_task_notification_step<F>(
+    effective_sid: &str,
+    text: &str,
+    seen: &mut HashSet<String>,
+    emit: &mut F,
+) where
     F: FnMut(&str, bool, bool),
 {
-    let summary = if let Some(start) = text.find("<summary>") {
-        let after = &text[start + "<summary>".len()..];
-        after
-            .find("</summary>")
-            .map(|end| after[..end].trim())
-            .filter(|s| !s.is_empty())
+    let task_id = extract_xml_tag_value(text, "task-id");
+    let summary = extract_xml_tag_value(text, "summary");
+    let status = extract_xml_tag_value(text, "status");
+
+    let dedup_key = if let Some(tid) = task_id {
+        format!("id:{tid}:{}", status.unwrap_or(""))
     } else {
-        None
+        format!("sum:{}:{}", summary.unwrap_or(""), status.unwrap_or(""))
     };
-    let status = if let Some(start) = text.find("<status>") {
-        let after = &text[start + "<status>".len()..];
-        after
-            .find("</status>")
-            .map(|end| after[..end].trim())
-            .filter(|s| !s.is_empty())
+    if !seen.insert(dedup_key) {
+        return;
+    }
+
+    let is_bg_command = summary
+        .map(|s| s.to_ascii_lowercase().starts_with("background command"))
+        .unwrap_or(false);
+    let label = if is_bg_command {
+        "Background command finished"
     } else {
-        None
+        "Subagent finished"
     };
     let detail = match (summary, status) {
         (Some(sum), Some(st)) => format!("{sum} ({st})"),
         (Some(sum), None) => sum.to_string(),
         (None, Some(st)) => format!("Task {st}"),
-        (None, None) => "Background subagent finished".to_string(),
+        (None, None) => {
+            if is_bg_command {
+                "Background command finished".to_string()
+            } else {
+                "Background subagent finished".to_string()
+            }
+        }
     };
     let truncated: String = detail.chars().take(220).collect();
-    emit_subagent_progress_step(effective_sid, "info", "Subagent finished", &truncated, emit);
+    emit_subagent_progress_step(effective_sid, "info", label, &truncated, emit);
 }
 
 fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -8898,5 +8935,57 @@ mod tests {
         ] {
             assert_eq!(detect_auto_resume_confirmation_dialog(&forbidden), None);
         }
+    }
+
+    #[test]
+    fn task_notification_dedups_across_queue_and_user_and_labels_bg_command() {
+        let mut acc = JsonlTurnAccumulator::default();
+        let mut emitted: Vec<Value> = Vec::new();
+        let bg_xml = "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Background command \"Run screenshot autotest\" completed (exit code 0)</summary>\n</task-notification>";
+        let q_enq = json!({"type": "queue-operation", "operation": "enqueue", "content": bg_xml}).to_string();
+        let q_deq = json!({"type": "queue-operation", "operation": "dequeue", "content": bg_xml}).to_string();
+        let user_notif = json!({"type": "user", "message": {"role": "user", "content": bg_xml}}).to_string();
+
+        {
+            let mut capture = |line: &str, _log: bool, _stdout: bool| {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    emitted.push(v);
+                }
+            };
+            acc.process_line(&q_enq, "sid-notif", &mut capture);
+            acc.process_line(&q_deq, "sid-notif", &mut capture);
+            acc.process_line(&user_notif, "sid-notif", &mut capture);
+        }
+
+        let steps: Vec<&Value> = emitted
+            .iter()
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("parley_subagent_step"))
+            .collect();
+        assert_eq!(steps.len(), 1, "duplicate task-notifications must be deduplicated");
+        assert_eq!(
+            steps[0].get("label").and_then(Value::as_str),
+            Some("Background command finished")
+        );
+
+        let sub_xml = "<task-notification>\n<task-id>sub-2</task-id>\n<status>completed</status>\n<summary>Agent \"Inspect code\" completed</summary>\n</task-notification>";
+        let sub_line = json!({"type": "user", "message": {"role": "user", "content": sub_xml}}).to_string();
+        {
+            let mut capture = |line: &str, _log: bool, _stdout: bool| {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    emitted.push(v);
+                }
+            };
+            acc.process_line(&sub_line, "sid-notif", &mut capture);
+        }
+
+        let steps2: Vec<&Value> = emitted
+            .iter()
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("parley_subagent_step"))
+            .collect();
+        assert_eq!(steps2.len(), 2);
+        assert_eq!(
+            steps2[1].get("label").and_then(Value::as_str),
+            Some("Subagent finished")
+        );
     }
 }

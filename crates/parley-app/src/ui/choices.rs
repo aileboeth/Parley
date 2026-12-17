@@ -32,6 +32,28 @@ pub struct ChoiceQuestion {
     pub options: Vec<ChoiceOption>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChoiceCardOwner {
+    Vendor(Vendor),
+    Arbiter,
+}
+
+impl ChoiceCardOwner {
+    fn display_name(self, l: Lang) -> &'static str {
+        match self {
+            ChoiceCardOwner::Vendor(v) => format::member_name(v),
+            ChoiceCardOwner::Arbiter => l.t("裁判", "Arbiter"),
+        }
+    }
+
+    fn vendor(self) -> Option<Vendor> {
+        match self {
+            ChoiceCardOwner::Vendor(v) => Some(v),
+            ChoiceCardOwner::Arbiter => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedChoiceBlock {
     pub questions: Vec<ChoiceQuestion>,
@@ -348,7 +370,7 @@ impl Workbench {
     }
 
     /// Pending unanswered choice cards in the latest round of the active room.
-    pub(crate) fn pending_choice_cards(&self) -> Vec<(i64, Vendor, ParsedChoiceBlock)> {
+    pub(crate) fn pending_choice_cards(&self) -> Vec<(i64, ChoiceCardOwner, ParsedChoiceBlock)> {
         let Some(rv) = self.room.as_ref() else {
             return Vec::new();
         };
@@ -367,10 +389,16 @@ impl Workbench {
             {
                 continue;
             }
-            let Some(v) = m.vendor() else { continue };
+            let owner = if let Some(v) = m.vendor() {
+                ChoiceCardOwner::Vendor(v)
+            } else if m.is_arbiter_decision() {
+                ChoiceCardOwner::Arbiter
+            } else {
+                continue;
+            };
             if let Some(ext) = m.choices() {
                 if let ChoiceExtract::Ready(block) = ext.as_ref() {
-                    out.push((id, v, block.clone()));
+                    out.push((id, owner, block.clone()));
                 }
             }
         }
@@ -429,7 +457,7 @@ impl Workbench {
         let collab_mode = rv.room.collab_mode;
         let jumped_old = rv.has_newer;
         let pending = self.pending_choice_cards();
-        let chosen_cards: Vec<(i64, Vendor, ParsedChoiceBlock)> = pending
+        let chosen_cards: Vec<(i64, ChoiceCardOwner, ParsedChoiceBlock)> = pending
             .into_iter()
             .filter(|(id, _, _)| card_msg_ids.contains(id))
             .collect();
@@ -441,7 +469,7 @@ impl Workbench {
         let mut sections: Vec<String> = Vec::new();
         let mut total_picked = 0usize;
 
-        for (mid, vendor, block) in &chosen_cards {
+        for (mid, owner, block) in &chosen_cards {
             let mut lines: Vec<String> = Vec::new();
             for (qix, q) in block.questions.iter().enumerate() {
                 let picked_idxs = self
@@ -464,8 +492,8 @@ impl Workbench {
                 lines.push(format!("{}. {}：{}", qix + 1, q.question, joined));
             }
             if !lines.is_empty() {
-                if multi_agent {
-                    sections.push(format!("【{}】\n{}", format::member_name(*vendor), lines.join("\n")));
+                if multi_agent || *owner == ChoiceCardOwner::Arbiter {
+                    sections.push(format!("【{}】\n{}", owner.display_name(l), lines.join("\n")));
                 } else {
                     sections.push(lines.join("\n"));
                 }
@@ -539,11 +567,11 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Render the interactive choice card embedded inside an AI message.
+    /// Render the interactive choice card embedded inside an AI or arbiter message.
     pub(crate) fn render_choice_card(
         &self,
         msg_id: i64,
-        vendor: Vendor,
+        owner: ChoiceCardOwner,
         extract: &ChoiceExtract,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -625,7 +653,10 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(brand(vendor, 14.))
+                            .child(match owner {
+                                ChoiceCardOwner::Vendor(v) => brand(v, 14.).into_any_element(),
+                                ChoiceCardOwner::Arbiter => icon("brain", 14., theme::p().BLUE_INK).into_any_element(),
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -633,8 +664,8 @@ impl Workbench {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(theme::p().TEXT))
                                     .child(match l {
-                                        Lang::Zh => format!("{} 的决策选项", format::member_name(vendor)),
-                                        Lang::En => format!("{}'s options", format::member_name(vendor)),
+                                        Lang::Zh => format!("{} 的决策选项", owner.display_name(l)),
+                                        Lang::En => format!("{}'s options", owner.display_name(l)),
                                     }),
                             )
                             .when_some(status_badge, |d, (txt, bg, fg)| {
@@ -804,7 +835,7 @@ impl Workbench {
                 card = card.child(body);
 
                 if interactive {
-                    let active_others = self.active_room_members_status(Some(vendor));
+                    let active_others = self.active_room_members_status(owner.vendor());
                     if let Some(notice) = format_active_peers_choice_notice(&active_others, l) {
                         card = card.child(
                             div()
@@ -926,7 +957,7 @@ impl Workbench {
                 .text_color(c(theme::p().BLUE_INK))
                 .child(l.t("待确认选项：", "Pending choices:")),
         );
-        for (mid, vendor, block) in &pending {
+        for (mid, owner, block) in &pending {
             let (ans, tot) = self.choice_card_progress(*mid, block);
             total_answered += ans;
             let done = ans == tot && tot > 0;
@@ -943,8 +974,16 @@ impl Workbench {
                     .border_color(c(if done { theme::p().GREEN_LINE } else { theme::p().BORDER_CONTROL }))
                     .text_size(px(theme::p().TEXT_XS))
                     .text_color(c(if done { theme::p().GREEN_INK } else { theme::p().TEXT_2 }))
-                    .child(brand(*vendor, 12.))
-                    .child(format!("{} {ans}/{tot}", format::member_name(*vendor))),
+                    .child(match *owner {
+                        ChoiceCardOwner::Vendor(v) => brand(v, 12.).into_any_element(),
+                        ChoiceCardOwner::Arbiter => icon(
+                            "brain",
+                            12.,
+                            if done { theme::p().GREEN_INK } else { theme::p().BLUE_INK },
+                        )
+                        .into_any_element(),
+                    })
+                    .child(format!("{} {ans}/{tot}", owner.display_name(l))),
             );
         }
 

@@ -184,6 +184,15 @@ impl ChatMsg {
         }
     }
 
+    pub fn is_arbiter_decision(&self) -> bool {
+        self.rec.sender == parley_core::RoomSender::System
+            && self
+                .rec
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.kind == "arbiter_decision")
+    }
+
     fn ensure_parsed(&self) {
         let already_fresh = self
             .md
@@ -195,7 +204,7 @@ impl ChatMsg {
             return;
         }
         let raw = self.text();
-        let (clean_md, ext) = if self.rec.sender.as_vendor().is_some() {
+        let (clean_md, ext) = if self.rec.sender.as_vendor().is_some() || self.is_arbiter_decision() {
             choices::extract_choices_from_markdown(raw, self.rec.status.is_active())
         } else {
             (raw.to_string(), None)

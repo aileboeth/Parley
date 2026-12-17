@@ -341,6 +341,7 @@ pub enum EntryAction {
     ParallelDev,
     SequentialDev,
     Single,
+    AskUser,
 }
 
 impl EntryAction {
@@ -350,7 +351,41 @@ impl EntryAction {
             EntryAction::ParallelDev => "parallel_dev",
             EntryAction::SequentialDev => "sequential_dev",
             EntryAction::Single => "single",
+            EntryAction::AskUser => "ask_user",
         }
+    }
+}
+
+/// Interactive option emitted by the arbiter when asking the user to decide a fork.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArbiterChoiceOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desc: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recommended: bool,
+}
+
+/// Single interactive question in an arbiter `parley-choices` card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArbiterChoiceQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub multi: bool,
+    pub options: Vec<ArbiterChoiceOption>,
+}
+
+/// Validated `parley-choices` block emitted by the arbiter on `ask_user` decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArbiterChoiceBlock {
+    pub questions: Vec<ArbiterChoiceQuestion>,
+}
+
+impl ArbiterChoiceBlock {
+    /// Format as a fenced `parley-choices` block compatible with the room chat choice-card parser.
+    pub fn to_fenced_markdown(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_else(|_| "{\"questions\":[]}".to_string());
+        format!("```parley-choices\n{json}\n```")
     }
 }
 
@@ -436,6 +471,9 @@ pub struct EntryDecision {
     pub focus_notes: HashMap<Vendor, String>,
     #[serde(default)]
     pub reason: String,
+    /// Optional interactive choice card emitted when `action == EntryAction::AskUser`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<ArbiterChoiceBlock>,
 }
 
 impl EntryDecision {
@@ -450,13 +488,14 @@ impl EntryDecision {
             inflight_actions: HashMap::new(),
             focus_notes: HashMap::new(),
             reason: truncate_chars(reason.into().trim(), MAX_REASON_CHARS),
+            choices: None,
         }
     }
 
     /// True when this entry decision permits file edits in the room repository.
     pub fn allows_write(&self) -> bool {
         match self.action {
-            EntryAction::Discuss => false,
+            EntryAction::Discuss | EntryAction::AskUser => false,
             EntryAction::ParallelDev | EntryAction::SequentialDev => true,
             EntryAction::Single => self.allow_write,
         }
@@ -465,7 +504,7 @@ impl EntryDecision {
     /// Concrete collaboration mode implied by this entry decision.
     pub fn effective_collab_mode(&self) -> RoomCollabMode {
         match self.action {
-            EntryAction::Discuss => RoomCollabMode::Discuss,
+            EntryAction::Discuss | EntryAction::AskUser => RoomCollabMode::Discuss,
             EntryAction::ParallelDev => RoomCollabMode::ParallelDev,
             EntryAction::SequentialDev => RoomCollabMode::SequentialDev,
             EntryAction::Single => {
@@ -605,6 +644,10 @@ pub struct HandoffDecision {
     pub focus_notes: HashMap<Vendor, String>,
     #[serde(default)]
     pub reason: String,
+    /// Optional interactive choice card emitted when `decision == HandoffAction::AskUser` and no
+    /// sibling message in the completed batch already emitted a choice card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<ArbiterChoiceBlock>,
 }
 
 impl HandoffDecision {
@@ -621,6 +664,7 @@ impl HandoffDecision {
             focus_note: String::new(),
             focus_notes: HashMap::new(),
             reason: truncate_chars(reason.into().trim(), MAX_REASON_CHARS),
+            choices: None,
         }
     }
 }
@@ -1902,7 +1946,104 @@ fn parse_entry_action(raw: &str) -> Option<EntryAction> {
             Some(EntryAction::SequentialDev)
         }
         "single" | "one" | "direct" => Some(EntryAction::Single),
+        "ask_user" | "ask-user" | "askuser" | "ask" | "confirm" | "clarify" => {
+            Some(EntryAction::AskUser)
+        }
         _ => None,
+    }
+}
+
+/// Strictly parse and sanitize an optional `parley-choices` block emitted by the arbiter.
+/// Accepts either `{"questions": [...]}` or a bare `[...]` array of question objects.
+fn parse_arbiter_choices(obj: &serde_json::Map<String, Value>) -> Option<ArbiterChoiceBlock> {
+    const MAX_QUESTIONS: usize = 3;
+    const MAX_OPTIONS: usize = 6;
+    const MAX_QUESTION_CHARS: usize = 180;
+    const MAX_LABEL_CHARS: usize = 80;
+    const MAX_DESC_CHARS: usize = 180;
+
+    let raw_questions = obj
+        .get("choices")
+        .or_else(|| obj.get("user_choices"))
+        .and_then(|v| {
+            v.get("questions")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+        })
+        .or_else(|| obj.get("questions").and_then(Value::as_array))?;
+
+    let mut questions = Vec::new();
+    for qv in raw_questions.iter().take(MAX_QUESTIONS) {
+        let Some(qo) = qv.as_object() else { continue };
+        let q_text = qo
+            .get("question")
+            .or_else(|| qo.get("title"))
+            .or_else(|| qo.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if q_text.is_empty() {
+            continue;
+        }
+        let multi = qo
+            .get("multi")
+            .or_else(|| qo.get("multiple"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(raw_opts) = qo.get("options").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut options = Vec::new();
+        for ov in raw_opts.iter().take(MAX_OPTIONS) {
+            if let Some(s) = ov.as_str() {
+                let label = s.trim();
+                if !label.is_empty() {
+                    options.push(ArbiterChoiceOption {
+                        label: truncate_chars(label, MAX_LABEL_CHARS),
+                        desc: String::new(),
+                        recommended: false,
+                    });
+                }
+            } else if let Some(oo) = ov.as_object() {
+                let label = oo
+                    .get("label")
+                    .or_else(|| oo.get("title"))
+                    .or_else(|| oo.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if label.is_empty() {
+                    continue;
+                }
+                let desc = oo
+                    .get("desc")
+                    .or_else(|| oo.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let recommended = oo
+                    .get("recommended")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                options.push(ArbiterChoiceOption {
+                    label: truncate_chars(label, MAX_LABEL_CHARS),
+                    desc: truncate_chars(desc, MAX_DESC_CHARS),
+                    recommended,
+                });
+            }
+        }
+        if options.len() >= 2 {
+            questions.push(ArbiterChoiceQuestion {
+                question: truncate_chars(q_text, MAX_QUESTION_CHARS),
+                multi,
+                options,
+            });
+        }
+    }
+    if questions.is_empty() {
+        None
+    } else {
+        Some(ArbiterChoiceBlock { questions })
     }
 }
 
@@ -2047,7 +2188,9 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
         }
     }
 
-    let targets = if !explicit_allowed.is_empty() {
+    let targets = if action == EntryAction::AskUser {
+        Vec::new()
+    } else if !explicit_allowed.is_empty() {
         // Explicit user `@mentions` / target overrides are a hard set constraint: never drop or
         // substitute them. If multiple explicit targets were named while the LLM chose `single`,
         // preserve all explicit targets by upgrading `single` to the matching multi-member mode.
@@ -2114,9 +2257,14 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
     };
 
     let allow_write = match action {
-        EntryAction::Discuss => false,
+        EntryAction::Discuss | EntryAction::AskUser => false,
         EntryAction::ParallelDev | EntryAction::SequentialDev => true,
         EntryAction::Single => requested_single_write,
+    };
+    let choices = if action == EntryAction::AskUser {
+        parse_arbiter_choices(obj)
+    } else {
+        None
     };
 
     let inflight_vendors: Vec<Vendor> = snapshot.inflight_turns.iter().map(|t| t.vendor).collect();
@@ -2157,6 +2305,7 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
         inflight_actions,
         focus_notes,
         reason,
+        choices,
     })
 }
 
@@ -2331,6 +2480,7 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
             focus_note,
             focus_notes,
             reason,
+            choices: None,
         });
     }
 
@@ -2364,6 +2514,7 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
                 focus_note,
                 focus_notes,
                 reason,
+                choices: None,
             });
         } else if decision == HandoffAction::Handoff && effective_allow_write {
             effective_allow_write = false;
@@ -2523,6 +2674,12 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
         reason = truncate_chars(raw_reason, MAX_REASON_CHARS);
     }
 
+    let choices = if decision == HandoffAction::AskUser && !has_choice_block {
+        parse_arbiter_choices(obj)
+    } else {
+        None
+    };
+
     Ok(HandoffDecision {
         decision,
         next_vendor,
@@ -2534,6 +2691,7 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
         focus_note,
         focus_notes,
         reason,
+        choices,
     })
 }
 
@@ -2644,18 +2802,15 @@ RULES:
   - \"parallel_dev\": concurrent coding across independent tasks.
   - \"sequential_dev\": ordered relay coding when edits depend on each other or share files. For non-final legs, instruct them in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E suites to the final leg.
   - \"single\": one vendor handles a focused request (set allow_write=true when the user asks for code/file edits, false for read-only questions).
-- Workspace context: `has_repo=false` means the room uses its default workspace folder (and agents can still edit external paths explicitly named by the user) — it does NOT forbid write modes. Per-vendor git worktrees are only active when `has_repo=true && is_git_repo=true && edit_mode=isolated`. When `!has_repo || !is_git_repo || edit_mode=direct`, only choose `parallel_dev` if you assign clear non-overlapping file ownership per vendor in `focus_notes`; otherwise prefer `sequential_dev` (or `discuss` first when `auto_chat_enabled=true` and scope is still open).
-- For any currently running inflight_turns:
-  - \"cancel_and_restart\": new user message contradicts, redirects, or supersedes that running turn.
-  - \"keep_and_queue\": running turn is still valuable; queue the new turn after it.
-  - \"keep_and_skip\": running turn already covers it or vendor is not needed for this message.
-- When `Explicit @mentions/targets` is not \"none\", you MUST preserve that exact set of enabled vendor(s) in `targets` (do NOT drop or substitute them, and do NOT use \"keep_and_skip\" for them); for `sequential_dev`, you may order that exact set by task dependency. Still choose the best `action`, `allow_write`, `inflight_actions`, and `focus_notes`.
-- If `Active skill` is shown and notes no task arguments were provided (bare `/skill` with no task), prefer read-only \"discuss\" (or \"single\" with `allow_write=false`) so the agent confirms intent before editing files.
-- Vendor neutrality: only pick vendor names present in `Enabled vendors`. Choose vendors and `sequential_dev` order purely by task fit and dependency order (e.g. producer/assets/schema before consumer), NEVER by any default vendor ordering.
-- Keep `reason` concise (<= 1 sentence, same language as user_message).
+  - \"ask_user\": pause with no targets and emit 1-2 short choice questions in `choices` (2-4 options, same language as user_message). Use ONLY for real forks: e.g. right after blind parallel \"discuss\" when the user mixed choices across multiple vendors (who have not seen each other's proposals yet) or skipped key questions, so it is unclear whether to run a read-only convergence \"discuss\" round first vs start coding; or major scope ambiguity. Never use for clear direct requests or right after the user answered the arbiter's own card (`【裁判】`/`【Arbiter】`).
+- Workspace: `has_repo=false` uses the room's default workspace (external paths named by the user are allowed) and does NOT forbid writes. Worktrees apply only when `has_repo=true && is_git_repo=true && edit_mode=isolated`; otherwise use `parallel_dev` only with non-overlapping file ownership in `focus_notes`, else prefer `sequential_dev` (or `discuss` first when `auto_chat_enabled=true` and scope is open).
+- Inflight turns (`inflight_actions`): \"cancel_and_restart\" (superseded/redirected), \"keep_and_queue\" (still valuable), \"keep_and_skip\" (already covered/unneeded).
+- When `Explicit @mentions/targets` is not \"none\", you MUST preserve that exact enabled set in `targets` (never drop/substitute or \"keep_and_skip\"); for `sequential_dev`, you may reorder by dependency.
+- Bare `/skill` when no task arguments were provided: prefer read-only \"discuss\" (or \"single\" with `allow_write=false`).
+- Vendor neutrality: pick only from `Enabled vendors`, purely by task fit/dependency (never fixed vendor order). Keep `reason` <= 1 sentence (same language as user_message).
 
 JSON schema:
-{\"action\":\"discuss|parallel_dev|sequential_dev|single\",\"targets\":[\"<vendor>\"],\"allow_write\":false,\"inflight_actions\":{\"<running_vendor>\":\"cancel_and_restart\"},\"focus_notes\":{\"<vendor>\":\"optional brief focus\"},\"reason\":\"short reason\"}".to_string();
+{\"action\":\"discuss|parallel_dev|sequential_dev|single|ask_user\",\"targets\":[\"<vendor>\"],\"allow_write\":false,\"inflight_actions\":{\"<running_vendor>\":\"cancel_and_restart\"},\"focus_notes\":{\"<vendor>\":\"brief focus\"},\"choices\":{\"questions\":[{\"question\":\"...\",\"multi\":false,\"options\":[{\"label\":\"...\",\"desc\":\"...\",\"recommended\":true}]}]},\"reason\":\"short reason\"}".to_string();
 
     let skill_line = snapshot
         .active_skill_hint
@@ -2742,7 +2897,7 @@ RULES:
 - Output ONLY a single raw JSON object (no markdown fences, no commentary).
 - Choose one of five decisions:
   - \"done\": all requested work is complete, or no genuinely new concrete work remains.
-  - \"ask_user\": any message has `HAS_CHOICE_BLOCK`, open questions need user input, or ambiguity blocks proceeding.
+  - \"ask_user\": any message has `HAS_CHOICE_BLOCK`, open questions/disagreements need user input, or a combined plan needs sign-off before big edits. Omit `choices` if any batch message already has `HAS_CHOICE_BLOCK`; else you may include `choices` (1-2 questions, 2-4 options, user's language).
   - \"handoff\": hand off to ONE `next_vendor` with a sharp 1-2 sentence `focus_note` stating exactly what new work to do (and what NOT to repeat). Set `\"allow_write\": true` when upgrading a `current_mode=readonly` discussion into single-vendor code/file edits (only if `user_requested_readonly=false` and zero open user questions remain). When already in `current_mode=write`, edits stay writable.
   - \"start_parallel_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into concurrent write-mode coding across `next_vendors` (enabled, non-blocked vendors) ONCE members aligned on a concrete plan, zero `HAS_CHOICE_BLOCK` or open user questions remain, `user_requested_readonly=false`, and the user wants implementation. You MUST assign clear non-overlapping file ownership per vendor in `focus_notes` (especially when `has_repo=false` or using a shared workspace).
   - \"start_sequential_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into ordered write-mode relay across `next_vendors` when edits share files or depend on each other, once aligned with zero open user questions / `HAS_CHOICE_BLOCK` and `user_requested_readonly=false`. Instruct non-final legs in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E verification to the final leg.
@@ -2752,7 +2907,7 @@ RULES:
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
 
 JSON schema:
-{\"decision\":\"done|handoff|ask_user|start_parallel_dev|start_sequential_dev\",\"next_vendor\":\"<vendor>\",\"next_vendors\":[\"<vendor_a>\",\"<vendor_b>\"],\"allow_write\":false,\"focus_note\":\"concrete next step\",\"focus_notes\":{\"<vendor_a>\":\"file ownership & task\",\"<vendor_b>\":\"non-overlapping task\"},\"reason\":\"short reason\"}".to_string();
+{\"decision\":\"done|handoff|ask_user|start_parallel_dev|start_sequential_dev\",\"next_vendor\":\"<vendor>\",\"next_vendors\":[\"<vendor_a>\",\"<vendor_b>\"],\"allow_write\":false,\"focus_note\":\"concrete next step\",\"focus_notes\":{\"<vendor_a>\":\"file ownership & task\",\"<vendor_b>\":\"non-overlapping task\"},\"choices\":{\"questions\":[{\"question\":\"...\",\"multi\":false,\"options\":[{\"label\":\"...\",\"desc\":\"...\",\"recommended\":true}]}]},\"reason\":\"short reason\"}".to_string();
 
     let round_label = if snapshot.max_rounds == 0 {
         format!("round {} (unlimited)", snapshot.current_round)
@@ -4855,5 +5010,113 @@ mod tests {
             err2.contains("cancelled"),
             "expected cancelled error, got: {err2}"
         );
+    }
+
+    #[test]
+    fn entry_decision_ask_user_parses_choices_and_blocks_non_ask_choices() {
+        let snapshot = EntrySnapshot {
+            room_id: "rm_test".into(),
+            room_title: "Test".into(),
+            has_repo: false,
+            is_git_repo: false,
+            edit_mode: RoomEditMode::Direct,
+            auto_chat_enabled: true,
+            enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+            user_message: "我已确认以下选项：【Claude】...【Antigravity】...".into(),
+            explicit_targets: Vec::new(),
+            inflight_turns: Vec::new(),
+            recent_messages: Vec::new(),
+            active_skill_hint: None,
+        };
+
+        let raw_ask = r#"{
+            "action": "ask_user",
+            "targets": ["claude", "agy"],
+            "allow_write": true,
+            "reason": "你跨两个盲议方案混合选择了方向，先合拢方案还是直接开写？",
+            "choices": {
+                "questions": [{
+                    "question": "下一步怎么推进？",
+                    "multi": false,
+                    "options": [
+                        {"label": "先合拢出联合方案（只读）", "desc": "让两边互看提案并给出统一设计", "recommended": true},
+                        {"label": "直接按顺序接力开写", "desc": "先 Antigravity 做资源，再 Claude 写代码"}
+                    ]
+                }]
+            }
+        }"#;
+        let dec = parse_entry_decision(raw_ask, &snapshot).expect("parse ask_user");
+        assert_eq!(dec.action, EntryAction::AskUser);
+        assert!(dec.targets.is_empty(), "ask_user must not schedule vendor targets");
+        assert!(!dec.allow_write);
+        let block = dec.choices.expect("choices present on ask_user");
+        assert_eq!(block.questions.len(), 1);
+        assert_eq!(block.questions[0].options.len(), 2);
+        assert!(block.questions[0].options[0].recommended);
+        let fenced = block.to_fenced_markdown();
+        assert!(fenced.starts_with("```parley-choices\n"));
+        assert!(fenced.ends_with("\n```"));
+
+        // Non-ask_user decisions must strip any accidental `choices`.
+        let raw_discuss = r#"{
+            "action": "discuss",
+            "targets": ["claude", "agy"],
+            "choices": {"questions": [{"question": "Q", "options": [{"label": "A"}, {"label": "B"}]}]},
+            "reason": "discuss first"
+        }"#;
+        let dec2 = parse_entry_decision(raw_discuss, &snapshot).expect("parse discuss");
+        assert_eq!(dec2.action, EntryAction::Discuss);
+        assert!(dec2.choices.is_none());
+    }
+
+    #[test]
+    fn handoff_decision_ask_user_choices_respects_existing_batch_choice_block() {
+        let base_snapshot = HandoffSnapshot {
+            room_id: "rm_test".into(),
+            has_repo: false,
+            collab_mode: RoomCollabMode::Discuss,
+            current_mode: RoomTurnMode::Readonly,
+            user_requested_readonly: false,
+            enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+            current_round: 0,
+            max_rounds: 3,
+            user_message_excerpt: "优化这个 mod".into(),
+            batch_messages: vec![RecentMessageSummary {
+                msg_id: 1,
+                sender: "claude".into(),
+                mode: RoomTurnMode::Readonly,
+                status: RoomMessageStatus::Done,
+                content_excerpt: "联合方案已整理完成".into(),
+                mentions: Vec::new(),
+                has_choice_block: false,
+                changed_files: Vec::new(),
+            }],
+            recent_messages: Vec::new(),
+            blocked_vendors: Vec::new(),
+        };
+        let raw = r#"{
+            "decision": "ask_user",
+            "reason": "联合方案已收敛，是否按此开写？",
+            "choices": {
+                "questions": [{
+                    "question": "确认按联合方案开始开发？",
+                    "options": [
+                        {"label": "确认开写", "recommended": true},
+                        {"label": "再调整方案"}
+                    ]
+                }]
+            }
+        }"#;
+        let dec = parse_handoff_decision(raw, &base_snapshot).expect("parse handoff ask_user");
+        assert_eq!(dec.decision, HandoffAction::AskUser);
+        assert!(dec.choices.is_some());
+
+        // When a batch member ALREADY emitted a choice block, arbiter must NOT duplicate it.
+        let mut with_member_choice = base_snapshot;
+        with_member_choice.batch_messages[0].has_choice_block = true;
+        let dec2 =
+            parse_handoff_decision(raw, &with_member_choice).expect("parse handoff with member choice");
+        assert_eq!(dec2.decision, HandoffAction::AskUser);
+        assert!(dec2.choices.is_none());
     }
 }

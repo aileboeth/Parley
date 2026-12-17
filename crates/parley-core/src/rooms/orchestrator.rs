@@ -892,7 +892,7 @@ fn slice_after_context_clear(
 fn is_sensitive_preview_path(rel_posix: &str) -> bool {
     let lower = rel_posix.to_ascii_lowercase();
     for seg in lower.split('/') {
-        if seg == ".git" {
+        if matches!(seg, ".git" | ".ssh" | ".aws" | ".gnupg") {
             return true;
         }
     }
@@ -1512,6 +1512,7 @@ fn read_jailed_file_blocking(
     rel_path: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
+    allow_external_abs: bool,
 ) -> Result<RoomFilePreview> {
     const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_LINES_PER_READ: usize = 500;
@@ -1521,6 +1522,7 @@ fn read_jailed_file_blocking(
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| ParleyError::NotFound(format!("Room workspace root unavailable: {e}")))?;
 
+    let mut is_external_abs = false;
     let candidate = if spec.is_absolute {
         let canon_root_display = strip_verbatim_prefix(canon_root.clone())
             .to_string_lossy()
@@ -1528,19 +1530,28 @@ fn read_jailed_file_blocking(
         let raw_root_display = strip_verbatim_prefix(root.to_path_buf())
             .to_string_lossy()
             .replace('\\', "/");
-        let lex_rel = strip_lexical_root(&normalized, &canon_root_display)
+        if let Some(lex_rel) = strip_lexical_root(&normalized, &canon_root_display)
             .or_else(|| strip_lexical_root(&normalized, &raw_root_display))
-            .ok_or_else(|| {
-                ParleyError::InvalidInput(
-                    "Refusing to read file outside room workspace".to_string(),
-                )
-            })?;
-        if is_sensitive_preview_path(&lex_rel) {
-            return Err(ParleyError::InvalidInput(format!(
-                "Refusing to preview sensitive path `{lex_rel}`"
-            )));
+        {
+            if is_sensitive_preview_path(&lex_rel) {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Refusing to preview sensitive path `{lex_rel}`"
+                )));
+            }
+            PathBuf::from(&normalized)
+        } else if allow_external_abs {
+            if is_sensitive_preview_path(&normalized) {
+                return Err(ParleyError::InvalidInput(format!(
+                    "Refusing to preview sensitive path `{normalized}`"
+                )));
+            }
+            is_external_abs = true;
+            PathBuf::from(&normalized)
+        } else {
+            return Err(ParleyError::InvalidInput(
+                "Refusing to read file outside room workspace".to_string(),
+            ));
         }
-        PathBuf::from(&normalized)
     } else {
         if is_sensitive_preview_path(&normalized) {
             return Err(ParleyError::InvalidInput(format!(
@@ -1552,15 +1563,19 @@ fn read_jailed_file_blocking(
 
     let canon_target = std::fs::canonicalize(&candidate)
         .map_err(|_| ParleyError::NotFound(format!("File `{normalized}` not found")))?;
-    if !canon_target.starts_with(&canon_root) {
+    let clean_abs = strip_verbatim_prefix(canon_target.clone());
+    let rel_from_canon = if canon_target.starts_with(&canon_root) {
+        canon_target
+            .strip_prefix(&canon_root)
+            .map(to_posix_string)
+            .unwrap_or_else(|_| normalized.clone())
+    } else if is_external_abs {
+        to_posix_string(&clean_abs)
+    } else {
         return Err(ParleyError::InvalidInput(
             "Refusing to read file outside room workspace".to_string(),
         ));
-    }
-    let rel_from_canon = canon_target
-        .strip_prefix(&canon_root)
-        .map(to_posix_string)
-        .unwrap_or_else(|_| normalized.clone());
+    };
     if is_sensitive_preview_path(&rel_from_canon) {
         return Err(ParleyError::InvalidInput(format!(
             "Refusing to preview sensitive path `{rel_from_canon}`"
@@ -1627,7 +1642,7 @@ fn read_jailed_file_blocking(
     Ok(RoomFilePreview {
         room_id: room_id.to_string(),
         rel_path: rel_from_canon,
-        abs_path: canon_target.to_string_lossy().to_string(),
+        abs_path: clean_abs.to_string_lossy().to_string(),
         total_lines,
         start_line: slice_start,
         end_line: slice_end,
@@ -1809,6 +1824,7 @@ fn entry_action_label_zh(action: EntryAction, allow_write: bool) -> &'static str
                 "单人只读"
             }
         }
+        EntryAction::AskUser => "等待用户确认",
     }
 }
 
@@ -5878,7 +5894,9 @@ impl ParleyEngine {
             .filter(|m| {
                 !(m.sender == RoomSender::System
                     && m.attachment.as_ref().is_some_and(|a| {
-                        a.kind == "context_compact" || a.kind == "arbiter_decision"
+                        a.kind == "context_compact"
+                            || (a.kind == "arbiter_decision"
+                                && !contains_choice_block(&m.content_md))
                     }))
             })
             .map(|m| {
@@ -6605,6 +6623,60 @@ impl ParleyEngine {
                 InflightAction::KeepAndQueue => {}
             }
         }
+        if decision.action == EntryAction::AskUser {
+            if route_cancel.load(Ordering::SeqCst) || ctrl.is_deleting() {
+                drop(entry_route_guard);
+                route_guard.disarm();
+                emit_routing_cancelled(self, &room_id, user_msg.msg_id);
+                return;
+            }
+            ctrl.generation.fetch_add(1, Ordering::SeqCst);
+            self.supersede_auto_chat_round(&room_id, &ctrl);
+
+            let cancel_note = if !cancelled_vendors.is_empty() {
+                let cv = cancelled_vendors
+                    .iter()
+                    .map(|v| v.display_name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("（已中断 {cv} 旧任务）")
+            } else {
+                String::new()
+            };
+            let summary = if decision.reason.is_empty() {
+                format!("裁判等待用户确认{cancel_note}")
+            } else {
+                format!("裁判等待用户确认{cancel_note} — {}", decision.reason)
+            };
+            let system_content = if let Some(ref block) = decision.choices {
+                format!("{summary}\n\n{}", block.to_fenced_markdown())
+            } else {
+                summary.clone()
+            };
+            let ev_payload = json!({
+                "room_id": room_id,
+                "phase": "entry",
+                "active": false,
+                "user_msg_id": user_msg.msg_id,
+                "summary": summary,
+                "reason": decision.reason,
+                "used_fallback": meta.used_fallback,
+                "backend_label": meta.backend_label,
+                "latency_ms": meta.latency_ms,
+                "action": EntryAction::AskUser.as_str(),
+                "allow_write": false,
+                "targets": [],
+                "cancel_vendors": cancelled_vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+                "cancelled_msg_ids": cancelled_msg_ids,
+                "focus_notes": {},
+                "has_choices": decision.choices.is_some(),
+            });
+            self.emit_arbiter_decision(&room_id, ev_payload, Some(("entry", system_content)));
+            drop(entry_route_guard);
+            route_guard.disarm();
+            return;
+        }
+
         if targets.is_empty() {
             targets = if !effective_explicit.is_empty() {
                 effective_explicit.clone()
@@ -6625,12 +6697,12 @@ impl ParleyEngine {
             decision.action
         };
         let allow_write = match effective_action {
-            EntryAction::Discuss => false,
+            EntryAction::Discuss | EntryAction::AskUser => false,
             EntryAction::ParallelDev | EntryAction::SequentialDev => true,
             EntryAction::Single => base_allow_write,
         };
         let eff_collab = match effective_action {
-            EntryAction::Discuss => RoomCollabMode::Discuss,
+            EntryAction::Discuss | EntryAction::AskUser => RoomCollabMode::Discuss,
             EntryAction::ParallelDev => RoomCollabMode::ParallelDev,
             EntryAction::SequentialDev => RoomCollabMode::SequentialDev,
             EntryAction::Single => {
@@ -6645,7 +6717,7 @@ impl ParleyEngine {
         let initial_focus_notes = decision.focus_notes.clone();
         let mut serial_override = false;
         let (mode, parallel_shared_write) = match effective_action {
-            EntryAction::Discuss => (RoomTurnMode::Readonly, false),
+            EntryAction::Discuss | EntryAction::AskUser => (RoomTurnMode::Readonly, false),
             EntryAction::ParallelDev => (RoomTurnMode::Write, true),
             EntryAction::SequentialDev => {
                 serial_override = true;
@@ -7303,12 +7375,20 @@ impl ParleyEngine {
             return Err(ParleyError::NotFound(format!("Room `{room_id}` not found")));
         };
         let cfg = self.config_snapshot();
-        let root = if room.repo_path.is_empty() {
+        let allow_external_abs = room.repo_path.is_empty();
+        let root = if allow_external_abs {
             cfg.rooms_dir().join(room_id).join("workspace")
         } else {
             PathBuf::from(&room.repo_path)
         };
-        read_jailed_file_blocking(room_id, &root, &req.rel_path, req.start_line, req.end_line)
+        read_jailed_file_blocking(
+            room_id,
+            &root,
+            &req.rel_path,
+            req.start_line,
+            req.end_line,
+            allow_external_abs,
+        )
     }
 
     pub fn search_room_messages(&self, req: RoomSearchRequest) -> Result<RoomSearchResult> {
@@ -9207,6 +9287,15 @@ impl ParleyEngine {
                                     }
                                 }
                             };
+                            let system_content = if decision.decision == HandoffAction::AskUser {
+                                if let Some(ref block) = decision.choices {
+                                    format!("{summary}\n\n{}", block.to_fenced_markdown())
+                                } else {
+                                    summary.clone()
+                                }
+                            } else {
+                                summary.clone()
+                            };
                             let show_capsule = has_raw_mentions
                                 || decision.decision == HandoffAction::AskUser;
                             self.emit_arbiter_decision(
@@ -9226,8 +9315,9 @@ impl ParleyEngine {
                                     "allow_write": false,
                                     "focus_note": "",
                                     "round": round,
+                                    "has_choices": decision.choices.is_some(),
                                 }),
-                                show_capsule.then(|| ("handoff", summary.clone())),
+                                show_capsule.then(|| ("handoff", system_content)),
                             );
                             break;
                         }
@@ -15410,5 +15500,43 @@ mod direct_commit_helper_tests {
         assert!(looks_like_explicit_blocker(
             "遇到生产库迁移风险，无法继续，请先确认是否允许破坏性变更。"
         ));
+    }
+
+    #[test]
+    fn read_jailed_file_allows_external_abs_in_default_workspace_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let room_ws = tmp.path().join("room-ws");
+        let ext_dir = tmp.path().join("ext-project");
+        std::fs::create_dir_all(&room_ws).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let ext_file = ext_dir.join("hello.py");
+        std::fs::write(&ext_file, "print('hi')\nprint('ok')\n").unwrap();
+        let ext_env = ext_dir.join(".env");
+        std::fs::write(&ext_env, "SECRET=123\n").unwrap();
+
+        let file_uri = format!(
+            "file:///{}",
+            ext_file.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+        let env_uri = format!(
+            "file:///{}",
+            ext_env.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+
+        // 1. Bound-repo room (`allow_external_abs = false`) MUST still reject external paths.
+        let err = read_jailed_file_blocking("rm_1", &room_ws, &file_uri, None, None, false)
+            .expect_err("bound repo must block external path");
+        assert!(err.to_string().contains("outside room workspace"));
+
+        // 2. Unbound default-workspace room (`allow_external_abs = true`) allows non-sensitive external file:///.
+        let preview = read_jailed_file_blocking("rm_1", &room_ws, &file_uri, None, None, true)
+            .expect("default workspace should preview external file:///");
+        assert!(preview.content.contains("print('hi')"));
+        assert!(!preview.rel_path.starts_with("file:///"));
+
+        // 3. Sensitive external files (.env) MUST still be blocked even in default-workspace rooms.
+        let env_err = read_jailed_file_blocking("rm_1", &room_ws, &env_uri, None, None, true)
+            .expect_err("sensitive external file must be blocked");
+        assert!(env_err.to_string().contains("sensitive path"));
     }
 }
