@@ -178,12 +178,25 @@ fn parse_choice_json(raw: &str) -> Option<ParsedChoiceBlock> {
     }
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Split out a fenced ```parley-choices JSON block from Markdown prose.
 /// If multiple blocks exist in one message, their questions are merged into a single card.
-/// If an unclosed `parley-choices` fence is still streaming, hides the raw JSON and returns
-/// `ChoiceExtract::Streaming`.
-pub fn extract_choices_from_markdown(md: &str) -> (String, Option<ChoiceExtract>) {
-    if !md.contains("parley-choices") {
+/// When `is_active` is true and an unclosed `parley-choices` fence is still streaming, hides the
+/// raw JSON and returns `ChoiceExtract::Streaming`; when `is_active` is false (finished/cancelled/
+/// truncated message), preserves the raw unclosed block in prose instead of showing a permanent
+/// "preparing options…" placeholder.
+pub fn extract_choices_from_markdown(md: &str, is_active: bool) -> (String, Option<ChoiceExtract>) {
+    if !contains_ascii_ignore_case(md, "parley-choices") {
         return (md.to_string(), None);
     }
     let mut prose = String::with_capacity(md.len());
@@ -252,7 +265,13 @@ pub fn extract_choices_from_markdown(md: &str) -> (String, Option<ChoiceExtract>
     }
 
     if in_choices_fence {
-        streaming_open = true;
+        if is_active {
+            streaming_open = true;
+        } else {
+            // Finished/truncated message with unclosed fence: keep raw markdown visible instead of
+            // locking the bubble onto an eternal "preparing options…" spinner.
+            prose.push_str(&choice_raw_block);
+        }
     }
 
     let extract = if streaming_open {
@@ -269,8 +288,9 @@ pub fn extract_choices_from_markdown(md: &str) -> (String, Option<ChoiceExtract>
 }
 
 impl Workbench {
-    /// Latest user message ID in the active room (choice cards older than this are historical).
-    pub(crate) fn latest_user_msg_id(&self) -> i64 {
+    /// Committed order key `(display_seq.unwrap_or(msg_id), msg_id)` of the latest committed
+    /// user message in the active room (choice cards at or before this key are superseded).
+    pub(crate) fn latest_user_order_key(&self) -> (i64, i64) {
         self.room
             .as_ref()
             .and_then(|rv| {
@@ -278,14 +298,14 @@ impl Workbench {
                     .iter()
                     .rev()
                     .find(|m| m.rec.sender == RoomSender::User)
-                    .map(|m| m.rec.msg_id)
+                    .map(|m| super::committed_order_key(&m.rec))
             })
-            .unwrap_or(0)
+            .unwrap_or((0, 0))
     }
 
     /// Members in the active room that still have a `Streaming` or `Queued` message.
-    /// Deduplicated in `Vendor::ALL` order; if a vendor has both `Streaming` and `Queued`,
-    /// `Streaming` takes precedence.
+    /// Scans both `active_runs` and `msgs` (streaming first, preserving live run order rather than
+    /// hardcoded `Vendor::ALL`); if a vendor has both `Streaming` and `Queued`, `Streaming` wins.
     pub(crate) fn active_room_members_status(
         &self,
         exclude_vendor: Option<Vendor>,
@@ -293,30 +313,36 @@ impl Workbench {
         let Some(rv) = self.room.as_ref() else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for v in Vendor::ALL {
+        let mut streaming: Vec<Vendor> = Vec::new();
+        let mut queued: Vec<Vendor> = Vec::new();
+        for m in rv.active_runs.iter().chain(rv.msgs.iter()) {
+            let Some(v) = m.vendor() else {
+                continue;
+            };
             if exclude_vendor == Some(v) {
                 continue;
             }
-            let mut best: Option<RoomMessageStatus> = None;
-            for m in &rv.msgs {
-                if m.vendor() != Some(v) {
-                    continue;
-                }
-                match m.rec.status {
-                    RoomMessageStatus::Streaming => {
-                        best = Some(RoomMessageStatus::Streaming);
-                        break;
+            match m.rec.status {
+                RoomMessageStatus::Streaming => {
+                    if !streaming.contains(&v) {
+                        streaming.push(v);
                     }
-                    RoomMessageStatus::Queued => {
-                        best = Some(RoomMessageStatus::Queued);
-                    }
-                    _ => {}
+                    queued.retain(|q| *q != v);
                 }
+                RoomMessageStatus::Queued => {
+                    if !streaming.contains(&v) && !queued.contains(&v) {
+                        queued.push(v);
+                    }
+                }
+                _ => {}
             }
-            if let Some(st) = best {
-                out.push((v, st));
-            }
+        }
+        let mut out = Vec::with_capacity(streaming.len() + queued.len());
+        for v in streaming {
+            out.push((v, RoomMessageStatus::Streaming));
+        }
+        for v in queued {
+            out.push((v, RoomMessageStatus::Queued));
         }
         out
     }
@@ -326,14 +352,15 @@ impl Workbench {
         let Some(rv) = self.room.as_ref() else {
             return Vec::new();
         };
-        if rv.room.archived {
+        if rv.room.archived || rv.has_newer {
             return Vec::new();
         }
-        let latest_user = self.latest_user_msg_id();
+        let latest_user_key = self.latest_user_order_key();
         let mut out = Vec::new();
         for m in &rv.msgs {
             let id = m.rec.msg_id;
-            if id <= latest_user
+            let key = super::committed_order_key(&m.rec);
+            if is_choice_card_superseded(rv.has_newer, key, latest_user_key, false)
                 || m.rec.status != parley_core::RoomMessageStatus::Done
                 || self.choice_submitted.contains(&id)
                 || self.choice_dismissed.contains(&id)
@@ -449,7 +476,15 @@ impl Workbench {
             return;
         }
 
-        let extra_note = self.composer.read(cx).text().trim().to_string();
+        let editing_old_msg = self
+            .pending_edit
+            .as_ref()
+            .is_some_and(|pe| pe.room_id == room_id);
+        let extra_note = if editing_old_msg {
+            String::new()
+        } else {
+            self.composer.read(cx).text().trim().to_string()
+        };
         let header = l.t("我已确认以下选项：", "Selected options:");
         let mut final_text = format!("{header}\n\n{}", sections.join("\n\n"));
         if !extra_note.is_empty() {
@@ -460,7 +495,8 @@ impl Workbench {
         }
 
         // Mark all submitted cards cleanly and remeasure them so they collapse to confirmed state.
-        for (mid, _, _) in &chosen_cards {
+        let submitted_ids: Vec<i64> = chosen_cards.iter().map(|(mid, _, _)| *mid).collect();
+        for mid in &submitted_ids {
             self.choice_submitted.insert(*mid);
             self.remeasure_msg(*mid);
         }
@@ -484,7 +520,14 @@ impl Workbench {
             timeout_sec: None,
             collab_mode: Some(collab_mode),
         };
-        self.dispatch(req, None, cx);
+        let restore = super::SendRestore {
+            text: extra_note,
+            allow_write: collab_mode.allows_write(),
+            attach_files: Vec::new(),
+            staged_images: Vec::new(),
+            choice_msg_ids: submitted_ids,
+        };
+        self.dispatch(req, Some(restore), cx);
         cx.notify();
     }
 
@@ -523,11 +566,21 @@ impl Workbench {
                 .child(l.t("正在整理交互选项…", "Preparing interactive options…"))
                 .into_any_element(),
             ChoiceExtract::Ready(block) => {
-                let latest_user = self.latest_user_msg_id();
-                let archived = self.room.as_ref().map(|r| r.room.archived).unwrap_or(false);
+                let latest_user_key = self.latest_user_order_key();
+                let (archived, has_newer, msg_order_key) = self
+                    .room
+                    .as_ref()
+                    .map(|r| {
+                        let key = r
+                            .find_msg(msg_id)
+                            .map(|m| super::committed_order_key(&m.rec))
+                            .unwrap_or((msg_id, msg_id));
+                        (r.room.archived, r.has_newer, key)
+                    })
+                    .unwrap_or((false, false, (msg_id, msg_id)));
                 let submitted = self.choice_submitted.contains(&msg_id);
                 let dismissed = self.choice_dismissed.contains(&msg_id);
-                let superseded = msg_id <= latest_user && !submitted;
+                let superseded = is_choice_card_superseded(has_newer, msg_order_key, latest_user_key, submitted);
                 let interactive = !archived && !submitted && !dismissed && !superseded;
 
                 let (answered, total) = self.choice_card_progress(msg_id, block);
@@ -960,6 +1013,19 @@ impl Workbench {
     }
 }
 
+/// Whether a ready choice card should be treated as superseded (inactive).
+/// Historical search windows (`has_newer`) always mark cards superseded; otherwise compares
+/// committed `(display_seq, msg_id)` order keys so a late-finishing reply arriving after a
+/// mid-run user message stays active on arrival.
+pub(crate) fn is_choice_card_superseded(
+    has_newer: bool,
+    msg_order_key: (i64, i64),
+    latest_user_order_key: (i64, i64),
+    submitted: bool,
+) -> bool {
+    !submitted && (has_newer || msg_order_key <= latest_user_order_key)
+}
+
 /// Format a subtle notice when a choice card / bar is visible while other members in the same room
 /// are still `Streaming` or `Queued`.
 pub(crate) fn format_active_peers_choice_notice(
@@ -1012,7 +1078,7 @@ mod tests {
     #[test]
     fn extracts_valid_parley_choices_and_strips_raw_json_from_prose() {
         let md = "先给你两个方案：\n\n```parley-choices\n{\n  \"questions\": [\n    {\n      \"question\": \"特效风格选哪种？\",\n      \"multi\": false,\n      \"options\": [\n        {\"label\": \"紫色碎刃粒子（推荐）\", \"desc\": \"帧率稳\"},\n        {\"label\": \"屏幕扭曲着色器\", \"desc\": \"视觉拉满\"}\n      ]\n    }\n  ]\n}\n```\n\n选完告诉我。";
-        let (clean, ext) = extract_choices_from_markdown(md);
+        let (clean, ext) = extract_choices_from_markdown(md, false);
         assert!(!clean.contains("parley-choices"));
         assert!(clean.contains("先给你两个方案"));
         assert!(clean.contains("选完告诉我"));
@@ -1028,7 +1094,7 @@ mod tests {
     #[test]
     fn streaming_unclosed_choices_block_hides_partial_json() {
         let md = "思考完成，请确认：\n\n```parley-choices\n{\"questions\": [{\"question\": \"选";
-        let (clean, ext) = extract_choices_from_markdown(md);
+        let (clean, ext) = extract_choices_from_markdown(md, true);
         assert_eq!(clean, "思考完成，请确认：");
         assert_eq!(ext, Some(ChoiceExtract::Streaming));
     }
@@ -1064,5 +1130,36 @@ mod tests {
         let mixed_en = format_active_peers_choice_notice(&mixed, Lang::En).unwrap();
         assert!(mixed_en.contains("Antigravity"));
         assert!(mixed_en.contains("Codex"));
+    }
+
+    #[test]
+    fn finished_truncated_choices_block_renders_raw_markdown_and_fence_is_case_insensitive() {
+        let truncated = "部分输出：\n\n```parley-choices\n{\"questions\": [{\"question\": \"截断";
+        let (clean_done, ext_done) = extract_choices_from_markdown(truncated, false);
+        assert_eq!(ext_done, None);
+        assert!(clean_done.contains("parley-choices"));
+        assert!(clean_done.contains("截断"));
+
+        let (clean_live, ext_live) = extract_choices_from_markdown(truncated, true);
+        assert_eq!(clean_live, "部分输出：");
+        assert_eq!(ext_live, Some(ChoiceExtract::Streaming));
+
+        let upper = "请选：\n\n```PARLEY-CHOICES\n{\"questions\":[{\"question\":\"模式\",\"options\":[\"A\",\"B\"]}]}\n```";
+        let (clean_up, ext_up) = extract_choices_from_markdown(upper, false);
+        assert_eq!(clean_up, "请选：");
+        assert!(matches!(ext_up, Some(ChoiceExtract::Ready(b)) if b.questions.len() == 1));
+    }
+
+    #[test]
+    fn choice_card_superseded_checks_has_newer_and_committed_display_seq_order() {
+        // Historical search window (`has_newer == true`): even high order key is superseded.
+        assert!(is_choice_card_superseded(true, (99, 99), (50, 50), false));
+        // Submitted card stays marked submitted (not superseded).
+        assert!(!is_choice_card_superseded(true, (99, 99), (50, 50), true));
+        // Late-finishing reply (`msg_id = 72`, `display_seq = 75`) arriving AFTER mid-run user
+        // (`msg_id = 74`, `display_seq = 74`) must NOT be killed on arrival!
+        assert!(!is_choice_card_superseded(false, (75, 72), (74, 74), false));
+        // Reply committed BEFORE latest user message IS superseded.
+        assert!(is_choice_card_superseded(false, (73, 73), (74, 74), false));
     }
 }

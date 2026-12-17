@@ -830,7 +830,9 @@ impl Workbench {
             match res {
                 Ok(rec) => {
                     if let Some(rv) = wb.room.as_mut().filter(|rv| rv.room.room_id == rec.room_id) {
-                        rv.upsert(rec);
+                        if !rv.has_newer || rv.contains_msg(rec.msg_id) {
+                            rv.upsert(rec);
+                        }
                     }
                 }
                 Err(e) => wb.notify_user(Tone::Danger, e),

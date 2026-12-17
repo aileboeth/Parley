@@ -297,6 +297,8 @@ pub struct ClaudeQuotaCache {
     pub seven_day: Option<ClaudeQuotaWindowCache>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_costs: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_costs: BTreeMap<String, f64>,
 }
 
 /// Canonical legacy/default path to Parley's local Claude quota cache
@@ -381,6 +383,9 @@ fn read_claude_quota_cache_at_path_unlocked(path: &Path) -> Option<ClaudeQuotaCa
     parsed.seven_day = parsed.seven_day.and_then(normalize_window_cache);
     parsed
         .session_costs
+        .retain(|k, v| !k.trim().is_empty() && v.is_finite() && *v >= 0.0);
+    parsed
+        .instance_costs
         .retain(|k, v| !k.trim().is_empty() && v.is_finite() && *v >= 0.0);
     Some(parsed)
 }
@@ -587,6 +592,23 @@ fn write_claude_quota_cache_for_mode_unlocked(
         }
     }
 
+    let mut instance_costs: BTreeMap<String, f64> = existing
+        .as_ref()
+        .map(|e| e.instance_costs.clone())
+        .unwrap_or_default();
+    for (inst_id, &cost) in &cache.instance_costs {
+        let inst_trimmed = inst_id.trim();
+        if inst_trimmed.is_empty() || !cost.is_finite() || cost < 0.0 {
+            continue;
+        }
+        let rounded = (cost * 1_000_000.0).round() / 1_000_000.0;
+        let prev = instance_costs.get(inst_trimmed).copied();
+        if prev.is_none_or(|p| rounded > p + 1e-9) {
+            instance_costs.insert(inst_trimmed.to_string(), rounded);
+            costs_changed = true;
+        }
+    }
+
     let path = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
     let any_accepted = fh_accepted || sd_accepted || existing.is_none();
     if existing.is_some()
@@ -645,6 +667,7 @@ fn write_claude_quota_cache_for_mode_unlocked(
         five_hour,
         seven_day,
         session_costs,
+        instance_costs,
     };
 
     let serialized = serde_json::to_string_pretty(&merged)?;
@@ -702,6 +725,7 @@ fn build_observation_cache(obs: QuotaObservation, source: &str) -> Option<Claude
         }),
         seven_day: None,
         session_costs: BTreeMap::new(),
+        instance_costs: BTreeMap::new(),
     })
 }
 

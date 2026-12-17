@@ -332,6 +332,10 @@ pub struct RoomMemberRecord {
     pub session_cwd: String,
     pub branch_name: String,
     pub last_seen_msg_id: i64,
+    /// Monotonic per-room `display_seq` watermark up to which this member's native session has
+    /// already received committed room messages.
+    #[serde(default)]
+    pub last_seen_display_seq: i64,
     pub model: String,
     pub effort: String,
     pub total_input_tokens: i64,
@@ -449,6 +453,10 @@ pub struct RoomImageAttachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMessageRecord {
     pub msg_id: i64,
+    /// Monotonic per-room committed display order (`Some(seq)` for User/System and finalized
+    /// Agent messages; `None` while an Agent turn is still `Queued` or `Streaming`).
+    #[serde(default)]
+    pub display_seq: Option<i64>,
     pub room_id: String,
     pub sender: RoomSender,
     pub status: RoomMessageStatus,

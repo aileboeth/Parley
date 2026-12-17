@@ -162,6 +162,24 @@ mod win_impl {
             Some((total_cpu_100ns, total_rw_io))
         }
 
+        pub fn active_processes(&self) -> Option<u32> {
+            if !self.assigned {
+                return None;
+            }
+            let h = self.handle?;
+            let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    Some(h),
+                    JobObjectBasicAndIoAccountingInformation,
+                    &mut info as *mut _ as *mut std::ffi::c_void,
+                    size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    None,
+                )
+            };
+            ok.is_ok().then_some(info.BasicInfo.ActiveProcesses)
+        }
+
         pub fn terminate(&self, exit_code: u32) -> bool {
             if !self.assigned {
                 return false;
@@ -201,6 +219,9 @@ mod win_impl {
             false
         }
         pub fn accounting(&self) -> Option<(u64, u64)> {
+            None
+        }
+        pub fn active_processes(&self) -> Option<u32> {
             None
         }
         pub fn terminate(&self, _exit_code: u32) -> bool {
@@ -369,10 +390,10 @@ impl<R: Read> Read for ActivityTrackingReader<R> {
 /// Minimum Job Object CPU time delta (100ms in 100ns units = 5% of one core over a 2s window)
 /// required to count as active silent work (e.g. `cargo build` / `pytest` running silently).
 /// Filters out tiny ~1ms Node/Bun idle event-loop ticks so genuinely wedged CLIs still time out.
-const JOB_ACTIVE_CPU_THRESHOLD_100NS: u64 = 1_000_000;
+pub(crate) const JOB_ACTIVE_CPU_THRESHOLD_100NS: u64 = 1_000_000;
 /// Minimum Job Object file/pipe Read+Write transfer delta (64 KiB) per sampling window
 /// required to count as active silent work.
-const JOB_ACTIVE_IO_THRESHOLD_BYTES: u64 = 64 * 1024;
+pub(crate) const JOB_ACTIVE_IO_THRESHOLD_BYTES: u64 = 64 * 1024;
 
 /// Spawn a subprocess inside a Win32 Job Object and stream stdout line-by-line.
 pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> {
@@ -455,6 +476,8 @@ pub fn run_process_in_job_with_idle(
 
     let child_stdin = child.stdin.take();
     let stdin_payload = opts.stdin_text.map(|s| s.as_bytes().to_vec());
+    let stdin_done = Arc::new(AtomicBool::new(false));
+    let stdin_done_flag = stdin_done.clone();
     let t_in = thread::spawn(move || {
         if let Some(mut stdin) = child_stdin {
             if let Some(bytes) = stdin_payload {
@@ -462,6 +485,7 @@ pub fn run_process_in_job_with_idle(
                 let _ = stdin.flush();
             }
         }
+        stdin_done_flag.store(true, Ordering::SeqCst);
     });
 
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -471,8 +495,11 @@ pub fn run_process_in_job_with_idle(
     let stdout_done = Arc::new(AtomicBool::new(false));
     let stdout_done_flag = stdout_done.clone();
     let out_activity = last_activity_ms.clone();
+    let stdout_shared = Arc::new(std::sync::Mutex::new(BoundedStdoutBuffer::new(
+        MAX_CAPTURED_STDOUT_BYTES,
+    )));
+    let stdout_shared_bg = stdout_shared.clone();
     let t_out = thread::spawn(move || {
-        let mut captured = BoundedStdoutBuffer::new(MAX_CAPTURED_STDOUT_BYTES);
         let mut log_fh = log_file;
         if let Some(stdout) = child_stdout {
             let mut reader = BufReader::new(ActivityTrackingReader {
@@ -499,22 +526,26 @@ pub fn run_process_in_job_with_idle(
                         if let Some(cb) = &on_line {
                             cb(line_no, &line);
                         }
-                        captured.push(line);
+                        if let Ok(mut guard) = stdout_shared_bg.lock() {
+                            guard.push(line);
+                        }
                     }
                     Err(_) => break,
                 }
             }
         }
         stdout_done_flag.store(true, Ordering::SeqCst);
-        captured.into_vec()
     });
 
     let child_stderr = child.stderr.take();
     let stderr_done = Arc::new(AtomicBool::new(false));
     let stderr_done_flag = stderr_done.clone();
     let err_activity = last_activity_ms.clone();
+    let stderr_shared = Arc::new(std::sync::Mutex::new(BoundedStderrBuffer::new(
+        MAX_CAPTURED_STDERR_BYTES,
+    )));
+    let stderr_shared_bg = stderr_shared.clone();
     let t_err = thread::spawn(move || {
-        let mut captured = BoundedStderrBuffer::new(MAX_CAPTURED_STDERR_BYTES);
         if let Some(stderr) = child_stderr {
             let mut reader = BufReader::new(ActivityTrackingReader {
                 inner: stderr,
@@ -527,14 +558,15 @@ pub fn run_process_in_job_with_idle(
                 match reader.read_until(b'\n', &mut buf) {
                     Ok(0) => break,
                     Ok(_) => {
-                        captured.push(String::from_utf8_lossy(&buf).into_owned());
+                        if let Ok(mut guard) = stderr_shared_bg.lock() {
+                            guard.push(String::from_utf8_lossy(&buf).into_owned());
+                        }
                     }
                     Err(_) => break,
                 }
             }
         }
         stderr_done_flag.store(true, Ordering::SeqCst);
-        captured.into_string()
     });
 
     let hard_timeout = if opts.timeout_sec.is_finite() && opts.timeout_sec > 0.0 {
@@ -631,11 +663,52 @@ pub fn run_process_in_job_with_idle(
 
     // Sweep any detached grandchild processes (dev servers, watchers, etc.) and close any
     // inherited write handles so reader threads never block indefinitely.
-    let _ = job.terminate(0);
+    let job_terminated = job.terminate(0);
+    if job_terminated {
+        // Wait up to 2s for kernel process teardown inside the Job Object so Windows CWD and
+        // file-lock handles release cleanly before immediate worktree cleanup or retries.
+        let job_drain_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < job_drain_deadline {
+            match job.active_processes() {
+                None | Some(0) => break,
+                Some(_) => thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    }
 
-    let _ = t_in.join();
-    let stdout_lines = t_out.join().unwrap_or_default();
-    let stderr_text = t_err.join().unwrap_or_default();
+    // Wait boundedly for pipe threads if Job assignment failed and a detached grandchild held
+    // inherited stdio handles open, preventing an indefinite join hang.
+    let io_join_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < io_join_deadline
+        && (!stdin_done.load(Ordering::SeqCst)
+            || !stdout_done.load(Ordering::SeqCst)
+            || !stderr_done.load(Ordering::SeqCst))
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    if stdin_done.load(Ordering::SeqCst) || job_terminated {
+        let _ = t_in.join();
+    }
+    if stdout_done.load(Ordering::SeqCst) || job_terminated {
+        let _ = t_out.join();
+    }
+    if stderr_done.load(Ordering::SeqCst) || job_terminated {
+        let _ = t_err.join();
+    }
+
+    let stdout_lines = stdout_shared
+        .lock()
+        .map(|mut buf| {
+            std::mem::replace(&mut *buf, BoundedStdoutBuffer::new(0)).into_vec()
+        })
+        .unwrap_or_default();
+    let stderr_text = stderr_shared
+        .lock()
+        .map(|mut buf| {
+            std::mem::replace(&mut *buf, BoundedStderrBuffer::new(0)).into_string()
+        })
+        .unwrap_or_default();
 
     let exit_code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
     let duration_sec = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;

@@ -1009,3 +1009,89 @@ async fn skill_regressions_currency_preservation_crlf_dedup_scoped_pkg_and_proje
 
     engine.shutdown().await;
 }
+
+#[test]
+fn skills_skip_code_block_positional_vars_recognize_gemini_and_resolve_repo_skills_json() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let agents_dir = repo.join(".agents");
+    let custom_pack_dir = agents_dir.join("packs").join("awk-helper");
+    std::fs::create_dir_all(&custom_pack_dir).unwrap();
+
+    // 1. `<repo>/.agents/skills.json` must resolve relative entries against `<repo>/.agents`
+    //    (matching global `skills.json` semantics).
+    write_file(
+        &agents_dir.join("skills.json"),
+        r#"{"entries":[{"path":"packs"}]}"#,
+    );
+    write_file(
+        &custom_pack_dir.join("SKILL.md"),
+        concat!(
+            "---\n",
+            "name: awk-helper\n",
+            "description: Demonstrates code spans with $1..$9\n",
+            "---\n",
+            "Inspect files using `${CLAUDE_SKILL_DIR}/scripts/run.sh` and inline `sed 's/(.*)/$1/'`:\n",
+            "```bash\n",
+            "awk '{print $1, $2}' \"${CLAUDE_SKILL_DIR}/data.txt\"\n",
+            "```\n",
+            "Also verify `echo $3` works.\n",
+        ),
+    );
+
+    // Skill with ONE prose `$1` placeholder when user supplies 3 words: must substitute `$1`
+    // AND still append full `User request / arguments:` so words 2..3 are never dropped!
+    write_file(
+        &repo.join(".claude/skills/pos-extra/SKILL.md"),
+        "---\nname: pos-extra\ndescription: Single positional var\n---\nTarget: $1\n",
+    );
+
+    use parley_core::skills::{expand_skill_prompt, parse_skill_invocation};
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let registry = SkillRegistry::with_roots(SkillRoots::default());
+    let snap = registry.list_skills(&cfg, Some(&repo), true, false);
+
+    let awk_skill = snap
+        .skills
+        .iter()
+        .find(|s| s.name == "awk-helper")
+        .expect("repo .agents/skills.json must resolve relative path against <repo>/.agents");
+    let exp = expand_skill_prompt(awk_skill, "alpha beta gamma", Vendor::Claude, Some(&repo))
+        .expect("expand awk-helper");
+    // Fenced & inline code `$1`, `$2`, `$3` MUST remain intact!
+    assert!(exp.prompt_block.contains("awk '{print $1, $2}'"), "{}", exp.prompt_block);
+    assert!(exp.prompt_block.contains("`sed 's/(.*)/$1/'`"), "{}", exp.prompt_block);
+    assert!(exp.prompt_block.contains("`echo $3`"), "{}", exp.prompt_block);
+    // `${CLAUDE_SKILL_DIR}` inside fenced & inline code still expands to `base_dir`!
+    assert!(
+        !exp.prompt_block.contains("${CLAUDE_SKILL_DIR}"),
+        "CLAUDE_SKILL_DIR should still expand inside code blocks: {}",
+        exp.prompt_block
+    );
+    // User request / arguments MUST NOT be dropped!
+    assert!(
+        exp.prompt_block.contains("User request / arguments:\nalpha beta gamma"),
+        "code block $1..$9 must NOT suppress User request / arguments: {}",
+        exp.prompt_block
+    );
+
+    let pos_skill = snap.skills.iter().find(|s| s.name == "pos-extra").unwrap();
+    let exp_pos = expand_skill_prompt(pos_skill, "first second third", Vendor::Claude, Some(&repo))
+        .expect("expand pos-extra");
+    assert!(exp_pos.prompt_block.contains("Target: first"), "{}", exp_pos.prompt_block);
+    assert!(
+        exp_pos.prompt_block.contains("User request / arguments:\nfirst second third"),
+        "excess positional args beyond $1 must still append full User request / arguments: {}",
+        exp_pos.prompt_block
+    );
+
+    // 2. `@gemini /skill args` and `@Gemini /skill args` must be parsed by `parse_skill_invocation`!
+    let inv1 = parse_skill_invocation("@gemini /awk-helper check logs").expect("@gemini must parse");
+    assert_eq!(inv1.raw_name, "awk-helper");
+    assert_eq!(inv1.arguments, "check logs");
+    assert!(inv1.had_leading_mentions);
+
+    let inv2 = parse_skill_invocation("@Gemini: /awk-helper fix").expect("@Gemini: must parse");
+    assert_eq!(inv2.raw_name, "awk-helper");
+    assert_eq!(inv2.arguments, "fix");
+}

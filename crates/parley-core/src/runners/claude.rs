@@ -180,7 +180,7 @@ process.stdin.on('end', () => {
       deny('Parley read-only turn: empty shell command blocked.');
       return;
     }
-    const forbidden = /(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
+    const forbidden = /(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|^\s*sed\s+-i\b|^\s*(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
     if (forbidden.test(cmd)) {
       deny('Parley read-only turn: write-capable, piped, or chained shell command blocked.');
       return;
@@ -293,7 +293,7 @@ if tool in {"Bash", "PowerShell"}:
     if not cmd:
         deny("Parley read-only turn: empty shell command blocked.")
     forbidden = re.compile(
-        r"(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
+        r"(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|^\s*sed\s+-i\b|^\s*(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
         re.IGNORECASE,
     )
     if forbidden.search(cmd):
@@ -389,7 +389,7 @@ if ($tool -in @("Bash", "PowerShell")) {
   if ([string]::IsNullOrEmpty($cmd)) {
     Deny "Parley read-only turn: empty shell command blocked."
   }
-  if ($cmd -match '(?i)(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
+  if ($cmd -match '(?i)(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|^\s*sed\s+-i\b|^\s*(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
     Deny "Parley read-only turn: write-capable, piped, or chained shell command blocked."
   }
   if ($cmd -imatch '^\s*git\s+grep\b' -and $cmd -cmatch '(?:^|\s)-[a-zA-Z]*O') {
@@ -957,6 +957,39 @@ pub fn sanitize_claude_env(env: &mut HashMap<String, String>) {
     });
 }
 
+/// Append loopback hosts (`127.0.0.1`, `localhost`, `::1`) to `NO_PROXY` without overwriting
+/// any user-configured entries and without inserting duplicate case-variant keys on Windows.
+pub(crate) fn ensure_loopback_no_proxy(env: &mut HashMap<String, String>) {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut existing_vals: Vec<String> = env
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("NO_PROXY"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    existing_vals.sort();
+    for raw in existing_vals {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                entries.push(trimmed.to_string());
+            }
+        }
+    }
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if seen.insert(host.to_string()) {
+            entries.push(host.to_string());
+        }
+    }
+    let merged = entries.join(",");
+    env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
+    env.insert("NO_PROXY".to_string(), merged.clone());
+    #[cfg(not(windows))]
+    {
+        env.insert("no_proxy".to_string(), merged);
+    }
+}
+
 /// Returns `true` when `--strict-mcp-config` is safe to pass (i.e. enterprise managed
 /// `managed-mcp.json` does NOT exist on disk).
 pub fn should_use_strict_mcp_config(managed_mcp_path: &Path) -> bool {
@@ -1279,8 +1312,7 @@ pub fn parse_claude_auth_status_json(raw: &str) -> Option<ClaudeAuthProbe> {
 pub fn probe_claude_auth_status(exe: &str, isolated_home: Option<&Path>) -> Option<ClaudeAuthProbe> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     sanitize_claude_env(&mut env);
-    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
-    env.insert("no_proxy".to_string(), "127.0.0.1,localhost,::1".to_string());
+    ensure_loopback_no_proxy(&mut env);
     if let Some(dir) = isolated_home {
         env.retain(|k, _| !k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
         env.insert(
@@ -2238,6 +2270,8 @@ impl ClaudeRunner {
         let mut cache_creation_tokens: Option<u64> = None;
         let mut last_assistant_context_tokens: Option<u64> = None;
         let mut last_assistant_cache_creation: Option<u64> = None;
+        let mut subagent_usage: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+        let mut subagent_anon_seq: usize = 0;
         let mut rate_limit_hint: Option<String> = None;
         let mut quota: Option<QuotaObservation> = None;
         let mut message_ids: HashSet<String> = HashSet::new();
@@ -2264,22 +2298,74 @@ impl ClaudeRunner {
                 }
             }
 
+            let is_sidechain = obj.get("isSidechain").and_then(Value::as_bool) == Some(true)
+                || obj
+                    .get("parent_tool_use_id")
+                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()));
+
             match obj.get("type").and_then(Value::as_str) {
                 Some("assistant") => {
-                    if let Some(ae) = obj
-                        .get("api_error")
-                        .or_else(|| obj.get("error"))
-                        .and_then(Value::as_str)
-                    {
-                        if !ae.is_empty() && api_error_code.is_empty() {
-                            api_error_code = ae.to_string();
+                    if !is_sidechain {
+                        if let Some(ae) = obj
+                            .get("api_error")
+                            .or_else(|| obj.get("error"))
+                            .and_then(Value::as_str)
+                        {
+                            if !ae.is_empty() && api_error_code.is_empty() {
+                                api_error_code = ae.to_string();
+                            }
                         }
                     }
                     if let Some(msg) = obj.get("message").and_then(Value::as_object) {
-                        if let Some(id) = msg.get("id").and_then(Value::as_str) {
-                            if msg.get("model").and_then(Value::as_str) != Some("<synthetic>") {
-                                message_ids.insert(id.to_string());
+                        let synthetic =
+                            msg.get("model").and_then(Value::as_str) == Some("<synthetic>");
+                        let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+                        if !msg_id.is_empty() && !synthetic {
+                            message_ids.insert(msg_id.to_string());
+                        }
+                        if is_sidechain {
+                            // Accumulate subagent usage separately without polluting parent
+                            // `assistant_texts` or `last_assistant_context_tokens`.
+                            if let Some(usage) = msg
+                                .get("usage")
+                                .and_then(Value::as_object)
+                                .filter(|_| !synthetic)
+                            {
+                                let inp = usage
+                                    .get("input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let cc = usage
+                                    .get("cache_creation_input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let cr = usage
+                                    .get("cache_read_input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let out = usage
+                                    .get("output_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if inp + cc + cr + out > 0 {
+                                    let parent_tu = obj
+                                        .get("parent_tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("sidechain");
+                                    let key = if !msg_id.is_empty() {
+                                        format!("{parent_tu}:{msg_id}")
+                                    } else {
+                                        subagent_anon_seq += 1;
+                                        format!("{parent_tu}:anon:{subagent_anon_seq}")
+                                    };
+                                    let entry = subagent_usage.entry(key).or_insert((0, 0, 0, 0));
+                                    entry.0 = entry.0.max(inp);
+                                    entry.1 = entry.1.max(cc);
+                                    entry.2 = entry.2.max(cr);
+                                    entry.3 = entry.3.max(out);
+                                }
                             }
+                            continue;
                         }
                         if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                             for b in blocks {
@@ -2294,8 +2380,6 @@ impl ClaudeRunner {
                         }
                         // `<synthetic>` messages (e.g. the rate-limit notice) carry all-zero usage;
                         // they must not overwrite the real context of the last model request.
-                        let synthetic =
-                            msg.get("model").and_then(Value::as_str) == Some("<synthetic>");
                         if let Some(usage) = msg
                             .get("usage")
                             .and_then(Value::as_object)
@@ -2329,26 +2413,26 @@ impl ClaudeRunner {
                             {
                                 message_ids.insert(id.to_string());
                             }
-                            if let Some(usage) = ev
-                                .get("message")
-                                .and_then(|m| m.get("usage"))
-                                .and_then(Value::as_object)
-                            {
-                                let inp = usage
-                                    .get("input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                let cc = usage
-                                    .get("cache_creation_input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                let cr = usage
-                                    .get("cache_read_input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                if inp + cc + cr > 0 {
-                                    last_assistant_context_tokens = Some(inp + cc + cr);
-                                    if last_assistant_cache_creation.is_none() {
+                            if !is_sidechain {
+                                if let Some(usage) = ev
+                                    .get("message")
+                                    .and_then(|m| m.get("usage"))
+                                    .and_then(Value::as_object)
+                                {
+                                    let inp = usage
+                                        .get("input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let cc = usage
+                                        .get("cache_creation_input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let cr = usage
+                                        .get("cache_read_input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    if inp + cc + cr > 0 {
+                                        last_assistant_context_tokens = Some(inp + cc + cr);
                                         last_assistant_cache_creation = Some(cc);
                                     }
                                 }
@@ -2564,17 +2648,40 @@ impl ClaudeRunner {
             String::new()
         };
 
-        let cache_creation_tokens = cache_creation_tokens.or(last_assistant_cache_creation);
+        // Compute parent context fallback BEFORE folding in subagent usage; `input_tokens`
+        // already includes `cache_creation_tokens`, so NEVER add `cache_creation_tokens` again.
         let last_turn_context_tokens = last_assistant_context_tokens.or_else(|| {
-            let sum = input_tokens.max(0) as u64
-                + cache_read_tokens.max(0) as u64
-                + cache_creation_tokens.unwrap_or(0);
+            let sum = input_tokens.max(0) as u64 + cache_read_tokens.max(0) as u64;
             if sum > 0 {
                 Some(sum)
             } else {
                 None
             }
         });
+
+        let mut cache_creation_tokens = cache_creation_tokens.or(last_assistant_cache_creation);
+        if !subagent_usage.is_empty() {
+            let mut sub_raw_in: u64 = 0;
+            let mut sub_cc: u64 = 0;
+            let mut sub_cr: u64 = 0;
+            let mut sub_out: u64 = 0;
+            for (inp, cc, cr, out) in subagent_usage.values() {
+                sub_raw_in = sub_raw_in.saturating_add(*inp);
+                sub_cc = sub_cc.saturating_add(*cc);
+                sub_cr = sub_cr.saturating_add(*cr);
+                sub_out = sub_out.saturating_add(*out);
+            }
+            input_tokens = input_tokens.saturating_add(
+                sub_raw_in.saturating_add(sub_cc).min(i64::MAX as u64) as i64,
+            );
+            cache_read_tokens =
+                cache_read_tokens.saturating_add(sub_cr.min(i64::MAX as u64) as i64);
+            output_tokens = output_tokens.saturating_add(sub_out.min(i64::MAX as u64) as i64);
+            if sub_cc > 0 {
+                cache_creation_tokens =
+                    Some(cache_creation_tokens.unwrap_or(0).saturating_add(sub_cc));
+            }
+        }
 
         TurnResult {
             ok,
@@ -3059,10 +3166,10 @@ impl VendorRunner for ClaudeRunner {
             skip_git_repo_check: false,
             stream_partial_text: false,
             disable_all_tools: false,
-            system_prompt: None,
+            system_prompt: ctx.system_prompt.clone(),
             ephemeral_session: false,
             image_paths: Vec::new(),
-            add_dirs: Vec::new(),
+            add_dirs: ctx.add_dirs.clone(),
             extra_headless_read_dirs: Vec::new(),
             cancel: None,
             on_stdout_line: None,
@@ -3428,7 +3535,16 @@ mod tests {
                 .to_string()
         };
 
-        for ok_cmd in ["git status", "git branch -a", "git grep -o foo"] {
+        for ok_cmd in [
+            "git status",
+            "git branch -a",
+            "git grep -o foo",
+            "cat README.md",
+            "git diff DESIGN.md",
+            "git show HEAD:CLAUDE.md",
+            "rg foo CLAUDE.md",
+            r#"rg "copy" src/"#,
+        ] {
             assert_eq!(decision(ok_cmd), "allow", "expected RO allow for `{ok_cmd}`");
         }
         for bad_cmd in [
@@ -3438,6 +3554,12 @@ mod tests {
             "git -ccore.pager=evil status",
             "git config core.pager evil",
             "git status\x00evil",
+            "md foo",
+            "mkdir foo",
+            "copy a b",
+            "rm -rf foo",
+            "del README.md",
+            "cat README.md; rm foo",
         ] {
             assert_eq!(decision(bad_cmd), "deny", "expected RO deny for `{bad_cmd}`");
         }
@@ -3723,6 +3845,38 @@ mod tests {
         assert!(
             !resumed.contains("<parley-project-skills>"),
             "resumed session must never inject mid-session project skills: {resumed}"
+        );
+    }
+
+    #[test]
+    fn ensure_loopback_no_proxy_appends_without_overwriting_or_duplicate_case_keys() {
+        let mut env = HashMap::new();
+        env.insert("no_proxy".to_string(), "corp.internal,10.0.0.0/8".to_string());
+        env.insert("NO_PROXY".to_string(), "localhost,corp.internal".to_string());
+
+        ensure_loopback_no_proxy(&mut env);
+
+        let no_proxy_keys: Vec<&String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("NO_PROXY"))
+            .collect();
+        #[cfg(windows)]
+        assert_eq!(
+            no_proxy_keys,
+            vec!["NO_PROXY"],
+            "Windows env must not contain duplicate case-variant NO_PROXY keys: {no_proxy_keys:?}"
+        );
+        let val = env.get("NO_PROXY").expect("NO_PROXY must exist");
+        let items: Vec<&str> = val.split(',').collect();
+        assert!(items.contains(&"corp.internal"), "got {val}");
+        assert!(items.contains(&"10.0.0.0/8"), "got {val}");
+        assert!(items.contains(&"127.0.0.1"), "got {val}");
+        assert!(items.contains(&"localhost"), "got {val}");
+        assert!(items.contains(&"::1"), "got {val}");
+        assert_eq!(
+            items.iter().filter(|&&x| x.eq_ignore_ascii_case("corp.internal")).count(),
+            1,
+            "must deduplicate existing entries: {val}"
         );
     }
 }

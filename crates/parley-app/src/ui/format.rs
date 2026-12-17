@@ -102,9 +102,20 @@ pub fn tokens(n: i64) -> String {
 }
 
 /// Share of input served from the prompt cache.
+/// Clamps to `1..=99` whenever both `input > 0` and `cache_read > 0` so partial hits like
+/// `99.54%` never display a misleading `100%` (reserved strictly for `input == 0`).
 pub fn cache_ratio(input: i64, cache_read: i64) -> Option<u32> {
     let total = input + cache_read;
-    (total > 0).then(|| ((cache_read as f64 / total as f64) * 100.0).round() as u32)
+    if total <= 0 {
+        return None;
+    }
+    let rounded = ((cache_read as f64 / total as f64) * 100.0).round() as u32;
+    let clamped = if input > 0 && cache_read > 0 {
+        rounded.clamp(1, 99)
+    } else {
+        rounded.min(100)
+    };
+    Some(clamped)
 }
 
 /// One-line, length-capped text for list rows (the full text is shown elsewhere).
@@ -139,5 +150,21 @@ mod tests {
     fn repo_names() {
         assert_eq!(repo_name(r"D:\agent\antigravity\parley"), "parley");
         assert_eq!(repo_name("/home/u/micabar/"), "micabar");
+    }
+
+    #[test]
+    fn cache_ratio_clamps_partial_hits_to_1_through_99() {
+        // 99.54% cache hit with non-zero uncached input must display 99%, never fake 100%.
+        assert_eq!(cache_ratio(46, 9_954), Some(99));
+        // Tiny non-zero cache hit clamps up to 1%.
+        assert_eq!(cache_ratio(9_999, 1), Some(1));
+        // Pure cache hit (`input == 0`) genuinely displays 100%.
+        assert_eq!(cache_ratio(0, 10_000), Some(100));
+        // Pure uncached input displays 0%.
+        assert_eq!(cache_ratio(1_000, 0), Some(0));
+        // Zero total returns None.
+        assert_eq!(cache_ratio(0, 0), None);
+        // Ordinary mid-range percentage rounds normally.
+        assert_eq!(cache_ratio(200, 800), Some(80));
     }
 }

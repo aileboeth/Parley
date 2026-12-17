@@ -335,9 +335,57 @@ const KNOWN_FILE_EXTS: &[&str] = &[
     "erl", "hs", "ml", "clj", "r", "dart", "tf", "hcl", "nix", "patch", "diff", "rc", "iss",
 ];
 
+/// Generic property/config words excluded from bare-token (`!has_sep && !has_line_anchor`)
+/// extension matching so dotted identifiers like `tooltip.modao.controls.lock` or `app.cfg`
+/// never false-link; real lock/env files still match via `BARE_EXPLICIT_BASENAMES` or paths.
+const BARE_EXCLUDED_EXTS: &[&str] = &["lock", "cfg", "conf", "env"];
+
+/// Explicit bare basenames (matched case-insensitively) allowed as inline-code file links
+/// even when their extension is excluded or stem is empty (e.g. `.env`, `Cargo.lock`).
+const BARE_EXPLICIT_BASENAMES: &[&str] = &[
+    "cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "gemfile.lock",
+    "composer.lock",
+    "flake.lock",
+    ".env",
+];
+
 fn is_known_file_ext(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
     KNOWN_FILE_EXTS.contains(&lower.as_str())
+}
+
+fn is_bare_excluded_ext(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    BARE_EXCLUDED_EXTS.contains(&lower.as_str())
+}
+
+fn is_explicit_bare_basename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    BARE_EXPLICIT_BASENAMES.contains(&lower.as_str())
+}
+
+/// Allowlisted compound multi-dot suffixes for bare tokens (no path separator or line anchor):
+/// `.d.ts`, `.test.*`, `.spec.*`, `.config.*`, `.module.*`, `.stories.*`, `.min.*`, `.tar.*`.
+fn has_allowlisted_compound_suffix(stem: &str, ext: &str) -> bool {
+    let Some((prefix, mid)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    if prefix.is_empty() || prefix.contains('.') || !prefix.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mid_lower = mid.to_ascii_lowercase();
+    let ext_lower = ext.to_ascii_lowercase();
+    match mid_lower.as_str() {
+        "d" => matches!(ext_lower.as_str(), "ts" | "mts" | "cts"),
+        "test" | "spec" | "config" | "module" | "stories" | "min" | "tar" => true,
+        _ => false,
+    }
 }
 
 fn is_path_char(b: u8) -> bool {
@@ -407,6 +455,9 @@ fn is_valid_repo_file_path(path: &str, has_line_anchor: bool, inside_code: bool)
     }
     let has_sep = path.contains('/') || path.contains('\\');
     let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if is_explicit_bare_basename(filename) {
+        return has_line_anchor || has_sep || inside_code;
+    }
     let Some((stem, ext)) = filename.rsplit_once('.') else {
         return false;
     };
@@ -420,8 +471,16 @@ fn is_valid_repo_file_path(path: &str, has_line_anchor: bool, inside_code: bool)
         return true;
     }
     // Bare filename with no `/` and no `:line`: only match inside inline code when the extension
-    // is at least 2 characters (so struct fields like `rect.h` or `color.r` never false-trigger).
-    inside_code && ext.len() >= 2
+    // is at least 2 characters (so struct fields like `rect.h` or `color.r` never false-trigger),
+    // not a generic property word (`lock`, `cfg`, `conf`, `env`), and not an arbitrary multi-dot
+    // dotted identifier (`tooltip.modao.controls.lock`) outside allowlisted compound suffixes.
+    if !inside_code || ext.len() < 2 || is_bare_excluded_ext(ext) {
+        return false;
+    }
+    if stem.contains('.') && !has_allowlisted_compound_suffix(stem, ext) {
+        return false;
+    }
+    true
 }
 
 /// Byte range of the first bare repo `file:line(:col)` / `#L10-L20` / `dir/file.ext` reference
@@ -527,6 +586,13 @@ fn classify_link_dest(dest: &str) -> Option<LinkTarget> {
         Some(LinkTarget::Url(trimmed.to_string()))
     } else if lower.starts_with("file://") {
         Some(LinkTarget::File(trimmed.to_string()))
+    } else if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("about:")
+    {
+        None
     } else if !trimmed.contains("://") && !trimmed.starts_with('#') {
         Some(LinkTarget::File(trimmed.to_string()))
     } else {
@@ -583,7 +649,7 @@ impl Builder {
             bold: self.bold > 0,
             italic: self.italic > 0,
             strike: self.strike > 0,
-            link: !self.link_stack.is_empty(),
+            link: self.active_link().is_some(),
             code,
             mention: false,
         }
@@ -907,8 +973,9 @@ thread_local! {
     };
 }
 
-fn code_block_hash(lang: &str, text: &str, counter: usize) -> u64 {
+fn code_block_hash(msg_id: Option<i64>, lang: &str, text: &str, counter: usize) -> u64 {
     let mut h = DefaultHasher::new();
+    msg_id.hash(&mut h);
     lang.hash(&mut h);
     text.hash(&mut h);
     counter.hash(&mut h);
@@ -1146,7 +1213,7 @@ fn render_block(
             *counter += 1;
             let block_id = *counter;
             let copy_text = text.clone();
-            let hash = code_block_hash(lang, text, block_id);
+            let hash = code_block_hash(callbacks.msg_id, lang, text, block_id);
             let copied = CODE_COPY_FLASH.with(|s| s.borrow().active_hash == Some(hash));
             let code_el: AnyElement = if let (Some(selection), Some(msg_id)) =
                 (&callbacks.selection, callbacks.msg_id)
@@ -1250,30 +1317,36 @@ fn render_block(
         Block::Table { head, rows } => {
             *counter += 1;
             let table_id = *counter;
+            let col_widths = estimate_table_col_widths(head, rows);
+            let total_w: f32 = col_widths.iter().sum();
             let mut table = div()
                 .flex()
                 .flex_col()
-                .min_w_full()
+                .w_full()
+                .min_w(px(total_w))
                 .text_size(px(13.));
             if !head.is_empty() {
-                let mut row = div().flex().bg(c(theme::p().SUBTLE));
-                for (col_ix, h) in head.iter().enumerate() {
+                let mut row = div().w_full().flex().bg(c(theme::p().SUBTLE));
+                for (col_ix, &col_w) in col_widths.iter().enumerate() {
                     let sep = if col_ix == 0 { "\n\n" } else { "\t" };
-                    row = row.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(96.))
-                            .px(px(10.))
-                            .py(px(6.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(render_inline_with_callbacks(h, counter, l, callbacks, sep)),
-                    );
+                    let mut cell = div()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_w(px(col_w))
+                        .overflow_hidden()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .font_weight(FontWeight::SEMIBOLD);
+                    if let Some(h) = head.get(col_ix) {
+                        cell = cell.child(render_inline_with_callbacks(h, counter, l, callbacks, sep));
+                    }
+                    row = row.child(cell);
                 }
                 table = table.child(row);
             }
             for (row_ix, r) in rows.iter().enumerate() {
-                let mut row = div().flex().border_t_1().border_color(c(theme::p().BORDER_SOFT));
-                for (col_ix, x) in r.iter().enumerate() {
+                let mut row = div().w_full().flex().border_t_1().border_color(c(theme::p().BORDER_SOFT));
+                for (col_ix, &col_w) in col_widths.iter().enumerate() {
                     let sep = if col_ix > 0 {
                         "\t"
                     } else if head.is_empty() && row_ix == 0 {
@@ -1281,14 +1354,17 @@ fn render_block(
                     } else {
                         "\n"
                     };
-                    row = row.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(96.))
-                            .px(px(10.))
-                            .py(px(6.))
-                            .child(render_inline_with_callbacks(x, counter, l, callbacks, sep)),
-                    );
+                    let mut cell = div()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_w(px(col_w))
+                        .overflow_hidden()
+                        .px(px(10.))
+                        .py(px(6.));
+                    if let Some(x) = r.get(col_ix) {
+                        cell = cell.child(render_inline_with_callbacks(x, counter, l, callbacks, sep));
+                    }
+                    row = row.child(cell);
                 }
                 table = table.child(row);
             }
@@ -1304,6 +1380,32 @@ fn render_block(
                 .into_any_element()
         }
     }
+}
+
+fn estimate_table_col_widths(head: &[Inline], rows: &[Vec<Inline>]) -> Vec<f32> {
+    let col_count = head
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let mut widths = Vec::with_capacity(col_count);
+    for col_ix in 0..col_count {
+        let mut max_units = 0.0f32;
+        if let Some(cell) = head.get(col_ix) {
+            max_units = max_units.max(estimate_inline_width_units(&cell.text));
+        }
+        for row in rows {
+            if let Some(cell) = row.get(col_ix) {
+                max_units = max_units.max(estimate_inline_width_units(&cell.text));
+            }
+        }
+        widths.push((max_units * 8.0 + 24.0).clamp(96.0, 260.0));
+    }
+    widths
+}
+
+fn estimate_inline_width_units(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1.0 } else { 1.8 })
+        .sum()
 }
 
 #[cfg(test)]
@@ -1471,5 +1573,65 @@ mod tests {
     fn fenced_code_does_not_extract_links_or_file_refs() {
         let blocks = parse("```\nhttps://example.com\nsrc/main.rs:42\n```\n");
         assert!(matches!(&blocks[0], Block::Code { .. }));
+    }
+
+    #[test]
+    fn bare_dotted_identifiers_and_generic_props_do_not_false_link_while_lockfiles_and_compounds_do() {
+        let blocks = parse(
+            "不要把 `tooltip.modao.controls.lock`、`foo.lock`、`app.cfg`、`server.conf`、`node.env`、`a.b.c.ts` 当成文件；但 `Cargo.lock`、`package-lock.json`、`yarn.lock`、`.env`、`global.d.ts`、`app.test.ts`、`vite.config.ts`、`styles.module.css`、`src/app.cfg` 和 `foo.lock:12` 应当可点击。",
+        );
+        let Block::Para(i) = &blocks[0] else { panic!() };
+        let files: Vec<&str> = i
+            .links
+            .iter()
+            .filter_map(|(_, t)| match t {
+                LinkTarget::File(f) => Some(f.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                "Cargo.lock",
+                "package-lock.json",
+                "yarn.lock",
+                ".env",
+                "global.d.ts",
+                "app.test.ts",
+                "vite.config.ts",
+                "styles.module.css",
+                "src/app.cfg",
+                "foo.lock:12",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_unclickable_links_are_not_styled_as_links() {
+        let blocks = parse("看 [锚点](#sec)、[脚本](javascript:alert(1))、[空]() 和 [有效](https://example.com)");
+        let Block::Para(i) = &blocks[0] else { panic!() };
+        assert_eq!(i.links.len(), 1);
+        assert_eq!(&i.text[i.links[0].0.clone()], "有效");
+        let styled_links: Vec<&str> = i
+            .spans
+            .iter()
+            .filter(|(_, s)| s.link)
+            .map(|(r, _)| &i.text[r.clone()])
+            .collect();
+        assert_eq!(styled_links, vec!["有效"]);
+    }
+
+    #[test]
+    fn code_block_hash_scopes_by_msg_id_and_table_widths_align_ragged_rows() {
+        let h1 = code_block_hash(Some(10), "rs", "fn a() {}", 1);
+        let h2 = code_block_hash(Some(11), "rs", "fn a() {}", 1);
+        assert_ne!(h1, h2);
+
+        let blocks = parse("| A | B |\n|---|---|\n| short | much longer description text |");
+        let Block::Table { head, rows } = &blocks[0] else { panic!() };
+        let widths = estimate_table_col_widths(head, rows);
+        assert_eq!(widths.len(), 2);
+        assert!(widths[1] > widths[0]);
+        assert!(widths[0] >= 96.0);
     }
 }

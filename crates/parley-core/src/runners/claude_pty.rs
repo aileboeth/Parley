@@ -33,9 +33,10 @@ use crate::models::{ClaudeWritePermission, Vendor};
 use crate::runners::claude::{
     build_combined_system_prompt, classify_claude_error, find_claude_binary, find_non_stub_python,
     five_hour_utilization, is_cmd_shim, is_symlink_or_reparse, render_guard, sanitize_claude_env,
-    session_id_re, should_use_strict_mcp_config, unix_now_secs, user_settings_disables_all_hooks,
-    write_if_changed, CLAUDE_COMPACT_IDLE_TIMEOUT_SEC, CLAUDE_COMPACT_TIMEOUT_SEC,
-    DEFAULT_MANAGED_MCP_CONFIG, MAX_INLINE_SYSTEM_PROMPT_BYTES,
+    select_headless_cache_quota_backfill, session_id_re, should_use_strict_mcp_config,
+    unix_now_secs, user_settings_disables_all_hooks, write_if_changed,
+    CLAUDE_COMPACT_IDLE_TIMEOUT_SEC, CLAUDE_COMPACT_TIMEOUT_SEC, DEFAULT_MANAGED_MCP_CONFIG,
+    MAX_INLINE_SYSTEM_PROMPT_BYTES,
 };
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
@@ -46,7 +47,9 @@ use crate::storage::utc_now_iso;
 use crate::terminal::answer_vt_queries;
 use crate::usage::{
     claude_quota_cache_path_for_mode, quota_observation_from_claude_cache_for_mode,
+    CLAUDE_QUOTA_RESET_JITTER_SECS,
 };
+use crate::win_job::{JOB_ACTIVE_CPU_THRESHOLD_100NS, JOB_ACTIVE_IO_THRESHOLD_BYTES};
 
 /// Default ConPTY dimensions for interactive Claude Code sessions.
 pub const DEFAULT_PTY_COLS: u16 = 120;
@@ -105,6 +108,10 @@ const BRACKETED_PASTE_PREFIX_PAUSE_MS: u64 = 60;
 const BRACKETED_PASTE_MULTILINE_CR_DELAY_MS: u64 = 450;
 const PTY_SUBMIT_VERIFY_INTERVAL_MS: u64 = 2_500;
 const PTY_SUBMIT_MAX_CR_RETRIES: u8 = 3;
+const PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS: u64 = 5_000;
+const PTY_COST_SETTLE_WAIT_MS: u64 = 250;
+const SUBAGENT_MAX_PARSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const SUBAGENT_EARLY_DISCARD_BYTES: usize = 64 * 1024;
 const PRE_INPUT_READY_WAIT_MS: u64 = 2_000;
 const PRE_INPUT_READY_POLL_MS: u64 = 100;
 const TURN_DURATION_STOP_WAIT_MS: u64 = 1_500;
@@ -411,7 +418,7 @@ process.stdin.on('end', () => {
       deny('Parley read-only turn: empty shell command blocked.');
       return;
     }
-    const forbidden = /(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
+    const forbidden = /(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|^\s*sed\s+-i\b|^\s*(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
     if (forbidden.test(cmd)) {
       deny('Parley read-only turn: write-capable, piped, or chained shell command blocked.');
       return;
@@ -616,7 +623,7 @@ if tool in {"Bash", "PowerShell"}:
     if not cmd:
         deny("Parley read-only turn: empty shell command blocked.")
     forbidden = re.compile(
-        r"(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
+        r"(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|^\s*sed\s+-i\b|^\s*(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)",
         re.IGNORECASE,
     )
     if forbidden.search(cmd):
@@ -809,7 +816,7 @@ if ($tool -in @("Bash", "PowerShell")) {
   if ([string]::IsNullOrEmpty($cmd)) {
     Deny "Parley read-only turn: empty shell command blocked."
   }
-  if ($cmd -match '(?i)(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|\bsed\s+-i\b|\b(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
+  if ($cmd -match '(?i)(?:[\x00<>|&;\r\n`]|\$\(|--(?:output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)\b|\bgit\s+(?:-c\S*|--config(?:-env)?\b|config\b|commit\b|push\b|add\b|reset\b|checkout\b|switch\b|clean\b|merge\b|rebase\b|apply\b|rm\b|mv\b|stash\b|cherry-pick\b)|^\s*sed\s+-i\b|^\s*(?:rm|del|erase|mv|move|cp|copy|mkdir|md|rmdir|rd|touch|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item)\b)') {
     Deny "Parley read-only turn: write-capable, piped, or chained shell command blocked."
   }
   if ($cmd -imatch '^\s*git\s+grep\b' -and $cmd -cmatch '(?:^|\s)-[a-zA-Z]*O') {
@@ -1264,6 +1271,37 @@ mod pty_win_job {
             };
             ok.is_ok().then_some(info.BasicInfo.ActiveProcesses)
         }
+
+        /// Returns cumulative `(total_cpu_100ns, total_rw_io_bytes)` across all processes in
+        /// the Job Object (matching `win_job.rs::WinJobHandle::accounting`) so long silent
+        /// builds/tests or background subagent processes keep the turn alive past `idle_timeout`.
+        pub fn accounting(&self) -> Option<(u64, u64)> {
+            if !self.assigned {
+                return None;
+            }
+            let raw_job = self.raw_handle?;
+            let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    Some(HANDLE(raw_job as *mut c_void)),
+                    JobObjectBasicAndIoAccountingInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    None,
+                )
+            };
+            if ok.is_err() {
+                return None;
+            }
+            let user_100ns = info.BasicInfo.TotalUserTime.max(0) as u64;
+            let kernel_100ns = info.BasicInfo.TotalKernelTime.max(0) as u64;
+            let total_cpu_100ns = user_100ns.saturating_add(kernel_100ns);
+            let total_rw_io = info
+                .IoInfo
+                .ReadTransferCount
+                .saturating_add(info.IoInfo.WriteTransferCount);
+            Some((total_cpu_100ns, total_rw_io))
+        }
     }
 
     impl Drop for PtyJobObject {
@@ -1302,6 +1340,9 @@ mod pty_win_job {
             false
         }
         pub fn active_processes(&self) -> Option<u32> {
+            None
+        }
+        pub fn accounting(&self) -> Option<(u64, u64)> {
             None
         }
     }
@@ -2064,7 +2105,15 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
         ));
     }
 
-    if !ends_with_idle_prompt && (has_cursor_menu_item || has_modal_footer) {
+    let has_active_interrupt_hint = dialog_rows.iter().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("esc to interrupt") || low.contains("ctrl+c to interrupt")
+    });
+
+    if !ends_with_idle_prompt
+        && !has_active_interrupt_hint
+        && (has_cursor_menu_item || has_modal_footer)
+    {
         let snippet: String = dialog_rows
             .iter()
             .rev()
@@ -2090,11 +2139,11 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
 }
 
 /// Returns `true` when the live `vt100` screen shows a prompt still sitting unsubmitted in
-/// Claude Code's bottom input box (e.g. Windows ConPTY Ink TUI swallowed `\r` right after a
-/// multiline `[Pasted text #1 +N lines]` paste while displaying `bypass permissions on` and
-/// zero `esc to interrupt` active indicator).
+/// Claude Code's bottom input box — strictly anchored BETWEEN the last pair of `────` input-box
+/// separators directly above the active status bar (never above the top separator, avoiding false
+/// positives on echoed prompts or Markdown `>` blockquotes).
 pub fn detect_unsubmitted_pty_prompt(screen_lines: &[String]) -> bool {
-    let bottom = bottom_non_empty_rows(screen_lines, 10);
+    let bottom = bottom_non_empty_rows(screen_lines, 12);
     if bottom.is_empty() {
         return false;
     }
@@ -2105,9 +2154,39 @@ pub fn detect_unsubmitted_pty_prompt(screen_lines: &[String]) -> bool {
     }) {
         return false;
     }
-    let has_status_bar = has_active_pty_status_bar(&bottom);
-    let len = bottom.len();
-    for (idx, line) in bottom.iter().enumerate() {
+
+    // Locate the active status bar in the bottom 2 non-empty rows.
+    let status_start = bottom.len().saturating_sub(2);
+    let Some(status_idx) = (status_start..bottom.len()).find(|&idx| {
+        let lower = bottom[idx].to_ascii_lowercase();
+        lower.contains("? for shortcuts")
+            || lower.contains("bypass permissions on")
+            || lower.contains("shift+tab to cycle")
+    }) else {
+        return false;
+    };
+
+    // Require the last pair of `────` input-box separators strictly above the status bar, with the
+    // bottom separator sitting immediately above the status bar.
+    let above_status = &bottom[..status_idx];
+    let Some(bottom_sep_idx) = above_status.iter().rposition(|l| is_box_separator_line(l)) else {
+        return false;
+    };
+    if bottom_sep_idx + 1 != status_idx {
+        return false;
+    }
+    let Some(top_sep_idx) = above_status[..bottom_sep_idx]
+        .iter()
+        .rposition(|l| is_box_separator_line(l))
+    else {
+        return false;
+    };
+    if top_sep_idx + 1 >= bottom_sep_idx {
+        return false;
+    }
+
+    let box_lines = &above_status[top_sep_idx + 1..bottom_sep_idx];
+    for line in box_lines {
         let trimmed = line.trim();
         let Some(after_glyph) = trimmed
             .strip_prefix('❯')
@@ -2127,16 +2206,94 @@ pub fn detect_unsubmitted_pty_prompt(screen_lines: &[String]) -> bool {
         }
         let is_parley_paste_or_directive = rest.contains("[Pasted text #")
             || rest.starts_with("Follow the user's request")
-            || rest.starts_with("Read the prompt");
-        let in_live_input_box = has_status_bar
-            && (idx + 4 >= len
-                || (idx > 0 && is_box_separator_line(bottom[idx - 1]))
-                || (idx + 1 < len && is_box_separator_line(bottom[idx + 1])));
-        if is_parley_paste_or_directive || in_live_input_box {
+            || rest.starts_with("Read the full instructions");
+        if is_parley_paste_or_directive || !rest.is_empty() {
             return true;
         }
     }
     false
+}
+
+/// Produce a normalized signature of genuine non-spinner PTY screen content so real tool/subagent
+/// output refreshes `last_activity` while Ink spinner frames (`⠋ Thinking… (12s)`) and status
+/// bars never defeat `idle_timeout`.
+pub(crate) fn pty_non_spinner_screen_signature(screen_lines: &[String]) -> String {
+    fn is_spinner_or_status_line(trimmed: &str) -> bool {
+        if trimmed.is_empty() || is_box_separator_line(trimmed) {
+            return true;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.contains("? for shortcuts")
+            || low.contains("bypass permissions on")
+            || low.contains("shift+tab to cycle")
+            || low.contains("esc to interrupt")
+            || low.contains("ctrl+c to interrupt")
+            || low.contains("thinking...")
+            || low.contains("thinking…")
+            || low.contains("churned for ")
+            || low.contains("baked for ")
+            || low.contains("worked for ")
+            || low.contains("brewed for ")
+            || low.contains("crunched for ")
+            || low.contains("sautéed for ")
+        {
+            return true;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            if matches!(
+                first,
+                '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+                    | '✳' | '✶' | '✢' | '✻' | '✽' | '·' | '◐' | '◓' | '◑' | '◒'
+            ) {
+                return true;
+            }
+            if first == '*' && (trimmed.contains('…') || trimmed.contains("...") || low.contains(" for ")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut out = String::new();
+    for line in screen_lines {
+        let trimmed = line.trim();
+        if is_spinner_or_status_line(trimmed) {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+/// Split UTF-8 text into chunks of at most `max_bytes` bytes strictly on valid UTF-8 char
+/// boundaries (never splitting a multi-byte character such as Chinese UTF-8 across ConPTY writes).
+pub fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_bytes.max(1);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let remaining = text.len() - start;
+        if remaining <= cap {
+            out.push(&text[start..]);
+            break;
+        }
+        let mut end = start + cap;
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Single char wider than `cap`: emit the whole character atomically.
+            let ch = text[start..].chars().next().expect("valid char boundary");
+            end = start + ch.len_utf8();
+        }
+        out.push(&text[start..end]);
+        start = end;
+    }
+    out
 }
 
 /// Returns `true` when the `vt100` screen indicates Claude Code's interactive prompt is ready.
@@ -2332,6 +2489,128 @@ pub fn read_statusline_session_cost_usd(
     (cost.is_finite() && cost >= 0.0).then_some((cost * 1_000_000.0).round() / 1_000_000.0)
 }
 
+/// Read the latest per-process `instance_costs[instance_id]` captured by the `statusLine` hook
+/// from Parley's mode-scoped quota cache file.
+pub fn read_statusline_instance_cost_usd(
+    parley_home: &Path,
+    isolate_claude_home: bool,
+    instance_id: &str,
+) -> Option<f64> {
+    let iid = instance_id.trim();
+    if iid.is_empty() {
+        return None;
+    }
+    let path = claude_quota_cache_path_for_mode(parley_home, isolate_claude_home);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let cost = val
+        .get("instance_costs")
+        .and_then(|m| m.get(iid))
+        .and_then(Value::as_f64)?;
+    (cost.is_finite() && cost >= 0.0).then_some((cost * 1_000_000.0).round() / 1_000_000.0)
+}
+
+/// Resolve cumulative per-session USD spend across `--resume` process restarts by computing
+/// this turn's delta strictly within the live process (`post_inst - pre_inst` or per-`startTime`
+/// `cost-state` delta) and adding it onto `prior_session_total`.
+///
+/// Returns `(resolved_session_total_usd, next_process_cost_watermark)`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_process_aware_session_cost_usd(
+    prior_session_cost: Option<f64>,
+    pre_process_cost: f64,
+    pre_cost_state_for_start_time: Option<f64>,
+    post_cost_state: Option<f64>,
+    post_instance_cost: Option<f64>,
+    pre_session_statusline_cost: Option<f64>,
+    post_session_statusline_cost: Option<f64>,
+    estimated_turn_cost: Option<f64>,
+    has_nonzero_tokens: bool,
+) -> (Option<f64>, f64) {
+    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
+    let clean = |v: Option<f64>| v.filter(|c| c.is_finite() && *c >= 0.0);
+
+    let pre_proc = if pre_process_cost.is_finite() && pre_process_cost >= 0.0 {
+        round6(pre_process_cost)
+    } else {
+        0.0
+    };
+    let prior_sess = clean(prior_session_cost);
+    let prior_val = prior_sess.unwrap_or(0.0);
+
+    let post_cs = clean(post_cost_state);
+    let post_inst = clean(post_instance_cost);
+
+    // Zero-token turns (e.g. cancelled before any API call) must not invent spend or absorb
+    // a lagging statusLine tick from the previous turn.
+    if !has_nonzero_tokens {
+        let base = prior_sess.or(clean(pre_session_statusline_cost));
+        return (base.map(round6), pre_proc);
+    }
+
+    // 1. Prefer post-turn `cost-state` delta (keyed by process `startTime`, or `pre_proc` when
+    //    `startTime` is absent) and per-instance `statusLine` delta `post_inst - pre_proc`.
+    //    Take the freshest/largest positive delta observed for THIS process.
+    let cs_delta = post_cs.and_then(|cs| {
+        let baseline = clean(pre_cost_state_for_start_time).unwrap_or(pre_proc);
+        let d = round6(cs - baseline);
+        (d > 1e-9).then_some((d, cs))
+    });
+    let inst_delta = post_inst.and_then(|inst| {
+        let d = round6(inst - pre_proc);
+        (d > 1e-9).then_some((d, inst))
+    });
+
+    if let Some((delta, new_proc_watermark)) = match (cs_delta, inst_delta) {
+        (Some(a), Some(b)) => {
+            if a.0 >= b.0 {
+                Some((a.0, a.1.max(b.1)))
+            } else {
+                Some((b.0, a.1.max(b.1)))
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    } {
+        return (
+            Some(round6(prior_val + delta)),
+            round6(pre_proc.max(new_proc_watermark)),
+        );
+    }
+
+    // 2. Fallback when neither `cost-state` nor `instance_costs[instance_id]` advanced:
+    //    If an older/mock `statusLine` wrote ONLY legacy `session_costs[sid]` (no `instance_costs`),
+    //    use `resolve_monotonic_session_cost_usd` directly.
+    if post_inst.is_none() && post_cs.is_none() {
+        let legacy_fresh = clean(post_session_statusline_cost).filter(|&post| match clean(pre_session_statusline_cost) {
+            Some(pre) => post > pre + 1e-9,
+            None => post > 1e-9,
+        });
+        if let Some(post) = legacy_fresh {
+            let total = round6(post.max(prior_val));
+            return (Some(total), pre_proc);
+        }
+    }
+
+    // 3. Token-estimate fallback: add onto cumulative `prior_val` AND advance `pre_proc` by the
+    //    same estimate so the very next turn's real cumulative process delta reconciles cleanly
+    //    without double-counting!
+    if let Some(est) = clean(estimated_turn_cost).filter(|&c| c > 0.0) {
+        return (Some(round6(prior_val + est)), round6(pre_proc + est));
+    }
+
+    let fallback = resolve_monotonic_session_cost_usd(
+        prior_sess,
+        pre_session_statusline_cost,
+        post_cs,
+        post_session_statusline_cost,
+        estimated_turn_cost,
+        has_nonzero_tokens,
+    );
+    (fallback, pre_proc)
+}
+
 /// Resolve a monotonically cumulative per-session USD spend across resumed Claude PTY turns.
 ///
 /// Precedence:
@@ -2418,6 +2697,7 @@ pub(crate) struct JsonlTurnAccumulator {
     anon_usage_seq: usize,
     pub last_turn_context_tokens: Option<u64>,
     pub session_cost_usd: Option<f64>,
+    pub cost_state_start_time: Option<u64>,
     pub quota: Option<QuotaObservation>,
     pub rate_limit_hint: Option<String>,
     pub api_error_code: String,
@@ -2869,20 +3149,38 @@ impl JsonlTurnAccumulator {
                 }
             }
             Some("user") => {
-                // Record that Claude persisted the submitted user prompt (disarms the post-submit
-                // retry-`\r` watchdog), while deliberately NEVER flipping `saw_turn_activity`: a
-                // slow Stop hook from Turn N can arrive right after Turn N+1's `user` line lands.
-                self.saw_user_echo = true;
                 self.flush_pending(&mut emit);
-                let has_tool_result = obj
-                    .get("message")
-                    .and_then(|m| m.get("content"))
+                let is_meta = obj.get("isMeta").and_then(Value::as_bool) == Some(true);
+                let is_sidechain = obj.get("isSidechain").and_then(Value::as_bool) == Some(true);
+                let is_synthetic_flag = obj
+                    .get("isSynthetic")
+                    .or_else(|| obj.get("is_synthetic"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let content_val = obj.get("message").and_then(|m| m.get("content"));
+                let has_tool_result = content_val
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
                             .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
                     })
                     .unwrap_or(false);
+                let user_text = extract_user_message_plain_text(content_val);
+                let trimmed_user_text = user_text.trim();
+                let is_task_notification = trimmed_user_text.contains("<task-notification>");
+                if is_task_notification {
+                    emit_task_notification_step(&effective_sid, trimmed_user_text, &mut emit);
+                }
+                let is_synthetic_user_text = trimmed_user_text.is_empty()
+                    || trimmed_user_text.starts_with("[Request interrupted by user")
+                    || trimmed_user_text.starts_with("<local-command-stdout>")
+                    || is_task_notification;
+                // Only confirm prompt submission on real non-tool_result, non-meta, non-synthetic
+                // user prompt lines so late Turn-N `tool_result` or interrupt records never
+                // prematurely disarm the post-submit watchdog.
+                if !has_tool_result && !is_meta && !is_sidechain && !is_synthetic_flag && !is_synthetic_user_text {
+                    self.saw_user_echo = true;
+                }
                 if has_tool_result {
                     if let Some(m) = val.as_object_mut() {
                         m.entry("session_id".to_string())
@@ -2893,14 +3191,28 @@ impl JsonlTurnAccumulator {
                     }
                 }
             }
+            Some("queue-operation") | Some("attachment") => {
+                if s.contains("<task-notification>") {
+                    let text = obj
+                        .get("content")
+                        .or_else(|| obj.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(s);
+                    emit_task_notification_step(&effective_sid, text, &mut emit);
+                }
+            }
             Some("cost-state") => {
                 if let Some(cost) = obj
                     .get("totalCostUSD")
                     .or_else(|| obj.get("total_cost_usd"))
                     .and_then(Value::as_f64)
                 {
-                    if cost.is_finite() {
+                    if cost.is_finite() && cost >= 0.0 {
                         self.session_cost_usd = Some(cost);
+                        self.cost_state_start_time = obj
+                            .get("startTime")
+                            .or_else(|| obj.get("start_time"))
+                            .and_then(Value::as_u64);
                     }
                 }
                 if let Some(m) = val.as_object_mut() {
@@ -3009,6 +3321,109 @@ impl JsonlTurnAccumulator {
         }
     }
 
+    /// Fold one `assistant` JSON record from `<session_dir>/subagents/agent-<id>.jsonl` into
+    /// this turn's token/call/cost totals WITHOUT filtering `isSidechain: true` and WITHOUT
+    /// touching parent `last_turn_context_tokens` or parent `assistant_texts`.
+    pub fn process_subagent_assistant_val(
+        &mut self,
+        agent_id: &str,
+        val: &Value,
+        seen_tool_ids: &mut HashSet<String>,
+        tool_count: &mut usize,
+    ) {
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let is_api_error_msg = obj
+            .get("isApiErrorMessage")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || obj
+                .get("message")
+                .and_then(|m| m.get("isApiErrorMessage"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        if is_api_error_msg {
+            return;
+        }
+        let Some(msg) = obj.get("message").and_then(Value::as_object) else {
+            return;
+        };
+        let msg_model = msg.get("model").and_then(Value::as_str).unwrap_or("");
+        if msg_model == "<synthetic>" {
+            return;
+        }
+        let msg_id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+
+        if !msg_id.is_empty() {
+            self.distinct_message_ids
+                .insert(format!("sub:{agent_id}:{msg_id}"));
+        }
+
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    if let Some(tid) = b.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    {
+                        if seen_tool_ids.insert(tid.to_string()) {
+                            *tool_count += 1;
+                        }
+                    } else {
+                        *tool_count += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(usage) = msg.get("usage").and_then(Value::as_object) {
+            let raw_in = usage
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cc = usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cc_1h = usage
+                .get("cache_creation")
+                .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cr = usage
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let out = usage
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if raw_in + cc + cr + out > 0 {
+                let key = if !msg_id.is_empty() {
+                    format!("sub:{agent_id}:{msg_id}")
+                } else {
+                    self.anon_usage_seq += 1;
+                    format!("__sub_anon_{agent_id}_{}", self.anon_usage_seq)
+                };
+                let entry = self.per_message_usage.entry(key).or_default();
+                if entry.model.is_empty() && !msg_model.is_empty() {
+                    entry.model = msg_model.to_string();
+                }
+                entry.raw_input = entry.raw_input.max(raw_in);
+                entry.cache_creation = entry.cache_creation.max(cc);
+                entry.cache_creation_1h = entry.cache_creation_1h.max(cc_1h);
+                entry.cache_read = entry.cache_read.max(cr);
+                entry.output = entry.output.max(out);
+            }
+        }
+    }
+
     pub fn totals(&self) -> (i64, i64, i64, Option<u64>, Option<u32>) {
         if self.per_message_usage.is_empty() {
             let api_calls = (!self.distinct_message_ids.is_empty())
@@ -3096,6 +3511,106 @@ impl JsonlTurnAccumulator {
     }
 }
 
+fn extract_user_message_plain_text(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut parts = Vec::new();
+        for b in arr {
+            if b.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+fn emit_subagent_progress_step<F>(
+    effective_sid: &str,
+    kind: &str,
+    label: &str,
+    detail: &str,
+    emit: &mut F,
+) where
+    F: FnMut(&str, bool, bool),
+{
+    let ev = json!({
+        "type": "parley_subagent_step",
+        "session_id": effective_sid,
+        "kind": kind,
+        "label": label,
+        "detail": detail,
+    });
+    if let Ok(line) = serde_json::to_string(&ev) {
+        emit(&line, true, true);
+    }
+}
+
+fn emit_task_notification_step<F>(effective_sid: &str, text: &str, emit: &mut F)
+where
+    F: FnMut(&str, bool, bool),
+{
+    let summary = if let Some(start) = text.find("<summary>") {
+        let after = &text[start + "<summary>".len()..];
+        after
+            .find("</summary>")
+            .map(|end| after[..end].trim())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let status = if let Some(start) = text.find("<status>") {
+        let after = &text[start + "<status>".len()..];
+        after
+            .find("</status>")
+            .map(|end| after[..end].trim())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let detail = match (summary, status) {
+        (Some(sum), Some(st)) => format!("{sum} ({st})"),
+        (Some(sum), None) => sum.to_string(),
+        (None, Some(st)) => format!("Task {st}"),
+        (None, None) => "Background subagent finished".to_string(),
+    };
+    let truncated: String = detail.chars().take(220).collect();
+    emit_subagent_progress_step(effective_sid, "info", "Subagent finished", &truncated, emit);
+}
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= limit {
+        if let Some(rel) = haystack[i..=limit].iter().position(|&b| b == first) {
+            let pos = i + rel;
+            if &haystack[pos..pos + needle.len()] == needle {
+                return true;
+            }
+            i = pos + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 /// Incremental file tailer that safely buffers incomplete trailing lines across reads.
 pub(crate) struct IncrementalJsonlTailer {
     path: Option<PathBuf>,
@@ -3120,6 +3635,10 @@ impl IncrementalJsonlTailer {
 
     pub fn has_path(&self) -> bool {
         self.path.is_some()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Read any newly appended bytes and return newly completed UTF-8 lines.
@@ -3183,6 +3702,383 @@ impl IncrementalJsonlTailer {
     }
 }
 
+#[derive(Debug, Default)]
+struct SubagentFileState {
+    agent_id: String,
+    parsed_offset: u64,
+    last_seen_len: u64,
+    description: String,
+    agent_type: String,
+    meta_loaded: bool,
+    meta_finished: bool,
+    seen_tool_ids: HashSet<String>,
+    tool_count: usize,
+    last_emitted_tool_count: usize,
+    emitted_started: bool,
+    emitted_finished: bool,
+}
+
+/// Zero-double-count, bounded-RAM incremental tailer for `<session_dir>/subagents/agent-*.jsonl`.
+///
+/// - Snapshots pre-turn EOF byte offsets for all existing `agent-*.jsonl` files right beside the
+///   parent transcript `initial_offset` so prior turns are never re-read and resumed subagents
+///   (`SendMessage`) only contribute bytes appended during *this* turn.
+/// - Newly spawned `agent-*.jsonl` files discovered mid-turn start at offset `0`.
+/// - Streams chunks in 64 KiB slices and discards non-`assistant` giant lines (e.g. 73 MB
+///   base64-image `user` / `api-request-blob` rows) after 16 KiB so RAM never spikes.
+pub(crate) struct SubagentJsonlTracker {
+    subagents_dir: Option<PathBuf>,
+    files: HashMap<PathBuf, SubagentFileState>,
+}
+
+impl SubagentJsonlTracker {
+    pub fn from_session_jsonl(parent_jsonl: Option<&Path>) -> Self {
+        let mut tracker = Self {
+            subagents_dir: parent_jsonl.map(Self::subagents_dir_for_jsonl),
+            files: HashMap::new(),
+        };
+        tracker.snapshot_existing_offsets();
+        tracker
+    }
+
+    pub fn subagents_dir_for_jsonl(parent_jsonl: &Path) -> PathBuf {
+        parent_jsonl.with_extension("").join("subagents")
+    }
+
+    pub fn set_session_jsonl_if_none(&mut self, parent_jsonl: Option<&Path>) {
+        if self.subagents_dir.is_none() {
+            if let Some(p) = parent_jsonl {
+                self.subagents_dir = Some(Self::subagents_dir_for_jsonl(p));
+            }
+        }
+    }
+
+    fn parse_agent_id(file_name: &str) -> Option<String> {
+        let stem = file_name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+        if stem.is_empty() || stem.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        Some(stem.to_string())
+    }
+
+    fn snapshot_existing_offsets(&mut self) {
+        let Some(dir) = self.subagents_dir.clone() else {
+            return;
+        };
+        if !dir.is_dir() || is_symlink_or_reparse(&dir) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_symlink_or_reparse(&path) {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(agent_id) = Self::parse_agent_id(fname) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            self.files.insert(
+                path,
+                SubagentFileState {
+                    agent_id,
+                    parsed_offset: len,
+                    last_seen_len: len,
+                    emitted_started: true, // Pre-existing subagent from an earlier turn.
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn refresh_meta(subagents_dir: &Path, state: &mut SubagentFileState) {
+        if state.meta_loaded && state.meta_finished {
+            return;
+        }
+        let meta_path = subagents_dir.join(format!("agent-{}.meta.json", state.agent_id));
+        if !meta_path.is_file() || is_symlink_or_reparse(&meta_path) {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+            return;
+        };
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        if let Some(desc) = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.description = desc.to_string();
+        }
+        if let Some(atype) = obj
+            .get("agentType")
+            .or_else(|| obj.get("agent_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.agent_type = atype.to_string();
+        }
+        if obj.get("finished").and_then(Value::as_bool) == Some(true) {
+            state.meta_finished = true;
+        }
+        state.meta_loaded = true;
+    }
+
+    fn format_step_label(state: &SubagentFileState) -> String {
+        if !state.agent_type.is_empty() {
+            format!("Subagent ({})", state.agent_type)
+        } else {
+            "Subagent".to_string()
+        }
+    }
+
+    fn format_step_detail(state: &SubagentFileState, include_done: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !state.description.is_empty() {
+            let desc: String = state.description.chars().take(160).collect();
+            parts.push(desc);
+        } else {
+            let short_id: String = state.agent_id.chars().take(12).collect();
+            parts.push(format!("agent-{short_id}"));
+        }
+        if state.tool_count > 0 {
+            let unit = if state.tool_count == 1 { "tool" } else { "tools" };
+            parts.push(format!("{} {unit}", state.tool_count));
+        }
+        if include_done {
+            parts.push("done".to_string());
+        }
+        parts.join(" · ")
+    }
+
+    fn poll_single_file<F>(
+        subagents_dir: &Path,
+        path: &Path,
+        state: &mut SubagentFileState,
+        acc: &mut JsonlTurnAccumulator,
+        session_id: &str,
+        emit: &mut F,
+    ) -> usize
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        if is_symlink_or_reparse(path) {
+            return 0;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return 0;
+        };
+        let Ok(meta) = file.metadata() else {
+            return 0;
+        };
+        if !meta.is_file() {
+            return 0;
+        }
+        let len = meta.len();
+        if len < state.parsed_offset {
+            state.parsed_offset = 0;
+            state.last_seen_len = 0;
+        }
+        let growth = len.saturating_sub(state.last_seen_len);
+        state.last_seen_len = len;
+
+        let had_activity_this_turn = growth > 0 || !state.emitted_started;
+        if had_activity_this_turn || (state.emitted_started && !state.emitted_finished && state.tool_count > 0) {
+            Self::refresh_meta(subagents_dir, state);
+        }
+
+        if len > state.parsed_offset && file.seek(SeekFrom::Start(state.parsed_offset)).is_ok() {
+            let mut read_buf = [0u8; 65_536];
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut line_discarded = false;
+            let mut cursor_offset = state.parsed_offset;
+
+            loop {
+                match file.read(&mut read_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &read_buf[..n];
+                        let mut pos = 0usize;
+                        while pos < n {
+                            if let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') {
+                                let seg = &chunk[pos..pos + rel_nl];
+                                if !line_discarded {
+                                    if line_buf.len().saturating_add(seg.len())
+                                        <= SUBAGENT_MAX_PARSE_LINE_BYTES
+                                    {
+                                        line_buf.extend_from_slice(seg);
+                                    } else {
+                                        line_discarded = true;
+                                        line_buf.clear();
+                                        line_buf.shrink_to(0);
+                                    }
+                                }
+                                cursor_offset = cursor_offset.saturating_add((rel_nl + 1) as u64);
+                                state.parsed_offset = cursor_offset;
+
+                                if !line_discarded && !line_buf.is_empty() {
+                                    while matches!(line_buf.last(), Some(b'\r' | b'\n')) {
+                                        line_buf.pop();
+                                    }
+                                    // Fast substring check before JSON parsing so non-assistant
+                                    // lines (`user`, `progress`, `system`, base64 blobs) never
+                                    // incur serde_json parsing overhead.
+                                    if bytes_contains(&line_buf, b"\"assistant\"")
+                                        && (bytes_contains(&line_buf, b"\"usage\"")
+                                            || bytes_contains(&line_buf, b"\"tool_use\""))
+                                    {
+                                        if let Ok(val) = serde_json::from_slice::<Value>(&line_buf)
+                                        {
+                                            acc.process_subagent_assistant_val(
+                                                &state.agent_id,
+                                                &val,
+                                                &mut state.seen_tool_ids,
+                                                &mut state.tool_count,
+                                            );
+                                        }
+                                    }
+                                }
+                                line_buf.clear();
+                                line_discarded = false;
+                                pos += rel_nl + 1;
+                            } else {
+                                let seg = &chunk[pos..];
+                                if !line_discarded {
+                                    if line_buf.len().saturating_add(seg.len())
+                                        <= SUBAGENT_MAX_PARSE_LINE_BYTES
+                                    {
+                                        line_buf.extend_from_slice(seg);
+                                        if line_buf.len() >= SUBAGENT_EARLY_DISCARD_BYTES
+                                            && !bytes_contains(&line_buf, b"\"assistant\"")
+                                        {
+                                            line_discarded = true;
+                                            line_buf.clear();
+                                            line_buf.shrink_to(0);
+                                        }
+                                    } else {
+                                        line_discarded = true;
+                                        line_buf.clear();
+                                        line_buf.shrink_to(0);
+                                    }
+                                }
+                                cursor_offset = cursor_offset.saturating_add(seg.len() as u64);
+                                pos = n;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if growth > 0 && !state.emitted_started {
+            let label = Self::format_step_label(state);
+            let detail = Self::format_step_detail(state, state.meta_finished);
+            emit_subagent_progress_step(session_id, "tool", &label, &detail, emit);
+            state.emitted_started = true;
+            state.last_emitted_tool_count = state.tool_count;
+            if state.meta_finished {
+                state.emitted_finished = true;
+            }
+        } else if state.tool_count > state.last_emitted_tool_count
+            && (state.tool_count == 1
+                || state.tool_count.saturating_sub(state.last_emitted_tool_count) >= 3
+                || state.meta_finished)
+        {
+            let label = Self::format_step_label(state);
+            let detail = Self::format_step_detail(state, state.meta_finished);
+            emit_subagent_progress_step(session_id, "tool", &label, &detail, emit);
+            state.last_emitted_tool_count = state.tool_count;
+            if state.meta_finished {
+                state.emitted_finished = true;
+            }
+        } else if state.meta_finished && !state.emitted_finished && (growth > 0 || state.tool_count > 0)
+        {
+            let label = Self::format_step_label(state);
+            let detail = Self::format_step_detail(state, true);
+            emit_subagent_progress_step(session_id, "info", &label, &detail, emit);
+            state.emitted_finished = true;
+        }
+
+        growth.min(usize::MAX as u64) as usize
+    }
+
+    /// Scan `<session_dir>/subagents/agent-*.jsonl` for new bytes appended during this turn.
+    /// Returns total bytes grown across all subagent files (for `idle_timeout` liveness).
+    pub fn poll<F>(
+        &mut self,
+        acc: &mut JsonlTurnAccumulator,
+        session_id: &str,
+        emit: &mut F,
+    ) -> usize
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        let Some(dir) = self.subagents_dir.clone() else {
+            return 0;
+        };
+        if !dir.is_dir() || is_symlink_or_reparse(&dir) {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut discovered: Vec<(PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_symlink_or_reparse(&path) {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(agent_id) = Self::parse_agent_id(fname) else {
+                continue;
+            };
+            discovered.push((path, agent_id));
+        }
+        discovered.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let mut total_growth = 0usize;
+        for (path, agent_id) in discovered {
+            let state = self.files.entry(path.clone()).or_insert_with(|| SubagentFileState {
+                agent_id,
+                parsed_offset: 0,
+                last_seen_len: 0,
+                emitted_started: false,
+                ..Default::default()
+            });
+            total_growth = total_growth.saturating_add(Self::poll_single_file(
+                &dir,
+                &path,
+                state,
+                acc,
+                session_id,
+                emit,
+            ));
+        }
+        total_growth
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Live PTY Session & Pool Implementation
 // ---------------------------------------------------------------------------
@@ -3242,6 +4138,7 @@ struct PtyScreenState {
 
 pub(crate) struct LivePtySession {
     session_id: String,
+    instance_id: String,
     generation: u64,
     launch_cfg: PtyLaunchConfig,
     pool: Weak<PoolInner>,
@@ -3259,6 +4156,7 @@ pub(crate) struct LivePtySession {
     screen: Arc<Mutex<PtyScreenState>>,
     last_used_at: Mutex<Instant>,
     last_stop: Mutex<StopMarkerState>,
+    last_process_cost_usd: Mutex<f64>,
     active_users: AtomicUsize,
     retire_after_turn: AtomicBool,
     shared_slot_released: AtomicBool,
@@ -3306,6 +4204,35 @@ impl LivePtySession {
         let mut guard = self.last_stop.lock().expect("pty last_stop lock");
         *guard = guard.max_with(state);
         *guard
+    }
+
+    fn last_process_cost(&self) -> f64 {
+        *self
+            .last_process_cost_usd
+            .lock()
+            .expect("pty process cost lock")
+    }
+
+    fn advance_process_cost(&self, val: f64) {
+        if !val.is_finite() || val < 0.0 {
+            return;
+        }
+        let rounded = (val * 1_000_000.0).round() / 1_000_000.0;
+        let mut guard = self
+            .last_process_cost_usd
+            .lock()
+            .expect("pty process cost lock");
+        if rounded > *guard {
+            *guard = rounded;
+        }
+    }
+
+    fn job_accounting(&self) -> Option<(u64, u64)> {
+        self.job.lock().ok().and_then(|j| j.accounting())
+    }
+
+    fn job_active_processes(&self) -> Option<u32> {
+        self.job.lock().ok().and_then(|j| j.active_processes())
     }
 
     fn is_closed(&self) -> bool {
@@ -3359,24 +4286,64 @@ impl LivePtySession {
         }
     }
 
+    /// Write `bytes` to ConPTY in ONE discrete `write_all` + `flush` call without chunking
+    /// (used for atomic escape sequences like `\x1b[200~`, `\x1b[201~`, `\r`, `\x1b`, `\x03`).
+    fn write_atomic(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.writer.lock().expect("pty writer lock");
+        let Some(w) = guard.as_mut() else {
+            return Err(ParleyError::Terminal(format!(
+                "Claude PTY session {} writer is closed",
+                self.session_id
+            )));
+        };
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Write UTF-8 text in char-boundary-aligned chunks (`<= 512 B`) so multi-byte UTF-8
+    /// sequences (e.g. Chinese characters) are never split across ConPTY `WriteFile` calls.
+    fn write_utf8_chunked(&self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let chunks = split_utf8_chunks(text, PTY_WRITE_CHUNK_BYTES);
+        let total = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            self.write_atomic(chunk.as_bytes())?;
+            if total > 1 && idx + 1 < total {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a Bracketed Paste payload with atomic `\x1b[200~` start, UTF-8 char-boundary-aligned
+    /// payload chunks (`<= 512 B`), and atomic `\x1b[201~` end so escape sequences and UTF-8
+    /// codepoints are NEVER split across ConPTY `WriteFile` calls.
+    fn write_bracketed_paste(&self, payload: &str) -> Result<()> {
+        self.write_atomic(b"\x1b[200~")?;
+        self.write_utf8_chunked(payload)?;
+        self.write_atomic(b"\x1b[201~")
+    }
+
     fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
+        if bytes.len() <= PTY_WRITE_CHUNK_BYTES {
+            return self.write_atomic(bytes);
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return self.write_utf8_chunked(text);
+        }
         let chunks: Vec<&[u8]> = bytes.chunks(PTY_WRITE_CHUNK_BYTES).collect();
         let total = chunks.len();
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            {
-                let mut guard = self.writer.lock().expect("pty writer lock");
-                let Some(w) = guard.as_mut() else {
-                    return Err(ParleyError::Terminal(format!(
-                        "Claude PTY session {} writer is closed",
-                        self.session_id
-                    )));
-                };
-                w.write_all(chunk)?;
-                w.flush()?;
-            }
+            self.write_atomic(chunk)?;
             if total > 1 && idx + 1 < total {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -3385,9 +4352,9 @@ impl LivePtySession {
     }
 
     fn send_line_with_cr(&self, text: &str) -> Result<()> {
-        self.write_bytes(text.as_bytes())?;
+        self.write_utf8_chunked(text)?;
         thread::sleep(Duration::from_millis(PROMPT_CR_DELAY_MS));
-        self.write_bytes(b"\r")
+        self.write_atomic(b"\r")
     }
 
     fn cleanup_prompt_files(&self) {
@@ -3458,7 +4425,25 @@ impl LivePtySession {
     fn force_terminate(&self) {
         // Always terminate the Job Object unconditionally so grandchildren cannot outlive a
         // clean `/exit` while an `Arc<LivePtySession>` is still held by a waiter/snapshot thread.
-        let _ = self.job.lock().expect("pty job lock").terminate(1);
+        let job_terminated = self.job.lock().expect("pty job lock").terminate(1);
+        #[cfg(windows)]
+        if !job_terminated {
+            // Fallback if Job Object assignment failed: kill the full process tree via taskkill.
+            let pid_opt = self.child.lock().ok().and_then(|c| c.process_id());
+            if let Some(pid) = pid_opt {
+                let mut tk = std::process::Command::new("taskkill");
+                tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                {
+                    use std::os::windows::process::CommandExt;
+                    tk.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                let _ = tk.status();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = job_terminated;
         if self.is_alive() {
             if let Ok(mut child) = self.child.lock() {
                 let _ = child.kill();
@@ -3650,10 +4635,40 @@ struct PoolInner {
     /// Monotonic cumulative per-session USD spend observed or estimated across turns in this
     /// pool so resumed turns never regress `session_cost_usd` to a single-turn estimate.
     session_costs: Mutex<HashMap<String, f64>>,
+    /// Per-`cost-state.startTime` monotonic cost watermark so `cost-state` deltas stay exact
+    /// across `--resume` process restarts (each spawned process gets a fresh `startTime`).
+    cost_state_by_start_time: Mutex<HashMap<u64, f64>>,
     generation: AtomicU64,
 }
 
 impl PoolInner {
+    fn get_cost_state_baseline(&self, start_time: u64) -> Option<f64> {
+        self.cost_state_by_start_time
+            .lock()
+            .expect("pty cost_state_by_start_time lock")
+            .get(&start_time)
+            .copied()
+    }
+
+    fn record_cost_state_baseline(&self, start_time: u64, cost: f64) {
+        if !cost.is_finite() || cost < 0.0 {
+            return;
+        }
+        let rounded = (cost * 1_000_000.0).round() / 1_000_000.0;
+        let mut map = self
+            .cost_state_by_start_time
+            .lock()
+            .expect("pty cost_state_by_start_time lock");
+        if map.len() >= 512 && !map.contains_key(&start_time) {
+            if let Some(evict_key) = map.keys().next().copied() {
+                map.remove(&evict_key);
+            }
+        }
+        let entry = map.entry(start_time).or_insert(0.0);
+        if rounded > *entry {
+            *entry = rounded;
+        }
+    }
     fn get_session_cost(&self, session_id: &str) -> Option<f64> {
         let sid = session_id.trim();
         if sid.is_empty() {
@@ -3900,6 +4915,7 @@ impl ClaudePtyPool {
             in_flight_spawns: AtomicUsize::new(0),
             live_instances: Mutex::new(HashMap::new()),
             session_costs: Mutex::new(HashMap::new()),
+            cost_state_by_start_time: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         });
         let reaper_stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -4290,10 +5306,15 @@ impl ClaudePtyPool {
             let desired_mode = PtyHookMode::from_turn_request(req, cfg.claude_write_permission);
             write_mode_state(&session.mode_state_path, desired_mode, &req.extra_allowed_cmds)?;
 
-            // Record monotonic pre-turn baselines: Stop hook marker, `.jsonl` byte offset, quota cache,
-            // and pre-turn `statusLine` cumulative session cost.
+            // Record monotonic pre-turn baselines: Stop hook marker, `.jsonl` byte offset,
+            // pre-existing subagent EOF offsets, quota cache + mtime, and pre-turn costs.
             let mut pre_stop =
                 session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
+            let quota_cache_path =
+                claude_quota_cache_path_for_mode(&cfg.parley_home, cfg.isolate_claude_home);
+            let pre_cache_mtime = std::fs::metadata(&quota_cache_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             let pre_turn_quota = quota_observation_from_claude_cache_for_mode(
                 &cfg.parley_home,
                 cfg.isolate_claude_home,
@@ -4303,6 +5324,7 @@ impl ClaudePtyPool {
                 cfg.isolate_claude_home,
                 &session_id,
             );
+            let pre_proc_cost = session.last_process_cost();
             let initial_jsonl =
                 find_session_jsonl_path(&session.active_claude_dir, &req.cwd, &session_id);
             let initial_offset = initial_jsonl
@@ -4310,6 +5332,8 @@ impl ClaudePtyPool {
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
+            let mut subagent_tracker =
+                SubagentJsonlTracker::from_session_jsonl(initial_jsonl.as_deref());
             let mut tailer = IncrementalJsonlTailer::new(initial_jsonl, initial_offset);
 
             // Open optional per-turn log file & prepare streaming emitter.
@@ -4387,6 +5411,14 @@ impl ClaudePtyPool {
             let mut acc = JsonlTurnAccumulator::default();
             let mut last_activity = Instant::now();
             let mut last_submit_check = Instant::now();
+            let mut last_dialog_check = Instant::now();
+            let mut last_accounting_sample = Instant::now();
+            let mut prev_job_accounting = session.job_accounting();
+            let accounting_sample_interval = idle_limit
+                .map(|d| (d / 3).clamp(Duration::from_millis(250), Duration::from_secs(2)))
+                .unwrap_or(Duration::from_secs(2));
+            let mut last_screen_activity_check = Instant::now();
+            let mut prev_screen_sig: Option<String> = None;
             let mut submit_cr_retries: u8 = 0;
             let mut session_evicted = false;
 
@@ -4408,6 +5440,7 @@ impl ClaudePtyPool {
                         tailer.set_path_if_none(found);
                     }
                 }
+                subagent_tracker.set_session_jsonl_if_none(tailer.path());
 
                 let (lines, bytes_read) = tailer.poll_lines();
                 if bytes_read > 0 {
@@ -4415,6 +5448,44 @@ impl ClaudePtyPool {
                     for line in lines {
                         acc.process_line(&line, &session_id, &mut emit_line);
                     }
+                }
+                let subagent_bytes =
+                    subagent_tracker.poll(&mut acc, &session_id, &mut emit_line);
+                if subagent_bytes > 0 {
+                    last_activity = Instant::now();
+                }
+
+                // Refresh `last_activity` on Win32 Job Object CPU/IO deltas (matching `win_job.rs`)
+                // so long silent Bash/Gradle/cargo/subagent work never falsely trips `idle_timeout`.
+                if last_accounting_sample.elapsed() >= accounting_sample_interval {
+                    last_accounting_sample = Instant::now();
+                    if let Some((cur_cpu, cur_io)) = session.job_accounting() {
+                        if let Some((prev_cpu, prev_io)) = prev_job_accounting {
+                            let d_cpu = cur_cpu.saturating_sub(prev_cpu);
+                            let d_io = cur_io.saturating_sub(prev_io);
+                            if d_cpu >= JOB_ACTIVE_CPU_THRESHOLD_100NS
+                                || d_io >= JOB_ACTIVE_IO_THRESHOLD_BYTES
+                            {
+                                last_activity = Instant::now();
+                            }
+                        }
+                        prev_job_accounting = Some((cur_cpu, cur_io));
+                    }
+                }
+
+                // Refresh `last_activity` on genuine non-spinner PTY screen progress once the turn
+                // is underway (spinner frames & status bars are stripped so hung spinners still time out).
+                if (acc.saw_user_echo || acc.saw_turn_activity)
+                    && last_screen_activity_check.elapsed() >= Duration::from_secs(1)
+                {
+                    last_screen_activity_check = Instant::now();
+                    let sig = pty_non_spinner_screen_signature(&session.screen_lines());
+                    if let Some(prev) = prev_screen_sig.as_deref() {
+                        if prev != sig && !sig.is_empty() {
+                            last_activity = Instant::now();
+                        }
+                    }
+                    prev_screen_sig = Some(sig);
                 }
 
                 // Primary completion signal: managed Stop hook marker updated.
@@ -4455,6 +5526,7 @@ impl ClaudePtyPool {
                         session.advance_last_stop(cur_stop);
                         self.drain_jsonl_after_signal(
                             &mut tailer,
+                            Some(&mut subagent_tracker),
                             &session,
                             &mut acc,
                             &session_id,
@@ -4476,6 +5548,7 @@ impl ClaudePtyPool {
                 if acc.saw_turn_duration && (acc.saw_turn_activity || acc.fatal_error.is_some()) {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
+                        Some(&mut subagent_tracker),
                         &session,
                         &mut acc,
                         &session_id,
@@ -4502,6 +5575,7 @@ impl ClaudePtyPool {
                             for line in extra_lines {
                                 acc.process_line(&line, &session_id, &mut emit_line);
                             }
+                            let _ = subagent_tracker.poll(&mut acc, &session_id, &mut emit_line);
                             stop_now = read_stop_marker_with_retry(&session.stop_marker_path);
                             if stop_now.is_newer_than(pre_stop) {
                                 break;
@@ -4518,6 +5592,7 @@ impl ClaudePtyPool {
                     if err_at.elapsed() >= Duration::from_millis(350) {
                         self.drain_jsonl_after_signal(
                             &mut tailer,
+                            Some(&mut subagent_tracker),
                             &session,
                             &mut acc,
                             &session_id,
@@ -4564,6 +5639,7 @@ impl ClaudePtyPool {
                 if !session.is_alive() {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
+                        Some(&mut subagent_tracker),
                         &session,
                         &mut acc,
                         &session_id,
@@ -4589,32 +5665,97 @@ impl ClaudePtyPool {
                 }
 
                 // Post-submit verification watchdog: on Windows ConPTY, Ink TUI can occasionally
-                // drop `\r` right after a multi-line `[Pasted text #1 +N lines]` paste on a warm
-                // PTY, leaving the prompt sitting unsubmitted at `>`. While zero `.jsonl` user/
-                // assistant records have landed, check the live screen every 2.5s:
-                // 1) abort immediately if a blocking modal popped up;
-                // 2) re-send `\r` up to 3 times if the unsubmitted prompt is still in the box;
-                // 3) evict and cleanly relaunch once (or fail fast) instead of hanging until idle timeout.
+                // drop `\r` right after a multi-line `[Pasted text #1 +N lines]` paste, leaving
+                // the prompt sitting unsubmitted inside the `────` input box. Always re-poll
+                // `tailer.poll_lines()` right before every retry `\r` and before `StuckUnsubmitted`
+                // so a prompt that just landed in `.jsonl` is NEVER double-submitted.
                 if !acc.saw_user_echo
                     && !acc.saw_turn_activity
                     && acc.fatal_error.is_none()
                     && last_submit_check.elapsed()
                         >= Duration::from_millis(PTY_SUBMIT_VERIFY_INTERVAL_MS)
                 {
-                    let screen = session.screen_lines();
-                    if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen) {
-                        break LoopExit::BlockedDialog(dialog_err, kind);
+                    if !tailer.has_path() {
+                        if let Some(found) = find_session_jsonl_path(
+                            &session.active_claude_dir,
+                            &req.cwd,
+                            &session_id,
+                        ) {
+                            tailer.set_path_if_none(found);
+                        }
                     }
-                    if detect_unsubmitted_pty_prompt(&screen) {
-                        if submit_cr_retries < PTY_SUBMIT_MAX_CR_RETRIES {
-                            let _ = session.write_bytes(b"\r");
-                            submit_cr_retries += 1;
-                            last_submit_check = Instant::now();
+                    let (recheck_lines, recheck_bytes) = tailer.poll_lines();
+                    if recheck_bytes > 0 {
+                        last_activity = Instant::now();
+                        for line in recheck_lines {
+                            acc.process_line(&line, &session_id, &mut emit_line);
+                        }
+                    }
+                    if !acc.saw_user_echo && !acc.saw_turn_activity && acc.fatal_error.is_none() {
+                        let screen = session.screen_lines();
+                        if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen) {
+                            break LoopExit::BlockedDialog(dialog_err, kind);
+                        }
+                        if detect_unsubmitted_pty_prompt(&screen) {
+                            // Re-poll `.jsonl` one final time immediately before writing `\r` or
+                            // declaring `StuckUnsubmitted` to eliminate any double-submit race.
+                            let (final_lines, final_bytes) = tailer.poll_lines();
+                            if final_bytes > 0 {
+                                last_activity = Instant::now();
+                                for line in final_lines {
+                                    acc.process_line(&line, &session_id, &mut emit_line);
+                                }
+                            }
+                            if !acc.saw_user_echo
+                                && !acc.saw_turn_activity
+                                && acc.fatal_error.is_none()
+                            {
+                                if submit_cr_retries < PTY_SUBMIT_MAX_CR_RETRIES {
+                                    let _ = session.write_atomic(b"\r");
+                                    submit_cr_retries += 1;
+                                    last_submit_check = Instant::now();
+                                } else {
+                                    break LoopExit::StuckUnsubmitted;
+                                }
+                            } else {
+                                last_submit_check = Instant::now();
+                            }
                         } else {
-                            break LoopExit::StuckUnsubmitted;
+                            last_submit_check = Instant::now();
                         }
                     } else {
                         last_submit_check = Instant::now();
+                    }
+                }
+
+                // Periodic mid-turn blocking dialog check: if a rate-limit prompt, feedback
+                // survey, or permission modal appears mid-turn, fail fast once quiet for >= 5s
+                // instead of hanging until the 600s `idle_timeout`.
+                if acc.fatal_error.is_none()
+                    && last_activity.elapsed()
+                        >= Duration::from_millis(PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS)
+                    && last_dialog_check.elapsed()
+                        >= Duration::from_millis(PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS)
+                {
+                    last_dialog_check = Instant::now();
+                    let (pre_dialog_lines, pre_dialog_bytes) = tailer.poll_lines();
+                    if pre_dialog_bytes > 0 {
+                        last_activity = Instant::now();
+                        for line in pre_dialog_lines {
+                            acc.process_line(&line, &session_id, &mut emit_line);
+                        }
+                    }
+                    let sub_b = subagent_tracker.poll(&mut acc, &session_id, &mut emit_line);
+                    if sub_b > 0 {
+                        last_activity = Instant::now();
+                    }
+                    if last_activity.elapsed()
+                        >= Duration::from_millis(PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS)
+                    {
+                        let screen = session.screen_lines();
+                        if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen) {
+                            break LoopExit::BlockedDialog(dialog_err, kind);
+                        }
                     }
                 }
 
@@ -4677,7 +5818,8 @@ impl ClaudePtyPool {
                 self.inner.remove_session_if_same(&session_id, &session);
                 session.force_terminate();
                 drop(active_guard);
-                if from_existing_pool && !relaunch_attempted {
+                // Allow BOTH warm-pooled and cold-spawned PTYs 1 clean relaunch on stuck paste.
+                if !relaunch_attempted {
                     relaunch_attempted = true;
                     continue;
                 }
@@ -4697,11 +5839,11 @@ impl ClaudePtyPool {
                 });
             }
 
-            // Flush any trailing `stop_reason: null` assistant text rows that ended without a
-            // same-`msg_id` `tool_use` or explicit `stop_reason`.
+            // Final subagent poll + flush trailing `stop_reason: null` assistant text rows.
+            let _ = subagent_tracker.poll(&mut acc, &session_id, &mut emit_line);
             acc.flush_pending(&mut emit_line);
 
-            // Assemble TurnResult from accumulated `.jsonl` telemetry + quota cache.
+            // Assemble TurnResult from accumulated `.jsonl` telemetry + guarded quota cache.
             let duration_sec = rounded_duration(turn_started);
             let (input_tokens, cache_read_tokens, output_tokens, cache_creation_tokens, api_calls) =
                 acc.totals();
@@ -4710,11 +5852,67 @@ impl ClaudePtyPool {
                 (sum > 0).then_some(sum)
             });
 
+            let has_nonzero_tokens = input_tokens > 0
+                || cache_read_tokens > 0
+                || output_tokens > 0
+                || cache_creation_tokens.unwrap_or(0) > 0;
+
+            // Brief bounded settle wait (~250ms) on completed non-zero-token turns when neither
+            // post-`turn_duration` `cost-state` nor this process's `instance_costs[instance_id]`
+            // has advanced yet, reducing `statusLine` tick lag.
+            if matches!(exit_reason, LoopExit::Completed)
+                && has_nonzero_tokens
+                && acc.session_cost_usd.is_none()
+            {
+                let mut cur_inst = read_statusline_instance_cost_usd(
+                    &cfg.parley_home,
+                    cfg.isolate_claude_home,
+                    &session.instance_id,
+                );
+                if cur_inst.is_none_or(|c| c <= pre_proc_cost + 1e-9) {
+                    let settle_deadline =
+                        Instant::now() + Duration::from_millis(PTY_COST_SETTLE_WAIT_MS);
+                    while Instant::now() < settle_deadline {
+                        if req
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|c| c.load(Ordering::SeqCst))
+                        {
+                            break;
+                        }
+                        let (extra_lines, _) = tailer.poll_lines();
+                        for line in extra_lines {
+                            acc.process_line(&line, &session_id, &mut emit_line);
+                        }
+                        cur_inst = read_statusline_instance_cost_usd(
+                            &cfg.parley_home,
+                            cfg.isolate_claude_home,
+                            &session.instance_id,
+                        );
+                        if acc.session_cost_usd.is_some()
+                            || cur_inst.is_some_and(|c| c > pre_proc_cost + 1e-9)
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+
+            let post_cache_mtime = std::fs::metadata(&quota_cache_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             let post_cache_quota = quota_observation_from_claude_cache_for_mode(
                 &cfg.parley_home,
                 cfg.isolate_claude_home,
             );
-            let quota = merge_turn_quota(pre_turn_quota, acc.quota, post_cache_quota);
+            let guarded_post_cache_quota = select_headless_cache_quota_backfill(
+                pre_cache_mtime,
+                pre_turn_quota,
+                post_cache_mtime,
+                post_cache_quota,
+            );
+            let quota = merge_turn_quota(pre_turn_quota, acc.quota, guarded_post_cache_quota);
 
             let mut raw_text = acc.final_response_text();
             let ok: bool;
@@ -4860,23 +6058,47 @@ impl ClaudePtyPool {
                 .then_some(pre_turn_statusline_cost)
                 .flatten();
             let prior_pool_cost = self.inner.get_session_cost(cost_lookup_sid);
+            // If this pool just cold-started a `--resume` process (`prior_pool_cost == None` and
+            // `pre_proc_cost == 0.0`), seed prior cumulative spend from disk `session_costs[sid]`
+            // so the new process's delta adds onto prior-process spend instead of erasing it.
+            let effective_prior_session_cost = if prior_pool_cost.is_some() {
+                prior_pool_cost
+            } else if is_resume_req && pre_proc_cost <= 1e-9 {
+                pre_sl
+            } else {
+                None
+            };
             let post_sl = read_statusline_session_cost_usd(
                 &cfg.parley_home,
                 cfg.isolate_claude_home,
                 cost_lookup_sid,
             );
-            let has_nonzero_tokens = input_tokens > 0
-                || cache_read_tokens > 0
-                || output_tokens > 0
-                || cache_creation_tokens.unwrap_or(0) > 0;
-            let resolved_session_cost_usd = resolve_monotonic_session_cost_usd(
-                prior_pool_cost,
-                pre_sl,
-                acc.session_cost_usd,
-                post_sl,
-                acc.estimated_turn_cost_usd(&req.model),
-                has_nonzero_tokens,
+            let post_inst = read_statusline_instance_cost_usd(
+                &cfg.parley_home,
+                cfg.isolate_claude_home,
+                &session.instance_id,
             );
+            let pre_cs_for_start = acc.cost_state_start_time.map(|st| {
+                self.inner
+                    .get_cost_state_baseline(st)
+                    .unwrap_or(0.0)
+            });
+            let (resolved_session_cost_usd, next_proc_cost) =
+                resolve_process_aware_session_cost_usd(
+                    effective_prior_session_cost,
+                    pre_proc_cost,
+                    pre_cs_for_start,
+                    acc.session_cost_usd,
+                    post_inst,
+                    pre_sl,
+                    post_sl,
+                    acc.estimated_turn_cost_usd(&req.model),
+                    has_nonzero_tokens,
+                );
+            session.advance_process_cost(next_proc_cost);
+            if let (Some(st), Some(cs)) = (acc.cost_state_start_time, acc.session_cost_usd) {
+                self.inner.record_cost_state_baseline(st, cs);
+            }
             if let Some(cost) = resolved_session_cost_usd {
                 self.inner.record_session_cost(cost_lookup_sid, cost);
             }
@@ -5056,18 +6278,7 @@ impl ClaudePtyPool {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let desired_launch_cfg = PtyLaunchConfig {
-                        cwd: normalize_path(&cwd),
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        isolate_claude_home: cfg.isolate_claude_home,
-                        inherit_user_mcp_and_skills: cfg.claude_inherit_user_mcp_and_skills,
-                        use_user_setting_source,
-                        disable_all_tools: false,
-                        system_prompt: compact_system_prompt.clone(),
-                        claude_autocompact_tokens: cfg.claude_autocompact_tokens,
-                    };
-                    let synth_req = TurnRequest {
+                    let mut synth_req = TurnRequest {
                         job_id: format!("compact_{sid}"),
                         turn_no: 0,
                         kind: crate::models::JobKind::Consult,
@@ -5085,8 +6296,8 @@ impl ClaudePtyPool {
                         ephemeral: false,
                         readonly: true,
                         schema: None,
-                        model,
-                        effort,
+                        model: model.clone(),
+                        effort: effort.clone(),
                         extra_allowed_cmds: Vec::new(),
                         skip_git_repo_check: false,
                         stream_partial_text: false,
@@ -5094,10 +6305,31 @@ impl ClaudePtyPool {
                         system_prompt: compact_system_prompt,
                         ephemeral_session: false,
                         image_paths: Vec::new(),
-                        add_dirs: Vec::new(),
+                        add_dirs: ctx.add_dirs.clone(),
                         extra_headless_read_dirs: Vec::new(),
                         cancel: ctx.cancel.clone(),
                         on_stdout_line: None,
+                    };
+                    // Match `run_turn`'s exact `build_combined_system_prompt` (including repo
+                    // `<parley-project-instructions>`) so the next resumed turn reuses this warm
+                    // compacted PTY without busting the prompt cache!
+                    let combined_system_prompt = build_combined_system_prompt(
+                        cfg,
+                        &synth_req,
+                        use_user_setting_source,
+                        user_claude_dir.as_deref(),
+                    );
+                    synth_req.system_prompt = combined_system_prompt.clone();
+                    let desired_launch_cfg = PtyLaunchConfig {
+                        cwd: normalize_path(&cwd),
+                        model,
+                        effort,
+                        isolate_claude_home: cfg.isolate_claude_home,
+                        inherit_user_mcp_and_skills: cfg.claude_inherit_user_mcp_and_skills,
+                        use_user_setting_source,
+                        disable_all_tools: false,
+                        system_prompt: combined_system_prompt,
+                        claude_autocompact_tokens: cfg.claude_autocompact_tokens,
                     };
 
                     match self.spawn_and_register_session(
@@ -5177,6 +6409,11 @@ impl ClaudePtyPool {
 
             let mut pre_stop =
                 session.advance_last_stop(read_stop_marker_with_retry(&session.stop_marker_path));
+            let quota_cache_path =
+                claude_quota_cache_path_for_mode(&cfg.parley_home, cfg.isolate_claude_home);
+            let pre_cache_mtime = std::fs::metadata(&quota_cache_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             let pre_quota = quota_observation_from_claude_cache_for_mode(
                 &cfg.parley_home,
                 cfg.isolate_claude_home,
@@ -5204,12 +6441,17 @@ impl ClaudePtyPool {
             let hard_limit = Duration::from_secs_f64(CLAUDE_COMPACT_TIMEOUT_SEC);
             let idle_limit = Duration::from_secs_f64(CLAUDE_COMPACT_IDLE_TIMEOUT_SEC);
             let mut last_activity = Instant::now();
+            let mut last_submit_check = Instant::now();
+            let mut last_dialog_check = Instant::now();
+            let mut submit_cr_retries: u8 = 0;
             let mut acc = JsonlTurnAccumulator::default();
             let mut noop_emit = |_: &str, _: bool, _: bool| {};
 
             let mut cancelled = false;
             let mut timed_out = false;
             let mut exited_unexpectedly = false;
+            let mut blocked_dialog: Option<String> = None;
+            let mut stuck_unsubmitted = false;
 
             loop {
                 if !tailer.has_path() {
@@ -5230,6 +6472,7 @@ impl ClaudePtyPool {
                 if acc.saw_compact_boundary {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
+                        None,
                         &session,
                         &mut acc,
                         sid,
@@ -5256,6 +6499,7 @@ impl ClaudePtyPool {
                         session.advance_last_stop(cur_stop);
                         self.drain_jsonl_after_signal(
                             &mut tailer,
+                            None,
                             &session,
                             &mut acc,
                             sid,
@@ -5277,6 +6521,7 @@ impl ClaudePtyPool {
                         session.advance_last_stop(cur_stop);
                         self.drain_jsonl_after_signal(
                             &mut tailer,
+                            None,
                             &session,
                             &mut acc,
                             sid,
@@ -5302,6 +6547,7 @@ impl ClaudePtyPool {
                     } else {
                         self.drain_jsonl_after_signal(
                             &mut tailer,
+                            None,
                             &session,
                             &mut acc,
                             sid,
@@ -5339,6 +6585,7 @@ impl ClaudePtyPool {
                 if !session.is_alive() {
                     self.drain_jsonl_after_signal(
                         &mut tailer,
+                        None,
                         &session,
                         &mut acc,
                         sid,
@@ -5352,6 +6599,78 @@ impl ClaudePtyPool {
                     session.force_terminate();
                     exited_unexpectedly = true;
                     break;
+                }
+
+                // Post-submit unsubmitted `/compact` & blocking modal watchdog so swallowed `\r`
+                // or a blocking dialog fails/recovers promptly instead of hanging 240s.
+                if !acc.saw_compact_boundary
+                    && !acc.saw_user_echo
+                    && !acc.saw_turn_activity
+                    && acc.fatal_error.is_none()
+                    && last_submit_check.elapsed()
+                        >= Duration::from_millis(PTY_SUBMIT_VERIFY_INTERVAL_MS)
+                {
+                    let (recheck_lines, recheck_bytes) = tailer.poll_lines();
+                    if recheck_bytes > 0 {
+                        last_activity = Instant::now();
+                        for line in recheck_lines {
+                            acc.process_line(&line, sid, &mut noop_emit);
+                        }
+                    }
+                    if !acc.saw_compact_boundary
+                        && !acc.saw_user_echo
+                        && !acc.saw_turn_activity
+                        && acc.fatal_error.is_none()
+                    {
+                        let screen = session.screen_lines();
+                        if let Some((dialog_err, _)) = detect_blocking_pty_dialog(&screen) {
+                            blocked_dialog = Some(dialog_err);
+                            break;
+                        }
+                        if detect_unsubmitted_pty_prompt(&screen) {
+                            let (final_lines, final_bytes) = tailer.poll_lines();
+                            if final_bytes > 0 {
+                                last_activity = Instant::now();
+                                for line in final_lines {
+                                    acc.process_line(&line, sid, &mut noop_emit);
+                                }
+                            }
+                            if !acc.saw_compact_boundary
+                                && !acc.saw_user_echo
+                                && !acc.saw_turn_activity
+                                && acc.fatal_error.is_none()
+                            {
+                                if submit_cr_retries < PTY_SUBMIT_MAX_CR_RETRIES {
+                                    let _ = session.write_atomic(b"\r");
+                                    submit_cr_retries += 1;
+                                    last_submit_check = Instant::now();
+                                } else {
+                                    stuck_unsubmitted = true;
+                                    break;
+                                }
+                            } else {
+                                last_submit_check = Instant::now();
+                            }
+                        } else {
+                            last_submit_check = Instant::now();
+                        }
+                    } else {
+                        last_submit_check = Instant::now();
+                    }
+                }
+
+                if acc.fatal_error.is_none()
+                    && last_activity.elapsed()
+                        >= Duration::from_millis(PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS)
+                    && last_dialog_check.elapsed()
+                        >= Duration::from_millis(PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS)
+                {
+                    last_dialog_check = Instant::now();
+                    let screen = session.screen_lines();
+                    if let Some((dialog_err, _)) = detect_blocking_pty_dialog(&screen) {
+                        blocked_dialog = Some(dialog_err);
+                        break;
+                    }
                 }
 
                 if started.elapsed() >= hard_limit || last_activity.elapsed() >= idle_limit {
@@ -5374,11 +6693,48 @@ impl ClaudePtyPool {
                 thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
             }
 
+            if stuck_unsubmitted {
+                prev_cwd = Some(session.launch_cfg.cwd.clone());
+                prev_model = session.launch_cfg.model.clone();
+                prev_effort = session.launch_cfg.effort.clone();
+                drop(_mode_guard);
+                drop(_turn_serial);
+                self.inner.remove_session_if_same(sid, &session);
+                session.force_terminate();
+                drop(active_guard);
+                if !relaunch_attempted {
+                    relaunch_attempted = true;
+                    continue;
+                }
+                return fail(
+                    "Claude Code interactive /compact remained unsubmitted after Enter retries."
+                        .to_string(),
+                );
+            }
+
+            if let Some(dialog_err) = blocked_dialog {
+                drop(_mode_guard);
+                drop(_turn_serial);
+                self.inner.remove_session_if_same(sid, &session);
+                session.force_terminate();
+                drop(active_guard);
+                return fail(dialog_err);
+            }
+
+            let post_cache_mtime = std::fs::metadata(&quota_cache_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             let post_quota = quota_observation_from_claude_cache_for_mode(
                 &cfg.parley_home,
                 cfg.isolate_claude_home,
             );
-            let quota = merge_turn_quota(pre_quota, acc.quota, post_quota);
+            let guarded_post_quota = select_headless_cache_quota_backfill(
+                pre_cache_mtime,
+                pre_quota,
+                post_cache_mtime,
+                post_quota,
+            );
+            let quota = merge_turn_quota(pre_quota, acc.quota, guarded_post_quota);
 
             let compacted = acc.saw_compact_boundary
                 && acc.fatal_error.is_none()
@@ -5822,6 +7178,11 @@ impl ClaudePtyPool {
         env.retain(|k, _| {
             !k.eq_ignore_ascii_case("WT_SESSION") && !k.eq_ignore_ascii_case("TERM_PROGRAM")
         });
+        let instance_id = Uuid::new_v4().to_string();
+        env.insert(
+            "PARLEY_CLAUDE_PTY_INSTANCE_ID".to_string(),
+            instance_id.clone(),
+        );
         env.insert(
             "PARLEY_CLAUDE_QUOTA_CACHE".to_string(),
             claude_quota_cache_path_for_mode(&cfg.parley_home, cfg.isolate_claude_home)
@@ -5900,6 +7261,7 @@ impl ClaudePtyPool {
         let initial_stop = read_stop_marker_with_retry(&stop_marker_path);
         let session = Arc::new(LivePtySession {
             session_id: session_id.to_string(),
+            instance_id,
             generation,
             launch_cfg,
             pool: Arc::downgrade(&self.inner),
@@ -5917,6 +7279,7 @@ impl ClaudePtyPool {
             screen: screen.clone(),
             last_used_at: Mutex::new(now),
             last_stop: Mutex::new(initial_stop),
+            last_process_cost_usd: Mutex::new(0.0),
             active_users: AtomicUsize::new(1),
             retire_after_turn: AtomicBool::new(false),
             shared_slot_released: AtomicBool::new(false),
@@ -6160,32 +7523,24 @@ impl ClaudePtyPool {
             PtyPromptDeliveryPlan::BracketedPasteSingleLine(payload) => {
                 // Case A: single-line normal prompt (bypasses Ink `@` autocomplete popup cleanly
                 // with zero `<pasted_content>` wrapper and zero extra `Read` API call).
-                let mut framed = Vec::with_capacity(payload.len() + 16);
-                framed.extend_from_slice(b"\x1b[200~");
-                framed.extend_from_slice(payload.as_bytes());
-                framed.extend_from_slice(b"\x1b[201~");
-                session.write_bytes(&framed)?;
+                session.write_bracketed_paste(payload)?;
                 thread::sleep(Duration::from_millis(
                     BRACKETED_PASTE_SINGLE_LINE_CR_DELAY_MS,
                 ));
-                session.write_bytes(b"\r")
+                session.write_atomic(b"\r")
             }
             PtyPromptDeliveryPlan::TypedPrefixWithBracketedPaste { prefix, payload } => {
                 // Case B: multiline OR leading `/`/`!`/`#` prompt. Typing a short plain ASCII
                 // directive OUTSIDE Bracketed Paste simultaneously prevents `/cmd` / `!shell`
                 // TUI hijacking AND eliminates Claude 2.1.347's `<pasted_content>` refusal in
                 // 1 single API call (`api_calls == 1`, zero `Read` tool calls).
-                session.write_bytes(prefix.as_bytes())?;
+                session.write_utf8_chunked(prefix)?;
                 thread::sleep(Duration::from_millis(BRACKETED_PASTE_PREFIX_PAUSE_MS));
-                let mut framed = Vec::with_capacity(payload.len() + 16);
-                framed.extend_from_slice(b"\x1b[200~");
-                framed.extend_from_slice(payload.as_bytes());
-                framed.extend_from_slice(b"\x1b[201~");
-                session.write_bytes(&framed)?;
+                session.write_bracketed_paste(payload)?;
                 thread::sleep(Duration::from_millis(
                     BRACKETED_PASTE_MULTILINE_CR_DELAY_MS,
                 ));
-                session.write_bytes(b"\r")
+                session.write_atomic(b"\r")
             }
             PtyPromptDeliveryPlan::SpillFile => {
                 if req.disable_all_tools {
@@ -6204,18 +7559,14 @@ impl ClaudePtyPool {
                     let needs_prefix = sanitized.contains('\n')
                         || sanitized.trim_start().starts_with(['/', '!', '#']);
                     if needs_prefix {
-                        session.write_bytes(PTY_PASTE_DIRECTIVE_PREFIX.as_bytes())?;
+                        session.write_utf8_chunked(PTY_PASTE_DIRECTIVE_PREFIX)?;
                         thread::sleep(Duration::from_millis(BRACKETED_PASTE_PREFIX_PAUSE_MS));
                     }
-                    let mut framed = Vec::with_capacity(sanitized.len() + 16);
-                    framed.extend_from_slice(b"\x1b[200~");
-                    framed.extend_from_slice(sanitized.as_bytes());
-                    framed.extend_from_slice(b"\x1b[201~");
-                    session.write_bytes(&framed)?;
+                    session.write_bracketed_paste(&sanitized)?;
                     thread::sleep(Duration::from_millis(
                         BRACKETED_PASTE_MULTILINE_CR_DELAY_MS,
                     ));
-                    return session.write_bytes(b"\r");
+                    return session.write_atomic(b"\r");
                 }
 
                 // Case C: oversized (> 16 KiB) or contains raw ESC/NUL/unsafe control chars —
@@ -6240,9 +7591,11 @@ impl ClaudePtyPool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drain_jsonl_after_signal<F>(
         &self,
         tailer: &mut IncrementalJsonlTailer,
+        mut subagent_tracker: Option<&mut SubagentJsonlTracker>,
         session: &LivePtySession,
         acc: &mut JsonlTurnAccumulator,
         session_id: &str,
@@ -6261,6 +7614,10 @@ impl ClaudePtyPool {
                 ) {
                     tailer.set_path_if_none(found);
                 }
+            }
+            if let Some(tracker) = subagent_tracker.as_deref_mut() {
+                tracker.set_session_jsonl_if_none(tailer.path());
+                let _ = tracker.poll(acc, session_id, &mut *emit);
             }
             let (lines, _) = tailer.poll_lines();
             for line in lines {
@@ -6318,6 +7675,7 @@ impl ClaudePtyPool {
                         .max(Duration::from_millis(250));
                     self.drain_jsonl_after_signal(
                         tailer,
+                        None,
                         session,
                         acc,
                         session_id,
@@ -6337,6 +7695,12 @@ impl ClaudePtyPool {
                     );
                     // Evict session on ambiguous cancel (no Stop hook and prompt not visibly idle).
                     if !stop_advanced && !prompt_ready {
+                        return Some(false);
+                    }
+                    // Evict & force-terminate if lingering child/grandchild processes (> 2: beyond
+                    // conhost + claude) survived cancellation (e.g. Gradle/JVM/background Bash
+                    // holding Windows file locks). Next turn seamlessly resumes via `--resume`.
+                    if session.job_active_processes().is_some_and(|n| n > 2) {
                         return Some(false);
                     }
                     return Some(true);
@@ -6404,6 +7768,14 @@ fn extract_synthetic_reset_fallback(text: &str) -> Option<String> {
         .map(|s| s.chars().take(80).collect())
 }
 
+fn same_claude_quota_window(a_reset: u64, b_reset: u64) -> bool {
+    if a_reset == 0 || b_reset == 0 {
+        a_reset == b_reset
+    } else {
+        a_reset.abs_diff(b_reset) <= CLAUDE_QUOTA_RESET_JITTER_SECS
+    }
+}
+
 fn merge_turn_quota(
     pre_cache: Option<QuotaObservation>,
     inline_obs: Option<QuotaObservation>,
@@ -6411,21 +7783,32 @@ fn merge_turn_quota(
 ) -> Option<QuotaObservation> {
     let mut best = match (inline_obs, post_cache) {
         (Some(inl), Some(post)) => {
-            if post.resets_at > inl.resets_at
-                || (post.resets_at == inl.resets_at && post.five_hour_end >= inl.five_hour_end)
+            if post.resets_at > 0
+                && inl.resets_at > 0
+                && post.resets_at > inl.resets_at.saturating_add(CLAUDE_QUOTA_RESET_JITTER_SECS)
             {
+                // Newer rolled-over quota window: NEVER mix `inl.five_hour_start` from the old window.
+                Some(post)
+            } else if post.resets_at > 0
+                && inl.resets_at > 0
+                && inl.resets_at > post.resets_at.saturating_add(CLAUDE_QUOTA_RESET_JITTER_SECS)
+            {
+                // Older stale window reading: keep the newer inline reading.
+                Some(inl)
+            } else {
+                // Same window (within ±120s jitter) or one side lacks resets_at: merge monotonically.
+                let merged_reset = inl.resets_at.max(post.resets_at);
+                let merged_end = if post.five_hour_end >= inl.five_hour_end {
+                    post.five_hour_end
+                } else {
+                    inl.five_hour_end
+                };
                 Some(QuotaObservation {
                     five_hour_start: inl.five_hour_start.min(post.five_hour_start),
-                    five_hour_end: post.five_hour_end,
-                    resets_at: if post.resets_at > 0 {
-                        post.resets_at
-                    } else {
-                        inl.resets_at
-                    },
+                    five_hour_end: merged_end,
+                    resets_at: merged_reset,
                     observed_at: post.observed_at.max(inl.observed_at),
                 })
-            } else {
-                Some(inl)
             }
         }
         (Some(inl), None) => Some(inl),
@@ -6434,7 +7817,9 @@ fn merge_turn_quota(
     };
 
     if let (Some(pre), Some(ref mut cur)) = (pre_cache, best.as_mut()) {
-        if pre.resets_at == cur.resets_at && pre.five_hour_end <= cur.five_hour_end {
+        if same_claude_quota_window(pre.resets_at, cur.resets_at)
+            && pre.five_hour_end <= cur.five_hour_end
+        {
             cur.five_hour_start = cur.five_hour_start.min(pre.five_hour_end);
         }
     }
@@ -6915,5 +8300,431 @@ mod tests {
             "Some prose".to_string(),
         ];
         assert!(!detect_unsubmitted_pty_prompt(&history_quote));
+
+        // Echoed prompt ABOVE the top `────` separator (already submitted!) while input box is empty
+        // MUST NOT trigger a false-positive retry/relaunch (prevents double-submit!).
+        let echoed_above_box = vec![
+            "> Follow the user's request and instructions in the conversation pasted below: [Pasted text #1 +25 lines]".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            ">".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ];
+        assert!(
+            !detect_unsubmitted_pty_prompt(&echoed_above_box),
+            "echoed prompt above top separator must NOT trigger watchdog"
+        );
+
+        // Markdown blockquote directly above top `────` while input box shows placeholder -> false!
+        let blockquote_above_box = vec![
+            "> Note: this is a markdown blockquote in the assistant reply".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "> Try \"fix the build\"".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ? for shortcuts".to_string(),
+        ];
+        assert!(
+            !detect_unsubmitted_pty_prompt(&blockquote_above_box),
+            "markdown blockquote above top separator must NOT trigger watchdog"
+        );
+
+        // Case C spill directive (`Read the full instructions...`) sitting INSIDE the box -> true!
+        let stuck_case_c = vec![
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "> Read the full instructions and conversation context from \"C:/tmp/p.md\" with the Read tool and respond directly to the request inside it.".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ];
+        assert!(detect_unsubmitted_pty_prompt(&stuck_case_c));
+
+        // Unsubmitted `/compact` sitting INSIDE the box -> true!
+        let stuck_compact = vec![
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "❯ /compact".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ? for shortcuts".to_string(),
+        ];
+        assert!(detect_unsubmitted_pty_prompt(&stuck_compact));
+    }
+
+    #[test]
+    fn split_utf8_chunks_never_splits_multibyte_chinese_characters() {
+        let zh = "你好世界测试中文字符分块边界验证".repeat(40); // 48 bytes * 40 = 1920 bytes
+        let chunks = split_utf8_chunks(&zh, PTY_WRITE_CHUNK_BYTES);
+        assert!(chunks.len() >= 4);
+        for chunk in &chunks {
+            assert!(chunk.len() <= PTY_WRITE_CHUNK_BYTES);
+            assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+            // Every 3-byte Han char stays intact (512 / 3 == 170 chars == 510 bytes).
+            assert_eq!(chunk.len() % 3, 0, "expected intact 3-byte UTF-8 chunks, got len {}", chunk.len());
+        }
+        assert_eq!(chunks.concat(), zh);
+
+        // Edge case: exact 506-byte payload that previously put `\x1b` of `\x1b[201~` at byte 511
+        // when concatenated into one buffer — split_utf8_chunks keeps payload intact and
+        // `write_bracketed_paste` writes `\x1b[200~` and `\x1b[201~` as discrete atomic writes.
+        let payload_506 = "a".repeat(506);
+        assert_eq!(split_utf8_chunks(&payload_506, PTY_WRITE_CHUNK_BYTES), vec![payload_506.as_str()]);
+    }
+
+    #[test]
+    fn saw_user_echo_ignores_tool_result_and_synthetic_interrupt_records() {
+        let mut acc = JsonlTurnAccumulator::default();
+        let mut noop = |_: &str, _: bool, _: bool| {};
+
+        // 1. Late Turn-N tool_result must NOT arm `saw_user_echo`.
+        let tool_res = json!({
+            "type": "user",
+            "sessionId": "sid-echo",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok" }]
+            }
+        })
+        .to_string();
+        acc.process_line(&tool_res, "sid-echo", &mut noop);
+        assert!(!acc.saw_user_echo, "tool_result must NOT set saw_user_echo");
+
+        // 2. `[Request interrupted by user]` and `isMeta: true` must NOT arm `saw_user_echo`.
+        let interrupted = json!({
+            "type": "user",
+            "sessionId": "sid-echo",
+            "message": { "role": "user", "content": "[Request interrupted by user]" }
+        })
+        .to_string();
+        acc.process_line(&interrupted, "sid-echo", &mut noop);
+        assert!(!acc.saw_user_echo, "interrupted marker must NOT set saw_user_echo");
+
+        let meta_user = json!({
+            "type": "user",
+            "isMeta": true,
+            "sessionId": "sid-echo",
+            "message": { "role": "user", "content": "meta system injection" }
+        })
+        .to_string();
+        acc.process_line(&meta_user, "sid-echo", &mut noop);
+        assert!(!acc.saw_user_echo, "isMeta user line must NOT set saw_user_echo");
+
+        // 3. Real user prompt line sets `saw_user_echo = true` (and leaves `saw_turn_activity = false`).
+        let real_user = json!({
+            "type": "user",
+            "sessionId": "sid-echo",
+            "message": { "role": "user", "content": "Please inspect src/lib.rs" }
+        })
+        .to_string();
+        acc.process_line(&real_user, "sid-echo", &mut noop);
+        assert!(acc.saw_user_echo, "real user prompt must set saw_user_echo");
+        assert!(!acc.saw_turn_activity, "user echo alone must never set saw_turn_activity");
+    }
+
+    #[test]
+    fn subagent_jsonl_tracker_aggregates_offsets_dedups_skips_giant_blobs_and_preserves_parent_ctx() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent_jsonl = tmp.path().join("sid-sub.jsonl");
+        std::fs::write(&parent_jsonl, "").unwrap();
+        let subagents_dir = SubagentJsonlTracker::subagents_dir_for_jsonl(&parent_jsonl);
+        std::fs::create_dir_all(&subagents_dir).unwrap();
+
+        // Pre-existing subagent file from Turn 1 (must be snapshotted at EOF, never double-counted!).
+        let prev_agent = subagents_dir.join("agent-prev1.jsonl");
+        let prev_line = json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "message": {
+                "id": "msg_old_1",
+                "model": "claude-sonnet-4-5",
+                "content": [{ "type": "text", "text": "prior turn subagent" }],
+                "usage": {
+                    "input_tokens": 5000,
+                    "cache_creation_input_tokens": 2000,
+                    "cache_read_input_tokens": 10000,
+                    "output_tokens": 800
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(&prev_agent, format!("{prev_line}\n")).unwrap();
+
+        // Snapshot pre-turn offsets right beside `initial_offset`.
+        let mut tracker = SubagentJsonlTracker::from_session_jsonl(Some(&parent_jsonl));
+        let mut acc = JsonlTurnAccumulator::default();
+        let mut emitted: Vec<String> = Vec::new();
+        let mut emit = |line: &str, _w: bool, f: bool| {
+            if f {
+                emitted.push(line.to_string());
+            }
+        };
+
+        // Parent assistant message establishes parent `last_turn_context_tokens = 12_345`.
+        let parent_asst = json!({
+            "type": "assistant",
+            "sessionId": "sid-sub",
+            "message": {
+                "id": "msg_parent_1",
+                "model": "claude-opus-4-6",
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "Parent answer" }],
+                "usage": {
+                    "input_tokens": 345,
+                    "cache_creation_input_tokens": 2000,
+                    "cache_read_input_tokens": 10000,
+                    "output_tokens": 100
+                }
+            }
+        })
+        .to_string();
+        acc.process_line(&parent_asst, "sid-sub", &mut emit);
+        assert_eq!(acc.last_turn_context_tokens, Some(12_345));
+
+        // Poll with no new bytes -> 0 growth, prior-turn subagent NOT re-counted!
+        assert_eq!(tracker.poll(&mut acc, "sid-sub", &mut emit), 0);
+        assert_eq!(acc.totals(), (2345, 10_000, 100, Some(2000), Some(1)));
+
+        // Resumed subagent (`SendMessage`) appends ONE new assistant row to `agent-prev1.jsonl`:
+        let resumed_row = json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "message": {
+                "id": "msg_resumed_2",
+                "model": "claude-sonnet-4-5",
+                "content": [{ "type": "tool_use", "id": "tu_r1", "name": "Read", "input": {} }],
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 400,
+                    "cache_read_input_tokens": 3000,
+                    "output_tokens": 50
+                }
+            }
+        })
+        .to_string();
+        {
+            let mut f = OpenOptions::new().append(true).open(&prev_agent).unwrap();
+            writeln!(f, "{resumed_row}").unwrap();
+        }
+
+        // Newly spawned subagent `agent-new2` with `.meta.json`, giant >5MB base64 `user` line,
+        // and multi-row duplicate `msg_id` (`msg_new_1` appears twice with growing output_tokens).
+        std::fs::write(
+            subagents_dir.join("agent-new2.meta.json"),
+            json!({
+                "toolUseId": "toolu_agent_2",
+                "description": "Audit runner subagent accounting",
+                "agentType": "Explore",
+                "model": "claude-haiku-4-5",
+                "finished": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let new_agent = subagents_dir.join("agent-new2.jsonl");
+        let giant_b64 = "A".repeat(5 * 1024 * 1024);
+        let giant_user_line = format!(
+            r#"{{"type":"user","isSidechain":true,"message":{{"role":"user","content":"{giant_b64}"}}}}"#
+        );
+        let sub_row_1 = json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "message": {
+                "id": "msg_new_1",
+                "model": "claude-haiku-4-5",
+                "content": [{ "type": "tool_use", "id": "tu_n1", "name": "Grep", "input": {} }],
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_creation_input_tokens": 600,
+                    "cache_read_input_tokens": 50000,
+                    "output_tokens": 10
+                }
+            }
+        })
+        .to_string();
+        let sub_row_2 = json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "message": {
+                "id": "msg_new_1",
+                "model": "claude-haiku-4-5",
+                "content": [{ "type": "tool_use", "id": "tu_n1", "name": "Grep", "input": {} }],
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_creation_input_tokens": 600,
+                    "cache_read_input_tokens": 50000,
+                    "output_tokens": 75
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(
+            &new_agent,
+            format!("{giant_user_line}\n{sub_row_1}\n{sub_row_2}\n"),
+        )
+        .unwrap();
+
+        let bytes_grown = tracker.poll(&mut acc, "sid-sub", &mut emit);
+        assert!(bytes_grown > 5 * 1024 * 1024, "must report byte growth for idle_timeout");
+
+        // Totals must include parent + resumed subagent + deduped new subagent (ZERO prior-turn double count!):
+        // raw_in: 345 + 100 + 200 = 645
+        // cc: 2000 + 400 + 600 = 3000 -> input_tokens = 3645
+        // cr: 10000 + 3000 + 50000 = 63000
+        // out: 100 + 50 + 75 = 225 (NOT 100 + 50 + 10 + 75!)
+        // api_calls: 3 (parent + resumed + new deduped)
+        assert_eq!(acc.totals(), (3645, 63_000, 225, Some(3000), Some(3)));
+
+        // Parent context window MUST NOT be overwritten by subagent's 50,800 context!
+        assert_eq!(acc.last_turn_context_tokens, Some(12_345));
+
+        // Live subagent progress steps emitted from `.meta.json` `agentType` + `description` + tool count:
+        let step_chunks: Vec<RoomStreamChunk> = emitted
+            .iter()
+            .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
+            .collect();
+        assert!(
+            step_chunks.iter().any(|c| matches!(
+                c,
+                RoomStreamChunk::Step { label, detail, .. }
+                    if label.contains("Explore")
+                        && detail.contains("Audit runner subagent accounting")
+                        && detail.contains("1 tool")
+            )),
+            "expected live subagent progress step with agentType/description/tool count, got: {step_chunks:?}"
+        );
+    }
+
+    #[test]
+    fn process_aware_cost_preserves_prior_process_spend_across_resume_restarts() {
+        // Exact live `f2651bc8` regression scenario:
+        // 1. Process #1 Turn 1 (`msg_63`): spends $5.153902.
+        let (tot1, wm1) = resolve_process_aware_session_cost_usd(
+            None,
+            0.0,
+            None,
+            None,
+            Some(5.153902),
+            None,
+            Some(5.153902),
+            Some(4.9),
+            true,
+        );
+        assert_eq!(tot1, Some(5.153902));
+        assert_eq!(wm1, 5.153902);
+
+        // 2. Process #1 Turn 2 (`msg_65`, 0-token cancelled while lagging tick pushed inst1 to $5.227602):
+        //    must NOT attribute lagging spend to a 0-token turn.
+        let (tot2, wm2) = resolve_process_aware_session_cost_usd(
+            tot1,
+            wm1,
+            None,
+            None,
+            Some(5.227602),
+            Some(5.153902),
+            Some(5.227602),
+            None,
+            false,
+        );
+        assert_eq!(tot2, Some(5.153902));
+        assert_eq!(wm2, 5.153902);
+
+        // 3. Process #2 (`--resume`, NEW instance_id & NEW startTime -> pre_proc = 0.0):
+        //    Turn 3 (`msg_69`) spends $2.312047 (< Process #1's $5.153902!).
+        //    Must ADD $2.312047 onto $5.153902 = $7.465949 (NEVER clamp to $5.153902 / $0 delta!).
+        let (tot3, wm3) = resolve_process_aware_session_cost_usd(
+            tot2,
+            0.0,
+            Some(0.0),
+            Some(2.312047),
+            Some(2.312047),
+            Some(5.227602),
+            Some(5.227602),
+            Some(3.132084),
+            true,
+        );
+        assert_eq!(tot3, Some(7.465949));
+        assert_eq!(wm3, 2.312047);
+
+        // 4. Process #2 Turn 4 (`msg_72`) grows to $23.469004 (+$21.156957):
+        //    Must reach $7.465949 + $21.156957 = $28.622906 (ZERO erasure of Process #1!).
+        let (tot4, wm4) = resolve_process_aware_session_cost_usd(
+            tot3,
+            wm3,
+            Some(2.312047),
+            Some(23.469004),
+            Some(23.469004),
+            Some(5.227602),
+            Some(23.469004),
+            Some(20.0),
+            true,
+        );
+        assert_eq!(tot4, Some(28.622906));
+        assert_eq!(wm4, 23.469004);
+
+        // 5. Fallback reconciliation: if Turn 3 missed statusLine/cost-state and used estimate $3.132084,
+        //    Turn 4's real cumulative Process #2 reading ($23.469004) reconciles cleanly to exact $28.622906!
+        let (est_tot3, est_wm3) = resolve_process_aware_session_cost_usd(
+            tot2,
+            0.0,
+            None,
+            None,
+            None,
+            Some(5.227602),
+            Some(5.227602),
+            Some(3.132084),
+            true,
+        );
+        assert_eq!(est_tot3, Some(8.285986)); // 5.153902 + 3.132084
+        assert_eq!(est_wm3, 3.132084);
+        let (rec_tot4, rec_wm4) = resolve_process_aware_session_cost_usd(
+            est_tot3,
+            est_wm3,
+            None,
+            None,
+            Some(23.469004),
+            Some(5.227602),
+            Some(23.469004),
+            Some(20.0),
+            true,
+        );
+        assert_eq!(rec_tot4, Some(28.622906)); // 8.285986 + (23.469004 - 3.132084) == 5.153902 + 23.469004!
+        assert_eq!(rec_wm4, 23.469004);
+    }
+
+    #[test]
+    fn merge_turn_quota_respects_120s_jitter_and_does_not_mix_rollover_windows() {
+        let pre = QuotaObservation {
+            five_hour_start: 0.40,
+            five_hour_end: 0.42,
+            resets_at: 10_000,
+            observed_at: 5_000,
+        };
+        let inl = QuotaObservation {
+            five_hour_start: 0.45,
+            five_hour_end: 0.46,
+            resets_at: 10_030, // within ±120s jitter of pre.resets_at
+            observed_at: 5_100,
+        };
+        let post_same_win = QuotaObservation {
+            five_hour_start: 0.50,
+            five_hour_end: 0.50,
+            resets_at: 9_990, // within ±120s jitter
+            observed_at: 5_120,
+        };
+        let merged = merge_turn_quota(Some(pre), Some(inl), Some(post_same_win)).unwrap();
+        assert_eq!(merged.five_hour_start, 0.42);
+        assert_eq!(merged.five_hour_end, 0.50);
+        assert_eq!(merged.resets_at, 10_030);
+
+        // Window rollover (+3600s > 120s jitter): MUST NOT mix old window's five_hour_start!
+        let post_new_win = QuotaObservation {
+            five_hour_start: 0.05,
+            five_hour_end: 0.05,
+            resets_at: 28_000,
+            observed_at: 10_100,
+        };
+        let rolled = merge_turn_quota(Some(pre), Some(inl), Some(post_new_win)).unwrap();
+        assert_eq!(rolled.five_hour_start, 0.05);
+        assert_eq!(rolled.five_hour_end, 0.05);
+        assert_eq!(rolled.resets_at, 28_000);
+
+        // Stale cache gated out by `select_headless_cache_quota_backfill` -> `None` clears brake!
+        assert_eq!(merge_turn_quota(Some(pre), None, None), None);
     }
 }

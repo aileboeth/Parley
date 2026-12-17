@@ -4374,3 +4374,284 @@ fn pty_mid_turn_tool_use_narration_excluded_and_cost_telemetry_populated() {
 
     runner.shutdown();
 }
+
+#[test]
+fn pty_readonly_guard_allows_md_and_copy_queries_and_compact_preserves_combined_prompt_and_instance_costs() {
+    use parley_core::claude_sync::{
+        CLAUDE_STATUSLINE_SCRIPT_JS, CLAUDE_STATUSLINE_SCRIPT_PS1, CLAUDE_STATUSLINE_SCRIPT_PY,
+    };
+    use parley_core::runners::claude_pty::{
+        pty_mode_guard_js, pty_mode_guard_ps1, pty_mode_guard_py,
+        read_statusline_instance_cost_usd,
+    };
+    use parley_core::usage::{
+        claude_quota_cache_path_for_mode, read_claude_quota_cache_for_mode,
+        write_claude_quota_cache_for_mode, ClaudeQuotaCache, ClaudeQuotaWindowCache,
+    };
+    use parley_core::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
+    use std::collections::HashMap;
+
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("mode.json");
+    std::fs::write(&state_path, r#"{"mode":"readonly","extra_allowed_cmds":[]}"#).unwrap();
+
+    // 1. PTY readonly mode guard across JS / PY / PS1 allows `.md` reads & `rg "copy"` while blocking `md`/`copy`/`rm`.
+    let mut runners: Vec<(&str, Vec<String>)> = Vec::new();
+    if let Ok(node) = which::which("node") {
+        let p = tmp.path().join("pty_guard.js");
+        std::fs::write(&p, pty_mode_guard_js()).unwrap();
+        runners.push((
+            "node",
+            vec![
+                node.to_string_lossy().to_string(),
+                p.to_string_lossy().to_string(),
+                state_path.to_string_lossy().to_string(),
+            ],
+        ));
+    }
+    if let Ok(py) = which::which("python3").or_else(|_| which::which("python")) {
+        if !py.to_string_lossy().to_ascii_lowercase().contains("windowsapps") {
+            let p = tmp.path().join("pty_guard.py");
+            std::fs::write(&p, pty_mode_guard_py()).unwrap();
+            runners.push((
+                "python",
+                vec![
+                    py.to_string_lossy().to_string(),
+                    p.to_string_lossy().to_string(),
+                    state_path.to_string_lossy().to_string(),
+                ],
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let p = tmp.path().join("pty_guard.ps1");
+        std::fs::write(&p, pty_mode_guard_ps1()).unwrap();
+        runners.push((
+            "ps1",
+            vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                p.to_string_lossy().to_string(),
+                state_path.to_string_lossy().to_string(),
+            ],
+        ));
+    }
+    assert!(!runners.is_empty(), "expected at least one guard runtime");
+    let base_env: HashMap<String, String> = std::env::vars().collect();
+    for (label, argv) in &runners {
+        for ok_cmd in [
+            "cat README.md",
+            "git diff DESIGN.md",
+            "rg foo CLAUDE.md",
+            r#"rg "copy" src/"#,
+        ] {
+            let payload = json!({"tool_name":"Bash","tool_input":{"command":ok_cmd}}).to_string();
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: ProcessCommand::Argv(argv.clone()),
+                cwd: tmp.path(),
+                env: &base_env,
+                stdin_text: Some(&payload),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n")).unwrap();
+            assert_eq!(
+                val["hookSpecificOutput"]["permissionDecision"], "allow",
+                "{label}: expected allow for `{ok_cmd}`"
+            );
+        }
+        for bad_cmd in ["md foo", "mkdir foo", "copy a b", "rm foo"] {
+            let payload = json!({"tool_name":"Bash","tool_input":{"command":bad_cmd}}).to_string();
+            let res = run_process_in_job(RunProcessOptions {
+                cmd: ProcessCommand::Argv(argv.clone()),
+                cwd: tmp.path(),
+                env: &base_env,
+                stdin_text: Some(&payload),
+                timeout_sec: 15.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            })
+            .unwrap();
+            let val: Value = serde_json::from_str(&res.stdout_lines.join("\n")).unwrap();
+            assert_eq!(
+                val["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{label}: expected deny for `{bad_cmd}`"
+            );
+        }
+    }
+
+    // 2. statusLine JS/PY/PS1 scripts record `instance_costs[PARLEY_CLAUDE_PTY_INSTANCE_ID]`
+    //    independently of `session_costs[sid]`, and Rust-side quota cache writes preserve it!
+    let mut sl_runners: Vec<(&str, Vec<String>)> = Vec::new();
+    if let Ok(node) = which::which("node") {
+        let p = tmp.path().join("sl.js");
+        std::fs::write(&p, CLAUDE_STATUSLINE_SCRIPT_JS).unwrap();
+        sl_runners.push(("node", vec![node.to_string_lossy().to_string(), p.to_string_lossy().to_string()]));
+    }
+    if let Ok(py) = which::which("python3").or_else(|_| which::which("python")) {
+        if !py.to_string_lossy().to_ascii_lowercase().contains("windowsapps") {
+            let p = tmp.path().join("sl.py");
+            std::fs::write(&p, CLAUDE_STATUSLINE_SCRIPT_PY).unwrap();
+            sl_runners.push(("python", vec![py.to_string_lossy().to_string(), p.to_string_lossy().to_string()]));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let p = tmp.path().join("sl.ps1");
+        std::fs::write(&p, CLAUDE_STATUSLINE_SCRIPT_PS1).unwrap();
+        sl_runners.push((
+            "ps1",
+            vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                p.to_string_lossy().to_string(),
+            ],
+        ));
+    }
+    for (idx, (label, argv)) in sl_runners.iter().enumerate() {
+        let home = tmp.path().join(format!("sl_home_{idx}"));
+        let cache_path = claude_quota_cache_path_for_mode(&home, false);
+        let mut env1 = base_env.clone();
+        env1.insert(
+            "PARLEY_CLAUDE_QUOTA_CACHE".to_string(),
+            cache_path.to_string_lossy().to_string(),
+        );
+        env1.insert("PARLEY_CLAUDE_PTY_INSTANCE_ID".to_string(), "inst-proc-1".to_string());
+        let p1 = json!({"session_id":"sid-restart","cost":{"total_cost_usd":5.15}}).to_string();
+        run_process_in_job(RunProcessOptions {
+            cmd: ProcessCommand::Argv(argv.clone()),
+            cwd: tmp.path(),
+            env: &env1,
+            stdin_text: Some(&p1),
+            timeout_sec: 15.0,
+            log_path: None,
+            cancel: None,
+            on_stdout_line: None,
+        })
+        .unwrap();
+
+        // Process #2 resumes same `session_id` with lower per-process cost $2.31 (< $5.15):
+        // `instance_costs["inst-proc-2"]` MUST be recorded as 2.31 without being dropped!
+        let mut env2 = env1.clone();
+        env2.insert("PARLEY_CLAUDE_PTY_INSTANCE_ID".to_string(), "inst-proc-2".to_string());
+        let p2 = json!({"session_id":"sid-restart","cost":{"total_cost_usd":2.31}}).to_string();
+        run_process_in_job(RunProcessOptions {
+            cmd: ProcessCommand::Argv(argv.clone()),
+            cwd: tmp.path(),
+            env: &env2,
+            stdin_text: Some(&p2),
+            timeout_sec: 15.0,
+            log_path: None,
+            cancel: None,
+            on_stdout_line: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            read_statusline_instance_cost_usd(&home, false, "inst-proc-1"),
+            Some(5.15),
+            "{label}: inst-proc-1 must persist"
+        );
+        assert_eq!(
+            read_statusline_instance_cost_usd(&home, false, "inst-proc-2"),
+            Some(2.31),
+            "{label}: inst-proc-2 must persist even when < session_costs[sid]"
+        );
+
+        // Rust-side quota cache write MUST preserve `instance_costs`!
+        write_claude_quota_cache_for_mode(
+            &home,
+            false,
+            &ClaudeQuotaCache {
+                updated_at: "2026-12-16T20:00:00Z".to_string(),
+                observed_at: 1_800_000_000,
+                source: "turn_telemetry".to_string(),
+                plan: "Max".to_string(),
+                five_hour: Some(ClaudeQuotaWindowCache {
+                    used_percentage: 25.0,
+                    resets_at: 1_800_018_000,
+                    observed_at: 1_800_000_000,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = read_claude_quota_cache_for_mode(&home, false).unwrap();
+        assert_eq!(after.instance_costs.get("inst-proc-2").copied(), Some(2.31), "{label}: Rust write wiped instance_costs");
+    }
+
+    // 3. Cold PTY `/compact` on a repo with `CLAUDE.md` calls `build_combined_system_prompt`,
+    //    so the very next resumed `run_turn` reuses the exact same warm PTY PID (zero eviction)!
+    {
+        let mock_cmd = write_mock_cli(tmp.path());
+        let workspace = tmp.path().join("ws_compact_claudemd");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("CLAUDE.md"), "# Repo Rules\nAlways test.\n").unwrap();
+
+        let mut cfg = make_pty_config(tmp.path());
+        cfg.claude_load_project_instructions = true;
+        let runner = ClaudeRunner::with_pty_options(
+            cfg.clone(),
+            ClaudePtyPoolOptions {
+                binary_override: Some(mock_cmd),
+                startup_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+        );
+        let frozen_proto = "Parley frozen protocol".to_string();
+        let mut req1 = make_turn_req(&workspace, tmp.path().join("c1.jsonl"), "", "turn 1");
+        req1.system_prompt = Some(frozen_proto.clone());
+        let r1 = runner.run_turn(&req1).unwrap();
+        assert!(r1.ok);
+        let sid = r1.session_id.clone();
+
+        // Close warm PTY so `/compact` spawns a cold `--resume` PTY.
+        runner.close_pty_session(&sid);
+        let comp = runner.compact_session(
+            &sid,
+            &CompactContext {
+                cwd: Some(workspace.clone()),
+                model: req1.model.clone(),
+                effort: req1.effort.clone(),
+                system_prompt: Some(frozen_proto.clone()),
+                add_dirs: Vec::new(),
+                cancel: None,
+            },
+        );
+        assert!(comp.compacted, "cold compact failed: {}", comp.reason);
+        let traces = read_mock_traces(&cfg.claude_home(), &sid);
+        let compact_pid = traces
+            .iter()
+            .rev()
+            .find(|v| v["event"] == "startup" && v["isResume"] == true)
+            .unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+
+        let mut req2 = make_turn_req(&workspace, tmp.path().join("c2.jsonl"), &sid, "turn 2");
+        req2.system_prompt = Some(frozen_proto);
+        let r2 = runner.run_turn(&req2).unwrap();
+        assert!(r2.ok);
+        let turn2_pid = serde_json::from_str::<Value>(&r2.raw_text).unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            turn2_pid, compact_pid,
+            "follow-up turn after cold /compact on repo with CLAUDE.md must reuse compacted warm PTY PID"
+        );
+        runner.shutdown();
+    }
+}

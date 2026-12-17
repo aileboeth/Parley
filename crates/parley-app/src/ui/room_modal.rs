@@ -7,8 +7,8 @@ use gpui::{
 };
 use parley_core::{
     resolve_model_effort_selection, split_saved_model_effort, CatalogSource, CreateRoomRequest,
-    ForkRoomRequest, RoomCollabMode, RoomEditMode, UpdateRoomMemberRequest, UpdateRoomRequest,
-    Vendor, VendorModelCatalog, VendorModelOption,
+    ForkRoomRequest, RoomCollabMode, RoomEditMode, RoomMemberRecord, RoomRecord,
+    UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, VendorModelCatalog, VendorModelOption,
 };
 
 use super::chat::small_btn;
@@ -33,11 +33,18 @@ pub enum ModalDropdown {
 pub struct RoomForm {
     /// The room being edited; `None` while creating one.
     pub editing: Option<String>,
+    /// Cached snapshot of the edited room record (avoids synchronous DB reads on save).
+    pub cached_room: Option<RoomRecord>,
+    /// Cached members of the edited room (used for context badge / Compact / Reset when editing a non-open room).
+    pub cached_members: Vec<RoomMemberRecord>,
     pub title: Entity<TextInput>,
     /// Optional room-specific instructions appended to the L1 protocol (<= 4,000 chars).
     pub custom_prompt: Entity<TextInput>,
     /// Repository to bind; `None` = discussion only.
     pub repo: Option<String>,
+    /// Cached `(is_git_repo, has_git_head)` for `repo`, refreshed off the UI thread when `repo` changes or Git is initialized.
+    pub git_status: (bool, bool),
+    pub git_status_seq: u64,
     pub edit_mode: RoomEditMode,
     pub collab_mode: RoomCollabMode,
     pub members: [bool; 3],
@@ -59,6 +66,8 @@ pub struct RoomForm {
     pub saving: bool,
     pub init_git_busy: bool,
     pub confirm_delete: bool,
+    /// Move focus to `title` on the next modal render (used when opening Edit Room asynchronously).
+    pub pending_focus_title: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -84,17 +93,26 @@ pub(crate) fn find_model_option<'a>(
         .find(|m| m.id.eq_ignore_ascii_case(trimmed))
 }
 
+/// Find the catalog's default `VendorModelOption` (`is_default`, or matching `default_model`).
+pub(crate) fn find_default_model_option(cat: &VendorModelCatalog) -> Option<&VendorModelOption> {
+    if let Some(opt) = cat.models.iter().find(|m| m.is_default) {
+        return Some(opt);
+    }
+    let dm = cat.default_model.trim();
+    if !dm.is_empty() {
+        return cat.models.iter().find(|m| m.id.eq_ignore_ascii_case(dm));
+    }
+    None
+}
+
 /// Effective default model label for a vendor (e.g. `"Opus 5.5"` or `"gpt-6-luna"`).
 pub(crate) fn default_model_hint(cat: Option<&VendorModelCatalog>) -> Option<String> {
     let cat = cat?;
-    if let Some(opt) = cat.models.iter().find(|m| m.is_default) {
+    if let Some(opt) = find_default_model_option(cat) {
         return Some(opt.label.clone());
     }
     let dm = cat.default_model.trim();
     if !dm.is_empty() {
-        if let Some(opt) = cat.models.iter().find(|m| m.id.eq_ignore_ascii_case(dm)) {
-            return Some(opt.label.clone());
-        }
         return Some(dm.to_string());
     }
     None
@@ -123,13 +141,8 @@ pub(crate) fn supported_efforts_for_model(
         return opt.efforts.clone();
     }
     // `model_id == ""` (default): use the default model's efforts if known.
-    if let Some(opt) = cat.models.iter().find(|m| m.is_default) {
+    if let Some(opt) = find_default_model_option(cat) {
         return opt.efforts.clone();
-    }
-    if !cat.default_model.trim().is_empty() {
-        if let Some(opt) = find_model_option(Some(cat), &cat.default_model) {
-            return opt.efforts.clone();
-        }
     }
     vec!["low".to_string(), "medium".to_string(), "high".to_string()]
 }
@@ -140,7 +153,14 @@ pub(crate) fn default_effort_hint(
     model_id: &str,
 ) -> Option<String> {
     let cat = cat?;
-    if let Some(opt) = find_model_option(Some(cat), model_id) {
+    let opt = find_model_option(Some(cat), model_id).or_else(|| {
+        model_id
+            .trim()
+            .is_empty()
+            .then(|| find_default_model_option(cat))
+            .flatten()
+    });
+    if let Some(opt) = opt {
         if let Some(de) = opt.default_effort.as_deref().filter(|s| !s.trim().is_empty()) {
             return Some(de.trim().to_string());
         }
@@ -205,6 +225,15 @@ pub(crate) fn resolve_member_model_effort(
     let m = selected_model.trim();
     let e = selected_effort.trim();
     if m.is_empty() {
+        // When default model uses folded effort-specific variant IDs (e.g. Antigravity),
+        // fold explicit effort directly onto the default option's variant ID.
+        if !e.is_empty() {
+            if let Some(opt) = cat.and_then(find_default_model_option) {
+                if !opt.effort_model_ids.is_empty() {
+                    return resolve_model_effort_selection(opt, e);
+                }
+            }
+        }
         // Default model: keep effort only if supported by default model (or unrestricted).
         let supported = supported_efforts_for_model(cat, "", false);
         let eff = if e.is_empty() {
@@ -266,7 +295,7 @@ impl Workbench {
         &mut self,
         editing: Option<String>,
         title: String,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> RoomForm {
         let l = self.lang;
@@ -323,8 +352,13 @@ impl Workbench {
                 _ => {}
             }));
         }
-        let fh = input.focus_handle(cx);
-        window.focus(&fh, cx);
+        let pending_focus_title = if let Some(w) = window {
+            let fh = input.focus_handle(cx);
+            w.focus(&fh, cx);
+            false
+        } else {
+            true
+        };
         let default_collab = if Self::engine(cx).config_snapshot().arbiter.is_enabled() {
             RoomCollabMode::Auto
         } else {
@@ -332,9 +366,13 @@ impl Workbench {
         };
         RoomForm {
             editing,
+            cached_room: None,
+            cached_members: Vec::new(),
             title: input,
             custom_prompt,
             repo: None,
+            git_status: (false, false),
+            git_status_seq: 0,
             edit_mode: RoomEditMode::Isolated,
             collab_mode: default_collab,
             members: [true; 3],
@@ -351,6 +389,7 @@ impl Workbench {
             saving: false,
             init_git_busy: false,
             confirm_delete: false,
+            pending_focus_title,
             _subs: subs,
         }
     }
@@ -362,6 +401,12 @@ impl Workbench {
                 return true;
             }
         }
+        if matches!(self.modal, Some(Modal::Settings))
+            && self.settings.arbiter_cli_dropdown.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
         false
     }
 
@@ -371,11 +416,42 @@ impl Workbench {
         if saving {
             return false;
         }
+        self.edit_room_load_seq = self.edit_room_load_seq.wrapping_add(1);
+        self.settings.arbiter_cli_dropdown = None;
         if self.modal.take().is_some() {
             self.pending_focus = true;
             cx.notify();
         }
         true
+    }
+
+    fn refresh_form_git_status(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, seq)) = self.form_mut().map(|f| {
+            f.git_status_seq = f.git_status_seq.wrapping_add(1);
+            (f.repo.clone(), f.git_status_seq)
+        }) else {
+            return;
+        };
+        let Some(repo_path) = repo else {
+            if let Some(f) = self.form_mut() {
+                f.git_status = (false, false);
+            }
+            return;
+        };
+        let path_check = repo_path.clone();
+        self.run_blocking(
+            cx,
+            move |_| Ok(parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(&repo_path))),
+            move |wb, res, _| {
+                if let Ok(status) = res {
+                    if let Some(f) = wb.form_mut() {
+                        if f.git_status_seq == seq && f.repo.as_deref() == Some(path_check.as_str()) {
+                            f.git_status = status;
+                        }
+                    }
+                }
+            },
+        );
     }
 
     /// (Re)load whether `repo`'s `.parley.toml` commands are trusted.
@@ -460,10 +536,11 @@ impl Workbench {
     }
 
     pub(crate) fn open_new_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_room_load_seq = self.edit_room_load_seq.wrapping_add(1);
         self.room_menu = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.chat_selection.clear();
-        let mut form = self.new_form(None, String::new(), window, cx);
+        let mut form = self.new_form(None, String::new(), Some(window), cx);
         // Pre-check ONLY installed & signed-in vendors when diagnostics are ready.
         if let Some(report) = self.doctor.ready() {
             let mut ready_flags = [false; 3];
@@ -477,9 +554,14 @@ impl Workbench {
             }
             form.members = ready_flags;
         }
-        form.repo = self.room.as_ref().filter(|r| r.is_bound()).map(|r| r.room.repo_path.clone());
-        self.load_repo_trust(form.repo.clone(), true, cx);
+        if let Some(rv) = self.room.as_ref().filter(|r| r.is_bound()) {
+            form.repo = Some(rv.room.repo_path.clone());
+            form.git_status = (rv.room.is_git_repo, rv.room.has_git_head);
+        }
+        let initial_repo = form.repo.clone();
+        self.load_repo_trust(initial_repo, true, cx);
         self.modal = Some(Modal::NewRoom(form));
+        self.refresh_form_git_status(cx);
         self.load_repos(cx);
         if matches!(self.doctor, Load::Failed(_)) {
             self.load_doctor(cx);
@@ -498,20 +580,57 @@ impl Workbench {
     }
 
     pub(crate) fn open_edit_room_by_id(&mut self, room_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let detail = if let Some(rv) = self.room.as_ref().filter(|rv| rv.room.room_id == room_id) {
-            Some((rv.room.clone(), rv.members.clone()))
-        } else {
-            Self::engine(cx)
-                .get_room_detail(&room_id, 1, None)
-                .ok()
-                .map(|d| (d.room, d.members))
-        };
-        let Some((room, member_list)) = detail else {
-            return;
-        };
+        self.edit_room_load_seq = self.edit_room_load_seq.wrapping_add(1);
+        let seq = self.edit_room_load_seq;
         self.room_menu = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.chat_selection.clear();
+
+        if let Some(rv) = self.room.as_ref().filter(|rv| rv.room.room_id == room_id) {
+            let room = rv.room.clone();
+            let member_list = rv.members.clone();
+            let git_status = (room.is_git_repo, room.has_git_head);
+            self.open_edit_room_from_detail(room, member_list, git_status, Some(window), cx);
+            self.refresh_form_git_status(cx);
+            return;
+        }
+
+        // Non-open room: load room detail and git workspace status off the UI thread.
+        let rid_fetch = room_id;
+        self.run_blocking(
+            cx,
+            move |eng| {
+                let d = eng.get_room_detail(&rid_fetch, 1, None)?;
+                let git_status = if d.room.repo_path.is_empty() {
+                    (false, false)
+                } else {
+                    parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(&d.room.repo_path))
+                };
+                Ok((d.room, d.members, git_status))
+            },
+            move |wb, res, cx| {
+                if wb.edit_room_load_seq != seq {
+                    return;
+                }
+                match res {
+                    Ok((room, members, git_status)) => {
+                        wb.open_edit_room_from_detail(room, members, git_status, None, cx);
+                    }
+                    Err(e) => wb.notify_user(Tone::Danger, e),
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn open_edit_room_from_detail(
+        &mut self,
+        room: RoomRecord,
+        member_list: Vec<RoomMemberRecord>,
+        git_status: (bool, bool),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let mut members = [false; 3];
         let mut models = [String::new(), String::new(), String::new()];
         let mut efforts = [String::new(), String::new(), String::new()];
@@ -541,13 +660,17 @@ impl Workbench {
         form.member_efforts = efforts;
         form.custom_model_mode = custom_modes;
         form.repo = (!room.repo_path.is_empty()).then(|| room.repo_path.clone());
+        form.git_status = git_status;
         form.edit_mode = room.edit_mode;
         form.collab_mode = room.collab_mode;
         form.members = members;
         form.auto_chat = room.auto_chat_enabled;
         form.max_rounds = 0;
         form.archived = room.archived;
-        self.load_repo_trust(form.repo.clone(), true, cx);
+        form.cached_room = Some(room);
+        form.cached_members = member_list;
+        let repo = form.repo.clone();
+        self.load_repo_trust(repo, true, cx);
         self.modal = Some(Modal::EditRoom(form));
         self.load_repos(cx);
         cx.notify();
@@ -614,6 +737,10 @@ impl Workbench {
         let auto = form.auto_chat;
         let members = form.members;
         let editing = form.editing.clone();
+        let cached_snapshot = form
+            .cached_room
+            .clone()
+            .map(|r| (r, form.cached_members.clone()));
 
         match editing {
             None => {
@@ -700,12 +827,7 @@ impl Workbench {
                     .as_ref()
                     .filter(|r| r.room.room_id == room_id)
                     .map(|r| (r.room.clone(), r.members.clone()))
-                    .or_else(|| {
-                        Self::engine(cx)
-                            .get_room_detail(&room_id, 1, None)
-                            .ok()
-                            .map(|d| (d.room, d.members))
-                    });
+                    .or(cached_snapshot);
                 let Some((room, old_members)) = current else {
                     if let Some(f) = self.form_mut() {
                         f.error = Some(l.t("这个群已不存在。", "This room no longer exists.").into());
@@ -825,12 +947,16 @@ impl Workbench {
                     move |_| {
                         let p = std::path::Path::new(&path_str);
                         parley_core::git_ops::validate_workspace_dir(p)?;
-                        Ok(parley_core::normalize_path(p).to_string_lossy().to_string())
+                        let norm = parley_core::normalize_path(p).to_string_lossy().to_string();
+                        let git_status = parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(&norm));
+                        Ok((norm, git_status))
                     },
                     |wb, res, cx| match res {
-                        Ok(norm_path) => {
+                        Ok((norm_path, git_status)) => {
                             if let Some(f) = wb.form_mut() {
                                 f.repo = Some(norm_path.clone());
+                                f.git_status = git_status;
+                                f.git_status_seq = f.git_status_seq.wrapping_add(1);
                                 f.error = None;
                             }
                             wb.load_repo_trust(Some(norm_path), true, cx);
@@ -858,6 +984,7 @@ impl Workbench {
             f.error = None;
         }
         let folder_for_bg = folder.clone();
+        let folder_for_cb = folder;
         self.run_blocking(
             cx,
             move |eng| {
@@ -871,14 +998,23 @@ impl Workbench {
                         }
                     }
                 }
-                Ok(branch)
+                let git_status = parley_core::git_ops::fast_git_workspace_status(
+                    std::path::Path::new(&folder_for_bg),
+                );
+                Ok((branch, git_status))
             },
             move |wb, res, cx| {
                 if let Some(f) = wb.form_mut() {
                     f.init_git_busy = false;
                 }
                 match res {
-                    Ok(branch) => {
+                    Ok((branch, git_status)) => {
+                        if let Some(f) = wb.form_mut() {
+                            if f.repo.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&folder_for_cb)) {
+                                f.git_status = git_status;
+                                f.git_status_seq = f.git_status_seq.wrapping_add(1);
+                            }
+                        }
                         wb.load_repos(cx);
                         wb.reload_rooms(cx);
                         if let Some(rid) = wb.current_room_id().map(str::to_string) {
@@ -1110,6 +1246,13 @@ impl Workbench {
 
     pub(crate) fn render_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.lang;
+        if let Some(f) = self.form_mut() {
+            if f.pending_focus_title {
+                f.pending_focus_title = false;
+                let fh = f.title.focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+        }
         let form_error = match self.modal.as_ref()? {
             Modal::NewRoom(f) | Modal::EditRoom(f) => f.error.clone(),
             Modal::Settings => None,
@@ -1130,6 +1273,7 @@ impl Workbench {
                         cx.notify();
                     })))
                     .child(button("settings-done", l.t("完成", "Done"), BtnKind::Primary).on_click(cx.listener(|wb, _, _, cx| {
+                        wb.settings.arbiter_cli_dropdown = None;
                         wb.modal = None;
                         wb.pending_focus = true;
                         cx.notify();
@@ -1244,8 +1388,11 @@ impl Workbench {
         }) else {
             return div().into_any_element();
         };
-        let editing = form.editing.is_some();
+        let editing_id = form.editing.clone();
+        let editing = editing_id.is_some();
+        let cached_members = form.cached_members.clone();
         let chosen = form.repo.clone();
+        let chosen_git_status = if chosen.is_some() { form.git_status } else { (false, false) };
         let open_dropdown = form.open_dropdown;
         let show_overflow = form.show_overflow;
         let members_checked = form.members;
@@ -1295,6 +1442,8 @@ impl Workbench {
                     .on_click(cx.listener(|wb, _, _, cx| {
                         if let Some(f) = wb.form_mut() {
                             f.repo = None;
+                            f.git_status = (false, false);
+                            f.git_status_seq = f.git_status_seq.wrapping_add(1);
                             f.error = None;
                         }
                         cx.notify();
@@ -1306,7 +1455,7 @@ impl Workbench {
                     ))),
             );
         if let Some(p) = &chosen {
-            let (is_git, has_head) = parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(p));
+            let (is_git, has_head) = chosen_git_status;
             let kind_badge = if !is_git {
                 Some(l.t("文件夹", "folder"))
             } else if !has_head {
@@ -1366,10 +1515,6 @@ impl Workbench {
 
         let mode = form.edit_mode;
         let init_git_busy = form.init_git_busy;
-        let chosen_git_status = chosen
-            .as_deref()
-            .map(|p| parley_core::git_ops::fast_git_workspace_status(std::path::Path::new(p)))
-            .unwrap_or((false, false));
         let mode_block: AnyElement = if chosen_git_status == (true, true) {
             div()
                 .flex()
@@ -1500,9 +1645,13 @@ impl Workbench {
             let custom_mode = custom_model_mode[ix];
             let supported_efforts = supported_efforts_for_model(cat.as_ref(), &model_id, custom_mode);
 
-            let live_member = editing
-                .then(|| self.room.as_ref().and_then(|rv| rv.member(v)))
-                .flatten();
+            let live_member = editing_id.as_deref().and_then(|eid| {
+                self.room
+                    .as_ref()
+                    .filter(|rv| rv.room.room_id == eid)
+                    .and_then(|rv| rv.member(v))
+                    .or_else(|| cached_members.iter().find(|m| m.vendor == v))
+            });
             let ctx_badge = live_member
                 .filter(|m| m.last_turn_context_tokens > 0 || m.turn_count > 0)
                 .map(|m| match l {
@@ -2544,6 +2693,26 @@ mod tests {
         assert_eq!(
             resolve_member_model_effort(Some(&cat), "", "high", true, "my-custom-id"),
             ("my-custom-id".into(), "high".into())
+        );
+        // Agy default model (`""`) + explicit effort folds through `effort_model_ids`!
+        assert_eq!(
+            resolve_member_model_effort(Some(&cat), "", "xhigh", false, ""),
+            ("gemini-4-neon-xhigh".into(), String::new())
+        );
+        // Default model + empty effort stays `("", "")` to respect CLI default.
+        assert_eq!(
+            resolve_member_model_effort(Some(&cat), "", "", false, ""),
+            (String::new(), String::new())
+        );
+        // `default_effort_hint` reads the default model option's `default_effort` when `model_id == ""`.
+        assert_eq!(default_effort_hint(Some(&cat), ""), Some("low".into()));
+        assert_eq!(
+            effort_button_label(Some(&cat), "", "", Lang::En),
+            "default · low"
+        );
+        assert_eq!(
+            effort_button_label(Some(&cat), "", "", Lang::Zh),
+            "默认 · low"
         );
     }
 

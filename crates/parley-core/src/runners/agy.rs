@@ -1,9 +1,9 @@
 //! Antigravity CLI headless runner (`agy.exe --input-format stream-json --output-format stream-json`,
 //! `--mode plan`, `conversations compact`, and hardened leftover-file cleanup).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{json, Value};
 
@@ -11,7 +11,7 @@ use crate::config::{normalize_path, to_posix_string, ParleyConfig};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
-use crate::runners::claude::sanitize_claude_env;
+use crate::runners::claude::{ensure_loopback_no_proxy, sanitize_claude_env};
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
     resolve_turn_timeouts, CompactContext, CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
@@ -175,6 +175,190 @@ pub fn agy_leftover_paths(agy_cli_home: &Path, session_id: &str) -> Vec<PathBuf>
     ]
 }
 
+/// Extract any child subagent `conversation_id`s from a single Agy `stream-json` line
+/// (`step_update.subagent_info.subagents[*].conversation_id`).
+pub fn extract_agy_subagent_conversation_ids_from_line(raw_line: &str) -> Vec<String> {
+    let s = raw_line.trim();
+    if !s.starts_with('{') || (!s.contains("subagent_info") && !s.contains("subagentInfo")) {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(s) else {
+        return Vec::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    if obj.get("event").and_then(Value::as_str) != Some("step_update") {
+        return Vec::new();
+    }
+    let Some(su) = obj.get("step_update").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    extract_agy_subagent_conversation_ids_from_step(su)
+}
+
+fn extract_agy_subagent_conversation_ids_from_step(
+    su: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    let Some(subagents) = su
+        .get("subagent_info")
+        .or_else(|| su.get("subagentInfo"))
+        .and_then(|si| si.get("subagents"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sa in subagents {
+        let Some(cid) = sa
+            .get("conversation_id")
+            .or_else(|| sa.get("conversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if is_safe_agy_session_id(cid) && seen.insert(cid.to_string()) {
+            out.push(cid.to_string());
+        }
+    }
+    out
+}
+
+/// Extract child subagent conversation UUIDs persisted inside a parent Antigravity `.db`
+/// SQLite file (read-only, symlink-safe) so `cleanup_session` can also sweep orphaned child
+/// subagent files after a Parley restart.
+pub fn discover_agy_child_conversation_ids_in_db(db_path: &Path, parent_sid: &str) -> Vec<String> {
+    if !db_path.is_file() || is_symlink_or_reparse(db_path) {
+        return Vec::new();
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let mut tables: Vec<String> = Vec::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for name in rows.flatten() {
+                let low = name.to_ascii_lowercase();
+                if low.contains("step") || low.contains("subagent") || low.contains("event") {
+                    tables.push(name);
+                }
+            }
+        }
+    }
+    if tables.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(parent_sid.to_string());
+
+    let extract_ids_from_text = |text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if !text.contains("subagent") && !text.contains("conversation_id") && !text.contains("conversationId") {
+            return;
+        }
+        // Try structured JSON extraction first if the cell is JSON.
+        if let Ok(val) = serde_json::from_str::<Value>(text) {
+            fn walk(v: &Value, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+                match v {
+                    Value::Object(map) => {
+                        if let Some(arr) = map
+                            .get("subagent_info")
+                            .or_else(|| map.get("subagentInfo"))
+                            .and_then(|si| si.get("subagents"))
+                            .and_then(Value::as_array)
+                        {
+                            for sa in arr {
+                                if let Some(cid) = sa
+                                    .get("conversation_id")
+                                    .or_else(|| sa.get("conversationId"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                {
+                                    if is_safe_agy_session_id(cid) && seen.insert(cid.to_string()) {
+                                        out.push(cid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        for child in map.values() {
+                            walk(child, out, seen);
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for child in arr {
+                            walk(child, out, seen);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&val, out, seen);
+        } else {
+            // Protobuf / raw blob fallback: scan ASCII UUIDs adjacent to `subagent` / `conversation_id`.
+            static UUID_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let re = UUID_RE.get_or_init(|| {
+                regex::Regex::new(
+                    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+                )
+                .unwrap()
+            });
+            for m in re.find_iter(text) {
+                let cid = m.as_str();
+                if is_safe_agy_session_id(cid) && seen.insert(cid.to_string()) {
+                    out.push(cid.to_string());
+                }
+            }
+        }
+    };
+
+    for tbl in tables {
+        let quoted_tbl = format!("\"{}\"", tbl.replace('"', "\"\""));
+        let sql = format!("SELECT * FROM {quoted_tbl} LIMIT 5000");
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let col_count = stmt.column_count();
+        let Ok(mut rows) = stmt.query([]) else {
+            continue;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            for idx in 0..col_count {
+                match row.get_ref(idx) {
+                    Ok(rusqlite::types::ValueRef::Text(bytes)) => {
+                        if let Ok(s) = std::str::from_utf8(bytes) {
+                            extract_ids_from_text(s, &mut out, &mut seen);
+                        }
+                    }
+                    Ok(rusqlite::types::ValueRef::Blob(bytes)) => {
+                        let lossy = String::from_utf8_lossy(bytes);
+                        extract_ids_from_text(&lossy, &mut out, &mut seen);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn is_already_absent_cleanup_output(stdout: &str, stderr: &str) -> bool {
+    let low = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    low.contains("not found")
+        || low.contains("no conversation")
+        || low.contains("does not exist")
+        || low.contains("already deleted")
+        || low.contains("no such")
+}
+
 /// Safely remove leftover Antigravity CLI files for `session_id` under `agy_cli_home`
 /// without ever following symlinks or Windows junctions/reparse points.
 pub fn cleanup_agy_leftover_files(
@@ -281,17 +465,54 @@ pub fn classify_agy_error(error_msg: &str, stderr_text: &str) -> SessionErrorKin
 
 pub struct AgyRunner {
     config: Arc<RwLock<ParleyConfig>>,
+    child_sessions: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl AgyRunner {
     pub fn new(config: ParleyConfig) -> Self {
         Self {
             config: Arc::new(RwLock::new(config)),
+            child_sessions: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn with_shared_config(config: Arc<RwLock<ParleyConfig>>) -> Self {
-        Self { config }
+        Self {
+            config,
+            child_sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_child_sessions(&self, parent_sid: &str, children: &[String]) {
+        let parent = parent_sid.trim();
+        if parent.is_empty() || children.is_empty() {
+            return;
+        }
+        let mut map = self
+            .child_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() >= 256 && !map.contains_key(parent) {
+            if let Some(evict) = map.keys().next().cloned() {
+                map.remove(&evict);
+            }
+        }
+        let entry = map.entry(parent.to_string()).or_default();
+        for cid in children {
+            let trimmed = cid.trim();
+            if trimmed != parent && is_safe_agy_session_id(trimmed) {
+                entry.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    fn take_recorded_child_sessions(&self, parent_sid: &str) -> Vec<String> {
+        self.child_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(parent_sid.trim())
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default()
     }
 
     fn cfg(&self) -> ParleyConfig {
@@ -471,7 +692,20 @@ impl AgyRunner {
         proc_res: &ProcessResult,
         fallback_session_id: &str,
     ) -> (TurnResult, Option<String>) {
+        let (res, observed, _children) =
+            Self::parse_stream_json_with_observed_and_children(proc_res, fallback_session_id);
+        (res, observed)
+    }
+
+    /// Like [`Self::parse_stream_json_with_observed`], also returning all distinct child
+    /// `subagent_info.subagents[*].conversation_id` values observed during the turn.
+    pub fn parse_stream_json_with_observed_and_children(
+        proc_res: &ProcessResult,
+        fallback_session_id: &str,
+    ) -> (TurnResult, Option<String>, Vec<String>) {
         let mut observed_conv_id: Option<String> = None;
+        let mut child_conv_ids: Vec<String> = Vec::new();
+        let mut child_conv_seen: HashSet<String> = HashSet::new();
         let mut response_text = String::new();
         let mut deltas: Vec<String> = Vec::new();
         let mut per_step_usage: HashMap<String, (i64, i64, i64)> = HashMap::new();
@@ -505,6 +739,11 @@ impl AgyRunner {
                         if let Some(cid) = su.get("conversation_id").and_then(Value::as_str) {
                             if !cid.is_empty() {
                                 observed_conv_id = Some(cid.to_string());
+                            }
+                        }
+                        for child_cid in extract_agy_subagent_conversation_ids_from_step(su) {
+                            if child_conv_seen.insert(child_cid.clone()) {
+                                child_conv_ids.push(child_cid);
                             }
                         }
                         if su.get("step_type").and_then(Value::as_str) == Some("agent_response") {
@@ -592,26 +831,22 @@ impl AgyRunner {
                                 .unwrap_or(0)
                                 .max(0);
                             // Fallback only when zero `step_update.usage` events were seen.
-                            // When `input_tokens >= cache_read_tokens`, `cache_read_tokens`
-                            // is a subset of `input_tokens` (matching Gemini/OpenAI accounting).
-                            let (uncached_inp, ctx_total) = if inp > 0 {
-                                if inp >= cr {
-                                    (inp - cr, inp as u64)
-                                } else {
-                                    (inp, (inp + cr) as u64)
-                                }
-                            } else if cr > 0 {
-                                (0, cr as u64)
-                            } else {
-                                (0, 0)
-                            };
-                            fallback_result_usage = Some((uncached_inp, cr, out, ctx_total));
+                            // Verified live: `agy` `result.usage.input_tokens` is ALWAYS uncached
+                            // (never includes `cache_read_tokens`), so NEVER subtract `cr` from `inp`.
+                            let ctx_total = inp.saturating_add(cr) as u64;
+                            fallback_result_usage = Some((inp, cr, out, ctx_total));
                         }
                     }
                 }
                 _ => {}
             }
         }
+
+        // Never treat the parent conversation ID itself as a child subagent conversation ID.
+        child_conv_ids.retain(|cid| {
+            cid != fallback_session_id
+                && observed_conv_id.as_deref() != Some(cid.as_str())
+        });
 
         let (input_tokens, cache_read_tokens, output_tokens, last_turn_context_tokens, api_calls) =
             if !per_step_usage.is_empty() {
@@ -719,6 +954,7 @@ impl AgyRunner {
                 session_cost_usd: None,
             },
             observed_conv_id,
+            child_conv_ids,
         )
     }
 }
@@ -837,8 +1073,7 @@ pub(crate) fn run_agy_helper_cancellable(
 ) -> Result<ProcessResult> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     sanitize_agy_env(&mut env);
-    env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
-    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+    ensure_loopback_no_proxy(&mut env);
 
     let mut argv = Vec::with_capacity(args.len() + 1);
     argv.push(exe.to_string());
@@ -949,6 +1184,26 @@ impl VendorRunner for AgyRunner {
         } else {
             0.0
         };
+        let live_child_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let live_child_ids_cb = live_child_ids.clone();
+        let inner_cb = req.on_stdout_line.clone();
+        let wrapped_cb: Arc<dyn Fn(usize, &str) + Send + Sync> =
+            Arc::new(move |line_no: usize, line: &str| {
+                let ids = extract_agy_subagent_conversation_ids_from_line(line);
+                if !ids.is_empty() {
+                    if let Ok(mut guard) = live_child_ids_cb.lock() {
+                        for id in ids {
+                            if !guard.contains(&id) {
+                                guard.push(id);
+                            }
+                        }
+                    }
+                }
+                if let Some(cb) = &inner_cb {
+                    cb(line_no, line);
+                }
+            });
+
         let proc_res = run_process_in_job_with_idle(
             RunProcessOptions {
                 cmd: ProcessCommand::Argv(argv),
@@ -958,13 +1213,13 @@ impl VendorRunner for AgyRunner {
                 timeout_sec: win_hard_timeout,
                 log_path: Some(&req.log_path),
                 cancel: req.cancel.clone(),
-                on_stdout_line: req.on_stdout_line.clone(),
+                on_stdout_line: Some(wrapped_cb),
             },
             timeouts.idle_timeout_sec,
         )?;
 
-        let (mut result, observed_conv_id) =
-            Self::parse_stream_json_with_observed(&proc_res, &req.session_id);
+        let (mut result, observed_conv_id, parsed_child_ids) =
+            Self::parse_stream_json_with_observed_and_children(&proc_res, &req.session_id);
         if proc_res.timed_out && proc_res.timed_out_idle {
             result.error = format_turn_timeout_error(
                 "Antigravity",
@@ -973,6 +1228,26 @@ impl VendorRunner for AgyRunner {
                 timeouts.idle_timeout_sec,
             );
         }
+
+        // Merge child subagent conversation IDs observed live (surviving buffer truncation or
+        // mid-turn cancellation) and parsed from final stdout.
+        let mut all_child_ids: Vec<String> = Vec::new();
+        let mut child_seen: HashSet<String> = HashSet::new();
+        let live_snapshot = live_child_ids
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for cid in live_snapshot.into_iter().chain(parsed_child_ids.into_iter()) {
+            if cid != req.session_id
+                && cid != result.session_id
+                && observed_conv_id.as_deref() != Some(cid.as_str())
+                && is_safe_agy_session_id(&cid)
+                && child_seen.insert(cid.clone())
+            {
+                all_child_ids.push(cid);
+            }
+        }
+
         if req.is_ephemeral() {
             let cleanup_id = if !result.session_id.is_empty() {
                 Some(result.session_id.clone())
@@ -982,9 +1257,27 @@ impl VendorRunner for AgyRunner {
             if let Some(cid) = cleanup_id {
                 let _ = self.cleanup_session(&cid, None);
             }
+            for child_cid in &all_child_ids {
+                let _ = self.cleanup_session(child_cid, None);
+            }
             if !result.ok {
                 result.session_id.clear();
             }
+        } else if !result.ok {
+            // Sweep any child subagent conversations leaked during a cancelled/timed-out/errored
+            // turn so their `.db` / `brain/<id>` / `annotations/<id>.pbtxt` never orphan on disk.
+            for child_cid in &all_child_ids {
+                let _ = self.cleanup_session(child_cid, None);
+            }
+            // Sweep orphaned Turn-1 conversation on disk when Turn 1 fails/cancels and Parley
+            // clears `result.session_id = ""` so the caller will never retain or clean it later.
+            if req.session_id.is_empty() && result.session_id.is_empty() {
+                if let Some(ref obs_cid) = observed_conv_id {
+                    let _ = self.cleanup_session(obs_cid, None);
+                }
+            }
+        } else if !result.session_id.is_empty() && !all_child_ids.is_empty() {
+            self.record_child_sessions(&result.session_id, &all_child_ids);
         }
         Ok(result)
     }
@@ -1055,23 +1348,39 @@ impl VendorRunner for AgyRunner {
                 post_tokens: None,
                 quota: None,
             },
-            Ok(res) => CompactResult {
-                supported: true,
-                compacted: res.exit_code == 0,
-                session_id: sid.to_string(),
-                exit_code: Some(res.exit_code),
-                stdout: res
+            Ok(res) => {
+                let stdout: String = res
                     .stdout_lines
                     .join("\n")
                     .trim()
                     .chars()
                     .take(300)
-                    .collect(),
-                stderr: res.stderr_text.trim().chars().take(300).collect(),
-                reason: String::new(),
-                post_tokens: None,
-                quota: None,
-            },
+                    .collect();
+                let stderr: String = res.stderr_text.trim().chars().take(300).collect();
+                let compacted = res.exit_code == 0 && !res.cancelled;
+                let reason = if compacted {
+                    String::new()
+                } else if res.cancelled {
+                    "Cancelled".to_string()
+                } else if !stderr.is_empty() {
+                    stderr.clone()
+                } else if !stdout.is_empty() {
+                    stdout.clone()
+                } else {
+                    format!("agy conversations compact exited with code {}", res.exit_code)
+                };
+                CompactResult {
+                    supported: true,
+                    compacted,
+                    session_id: sid.to_string(),
+                    exit_code: Some(res.exit_code),
+                    stdout,
+                    stderr,
+                    reason,
+                    post_tokens: None,
+                    quota: None,
+                }
+            }
             Err(e) => CompactResult {
                 supported: true,
                 compacted: false,
@@ -1113,14 +1422,28 @@ impl VendorRunner for AgyRunner {
             };
         }
 
+        // Discover child subagent conversation IDs BEFORE deleting the parent `.db` so both
+        // in-memory tracked children and persisted post-restart children are cleaned cleanly.
+        let cli_home = resolve_agy_cli_home();
+        let mut child_ids: Vec<String> = self.take_recorded_child_sessions(sid);
+        if let Some(ref home) = cli_home {
+            let db_path = home.join("conversations").join(format!("{sid}.db"));
+            for cid in discover_agy_child_conversation_ids_in_db(&db_path, sid) {
+                if cid != sid && !child_ids.contains(&cid) {
+                    child_ids.push(cid);
+                }
+            }
+        }
+
         let mut exit_code = None;
         let mut stdout = String::new();
         let mut stderr = String::new();
         let mut reason = String::new();
         let mut cli_ok = false;
 
-        if let Some(exe) = find_agy_binary() {
-            match run_agy_helper_bounded(&exe, &["conversations", "clean", "-y", sid], 20.0) {
+        let exe_opt = find_agy_binary();
+        if let Some(ref exe) = exe_opt {
+            match run_agy_helper_bounded(exe, &["conversations", "clean", "-y", sid], 20.0) {
                 Ok(res) if res.timed_out => {
                     exit_code = Some(res.exit_code);
                     reason = "agy conversations clean timed out after 20s".to_string();
@@ -1156,16 +1479,45 @@ impl VendorRunner for AgyRunner {
         // Sweep any leftover `.db*` / `.meta` / `brain/<id>` / `annotations/<id>.pbtxt`
         // under `~/.gemini/antigravity-cli` (or `$GEMINI_HOME/antigravity-cli`) without
         // following symlinks or junctions.
-        let (removed, mut errors) = match resolve_agy_cli_home() {
-            Some(cli_home) => cleanup_agy_leftover_files(&cli_home, sid),
+        let (mut removed, mut errors) = match cli_home.as_deref() {
+            Some(home) => cleanup_agy_leftover_files(home, sid),
             None => (Vec::new(), Vec::new()),
         };
+
+        // Also sweep every discovered child subagent conversation ID.
+        for child_cid in child_ids {
+            if !is_safe_agy_session_id(&child_cid) || child_cid == sid {
+                continue;
+            }
+            if let Some(ref exe) = exe_opt {
+                let _ = run_agy_helper_bounded(
+                    exe,
+                    &["conversations", "clean", "-y", &child_cid],
+                    10.0,
+                );
+            }
+            if let Some(home) = cli_home.as_deref() {
+                let (child_removed, child_errors) = cleanup_agy_leftover_files(home, &child_cid);
+                removed.extend(child_removed);
+                errors.extend(child_errors);
+            }
+        }
+
         if !reason.is_empty() && exit_code.is_none() && removed.is_empty() {
             errors.push(reason.clone());
         }
 
+        let already_absent_on_disk = cli_home.as_deref().is_some_and(|home| {
+            agy_leftover_paths(&normalize_path(home), sid)
+                .iter()
+                .all(|p| std::fs::symlink_metadata(p).is_err())
+        });
+        let cli_reported_absent =
+            exit_code.is_some() && reason.is_empty() && is_already_absent_cleanup_output(&stdout, &stderr);
+
         CleanupResult {
-            cleaned: (cli_ok || !removed.is_empty()) && errors.is_empty(),
+            cleaned: (cli_ok || !removed.is_empty() || (already_absent_on_disk && cli_reported_absent))
+                && errors.is_empty(),
             reason,
             session_id: sid.to_string(),
             removed,

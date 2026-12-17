@@ -129,6 +129,112 @@ fn summarize_agy_tool_params(
         .unwrap_or_default()
 }
 
+fn summarize_agy_subagent_info(su: &serde_json::Map<String, Value>) -> Option<String> {
+    let subagents = su
+        .get("subagent_info")
+        .or_else(|| su.get("subagentInfo"))
+        .and_then(|si| si.get("subagents"))
+        .and_then(Value::as_array)?;
+    let mut parts: Vec<String> = Vec::new();
+    for sa in subagents {
+        let Some(obj) = sa.as_object() else {
+            continue;
+        };
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let type_name = obj
+            .get("type_name")
+            .or_else(|| obj.get("typeName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prompt = obj
+            .get("initial_prompt")
+            .or_else(|| obj.get("initialPrompt"))
+            .or_else(|| obj.get("prompt"))
+            .and_then(Value::as_str)
+            .map(|s| collapse_single_line(s, 160))
+            .filter(|s| !s.is_empty());
+        let header = match (role, type_name) {
+            (Some(r), Some(t)) if !r.eq_ignore_ascii_case(t) => format!("{r} ({t})"),
+            (Some(r), _) => r.to_string(),
+            (None, Some(t)) => t.to_string(),
+            (None, None) => "subagent".to_string(),
+        };
+        let item = match prompt {
+            Some(p) => format!("{header}: {p}"),
+            None => header,
+        };
+        parts.push(item);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&parts.join("; "), 240))
+    }
+}
+
+fn extract_agy_error_message_detail(
+    su: &serde_json::Map<String, Value>,
+    tool_info: Option<&serde_json::Map<String, Value>>,
+) -> String {
+    let extract_text = |v: &Value| -> Option<String> {
+        if let Some(s) = v.as_str() {
+            let c = collapse_single_line(s, 240);
+            if !c.is_empty() {
+                return Some(c);
+            }
+        }
+        if let Some(o) = v.as_object() {
+            for k in [
+                "user_error_message",
+                "userErrorMessage",
+                "message",
+                "error_message",
+                "errorMessage",
+                "error",
+                "short_error",
+                "detail",
+                "text",
+            ] {
+                if let Some(s) = o.get(k).and_then(Value::as_str) {
+                    let c = collapse_single_line(s, 240);
+                    if !c.is_empty() {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    for key in ["error_message", "errorMessage", "error_info", "error", "message", "text", "text_delta"] {
+        if let Some(val) = su.get(key) {
+            if let Some(found) = extract_text(val) {
+                return found;
+            }
+        }
+    }
+    if let Some(ti) = tool_info {
+        if let Some(err) = ti.get("error") {
+            if let Some(found) = extract_text(err) {
+                return found;
+            }
+        }
+    }
+    "Antigravity reported an error".to_string()
+}
+
+fn is_claude_sidechain_event(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("parent_tool_use_id")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+}
+
 #[derive(Debug, Clone)]
 pub enum RoomStreamChunk {
     /// Incremental text delta (from Claude `--include-partial-messages` or Agy `text_delta`).
@@ -168,8 +274,9 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                     out.push(RoomStreamChunk::SessionId(sid.to_string()));
                 }
             }
+            let is_sidechain = is_claude_sidechain_event(obj);
             match obj.get("type").and_then(Value::as_str) {
-                Some("stream_event") => {
+                Some("stream_event") if !is_sidechain => {
                     if let Some(ev) = obj.get("event").and_then(Value::as_object) {
                         if ev.get("type").and_then(Value::as_str) == Some("content_block_delta") {
                             if let Some(delta) = ev.get("delta").and_then(Value::as_object) {
@@ -201,7 +308,7 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         }
                     }
                 }
-                Some("assistant") => {
+                Some("assistant") if !is_sidechain => {
                     if let Some(blocks) = obj
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -241,6 +348,30 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         }
                     }
                 }
+                Some("parley_subagent_step") => {
+                    let kind = obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let label = obj
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Subagent")
+                        .to_string();
+                    let detail = obj
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !label.is_empty() || !detail.is_empty() {
+                        out.push(RoomStreamChunk::Step {
+                            kind,
+                            label,
+                            detail,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -252,28 +383,8 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                     }
                 }
             }
-            Some("item.started") => {
-                if let Some(item) = obj.get("item").and_then(Value::as_object) {
-                    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
-                    if itype == "command_execution" {
-                        let cmd = item
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("command");
-                        out.push(RoomStreamChunk::Step {
-                            kind: "command".to_string(),
-                            label: truncate_chars(cmd, 120),
-                            detail: truncate_chars(cmd, 300),
-                        });
-                    } else if itype == "reasoning" {
-                        out.push(RoomStreamChunk::Step {
-                            kind: "thinking".to_string(),
-                            label: "Reasoning".to_string(),
-                            detail: String::new(),
-                        });
-                    }
-                }
-            }
+            // Emit steps strictly on `item.completed` (never on BOTH `item.started` and
+            // `item.completed`, which duplicated every shell command and reasoning step).
             Some("item.completed") => {
                 if let Some(item) = obj.get("item").and_then(Value::as_object) {
                     let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -293,11 +404,21 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                             let output = item
                                 .get("aggregated_output")
                                 .and_then(Value::as_str)
+                                .map(str::trim)
                                 .unwrap_or("");
+                            let exit_code = item.get("exit_code").and_then(Value::as_i64);
+                            let detail = match (exit_code, output.is_empty()) {
+                                (Some(code), false) if code != 0 => {
+                                    truncate_chars(&format!("[exit {code}] {output}"), 240)
+                                }
+                                (Some(code), true) if code != 0 => format!("[exit {code}]"),
+                                (_, false) => truncate_chars(output, 240),
+                                (_, true) => truncate_chars(cmd, 240),
+                            };
                             out.push(RoomStreamChunk::Step {
                                 kind: "command".to_string(),
                                 label: truncate_chars(cmd, 120),
-                                detail: truncate_chars(output, 240),
+                                detail,
                             });
                         }
                         "reasoning" => {
@@ -310,6 +431,98 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                     });
                                 }
                             }
+                        }
+                        "file_change" => {
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                                for ch in changes {
+                                    if let Some(co) = ch.as_object() {
+                                        let path = co
+                                            .get("path")
+                                            .or_else(|| co.get("file_path"))
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .unwrap_or("");
+                                        let kind = co
+                                            .get("kind")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .unwrap_or("");
+                                        if !path.is_empty() && !kind.is_empty() {
+                                            parts.push(format!("{kind} {path}"));
+                                        } else if !path.is_empty() {
+                                            parts.push(path.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if parts.is_empty() {
+                                if let Some(p) = item
+                                    .get("path")
+                                    .or_else(|| item.get("file_path"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    parts.push(p.to_string());
+                                }
+                            }
+                            out.push(RoomStreamChunk::Step {
+                                kind: "tool".to_string(),
+                                label: "file_change".to_string(),
+                                detail: truncate_chars(&parts.join(", "), 240),
+                            });
+                        }
+                        "mcp_tool_call" => {
+                            let server = item
+                                .get("server")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let tool = item
+                                .get("tool")
+                                .or_else(|| item.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let label = match (server, tool) {
+                                (Some(s), Some(t)) => format!("{s}.{t}"),
+                                (None, Some(t)) => t.to_string(),
+                                (Some(s), None) => s.to_string(),
+                                (None, None) => "mcp_tool_call".to_string(),
+                            };
+                            let detail = if let Some(err) = item.get("error").and_then(|e| {
+                                e.as_str()
+                                    .or_else(|| e.get("message").and_then(Value::as_str))
+                            }) {
+                                truncate_chars(&format!("[error] {}", err.trim()), 240)
+                            } else if let Some(args) = item.get("arguments") {
+                                if args.is_null() {
+                                    String::new()
+                                } else {
+                                    collapse_single_line(&args.to_string(), 240)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            out.push(RoomStreamChunk::Step {
+                                kind: "tool".to_string(),
+                                label: truncate_chars(&label, 120),
+                                detail,
+                            });
+                        }
+                        "web_search" => {
+                            let query = item
+                                .get("query")
+                                .or_else(|| item.get("text"))
+                                .and_then(Value::as_str)
+                                .map(|q| collapse_single_line(q, 240))
+                                .unwrap_or_default();
+                            out.push(RoomStreamChunk::Step {
+                                kind: "tool".to_string(),
+                                label: "web_search".to_string(),
+                                detail: query,
+                            });
                         }
                         _ => {}
                     }
@@ -351,6 +564,17 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                     .to_string(),
                             });
                         }
+                    } else if st.eq_ignore_ascii_case("error_message") {
+                        let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                        if is_agy_terminal_step_state(state) {
+                            let tool_info = su.get("tool_info").and_then(Value::as_object);
+                            let detail = extract_agy_error_message_detail(su, tool_info);
+                            out.push(RoomStreamChunk::Step {
+                                kind: "error".to_string(),
+                                label: "Error".to_string(),
+                                detail,
+                            });
+                        }
                     } else if !st.is_empty() {
                         let state = su.get("state").and_then(Value::as_str).unwrap_or("");
                         if is_agy_terminal_step_state(state) {
@@ -367,11 +591,21 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                 .filter(|n| !n.is_empty())
                                 .unwrap_or(st)
                                 .to_string();
-                            let param_summary = tool_info
-                                .and_then(|ti| ti.get("parameters"))
-                                .and_then(Value::as_object)
-                                .map(|p| summarize_agy_tool_params(&label, p))
-                                .unwrap_or_default();
+                            let param_summary = if st.eq_ignore_ascii_case("subagent") {
+                                summarize_agy_subagent_info(su).unwrap_or_else(|| {
+                                    tool_info
+                                        .and_then(|ti| ti.get("parameters"))
+                                        .and_then(Value::as_object)
+                                        .map(|p| summarize_agy_tool_params(&label, p))
+                                        .unwrap_or_default()
+                                })
+                            } else {
+                                tool_info
+                                    .and_then(|ti| ti.get("parameters"))
+                                    .and_then(Value::as_object)
+                                    .map(|p| summarize_agy_tool_params(&label, p))
+                                    .unwrap_or_default()
+                            };
                             let detail = if is_agy_error_step_state(state) {
                                 let err_msg = tool_info
                                     .and_then(|ti| ti.get("error"))
@@ -485,6 +719,16 @@ pub fn parse_live_log_line(vendor: Vendor, raw_line: &str) -> Value {
                     return json!({"kind": "assistant", "text": truncate_chars(&parts.join(" "), 600)});
                 }
             }
+            if ev_type == "parley_subagent_step" {
+                let label = obj.get("label").and_then(Value::as_str).unwrap_or("Subagent");
+                let detail = obj.get("detail").and_then(Value::as_str).unwrap_or("");
+                let text = if detail.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label}: {detail}")
+                };
+                return json!({"kind": "subagent", "text": truncate_chars(&text, 400)});
+            }
             if ev_type == "result" {
                 let text = obj
                     .get("result")
@@ -565,12 +809,28 @@ pub fn parse_live_log_line(vendor: Vendor, raw_line: &str) -> Value {
                         })
                         .filter(|n| !n.trim().is_empty());
                     let display = tool_name.unwrap_or(st);
+                    let extra_summary = if st.eq_ignore_ascii_case("subagent") {
+                        summarize_agy_subagent_info(su)
+                    } else if st.eq_ignore_ascii_case("error_message") {
+                        Some(extract_agy_error_message_detail(
+                            su,
+                            su.get("tool_info").and_then(Value::as_object),
+                        ))
+                    } else {
+                        None
+                    };
+                    let text = match extra_summary {
+                        Some(summary) if !summary.is_empty() => {
+                            format!("{display} ({state}): {summary}")
+                        }
+                        _ => format!("{display} ({state})"),
+                    };
                     return json!({
                         "kind": "step",
                         "step_type": st,
                         "tool_name": tool_name,
                         "state": state,
-                        "text": format!("{display} ({state})"),
+                        "text": truncate_chars(&text, 400),
                     });
                 }
             }

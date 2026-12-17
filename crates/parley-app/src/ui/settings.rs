@@ -169,7 +169,9 @@ impl SettingsState {
                 wb.apply_hotkey(spec, cx);
             }
             InputEvent::Cancel => {
-                wb.try_close_modal(cx);
+                if !wb.close_modal_dropdown(cx) {
+                    wb.try_close_modal(cx);
+                }
             }
             _ => {}
         }));
@@ -177,7 +179,9 @@ impl SettingsState {
             subs.push(cx.subscribe(api_input, |wb, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Submit => wb.save_arbiter_api_settings(cx),
                 InputEvent::Cancel => {
-                    wb.try_close_modal(cx);
+                    if !wb.close_modal_dropdown(cx) {
+                        wb.try_close_modal(cx);
+                    }
                 }
                 _ => {}
             }));

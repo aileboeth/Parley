@@ -130,7 +130,11 @@ impl Workbench {
                                 .text_size(px(theme::p().TEXT_XS))
                                 .text_color(c(theme::p().MUTED))
                                 .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::MEDIUM).child(h.room_title))
-                                .child(div().flex_none().text_color(c(theme::p().FAINT)).child(h.sender.display_label())),
+                                .child(div().flex_none().text_color(c(theme::p().FAINT)).child(match h.sender {
+                                    parley_core::RoomSender::User => l.t("你", "You"),
+                                    parley_core::RoomSender::System => l.t("系统", "System"),
+                                    parley_core::RoomSender::Vendor(v) => format::member_name(v),
+                                })),
                         )
                         .child(
                             div()

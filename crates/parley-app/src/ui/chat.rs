@@ -201,8 +201,21 @@ impl Workbench {
             } else if let Some(banner) = self.render_auto_relay_cap_banner(cx) {
                 chat_col = chat_col.child(banner);
             }
+            let mut timeline_and_dock = div()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(self.render_timeline(cx));
+            if let Some(dock) = self.render_live_activity_dock(cx) {
+                timeline_and_dock = timeline_and_dock.child(dock);
+            }
             chat_col = chat_col
-                .child(self.render_timeline(cx))
+                .child(ChatSelectionHost::new(
+                    self.chat_selection.clone(),
+                    timeline_and_dock,
+                ))
                 .child(self.render_composer(window, cx));
 
             let mut body_row = div()
@@ -775,7 +788,7 @@ impl Workbench {
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.room_drawer_open = !wb.room_drawer_open;
                         wb.room_drawer_confirm_delete = false;
-                        wb.member_popover = None;
+                        wb.clear_transient_popovers();
                         cx.notify();
                     })),
             )
@@ -1482,18 +1495,7 @@ impl Workbench {
                     .when(!active, |d| d.hover(|s| s.bg(c(theme::p().HOVER))))
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         wb.collab_popover_open = false;
-                        if wb.room.as_ref().map(|r| r.room.collab_mode) != Some(mode) {
-                            if let Some(rv_mut) = wb.room.as_mut() {
-                                rv_mut.room.collab_mode = mode;
-                            }
-                            wb.patch_room(
-                                UpdateRoomRequest {
-                                    collab_mode: Some(mode),
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        }
+                        wb.set_room_collab_mode(mode, cx);
                         cx.notify();
                     }))
                     .child(div().pt(px(2.)).flex_none().child(icon(ic, 14., accent)))
@@ -1911,6 +1913,49 @@ impl Workbench {
         )
     }
 
+    pub(crate) fn set_room_collab_mode(&mut self, mode: RoomCollabMode, cx: &mut Context<Self>) {
+        let Some(rv) = self.room.as_mut() else { return };
+        if rv.room.collab_mode == mode {
+            return;
+        }
+        let prev_mode = rv.room.collab_mode;
+        let id = rv.room.room_id.clone();
+        let id_check = id.clone();
+        rv.room.collab_mode = mode;
+        cx.notify();
+        self.run_blocking(
+            cx,
+            move |eng| {
+                eng.update_room(
+                    &id,
+                    UpdateRoomRequest {
+                        collab_mode: Some(mode),
+                        ..Default::default()
+                    },
+                )
+            },
+            move |wb, res, cx| match res {
+                Ok(room) => {
+                    if wb.current_room_id() == Some(room.room_id.as_str()) {
+                        if let Some(rv) = wb.room.as_mut() {
+                            rv.room = room;
+                        }
+                        wb.update_placeholder(cx);
+                    }
+                    wb.reload_rooms(cx);
+                }
+                Err(e) => {
+                    if let Some(rv) = wb.room.as_mut().filter(|rv| rv.room.room_id == id_check) {
+                        if rv.room.collab_mode == mode {
+                            rv.room.collab_mode = prev_mode;
+                        }
+                    }
+                    wb.notify_user(Tone::Danger, e);
+                }
+            },
+        );
+    }
+
     pub(crate) fn patch_room(&mut self, req: UpdateRoomRequest, cx: &mut Context<Self>) {
         let Some(id) = self.current_room_id().map(str::to_string) else { return };
         self.run_blocking(cx, move |eng| eng.update_room(&id, req), |wb, res, cx| match res {
@@ -1990,10 +2035,7 @@ impl Workbench {
             .flex_1()
             .min_h(px(0.))
             .relative()
-            .child(ChatSelectionHost::new(
-                self.chat_selection.clone(),
-                list(state.clone(), cx.processor(|wb, ix: usize, window, cx| wb.render_item(ix, window, cx))).size_full(),
-            ))
+            .child(list(state.clone(), cx.processor(|wb, ix: usize, window, cx| wb.render_item(ix, window, cx))).size_full())
             .when(away, |d| {
                 d.child(
                     div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
@@ -2107,7 +2149,7 @@ impl Workbench {
             .child(what)
             .child(div().flex_1().h(px(1.)).bg(c(theme::p().BORDER)));
         let mut col = div().flex().flex_col().child(line);
-        if rv.msgs.is_empty() {
+        if rv.msgs.is_empty() && rv.active_runs.is_empty() {
             let enabled = rv.enabled_members();
             let n = enabled.len();
             let unready: Vec<(Vendor, bool)> = self
@@ -2369,13 +2411,20 @@ impl Workbench {
             let turn_active = rv.has_active_descendant(id);
             let archived = rv.room.archived;
 
-            // Count later user turns & unsettled code cards from `id` onward for smart rewind confirmation.
+            // Count later user turns & unsettled code cards from `id` onward (in committed display order)
+            // for smart rewind confirmation. Always require confirmation in historical windows (`has_newer`)
+            // because unseen newer messages & edits after the loaded window will also be reverted.
+            let my_key = super::committed_order_key(rec);
             let mut later_user_turns = 0usize;
             let mut unsettled_code_cards = 0usize;
             let mut tail_msgs = 0usize;
-            for other in rv.msgs.iter().filter(|m| m.rec.msg_id >= id) {
+            for other in rv
+                .msgs
+                .iter()
+                .filter(|m| super::committed_order_key(&m.rec) >= my_key)
+            {
                 tail_msgs += 1;
-                if other.rec.msg_id > id && other.rec.sender == RoomSender::User {
+                if other.rec.msg_id != id && other.rec.sender == RoomSender::User {
                     later_user_turns += 1;
                 }
                 if let Some(att) = other.rec.attachment.as_ref() {
@@ -2392,7 +2441,8 @@ impl Workbench {
                     }
                 }
             }
-            let needs_rewind_confirm = later_user_turns > 0 || unsettled_code_cards > 0;
+            let needs_rewind_confirm =
+                rv.has_newer || later_user_turns > 0 || unsettled_code_cards > 0;
 
             let mut user_acts = div()
                 .flex()
@@ -2405,6 +2455,17 @@ impl Workbench {
             if confirming_rewind {
                 let confirm_lbl = if rewinding {
                     l.t("撤回中…", "Rewinding…").to_string()
+                } else if rv.has_newer && unsettled_code_cards > 0 {
+                    match l {
+                        Lang::Zh => format!("确认撤回（含窗口外更新消息及至少 {unsettled_code_cards} 处代码改动）"),
+                        Lang::En => format!("Confirm rewind (includes unseen newer messages & {unsettled_code_cards}+ edits)"),
+                    }
+                } else if rv.has_newer {
+                    l.t(
+                        "确认撤回（将同步撤销窗口外更新的消息与代码改动）",
+                        "Confirm rewind (will also revert unseen newer messages & edits)",
+                    )
+                    .to_string()
                 } else if unsettled_code_cards > 0 {
                     match l {
                         Lang::Zh => format!("确认撤回（还原 {unsettled_code_cards} 处代码）"),
@@ -2634,7 +2695,7 @@ impl Workbench {
             RoomSender::System => l.t("系统", "System").into(),
         };
 
-        let meta = format::when(&rec.created_at);
+        let meta = format::when(display_message_timestamp(rec));
         let mut who = div()
             .flex()
             .flex_wrap()
@@ -2671,11 +2732,13 @@ impl Workbench {
                             .child(if rec.status == RoomMessageStatus::Queued {
                                 l.t("排队中", "queued").to_string()
                             } else {
-                                let elapsed = self
-                                    .streaming_started_at
-                                    .get(&id)
+                                let elapsed = m
+                                    .started_at
+                                    .or_else(|| self.streaming_started_at.get(&id).copied())
                                     .map(|t| format::duration(t.elapsed().as_secs() as i64))
-                                    .unwrap_or_else(|| format::elapsed_since(&rec.created_at));
+                                    .unwrap_or_else(|| {
+                                        format::elapsed_since(super::active_run_effective_start_ts(rec))
+                                    });
                                 format!("{} {elapsed}", l.t("回复中", "replying"))
                             }),
                     )
@@ -2924,15 +2987,18 @@ impl Workbench {
                         .child(if deleting { l.t("删除中…", "Deleting…") } else { l.t("确认删除", "Confirm delete") }),
                 );
         } else {
-            acts = acts.child(
-                small_btn("copy", true)
-                    .on_click(cx.listener(move |wb, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        wb.mark_copied(copy_key.clone(), cx);
-                    }))
-                    .child(icon(if copied { "check" } else { "copy" }, 12., if copied { theme::p().GREEN_INK } else { theme::p().ICON }))
-                    .child(if copied { l.t("已复制", "Copied") } else { l.t("复制", "Copy") }),
-            );
+            let has_copy_text = !copy_text.trim().is_empty();
+            acts = acts.when(has_copy_text, |d| {
+                d.child(
+                    small_btn("copy", true)
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            wb.mark_copied(copy_key.clone(), cx);
+                        }))
+                        .child(icon(if copied { "check" } else { "copy" }, 12., if copied { theme::p().GREEN_INK } else { theme::p().ICON }))
+                        .child(if copied { l.t("已复制", "Copied") } else { l.t("复制", "Copy") }),
+                )
+            });
 
             // Allow regenerating/retrying a finished reply cleanly too!
             if !is_err_or_cancelled && !rv.room.archived {
@@ -2994,6 +3060,304 @@ impl Workbench {
             }
         }
         row.child(acts)
+    }
+
+    // --- live activity dock (Option A: in-flight runs pinned above composer) ---
+
+    fn render_live_activity_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rv = self.room.as_ref()?;
+        if rv.active_runs.is_empty() {
+            return None;
+        }
+        let l = self.lang;
+        let run_count = rv.active_runs.len();
+        let streaming_count = rv
+            .active_runs
+            .iter()
+            .filter(|m| m.rec.status == RoomMessageStatus::Streaming)
+            .count();
+        let queued_count = run_count.saturating_sub(streaming_count);
+
+        let mut dock_card = div()
+            .id("live-activity-dock")
+            .w_full()
+            .max_w(px(COL))
+            .min_w(px(0.))
+            .rounded(px(theme::p().R_CARD + 2.))
+            .border_1()
+            .border_color(c(theme::p().BORDER_CONTROL))
+            .bg(c(theme::p().SUBTLE))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        if run_count > 1 {
+            let summary = match (streaming_count > 0, queued_count > 0, l) {
+                (true, true, Lang::Zh) => format!("进行中 · {streaming_count} 回复中 · {queued_count} 排队中"),
+                (true, false, Lang::Zh) => format!("进行中 · {streaming_count} 位成员回复中"),
+                (false, true, Lang::Zh) => format!("排队中 · {queued_count} 位成员等待执行"),
+                (true, true, Lang::En) => format!("In progress · {streaming_count} replying · {queued_count} queued"),
+                (true, false, Lang::En) => format!("In progress · {streaming_count} replying"),
+                (false, true, Lang::En) => format!("Queued · {queued_count} waiting"),
+                (false, false, _) => String::new(),
+            };
+            dock_card = dock_card.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(c(theme::p().BORDER_SOFT))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(theme::p().MUTED))
+                    .child(live_dot())
+                    .child(summary),
+            );
+        }
+
+        let multi = run_count > 1;
+        let mut runs_list = div()
+            .id("live-activity-dock-list")
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .max_h(px(300.))
+            .overflow_y_scroll();
+
+        for (ix, m) in rv.active_runs.iter().enumerate() {
+            runs_list = runs_list.child(self.render_active_run_item(m, ix > 0, multi, cx));
+        }
+
+        dock_card = dock_card.child(runs_list);
+
+        Some(
+            div()
+                .id("live-activity-dock-wrap")
+                .flex_none()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .pt(px(6.))
+                .pb(px(2.))
+                .child(dock_card)
+                .into_any_element(),
+        )
+    }
+
+    fn render_active_run_item(
+        &self,
+        m: &ChatMsg,
+        top_border: bool,
+        multi: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = self.lang;
+        let rec = &m.rec;
+        let id = rec.msg_id;
+        let vendor = m.vendor();
+        let is_streaming = rec.status == RoomMessageStatus::Streaming;
+        let stopping_this = self.stopping_msgs.contains(&id);
+        let steps_open = self.expanded_steps.contains(&id);
+        let step_count = rec.steps.len();
+
+        let face = match rec.sender {
+            RoomSender::Vendor(v) => avatar(v, 22.),
+            RoomSender::User | RoomSender::System => user_avatar(22.),
+        };
+        let name: SharedString = match rec.sender {
+            RoomSender::Vendor(v) => format::member_name(v).into(),
+            RoomSender::User => l.t("你", "You").into(),
+            RoomSender::System => l.t("系统", "System").into(),
+        };
+
+        let status_el = if is_streaming {
+            let elapsed = m
+                .started_at
+                .or_else(|| self.streaming_started_at.get(&id).copied())
+                .map(|t| format::duration(t.elapsed().as_secs() as i64))
+                .unwrap_or_else(|| {
+                    format::elapsed_since(super::active_run_effective_start_ts(rec))
+                });
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .px(px(6.))
+                .h(px(20.))
+                .rounded(px(4.))
+                .bg(c(theme::p().BLUE_TINT))
+                .text_size(px(theme::p().TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(theme::p().BLUE_INK))
+                .child(live_dot())
+                .child(format!("{} {elapsed}", l.t("回复中", "replying")))
+        } else {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .px(px(6.))
+                .h(px(20.))
+                .rounded(px(4.))
+                .bg(c(theme::p().SEGMENT_BG))
+                .text_size(px(theme::p().TEXT_XS))
+                .text_color(c(theme::p().MUTED))
+                .child(l.t("排队中", "queued"))
+        };
+
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(22.))
+            .child(face)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(theme::p().TEXT_SM))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(theme::p().TEXT))
+                    .child(name),
+            )
+            .child(status_el);
+
+        if rec.auto_round > 0 {
+            header = header.child(tag(
+                Some("repeat"),
+                match l {
+                    Lang::Zh => format!("自动 · 第 {} 轮", rec.auto_round),
+                    Lang::En => format!("auto · round {}", rec.auto_round),
+                },
+                theme::p().BLUE_TINT,
+                theme::p().BLUE_INK,
+            ));
+        }
+
+        header = header.child(div().flex_1());
+
+        if step_count > 0 {
+            header = header.child(
+                small_btn(("dock-steps-toggle", id as usize), true)
+                    .h(px(20.))
+                    .px(px(6.))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().MUTED))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        if !wb.expanded_steps.remove(&id) {
+                            wb.expanded_steps.insert(id);
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if steps_open { "chevron-down" } else { "chevron-right" },
+                        11.,
+                        theme::p().FAINT,
+                    ))
+                    .child(match l {
+                        Lang::Zh => format!("{step_count} 步"),
+                        Lang::En => format!("{step_count} steps"),
+                    }),
+            );
+        }
+
+        header = header.child(
+            small_btn(("dock-stop-msg", id as usize), true)
+                .h(px(20.))
+                .px(px(6.))
+                .text_size(px(theme::p().TEXT_XS))
+                .text_color(c(theme::p().RED_TEXT))
+                .tooltip(tip(l.t(
+                    "仅停止这一位，不影响其他正在回复的成员",
+                    "Stop only this member without interrupting others",
+                )))
+                .on_click(cx.listener(move |wb, _, _, cx| wb.stop_message(id, cx)))
+                .child(icon("square", 10., theme::p().RED_TEXT))
+                .child(if stopping_this {
+                    l.t("停止中…", "Stopping…")
+                } else {
+                    l.t("停止", "Stop")
+                }),
+        );
+
+        let mut col = div()
+            .id(("dock-run", id as usize))
+            .flex_shrink_0()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(8.))
+            .bg(c(theme::p().CARD_BG))
+            .when(top_border, |d| {
+                d.border_t_1().border_color(c(theme::p().BORDER_SOFT))
+            })
+            .child(header)
+            .child(activity_pill(m, l));
+
+        if steps_open && step_count > 0 {
+            col = col.child(
+                div()
+                    .id(("dock-step-list", id as usize))
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w(px(0.))
+                    .max_h(px(140.))
+                    .overflow_y_scroll()
+                    .child(step_list(&rec.steps, l)),
+            );
+        }
+
+        let text = m.text();
+        if !text.trim().is_empty() {
+            let blocks = m.blocks();
+            let choice_extract = m.choices();
+            let md_callbacks = self
+                .markdown_callbacks(cx)
+                .with_selection(self.chat_selection.clone(), id);
+            let (face_font, size, lh) = if vendor.is_some() {
+                theme::ai_body()
+            } else {
+                (theme::p().FONT_UI, 13.5, 21.)
+            };
+            if !blocks.is_empty() {
+                col = col.child(
+                    div()
+                        .id(("dock-preview", id as usize))
+                        .flex_shrink_0()
+                        .w_full()
+                        .min_w(px(0.))
+                        .max_h(px(if multi { 104. } else { 156. }))
+                        .overflow_y_scroll()
+                        .pt(px(2.))
+                        .font_family(face_font)
+                        .text_size(px((size - 0.5).max(12.5)))
+                        .line_height(px((lh - 2.).max(19.)))
+                        .text_color(c(theme::p().TEXT))
+                        .child(markdown::render_markdown_with_callbacks(&blocks, l, md_callbacks)),
+                );
+            }
+            if let (Some(v), Some(_)) = (vendor, choice_extract.as_ref()) {
+                col = col.child(self.render_choice_card(
+                    id,
+                    v,
+                    &super::choices::ChoiceExtract::Streaming,
+                    cx,
+                ));
+            }
+        }
+
+        col.into_any_element()
     }
 
     // --- composer ---
@@ -3313,7 +3677,8 @@ impl Workbench {
             || trimmed_low == "/compact"
             || trimmed_low.starts_with("/compact ");
         let dirty = self.repo_dirty.get(&rv.room.repo_path).copied().unwrap_or(0);
-        let room_active = self.active.values().any(|(r, _)| r == &rv.room.room_id);
+        let room_active =
+            self.active.values().any(|(r, _)| r == &rv.room.room_id) || rv.has_active_runs();
         let room_arbiter_phase = self.room_arbiter_active_phase(&rv.room.room_id);
         let status_strip = if let Some(phase) = room_arbiter_phase {
             let note = self
@@ -4465,7 +4830,7 @@ impl Workbench {
         let Some(rv) = self.room.as_ref() else {
             return div().into_any_element();
         };
-        let m = rv.index_of(msg_id).map(|i| &rv.msgs[i]);
+        let m = rv.find_msg(msg_id);
         let vendor = m.and_then(|m| m.vendor());
         let att = m.and_then(|m| m.rec.attachment.clone()).unwrap_or_default();
 
@@ -4670,6 +5035,19 @@ impl Workbench {
             .bg(c(theme::p().BG))
             .child(bar)
             .child(div().flex_1().min_h(px(0.)).px(px(14.)).pt(px(8.)).pb(px(10.)).flex().flex_col().child(self.terminals.clone()))
+    }
+}
+
+/// Timestamp displayed in a message header: completed AI replies show `finished_at`
+/// (falling back to `created_at` only if empty) instead of shared batch queue `created_at`.
+pub(crate) fn display_message_timestamp(rec: &parley_core::RoomMessageRecord) -> &str {
+    if rec.sender.as_vendor().is_some()
+        && !rec.status.is_active()
+        && !rec.finished_at.trim().is_empty()
+    {
+        &rec.finished_at
+    } else {
+        &rec.created_at
     }
 }
 
@@ -5093,10 +5471,17 @@ pub(crate) fn is_waiting_queue_step(step: &RoomStepRecord) -> bool {
         return false;
     }
     let label = step.label.trim();
-    let detail_low = step.detail.trim().to_ascii_lowercase();
+    let label_low = label.to_ascii_lowercase();
+    let detail = step.detail.trim();
+    let detail_low = detail.to_ascii_lowercase();
     label.starts_with("等待")
         || label.starts_with("排队等待")
         || label.starts_with("排队中")
+        || label_low.starts_with("waiting ")
+        || label_low.starts_with("queued")
+        || detail.starts_with("等待")
+        || detail.starts_with("排队等待")
+        || detail.starts_with("排队中")
         || detail_low.starts_with("waiting ")
         || detail_low.starts_with("queued")
 }

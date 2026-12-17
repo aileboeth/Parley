@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::models::Vendor;
 use crate::rooms::images::{format_image_markers, resolve_room_image_path};
-use crate::rooms::models::{RoomEditMode, RoomMessageRecord, RoomRecord, RoomSender};
+use crate::rooms::models::{
+    RoomEditMode, RoomMessageRecord, RoomMessageStatus, RoomRecord, RoomSender,
+};
 use crate::rooms::prompt::find_first_mention_byte_offset;
 
 /// Default characters kept before a `@mention` when building a mention-centered peer excerpt.
@@ -250,51 +252,101 @@ pub fn collapse_nested_references(text: &str) -> String {
 }
 
 /// Neutralizes slash commands (`/<cmd>` -> `/\u{2060}<cmd>`) at line starts or whitespace/delimiter
-/// boundaries while leaving URLs (`https://...`) and multi-segment paths (`/usr/local/bin`, `a/b`) intact.
-/// Idempotent when called repeatedly.
+/// boundaries while leaving URLs (`https://...`), multi-segment paths (`/usr/local/bin`, `a/b`),
+/// fenced code blocks (```` ```...``` ````), and Windows CLI flags (`cmd /c`, `taskkill /F /T /PID`)
+/// intact. Idempotent when called repeatedly.
 pub fn neutralize_slash_commands(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + 16);
+    let mut in_fence: Option<(char, usize)> = None;
 
-    for (i, &ch) in chars.iter().enumerate() {
-        out.push(ch);
-        if ch != '/' {
-            continue;
-        }
-        let prev_ok = match i.checked_sub(1).map(|p| chars[p]) {
-            None => true,
-            Some(p) => {
-                p.is_whitespace()
-                    || matches!(p, '(' | '[' | '"' | '\'' | '`' | '（' | '「' | '“')
+    for segment in text.split_inclusive('\n') {
+        let line_no_nl = segment.trim_end_matches(['\r', '\n']);
+        let trimmed_start = line_no_nl.trim_start();
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push_str(segment);
+            let run = trimmed_start
+                .chars()
+                .take_while(|&c| c == fence_ch)
+                .count();
+            if run >= fence_len && trimmed_start[run * fence_ch.len_utf8()..].trim().is_empty() {
+                in_fence = None;
             }
-        };
-        if !prev_ok {
             continue;
         }
-        let Some(&next) = chars.get(i + 1) else {
-            continue;
-        };
-        if !next.is_ascii_alphabetic() {
-            continue;
+        if let Some(first) = trimmed_start.chars().next() {
+            if first == '`' || first == '~' {
+                let run = trimmed_start.chars().take_while(|&c| c == first).count();
+                if run >= 3 {
+                    let rest = &trimmed_start[run * first.len_utf8()..];
+                    // Ignore single-line inline backtick spans like ```inline``` on one line.
+                    let is_single_line_inline = first == '`' && rest.contains("```");
+                    if !is_single_line_inline {
+                        in_fence = Some((first, run));
+                        out.push_str(segment);
+                        continue;
+                    }
+                }
+            }
         }
-        // Scan identifier after `/`. Treat multi-segment paths (`/usr/bin`) and
-        // single-segment root file paths with extensions (`/README.md`, `/foo.rs`) as paths,
-        // while still neutralizing sentence-ending commands like `Try /compact.`.
-        let mut end = i + 1;
-        while end < chars.len()
-            && (chars[end].is_ascii_alphanumeric() || chars[end] == '_' || chars[end] == '-')
-        {
-            end += 1;
+
+        let chars: Vec<char> = segment.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            out.push(ch);
+            if ch != '/' {
+                continue;
+            }
+            let prev_char = i.checked_sub(1).map(|p| chars[p]);
+            let prev_ok = match prev_char {
+                None => true,
+                Some(p) => {
+                    p.is_whitespace()
+                        || matches!(p, '(' | '[' | '"' | '\'' | '`' | '（' | '「' | '“')
+                }
+            };
+            if !prev_ok {
+                continue;
+            }
+            let Some(&next) = chars.get(i + 1) else {
+                continue;
+            };
+            if !next.is_ascii_alphabetic() {
+                continue;
+            }
+            // Scan identifier after `/`. Treat multi-segment paths (`/usr/bin`) and
+            // single-segment root file paths with extensions (`/README.md`, `/foo.rs`) as paths,
+            // while still neutralizing sentence-ending commands like `Try /compact.`.
+            let mut end = i + 1;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || chars[end] == '_' || chars[end] == '-')
+            {
+                end += 1;
+            }
+            let token_len = end - (i + 1);
+            // Skip single-letter Windows/CLI flags (`/c`, `/F`, `/T`, `/q`, `/k`, etc.).
+            if token_len == 1 {
+                continue;
+            }
+            // Skip mid-line ALL-CAPS Windows command switches (`taskkill /PID 123 /IM app.exe`,
+            // `robocopy /MIR /NFL`).
+            let is_midline_space = matches!(prev_char, Some(' ' | '\t'));
+            let is_all_caps_switch = is_midline_space
+                && token_len <= 6
+                && chars[i + 1..end]
+                    .iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            if is_all_caps_switch {
+                continue;
+            }
+            let is_path_slash = chars.get(end) == Some(&'/');
+            let is_file_extension = chars.get(end) == Some(&'.')
+                && chars
+                    .get(end + 1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if is_path_slash || is_file_extension {
+                continue;
+            }
+            out.push('\u{2060}');
         }
-        let is_path_slash = chars.get(end) == Some(&'/');
-        let is_file_extension = chars.get(end) == Some(&'.')
-            && chars
-                .get(end + 1)
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-        if is_path_slash || is_file_extension {
-            continue;
-        }
-        out.push('\u{2060}');
     }
 
     out
@@ -706,6 +758,14 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
     if let Some(i) = p3_first_user {
         protected_top.insert(i);
     }
+    let active_image_msg_ids: HashSet<i64> =
+        input.active_images.iter().map(|(mid, _)| *mid).collect();
+    let active_image_indices: HashSet<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| active_image_msg_ids.contains(&m.msg_id))
+        .map(|(i, _)| i)
+        .collect();
 
     let mut tiers = vec![MessageTier::Full; n];
     let mut included = vec![true; n];
@@ -737,6 +797,7 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
         .saturating_sub(spill_reserve_tokens);
 
     // Phase A: Degrade non-protected messages (lowest priority first) Tier 0 -> Tier 1.
+    // (Active-image messages MAY degrade Tier 0 -> Tier 1 because Tier 1 keeps full image paths / `-i` indices.)
     if render_current_tokens(&tiers, &included, &diff_block) > target_budget {
         for &idx in priority_order.iter().rev() {
             if protected_top.contains(&idx) {
@@ -750,9 +811,10 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
     }
 
     // Phase B: Degrade non-protected messages (lowest priority first) Tier 1 -> Tier 2.
+    // Pin all `active_images` messages to >= Tier 1 so on-disk paths & Codex `-i` indices are never dropped.
     if render_current_tokens(&tiers, &included, &diff_block) > target_budget {
         for &idx in priority_order.iter().rev() {
-            if protected_top.contains(&idx) {
+            if protected_top.contains(&idx) || active_image_indices.contains(&idx) {
                 continue;
             }
             tiers[idx] = MessageTier::Stub;
@@ -765,7 +827,7 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
     // Phase C: Drop lowest-priority non-protected stubs if still over budget.
     if render_current_tokens(&tiers, &included, &diff_block) > target_budget {
         for &idx in priority_order.iter().rev() {
-            if protected_top.contains(&idx) {
+            if protected_top.contains(&idx) || active_image_indices.contains(&idx) {
                 continue;
             }
             included[idx] = false;
@@ -776,7 +838,7 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
     }
 
     // Phase D: Last resort — degrade first user goal to Brief, then newest turn to Brief
-    // (NEVER stubbing the newest turn to Tier 2!), and shrink/drop diff if needed.
+    // (NEVER stubbing the newest turn or active-image messages to Tier 2!), and shrink/drop diff if needed.
     if render_current_tokens(&tiers, &included, &diff_block) > target_budget {
         if let Some(i) = p3_first_user {
             if tiers[i] == MessageTier::Full {
@@ -811,7 +873,8 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
         }
     }
     // If even the minimal kept Tier 1 entries exceed target_budget (e.g. massive single message),
-    // cap kept Tier 1 strings cleanly so total output strictly fits max_handoff_tokens.
+    // cap ONLY body text before appending `[Attached images ...]` so image paths / `-i` indices
+    // are never sliced through.
     if render_current_tokens(&tiers, &included, &diff_block) > target_budget {
         let kept_indices: Vec<usize> = (0..n).filter(|&i| included[i]).collect();
         let kept_count = kept_indices.len().max(1);
@@ -823,7 +886,14 @@ pub fn build_recovery_handoff(input: &HandoffInput<'_>) -> HandoffOutput {
             .max(48);
         for &idx in &kept_indices {
             tiers[idx] = MessageTier::Brief;
-            tier1[idx] = cap_text_to_tokens_head_tail(&tier1[idx], per_msg_tokens);
+            tier1[idx] = render_handoff_tier1_capped(
+                &messages[idx],
+                input.target_vendor,
+                &profile,
+                input.room_data_dir,
+                input.active_images,
+                per_msg_tokens,
+            );
         }
     }
 
@@ -925,10 +995,25 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
     }
 
     let n = unseen.len();
-    let trigger_idx = unseen
+    let newest_idx = n - 1;
+    let newest_user_idx = unseen.iter().rposition(|m| m.sender == RoomSender::User);
+    // Protect BOTH `n - 1` (the actual triggering message — e.g. peer handoff on `auto_round >= 1`
+    // or `SequentialDev` Leg 2) AND the newest user message so trimming never drops either.
+    let mut protected_indices: HashSet<usize> = HashSet::new();
+    protected_indices.insert(newest_idx);
+    if let Some(u_idx) = newest_user_idx {
+        protected_indices.insert(u_idx);
+    }
+    // Pin every message carrying an active turn image to >= Tier 1 so on-disk paths and Codex
+    // `-i` attachment indices are never degraded to Tier 2 or dropped.
+    let active_image_msg_ids: HashSet<i64> =
+        input.active_images.iter().map(|(mid, _)| *mid).collect();
+    let active_image_indices: HashSet<usize> = unseen
         .iter()
-        .rposition(|m| m.sender == RoomSender::User)
-        .unwrap_or(n - 1);
+        .enumerate()
+        .filter(|(_, m)| active_image_msg_ids.contains(&m.msg_id))
+        .map(|(i, _)| i)
+        .collect();
 
     let mut spill_paths: Vec<PathBuf> = Vec::new();
     let mut attached_ref_ids: HashSet<i64> = HashSet::new();
@@ -997,12 +1082,14 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
     };
     let budget = profile.max_delta_tokens.saturating_sub(spill_reserve);
 
-    // Degrade older unseen messages first (0..n excluding trigger_idx): Full -> Brief -> Stub -> Drop.
+    // Degrade older unseen messages first (excluding protected newest + newest user):
+    // Full -> Brief (allowed for active-image msgs since Tier 1 retains full image blocks)
+    // -> Stub -> Drop (never stub/drop protected or active-image msgs).
     if estimate_tokens(&assemble_delta_body(&tier0, &tier1, &tier2, &tiers, &included, None))
         > budget
     {
         for i in 0..n {
-            if i == trigger_idx {
+            if protected_indices.contains(&i) {
                 continue;
             }
             tiers[i] = MessageTier::Brief;
@@ -1018,7 +1105,7 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
         > budget
     {
         for i in 0..n {
-            if i == trigger_idx {
+            if protected_indices.contains(&i) || active_image_indices.contains(&i) {
                 continue;
             }
             tiers[i] = MessageTier::Stub;
@@ -1034,7 +1121,7 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
         > budget
     {
         for i in 0..n {
-            if i == trigger_idx {
+            if protected_indices.contains(&i) || active_image_indices.contains(&i) {
                 continue;
             }
             included[i] = false;
@@ -1046,13 +1133,45 @@ pub fn format_incremental_deltas(input: &IncrementalDeltaInput<'_>) -> Increment
             }
         }
     }
-    // Last resort: if the triggering message alone still exceeds budget, head+tail cap it cleanly.
+    // Last resort: if protected/active-image messages still exceed budget, degrade non-newest
+    // protected message to Brief first, then cap kept body text BEFORE re-appending image blocks.
     if estimate_tokens(&assemble_delta_body(&tier0, &tier1, &tier2, &tiers, &included, None))
         > budget
     {
-        let cap_target = budget.max(64);
-        tier0[trigger_idx] = cap_text_to_tokens_head_tail(&tier0[trigger_idx], cap_target);
-        tiers[trigger_idx] = MessageTier::Full;
+        if let Some(u_idx) = newest_user_idx {
+            if u_idx != newest_idx && tiers[u_idx] == MessageTier::Full {
+                tiers[u_idx] = MessageTier::Brief;
+            }
+        }
+    }
+    if estimate_tokens(&assemble_delta_body(&tier0, &tier1, &tier2, &tiers, &included, None))
+        > budget
+    {
+        let kept_indices: Vec<usize> = (0..n).filter(|&i| included[i]).collect();
+        let kept_count = kept_indices.len().max(1);
+        let per_msg_tokens = budget.checked_div(kept_count).unwrap_or(64).max(64);
+        for &idx in &kept_indices {
+            if idx == newest_idx && tiers[idx] == MessageTier::Full && kept_count == 1 {
+                tier0[idx] = render_delta_tier0_capped(
+                    &unseen[idx],
+                    input.target_vendor,
+                    &profile,
+                    input.room_data_dir,
+                    input.active_images,
+                    per_msg_tokens,
+                );
+            } else {
+                tiers[idx] = MessageTier::Brief;
+                tier1[idx] = render_handoff_tier1_capped(
+                    &unseen[idx],
+                    input.target_vendor,
+                    &profile,
+                    input.room_data_dir,
+                    input.active_images,
+                    per_msg_tokens,
+                );
+            }
+        }
         any_capped = true;
     }
 
@@ -1467,7 +1586,7 @@ fn build_current_state_ledger(
         let Some(att) = &msg.attachment else {
             continue;
         };
-        if latest_test.is_none() && att.unblocked_action != "discard" {
+        if latest_test.is_none() && att.unblocked_action != "discard" && !att.reverted {
             if let Some(code) = att.test_exit_code {
                 latest_test = Some((msg.msg_id, code));
             }
@@ -1488,9 +1607,11 @@ fn build_current_state_ledger(
                 ));
                 continue;
             }
-            for f in &att.changed_files {
-                if seen_files.insert(f.clone()) {
-                    changed_files.push(f.clone());
+            if !att.reverted {
+                for f in &att.changed_files {
+                    if seen_files.insert(f.clone()) {
+                        changed_files.push(f.clone());
+                    }
                 }
             }
             if seen_branches.insert(key.clone()) {
@@ -1855,6 +1976,14 @@ fn format_message_images_for_prompt(
     Some(lines.join("\n"))
 }
 
+fn cancelled_status_tag(msg: &RoomMessageRecord) -> &'static str {
+    if msg.status == RoomMessageStatus::Cancelled {
+        " (cancelled/incomplete)"
+    } else {
+        ""
+    }
+}
+
 fn render_handoff_tier0(
     msg: &RoomMessageRecord,
     target_vendor: Vendor,
@@ -1867,7 +1996,8 @@ fn render_handoff_tier0(
         .reply_to_msg_id
         .map(|id| format!(" (reply to #{id})"))
         .unwrap_or_default();
-    let header = format!("### [#{}] {speaker}{reply_tag}", msg.msg_id);
+    let cancel_tag = cancelled_status_tag(msg);
+    let header = format!("### [#{}] {speaker}{reply_tag}{cancel_tag}", msg.msg_id);
 
     let sanitized = sanitize_message_content(msg);
     let is_peer_ai = matches!(msg.sender, RoomSender::Vendor(v) if v != target_vendor);
@@ -1908,16 +2038,33 @@ fn render_handoff_tier1(
     room_data_dir: Option<&Path>,
     active_images: &[(i64, String)],
 ) -> String {
+    let brief_cap = (profile.max_single_peer_tokens / 4).clamp(120, 320);
+    render_handoff_tier1_with_body_cap(
+        msg,
+        target_vendor,
+        room_data_dir,
+        active_images,
+        brief_cap,
+    )
+}
+
+fn render_handoff_tier1_with_body_cap(
+    msg: &RoomMessageRecord,
+    target_vendor: Vendor,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
+    body_cap: usize,
+) -> String {
     let speaker = english_speaker_label(msg.sender, target_vendor);
+    let cancel_tag = cancelled_status_tag(msg);
     let sanitized = sanitize_message_content(msg);
     let brief_body = strip_verbose_code_blocks_for_brief(&sanitized);
-    let brief_cap = (profile.max_single_peer_tokens / 4).clamp(120, 320);
-    let clipped = cap_text_to_tokens_head_tail(&brief_body, brief_cap);
+    let clipped = cap_text_to_tokens_head_tail(&brief_body, body_cap);
 
     let mut out = if clipped.is_empty() {
-        format!("### [#{}] {speaker}", msg.msg_id)
+        format!("### [#{}] {speaker}{cancel_tag}", msg.msg_id)
     } else {
-        format!("### [#{}] {speaker}\n{clipped}", msg.msg_id)
+        format!("### [#{}] {speaker}{cancel_tag}\n{clipped}", msg.msg_id)
     };
     if let Some(img_note) =
         format_message_images_for_prompt(msg, target_vendor, room_data_dir, active_images)
@@ -1932,8 +2079,74 @@ fn render_handoff_tier1(
     out
 }
 
+/// Phase-D body-first capping: reserves space for the header and `[Attached images ...]` block
+/// before capping body text so absolute image paths and Codex `-i` indices are NEVER sliced.
+fn render_handoff_tier1_capped(
+    msg: &RoomMessageRecord,
+    target_vendor: Vendor,
+    _profile: &VendorContextProfile,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
+    max_tokens: usize,
+) -> String {
+    let speaker = english_speaker_label(msg.sender, target_vendor);
+    let cancel_tag = cancelled_status_tag(msg);
+    let header = format!("### [#{}] {speaker}{cancel_tag}", msg.msg_id);
+    let img_note =
+        format_message_images_for_prompt(msg, target_vendor, room_data_dir, active_images);
+    let att_note = format_attachment_brief(msg);
+    let reserved = estimate_tokens(&header)
+        + img_note.as_deref().map(estimate_tokens).unwrap_or(0)
+        + att_note.as_deref().map(estimate_tokens).unwrap_or(0)
+        + 4;
+    let body_cap = max_tokens.saturating_sub(reserved).max(24);
+    render_handoff_tier1_with_body_cap(msg, target_vendor, room_data_dir, active_images, body_cap)
+}
+
+fn render_delta_tier0_capped(
+    msg: &RoomMessageRecord,
+    target_vendor: Vendor,
+    profile: &VendorContextProfile,
+    room_data_dir: Option<&Path>,
+    active_images: &[(i64, String)],
+    max_tokens: usize,
+) -> String {
+    let speaker = english_speaker_label(msg.sender, target_vendor);
+    let reply_tag = msg
+        .reply_to_msg_id
+        .map(|id| format!(" (reply to #{id})"))
+        .unwrap_or_default();
+    let cancel_tag = cancelled_status_tag(msg);
+    let prefix = format!("[#{} {speaker}{reply_tag}{cancel_tag}]:", msg.msg_id);
+    let img_note =
+        format_message_images_for_prompt(msg, target_vendor, room_data_dir, active_images);
+    let att_note = format_attachment_tier0(msg, profile.command_tail_chars);
+    let reserved = estimate_tokens(&prefix)
+        + img_note.as_deref().map(estimate_tokens).unwrap_or(0)
+        + att_note.as_deref().map(estimate_tokens).unwrap_or(0)
+        + 4;
+    let body_cap = max_tokens.saturating_sub(reserved).max(32);
+    let sanitized = sanitize_message_content(msg);
+    let clipped = cap_text_to_tokens_head_tail(&sanitized, body_cap);
+    let mut out = if clipped.is_empty() {
+        prefix
+    } else {
+        format!("{prefix} {clipped}")
+    };
+    if let Some(txt) = img_note {
+        out.push('\n');
+        out.push_str(&txt);
+    }
+    if let Some(att_txt) = att_note {
+        out.push('\n');
+        out.push_str(&att_txt);
+    }
+    out
+}
+
 fn render_handoff_tier2(msg: &RoomMessageRecord, target_vendor: Vendor) -> String {
     let speaker = english_speaker_label(msg.sender, target_vendor);
+    let cancel_tag = cancelled_status_tag(msg);
     let sanitized = sanitize_message_content(msg);
     let single_line: String = sanitized
         .split_whitespace()
@@ -1951,7 +2164,7 @@ fn render_handoff_tier2(msg: &RoomMessageRecord, target_vendor: Vendor) -> Strin
     } else {
         single_line
     };
-    format!("- [#{}] {speaker}: {preview}", msg.msg_id)
+    format!("- [#{}] {speaker}{cancel_tag}: {preview}", msg.msg_id)
 }
 
 fn bound_peer_reply(sanitized: &str, target_vendor: Vendor, max_tokens: usize) -> String {
@@ -2145,7 +2358,8 @@ fn render_delta_message_tier0(
         .reply_to_msg_id
         .map(|id| format!(" (reply to #{id})"))
         .unwrap_or_default();
-    let prefix = format!("[#{} {speaker}{reply_tag}]:", msg.msg_id);
+    let cancel_tag = cancelled_status_tag(msg);
+    let prefix = format!("[#{} {speaker}{reply_tag}{cancel_tag}]:", msg.msg_id);
 
     let sanitized = sanitize_message_content(msg);
     let is_peer_ai = matches!(msg.sender, RoomSender::Vendor(v) if v != target_vendor);
@@ -2225,7 +2439,7 @@ fn format_referenced_code_change(
     profile: &VendorContextProfile,
 ) -> Option<String> {
     let att = target_msg.attachment.as_ref()?;
-    if att.kind != "code_change" || att.unblocked_action == "discard" {
+    if att.kind != "code_change" || att.unblocked_action == "discard" || att.reverted {
         return None;
     }
     let author = match target_msg.sender {
@@ -2341,6 +2555,7 @@ mod tests {
     fn make_msg(msg_id: i64, sender: RoomSender, content: &str) -> RoomMessageRecord {
         RoomMessageRecord {
             msg_id,
+            display_seq: Some(msg_id),
             room_id: "rm_ctx_test".to_string(),
             sender,
             status: RoomMessageStatus::Done,
@@ -2926,6 +3141,184 @@ mod tests {
             agy_delta.text.contains("read_file") && agy_delta.text.contains("i1.png"),
             "degraded Tier 1 active image message must preserve read_file paths: {}",
             agy_delta.text
+        );
+    }
+
+    #[test]
+    fn context_protects_triggering_peer_handoff_active_images_cancelled_tag_reverted_cards_and_windows_flags() {
+        // 1. P3 #19: neutralize_slash_commands preserves Windows CLI flags in prose & fenced code blocks.
+        let win_src = "Run cmd /c dir or taskkill /F /T /PID 1234 /IM java.exe now.\nPlease run /compact and `/plan`.\n```bat\ncmd /c \"taskkill /F /T /IM gradlew.exe\"\n/compact\n```\nAfter fence /clear works.";
+        let win_out = neutralize_slash_commands(win_src);
+        assert!(win_out.contains("cmd /c dir"), "got: {win_out}");
+        assert!(win_out.contains("taskkill /F /T /PID 1234 /IM java.exe"), "got: {win_out}");
+        assert!(win_out.contains("Please run /\u{2060}compact and `/\u{2060}plan`."), "got: {win_out}");
+        assert!(
+            win_out.contains("```bat\ncmd /c \"taskkill /F /T /IM gradlew.exe\"\n/compact\n```"),
+            "fenced code block must stay verbatim: {win_out}"
+        );
+        assert!(win_out.contains("After fence /\u{2060}clear works."), "got: {win_out}");
+        assert_eq!(neutralize_slash_commands(&win_out), win_out);
+
+        // 2. P1 #6(a) + P2 #10: format_incremental_deltas protects BOTH newest user msg AND `n - 1`
+        //    triggering peer handoff, pins active image messages >= Tier 1, and tags Cancelled rows.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let room_data = tmp.path().join("room");
+        let att_dir = room_data.join("attachments");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        std::fs::write(att_dir.join("shot.png"), b"png").unwrap();
+
+        let mut img_user = make_msg(1, RoomSender::User, "Earlier screenshot context");
+        img_user.images.push(crate::rooms::models::RoomImageAttachment {
+            id: "shot1".to_string(),
+            filename: "shot.png".to_string(),
+            rel_path: "attachments/shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 3,
+            width: Some(10),
+            height: Some(10),
+        });
+        let mut cancelled_peer = make_msg(2, RoomSender::Vendor(Vendor::Codex), "Partial draft before cancel");
+        cancelled_peer.status = RoomMessageStatus::Cancelled;
+        let filler_a = make_msg(
+            3,
+            RoomSender::Vendor(Vendor::Codex),
+            &"Verbose intermediate peer dump ".repeat(1800),
+        );
+        let filler_b = make_msg(
+            4,
+            RoomSender::Vendor(Vendor::Codex),
+            &"Another huge intermediate peer dump ".repeat(1800),
+        );
+        let latest_user = make_msg(5, RoomSender::User, "User follow-up text only");
+        let triggering_handoff = make_msg(
+            6,
+            RoomSender::Vendor(Vendor::Claude),
+            "TRIGGERING_PEER_HANDOFF_CONTRACT_999 @Antigravity please implement this exact interface.",
+        );
+        let unseen = vec![
+            img_user.clone(),
+            cancelled_peer.clone(),
+            filler_a,
+            filler_b,
+            latest_user.clone(),
+            triggering_handoff.clone(),
+        ];
+        let delta = format_incremental_deltas(&IncrementalDeltaInput {
+            room_id: "rm_p1_6",
+            target_vendor: Vendor::Agy,
+            unseen_messages: &unseen,
+            lookup_messages: &unseen,
+            spill_dir: Some(tmp.path()),
+            room_data_dir: Some(&room_data),
+            active_images: &[(1, "shot1".to_string())],
+            target_can_read_files: true,
+        });
+        assert!(
+            delta.text.contains("TRIGGERING_PEER_HANDOFF_CONTRACT_999"),
+            "n-1 triggering peer handoff must survive budget trimming intact: {}",
+            delta.text
+        );
+        assert!(
+            delta.text.contains("shot.png") && delta.text.contains("read_file"),
+            "active image msg must stay >= Tier 1 with absolute read_file path: {}",
+            delta.text
+        );
+        // Check Cancelled tag directly on a non-dropped cancelled message.
+        let cancel_delta = format_incremental_deltas(&IncrementalDeltaInput {
+            room_id: "rm_cancel_tag",
+            target_vendor: Vendor::Claude,
+            unseen_messages: &[cancelled_peer.clone(), latest_user.clone()],
+            lookup_messages: &[],
+            spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
+            target_can_read_files: false,
+        });
+        assert!(
+            cancel_delta.text.contains("(cancelled/incomplete)"),
+            "cancelled non-empty message must be tagged (cancelled/incomplete): {}",
+            cancel_delta.text
+        );
+
+        // 3. P1 #6(b): build_recovery_handoff Phase D caps body text BEFORE appending image paths.
+        let mut huge_img_msg = img_user.clone();
+        huge_img_msg.content_md = "Massive single message body. ".repeat(6000);
+        let room = sample_room("");
+        let handoff = build_recovery_handoff(&HandoffInput {
+            room: &room,
+            enabled_members: &[Vendor::Claude, Vendor::Agy],
+            messages: &[huge_img_msg],
+            latest_diff: None,
+            spill_dir: None,
+            target_can_read_files: true,
+            target_vendor: Vendor::Agy,
+            reason: HandoffReason::AgyAutoRollover,
+            room_data_dir: Some(&room_data),
+            active_images: &[(1, "shot1".to_string())],
+        });
+        assert!(
+            handoff.text.contains("shot.png") && handoff.text.contains("read_file"),
+            "Phase D capping must never slice through [Attached images ...] paths: {}",
+            handoff.text
+        );
+
+        // 4. P3 #18: Reverted Direct cards must NOT populate Recently changed files, Latest tests,
+        //    or format_referenced_code_change.
+        let mut reverted_msg = make_msg(10, RoomSender::Vendor(Vendor::Claude), "Edited foo.rs");
+        reverted_msg.attachment = Some(crate::rooms::models::RoomAttachment {
+            kind: "code_change".to_string(),
+            edit_mode: RoomEditMode::Direct,
+            reverted: true,
+            changed_files: vec!["src/reverted_only.rs".to_string()],
+            total_files: 1,
+            test_exit_code: Some(1),
+            ..Default::default()
+        });
+        let mut reply_to_reverted = make_msg(11, RoomSender::User, "Review that");
+        reply_to_reverted.reply_to_msg_id = Some(10);
+        let state_handoff = build_recovery_handoff(&HandoffInput {
+            room: &room,
+            enabled_members: &[Vendor::Claude, Vendor::Codex],
+            messages: &[reverted_msg.clone(), reply_to_reverted.clone()],
+            latest_diff: None,
+            spill_dir: None,
+            target_can_read_files: false,
+            target_vendor: Vendor::Codex,
+            reason: HandoffReason::SessionRecovered,
+            room_data_dir: None,
+            active_images: &[],
+        });
+        let state_section = state_handoff
+            .text
+            .split("## Conversation history")
+            .next()
+            .unwrap_or(&state_handoff.text);
+        assert!(
+            !state_section.contains("Recently changed files")
+                && !state_section.contains("src/reverted_only.rs"),
+            "reverted direct card must not populate Recently changed files in Current state: {}",
+            state_section
+        );
+        assert!(
+            !state_section.contains("Latest tests:"),
+            "reverted direct card must not populate Latest tests in Current state: {}",
+            state_section
+        );
+        let ref_delta = format_incremental_deltas(&IncrementalDeltaInput {
+            room_id: "rm_rev",
+            target_vendor: Vendor::Codex,
+            unseen_messages: &[reply_to_reverted],
+            lookup_messages: &[reverted_msg],
+            spill_dir: None,
+            room_data_dir: None,
+            active_images: &[],
+            target_can_read_files: false,
+        });
+        assert!(
+            !ref_delta.text.contains("src/reverted_only.rs")
+                && !ref_delta.text.contains("Referenced code change"),
+            "reverted direct card must not render referenced code change block: {}",
+            ref_delta.text
         );
     }
 }

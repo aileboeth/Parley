@@ -188,10 +188,11 @@ fn runner_parsers_extract_sessions_usage_and_json_fallback() {
     let a_res = AgyRunner::parse_stream_json(&agy_proc, "");
     assert!(a_res.ok);
     assert_eq!(a_res.session_id, "conv_abc");
-    assert_eq!(a_res.input_tokens, 60);
+    // Verified live: `agy` `result.usage.input_tokens` is already uncached (never subtract `cr`).
+    assert_eq!(a_res.input_tokens, 300);
     assert_eq!(a_res.cache_read_tokens, 240);
-    assert_eq!(a_res.input_tokens + a_res.cache_read_tokens, 300);
-    assert_eq!(a_res.last_turn_context_tokens, Some(300));
+    assert_eq!(a_res.input_tokens + a_res.cache_read_tokens, 540);
+    assert_eq!(a_res.last_turn_context_tokens, Some(540));
     assert_eq!(a_res.structured.unwrap()["verdict"], "approve");
 }
 
@@ -2707,5 +2708,251 @@ fn agy_step_update_parser_and_checkpoint_compaction_detection() {
             post_tokens: 40_629,
             duration_sec: 57.4,
         }]
+    );
+}
+
+#[test]
+fn agy_subagent_step_detail_error_message_and_child_id_discovery() {
+    use parley_core::events::{parse_room_stream_line, RoomStreamChunk};
+    use parley_core::runners::agy::{
+        discover_agy_child_conversation_ids_in_db, extract_agy_subagent_conversation_ids_from_line,
+    };
+
+    let subagent_line = r#"{"event":"step_update","step_update":{"conversation_id":"parent-conv-1","step_index":12,"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"generalPurpose","role":"auditor","initial_prompt":"Audit all P1 runner bugs in parley-core","conversation_id":"11111111-2222-3333-4444-555555555555"}]}}}"#;
+    let chunks = parse_room_stream_line(Vendor::Agy, subagent_line);
+    assert!(
+        chunks.iter().any(|c| matches!(
+            c,
+            RoomStreamChunk::Step { kind, label, detail }
+                if kind == "tool"
+                    && label == "invoke_subagent"
+                    && detail == "auditor (generalPurpose): Audit all P1 runner bugs in parley-core"
+        )),
+        "expected rich subagent detail, got: {chunks:?}"
+    );
+    assert_eq!(
+        extract_agy_subagent_conversation_ids_from_line(subagent_line),
+        vec!["11111111-2222-3333-4444-555555555555".to_string()]
+    );
+
+    // `error_message` step renders with kind="error" and informative detail (never blank tool step).
+    let err_step = r#"{"event":"step_update","step_update":{"conversation_id":"parent-conv-1","step_index":13,"state":"DONE","step_type":"error_message","error_message":{"user_error_message":"Upstream model timed out"}}}"#;
+    let err_chunks = parse_room_stream_line(Vendor::Agy, err_step);
+    assert!(
+        err_chunks.iter().any(|c| matches!(
+            c,
+            RoomStreamChunk::Step { kind, label, detail }
+                if kind == "error" && label == "Error" && detail.contains("Upstream model timed out")
+        )),
+        "expected error step rendering, got: {err_chunks:?}"
+    );
+
+    // `parse_stream_json_with_observed_and_children` extracts child IDs while excluding parent ID.
+    let proc_res = ProcessResult {
+        exit_code: 1,
+        stdout_lines: vec![
+            r#"{"event":"init","conversation_id":"parent-conv-1"}"#.to_string(),
+            subagent_line.to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: true,
+        duration_sec: 4.0,
+    };
+    let (res, obs, children) =
+        AgyRunner::parse_stream_json_with_observed_and_children(&proc_res, "");
+    assert!(!res.ok);
+    assert_eq!(res.session_id, "");
+    assert_eq!(obs.as_deref(), Some("parent-conv-1"));
+    assert_eq!(children, vec!["11111111-2222-3333-4444-555555555555".to_string()]);
+
+    // SQLite `.db` child discovery works read-only and closes handle cleanly on Windows.
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("parent-conv-1.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("CREATE TABLE steps (id INTEGER PRIMARY KEY, payload TEXT)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO steps (payload) VALUES (?1)",
+            [r#"{"subagent_info":{"subagents":[{"conversation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}}"#],
+        )
+        .unwrap();
+    }
+    let from_db = discover_agy_child_conversation_ids_in_db(&db_path, "parent-conv-1");
+    assert_eq!(
+        from_db,
+        vec!["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()]
+    );
+    // Verify file handle was closed (Windows removal succeeds immediately).
+    std::fs::remove_file(&db_path).unwrap();
+}
+
+#[test]
+fn claude_headless_sidechain_isolation_cache_creation_and_message_start_updates() {
+    use parley_core::events::{parse_room_stream_line, RoomStreamChunk};
+
+    // 1. Subagent sidechain `assistant` & `stream_event` must NOT leak into live UI or parent text/ctx,
+    //    while subagent usage + api_calls are still accounted for separately.
+    let sidechain_asst = r#"{"type":"assistant","session_id":"sid_h1","parent_tool_use_id":"toolu_agent_1","isSidechain":true,"message":{"id":"msg_sub_1","model":"claude-haiku-4-5","content":[{"type":"text","text":"SECRET_SUBAGENT_TEXT"}],"usage":{"input_tokens":50,"cache_creation_input_tokens":150,"cache_read_input_tokens":80000,"output_tokens":40}}}"#;
+    let sidechain_delta = r#"{"type":"stream_event","session_id":"sid_h1","parent_tool_use_id":"toolu_agent_1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"LEAKED_DELTA"}}}"#;
+    assert!(
+        !parse_room_stream_line(Vendor::Claude, sidechain_asst)
+            .iter()
+            .any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(_))),
+        "sidechain assistant text must not stream to parent chat bubble"
+    );
+    assert!(
+        !parse_room_stream_line(Vendor::Claude, sidechain_delta)
+            .iter()
+            .any(|c| matches!(c, RoomStreamChunk::TextDelta(_))),
+        "sidechain stream_event delta must not stream to parent chat bubble"
+    );
+
+    let proc_sidechain = ProcessResult {
+        exit_code: 0,
+        stdout_lines: vec![
+            r#"{"type":"assistant","session_id":"sid_h1","message":{"id":"msg_parent_1","model":"claude-opus-4-6","content":[{"type":"text","text":"Parent final reply"}],"usage":{"input_tokens":200,"cache_creation_input_tokens":300,"cache_read_input_tokens":10000,"output_tokens":120}}}"#.to_string(),
+            sidechain_asst.to_string(),
+            r#"{"type":"result","session_id":"sid_h1","is_error":false,"usage":{"input_tokens":200,"cache_creation_input_tokens":300,"cache_read_input_tokens":10000,"output_tokens":120}}"#.to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: false,
+        duration_sec: 2.0,
+    };
+    let res = ClaudeRunner::parse_stream_json(&proc_sidechain, "");
+    assert!(res.ok);
+    assert_eq!(res.raw_text, "Parent final reply");
+    assert!(!res.raw_text.contains("SECRET_SUBAGENT_TEXT"));
+    // Parent context stays 200+300+10000 = 10_500 (NOT overwritten by subagent's 80_200!).
+    assert_eq!(res.last_turn_context_tokens, Some(10_500));
+    // Subagent tokens folded into totals: input = (200+300) + (50+150) = 700, cr = 90_000, out = 160, cc = 450.
+    assert_eq!(res.input_tokens, 700);
+    assert_eq!(res.cache_read_tokens, 90_000);
+    assert_eq!(res.output_tokens, 160);
+    assert_eq!(res.cache_creation_tokens, Some(450));
+    assert_eq!(res.api_calls, Some(2));
+
+    // 2. Fallback `last_turn_context_tokens` (result-only without assistant lines) must NOT
+    //    double-count `cache_creation_tokens` (input_tokens already includes cc!).
+    let proc_fallback = ProcessResult {
+        exit_code: 0,
+        stdout_lines: vec![
+            r#"{"type":"result","session_id":"sid_h2","is_error":false,"result":"ok","usage":{"input_tokens":100,"cache_creation_input_tokens":4000,"cache_read_input_tokens":10000,"output_tokens":50}}"#.to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: false,
+        duration_sec: 1.0,
+    };
+    let fb = ClaudeRunner::parse_stream_json(&proc_fallback, "");
+    assert_eq!(fb.input_tokens, 4100);
+    assert_eq!(fb.cache_creation_tokens, Some(4000));
+    assert_eq!(
+        fb.last_turn_context_tokens,
+        Some(14_100),
+        "must be 4100 + 10000 = 14100, NOT 18100 (double-counted cache_creation)"
+    );
+
+    // 3. Subsequent `stream_event` `message_start` updates `last_assistant_cache_creation`.
+    let proc_ms = ProcessResult {
+        exit_code: 1,
+        stdout_lines: vec![
+            r#"{"type":"stream_event","session_id":"sid_h3","event":{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":500,"cache_read_input_tokens":1000}}}}"#.to_string(),
+            r#"{"type":"stream_event","session_id":"sid_h3","event":{"type":"message_start","message":{"id":"m2","usage":{"input_tokens":20,"cache_creation_input_tokens":1250,"cache_read_input_tokens":1500}}}}"#.to_string(),
+        ],
+        stderr_text: "aborted".to_string(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: true,
+        duration_sec: 1.0,
+    };
+    let ms_res = ClaudeRunner::parse_stream_json(&proc_ms, "sid_h3");
+    assert_eq!(ms_res.cache_creation_tokens, Some(1250));
+    assert_eq!(ms_res.last_turn_context_tokens, Some(2770));
+}
+
+#[test]
+fn codex_reconnect_recovery_multistep_context_dedup_steps_and_add_dir() {
+    use parley_core::events::{parse_room_stream_line, RoomStreamChunk};
+
+    // 1. Transient `Reconnecting... 1/5` error followed by `turn.completed` must NOT fail turn!
+    let proc_reconn = ProcessResult {
+        exit_code: 0,
+        stdout_lines: vec![
+            r#"{"type":"thread.started","thread_id":"th_reconn"}"#.to_string(),
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#.to_string(),
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo check","aggregated_output":"ok","exit_code":0}}"#.to_string(),
+            r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"kind":"update","path":"src/lib.rs"}]}}"#.to_string(),
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"All green"}}"#.to_string(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":90000,"cached_input_tokens":75000,"output_tokens":400}}"#.to_string(),
+        ],
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: false,
+        duration_sec: 3.0,
+    };
+    let res = CodexRunner::parse_jsonl(&proc_reconn, "", None);
+    assert!(res.ok, "transient reconnect warning before turn.completed must not fail turn: {}", res.error);
+    assert!(res.error.is_empty());
+    // 2 tool steps + 1 final call = divisor 3 -> 90_000 / 3 = 30_000 (not 90_000 N× cumulative inflation!).
+    assert_eq!(res.last_turn_context_tokens, Some(30_000));
+
+    // 2. Codex `parse_room_stream_line` deduplicates `item.started` vs `item.completed` and handles
+    //    `file_change`, `mcp_tool_call`, `web_search`.
+    let started_cmd = r#"{"type":"item.started","item":{"type":"command_execution","command":"rg foo"}}"#;
+    assert!(
+        parse_room_stream_line(Vendor::Codex, started_cmd).is_empty(),
+        "item.started must not emit duplicate Step"
+    );
+    let completed_cmd = r#"{"type":"item.completed","item":{"type":"command_execution","command":"rg foo","aggregated_output":"src/a.rs:1:foo","exit_code":0}}"#;
+    assert_eq!(parse_room_stream_line(Vendor::Codex, completed_cmd).len(), 1);
+
+    let fc_line = r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"kind":"update","path":"src/lib.rs"}]}}"#;
+    assert!(parse_room_stream_line(Vendor::Codex, fc_line).iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "file_change" && detail.contains("update src/lib.rs")
+    )));
+    let mcp_line = r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"memory","tool":"search","arguments":{"q":"parley"}}}"#;
+    assert!(parse_room_stream_line(Vendor::Codex, mcp_line).iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "memory.search" && detail.contains("parley")
+    )));
+    let ws_line = r#"{"type":"item.completed","item":{"type":"web_search","query":"rust conpty utf8"}}"#;
+    assert!(parse_room_stream_line(Vendor::Codex, ws_line).iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::Step { kind, label, detail }
+            if kind == "tool" && label == "web_search" && detail == "rust conpty utf8"
+    )));
+
+    // 3. Codex forwards `req.add_dirs` via `--add-dir` BEFORE `resume`!
+    let tmp = TempDir::new().unwrap();
+    let cfg = ParleyConfig::new(tmp.path().join("parley-home"));
+    let runner = CodexRunner::new(cfg);
+    let extra_dir = tmp.path().join("attachments");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let mut req = sample_turn_request(Vendor::Codex, tmp.path());
+    req.session_id = "th_existing".to_string();
+    req.add_dirs = vec![extra_dir.clone(), extra_dir.clone()];
+    let argv = runner
+        .build_argv_for_binary("codex.exe".to_string(), &req, None, &tmp.path().join("last.txt"))
+        .unwrap();
+    let add_idx = argv.iter().position(|a| a == "--add-dir").expect("--add-dir must be passed");
+    let resume_idx = argv.iter().position(|a| a == "resume").expect("resume must be present");
+    assert!(
+        add_idx < resume_idx,
+        "--add-dir must precede `resume` for clap compatibility: {argv:?}"
+    );
+    assert_eq!(
+        argv.iter().filter(|a| a.as_str() == "--add-dir").count(),
+        1,
+        "duplicate add_dirs must deduplicate: {argv:?}"
     );
 }

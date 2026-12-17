@@ -398,6 +398,7 @@ fn entry_decision_parser_validation_and_fallback() {
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "Stop old task and implement login".to_string(),
         explicit_targets: vec![],
@@ -587,6 +588,7 @@ fn prompt_builders_include_constraints_and_truncate_utf8_cleanly() {
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
         user_message: long_cjk.clone(),
         explicit_targets: vec![Vendor::Codex],
@@ -704,6 +706,7 @@ async fn arbiter_service_mock_success_fallback_and_cli_single_permit_serializati
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "Explain parser".to_string(),
         explicit_targets: vec![],
@@ -1415,6 +1418,7 @@ async fn cli_arbiter_holds_semaphore_through_cancel_teardown_and_shares_sem_in_t
         has_repo: false,
         is_git_repo: false,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude],
         user_message: "hello".to_string(),
         explicit_targets: vec![],
@@ -1553,6 +1557,7 @@ fn resilient_json_extraction_and_schema_key_selection() {
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "fix".to_string(),
         explicit_targets: vec![],
@@ -1616,6 +1621,7 @@ fn entry_explicit_targets_hard_constraint_and_handoff_blocked_target_and_unlimit
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "@Codex fix this bug".to_string(),
         explicit_targets: vec![Vendor::Codex, Vendor::Agy], // Agy disabled -> filtered to [Codex]
@@ -1787,6 +1793,7 @@ fn issue_a_user_readonly_detection_and_entry_policy_clamp_notes() {
         has_repo: false,
         is_git_repo: false,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
         user_message: "先只讨论一下架构，不要改代码".to_string(),
         explicit_targets: vec![],
@@ -1821,6 +1828,7 @@ fn issue_a_user_readonly_detection_and_entry_policy_clamp_notes() {
         has_repo: false,
         is_git_repo: false,
         edit_mode: RoomEditMode::Direct,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "Please don't edit files, only discuss".to_string(),
         explicit_targets: vec![],
@@ -2463,6 +2471,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "@Claude @Codex 这次只讨论方案，不要改代码".to_string(),
         explicit_targets: vec![Vendor::Claude, Vendor::Codex],
@@ -2493,6 +2502,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "@Claude @Codex Only discuss the architecture".to_string(),
         explicit_targets: vec![Vendor::Claude, Vendor::Codex],
@@ -2522,6 +2532,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "Implement the parser".to_string(),
         explicit_targets: vec![],
@@ -2554,6 +2565,7 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
         has_repo: true,
         is_git_repo: true,
         edit_mode: RoomEditMode::Isolated,
+        auto_chat_enabled: false,
         enabled_vendors: vec![Vendor::Claude, Vendor::Codex],
         user_message: "Only discuss the 魔刀千刃 spec".to_string(),
         explicit_targets: vec![],
@@ -2607,4 +2619,91 @@ fn audit_68_4_6_7_8_9_entry_clamps_focus_filter_lang_detection_and_truncation_bo
     let fb_over = EntryDecision::fallback(&single_par_snap, "x".repeat(400));
     assert_eq!(fb_over.reason.chars().count(), 300);
     assert!(fb_over.reason.ends_with('…'));
+}
+
+#[test]
+fn entry_prompt_auto_chat_vendor_neutrality_and_explicit_sequential_reordering() {
+    let snap = EntrySnapshot {
+        room_id: "rm_neutral".to_string(),
+        room_title: "Polish".to_string(),
+        has_repo: true,
+        is_git_repo: true,
+        edit_mode: RoomEditMode::Direct,
+        auto_chat_enabled: true,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        user_message: "帮我继续打磨一下特效和音效".to_string(),
+        explicit_targets: vec![Vendor::Claude, Vendor::Agy],
+        inflight_turns: vec![],
+        recent_messages: vec![],
+        active_skill_hint: None,
+    };
+    let (sys_e, usr_e) = build_entry_prompt(&snap);
+    assert!(
+        usr_e.contains("auto_chat_enabled=true"),
+        "entry user prompt must surface auto_chat_enabled: {usr_e}"
+    );
+    assert!(
+        sys_e.contains("auto_chat_enabled=true") && sys_e.contains("start_parallel_dev"),
+        "entry system prompt must instruct blind parallel discuss -> autonomous upgrade: {sys_e}"
+    );
+    assert!(
+        sys_e.contains("defer heavy final packaging") && sys_e.contains("non-final legs"),
+        "entry system prompt must instruct non-final sequential_dev legs to defer packaging/E2E: {sys_e}"
+    );
+    assert!(
+        sys_e.contains("\"<vendor>\"") && !sys_e.contains("\"targets\":[\"claude\"]"),
+        "entry schema must use vendor-neutral placeholders instead of Claude-first example: {sys_e}"
+    );
+    assert!(sys_e.len() < 3900, "entry system prompt must fit budget: {}", sys_e.len());
+
+    // Explicit targets `[Claude, Agy]` can be reordered by arbiter to `[Agy, Claude]` for SequentialDev
+    // while strictly preserving the exact target set.
+    let reordered = parse_entry_decision(
+        r#"{"action":"sequential_dev","targets":["agy","claude"],"focus_notes":{"agy":"先生成资源","claude":"后接入代码"},"reason":"先产资产再集成"}"#,
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(reordered.action, EntryAction::SequentialDev);
+    assert_eq!(reordered.targets, vec![Vendor::Agy, Vendor::Claude]);
+
+    // Attempting to drop or substitute an explicit target still falls back to exact explicit set.
+    let dropped = parse_entry_decision(
+        r#"{"action":"sequential_dev","targets":["agy"],"reason":"only agy"}"#,
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(dropped.action, EntryAction::SequentialDev);
+    assert_eq!(dropped.targets, vec![Vendor::Claude, Vendor::Agy]);
+
+    // 1-target SequentialDev normalizes cleanly to writable Single.
+    let mut single_snap = snap.clone();
+    single_snap.explicit_targets.clear();
+    let seq_single = parse_entry_decision(
+        r#"{"action":"sequential_dev","targets":["agy"],"reason":"only agy edits"}"#,
+        &single_snap,
+    )
+    .unwrap();
+    assert_eq!(seq_single.action, EntryAction::Single);
+    assert_eq!(seq_single.targets, vec![Vendor::Agy]);
+    assert!(seq_single.allows_write());
+
+    // Handoff prompt also uses vendor-neutral schema placeholders and non-final leg deferral.
+    let ho_snap = HandoffSnapshot {
+        room_id: "rm_neutral".to_string(),
+        has_repo: true,
+        collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: false,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        current_round: 0,
+        max_rounds: 3,
+        user_message_excerpt: "打磨特效".to_string(),
+        batch_messages: vec![],
+        recent_messages: vec![],
+        blocked_vendors: vec![],
+    };
+    let (sys_h, _) = build_handoff_prompt(&ho_snap);
+    assert!(sys_h.contains("defer heavy final packaging"));
+    assert!(sys_h.contains("\"<vendor_a>\"") && !sys_h.contains("[\"claude\",\"agy\"]"));
+    assert!(sys_h.len() < 3900, "handoff system prompt must fit budget: {}", sys_h.len());
 }

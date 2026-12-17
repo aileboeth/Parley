@@ -195,6 +195,8 @@ impl Storage {
                 payload_json TEXT NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id);
+
             CREATE TABLE IF NOT EXISTS rooms (
                 room_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -207,7 +209,10 @@ impl Storage {
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                last_message_at TEXT DEFAULT ''
+                last_message_at TEXT DEFAULT '',
+                custom_system_prompt TEXT NOT NULL DEFAULT '',
+                title_is_default INTEGER NOT NULL DEFAULT 0,
+                collab_mode TEXT NOT NULL DEFAULT 'discuss'
             );
 
             CREATE INDEX IF NOT EXISTS idx_rooms_active
@@ -221,18 +226,21 @@ impl Storage {
                 session_cwd TEXT DEFAULT '',
                 branch_name TEXT DEFAULT '',
                 last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+                last_seen_display_seq INTEGER NOT NULL DEFAULT 0,
                 model TEXT DEFAULT '',
                 effort TEXT DEFAULT '',
                 total_input_tokens INTEGER NOT NULL DEFAULT 0,
                 total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
                 total_output_tokens INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
+                frozen_system_prompt TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (room_id, vendor),
                 FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS room_messages (
                 msg_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                display_seq INTEGER,
                 room_id TEXT NOT NULL,
                 sender_type TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'done',
@@ -353,12 +361,13 @@ impl Storage {
 
     pub fn get_repo_by_path(&self, path: &str) -> Result<Option<RepoRecord>> {
         let conn = self.conn.lock().expect("storage lock poisoned");
+        let sql = if cfg!(windows) {
+            "SELECT repo_id, name, path, created_at, last_used_at FROM repos WHERE path = ?1 OR lower(path) = lower(?1) LIMIT 1"
+        } else {
+            "SELECT repo_id, name, path, created_at, last_used_at FROM repos WHERE path = ?1"
+        };
         let row = conn
-            .query_row(
-                "SELECT repo_id, name, path, created_at, last_used_at FROM repos WHERE path = ?1",
-                params![path],
-                row_to_repo,
-            )
+            .query_row(sql, params![path], row_to_repo)
             .optional()?;
         Ok(row)
     }
@@ -383,10 +392,12 @@ impl Storage {
     pub fn touch_repo(&self, path: &str) -> Result<()> {
         let now = utc_now_iso();
         let conn = self.conn.lock().expect("storage lock poisoned");
-        conn.execute(
-            "UPDATE repos SET last_used_at = ?1 WHERE path = ?2",
-            params![now, path],
-        )?;
+        let sql = if cfg!(windows) {
+            "UPDATE repos SET last_used_at = ?1 WHERE path = ?2 OR lower(path) = lower(?2)"
+        } else {
+            "UPDATE repos SET last_used_at = ?1 WHERE path = ?2"
+        };
+        conn.execute(sql, params![now, path])?;
         Ok(())
     }
 
@@ -1247,7 +1258,11 @@ impl Storage {
         };
         let raw_rows: Vec<(String, String, String, i64, i64, i64, String)> = match repo_path {
             Some(rp) => {
-                let sql = format!("{base_sql} AND r.repo_path = ?1");
+                let sql = if cfg!(windows) {
+                    format!("{base_sql} AND (r.repo_path = ?1 OR lower(r.repo_path) = lower(?1))")
+                } else {
+                    format!("{base_sql} AND r.repo_path = ?1")
+                };
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt
                     .query_map(params![rp], map_row)?
@@ -1332,9 +1347,11 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
     Ok(())
 }
 
-/// Idempotent additive column migrations so existing `parley.db` files upgrade in place.
-fn migrate_room_columns(conn: &Connection) -> Result<()> {
+/// Idempotent additive column & index migrations so existing `parley.db` files upgrade in place.
+pub(crate) fn migrate_room_columns(conn: &Connection) -> Result<()> {
     ensure_column(conn, "rooms", "custom_system_prompt", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "rooms", "title_is_default", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "rooms", "collab_mode", "TEXT NOT NULL DEFAULT 'discuss'")?;
     ensure_column(
         conn,
         "room_members",
@@ -1349,7 +1366,43 @@ fn migrate_room_columns(conn: &Connection) -> Result<()> {
         "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_column(conn, "room_members", "last_active_at", "TEXT")?;
+    ensure_column(
+        conn,
+        "room_members",
+        "frozen_system_prompt",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    let added_last_seen_seq = !table_has_column(conn, "room_members", "last_seen_display_seq")?;
+    if added_last_seen_seq {
+        conn.execute_batch(
+            "ALTER TABLE room_members ADD COLUMN last_seen_display_seq INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     ensure_column(conn, "room_messages", "images_json", "TEXT NOT NULL DEFAULT '[]'")?;
+    let added_display_seq = !table_has_column(conn, "room_messages", "display_seq")?;
+    if added_display_seq {
+        conn.execute_batch("ALTER TABLE room_messages ADD COLUMN display_seq INTEGER;")?;
+    }
+    // Backfill any pre-existing non-active rows that have NULL display_seq (upgraded DBs or
+    // rows written by legacy tests directly via SQL).
+    conn.execute(
+        "UPDATE room_messages SET display_seq = msg_id \
+         WHERE display_seq IS NULL AND status NOT IN ('queued', 'streaming')",
+        [],
+    )?;
+    if added_last_seen_seq {
+        conn.execute(
+            "UPDATE room_members \
+             SET last_seen_display_seq = last_seen_msg_id \
+             WHERE last_seen_display_seq = 0 AND last_seen_msg_id > 0",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_room_messages_room_display_seq \
+             ON room_messages(room_id, display_seq); \
+         CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id);",
+    )?;
     ensure_room_messages_fts(conn);
     Ok(())
 }

@@ -1220,6 +1220,7 @@ mod tests {
     fn make_msg(msg_id: i64, sender: RoomSender, content: &str) -> RoomMessageRecord {
         RoomMessageRecord {
             msg_id,
+            display_seq: Some(msg_id),
             room_id: "rm_prompt_test".to_string(),
             sender,
             status: RoomMessageStatus::Done,

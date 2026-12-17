@@ -408,6 +408,8 @@ pub struct EntrySnapshot {
     pub has_repo: bool,
     pub is_git_repo: bool,
     pub edit_mode: RoomEditMode,
+    #[serde(default)]
+    pub auto_chat_enabled: bool,
     pub enabled_vendors: Vec<Vendor>,
     pub user_message: String,
     #[serde(default)]
@@ -2046,7 +2048,7 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
     }
 
     let targets = if !explicit_allowed.is_empty() {
-        // Explicit user `@mentions` / target overrides are a hard constraint: never drop or
+        // Explicit user `@mentions` / target overrides are a hard set constraint: never drop or
         // substitute them. If multiple explicit targets were named while the LLM chose `single`,
         // preserve all explicit targets by upgrading `single` to the matching multi-member mode.
         if action == EntryAction::Single && explicit_allowed.len() > 1 {
@@ -2061,7 +2063,21 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
                 "preserved all explicit @mentions"
             });
         }
-        explicit_allowed.clone()
+        // For `SequentialDev` with >1 explicit target, allow the arbiter to reorder the exact
+        // explicit vendor set by dependency order instead of forcing fixed `Vendor::ALL` order.
+        if action == EntryAction::SequentialDev && explicit_allowed.len() > 1 {
+            let parsed_targets = dedup_vendors_in_allowed(
+                parse_vendor_array(obj, "targets"),
+                &explicit_allowed,
+            );
+            if parsed_targets.len() == explicit_allowed.len() {
+                parsed_targets
+            } else {
+                explicit_allowed.clone()
+            }
+        } else {
+            explicit_allowed.clone()
+        }
     } else {
         let parsed_targets = parse_vendor_array(obj, "targets");
 
@@ -2075,9 +2091,11 @@ pub fn parse_entry_decision(raw: &str, snapshot: &EntrySnapshot) -> Result<Entry
         resolved
     };
 
-    // Normalize 1-target `ParallelDev` to writable `Single` so a single-vendor dev turn
-    // never pretends to be a parallel multi-vendor batch.
-    if action == EntryAction::ParallelDev && targets.len() == 1 {
+    // Normalize 1-target `ParallelDev` / `SequentialDev` to writable `Single` so a single-vendor
+    // dev turn never pretends to be a multi-vendor batch.
+    if matches!(action, EntryAction::ParallelDev | EntryAction::SequentialDev)
+        && targets.len() == 1
+    {
         action = EntryAction::Single;
         requested_single_write = true;
     }
@@ -2622,22 +2640,22 @@ RULES:
 - Do NOT use any tools, shell commands, or file operations.
 - Output ONLY a single raw JSON object (no markdown fences, no commentary).
 - Choose the lightest, cleanest execution mode and target vendor(s):
-  - \"discuss\": read-only parallel opinions/analysis/planning (no edits). Always use this when the user asks only to discuss/analyze/plan without editing files.
+  - \"discuss\": read-only parallel opinions/analysis/planning (no edits). Always use this when the user asks only to discuss/analyze/plan without editing files. When `auto_chat_enabled=true` and the user gives an open-ended, exploratory, or multi-aspect polish/optimization request, start in blind parallel \"discuss\" so members propose independently without anchoring — the post-batch arbiter will autonomously upgrade \"discuss\" into `start_parallel_dev` or `start_sequential_dev` once a concrete plan aligns.
   - \"parallel_dev\": concurrent coding across independent tasks.
-  - \"sequential_dev\": ordered relay coding when edits depend on each other or share files.
+  - \"sequential_dev\": ordered relay coding when edits depend on each other or share files. For non-final legs, instruct them in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E suites to the final leg.
   - \"single\": one vendor handles a focused request (set allow_write=true when the user asks for code/file edits, false for read-only questions).
-- Workspace context: `has_repo=false` means the room uses its default workspace folder (and agents can still edit external paths explicitly named by the user) — it does NOT forbid write modes. Per-vendor git worktrees are only active when `has_repo=true && is_git_repo=true && edit_mode=isolated`. When `!has_repo || !is_git_repo || edit_mode=direct`, only choose `parallel_dev` if you assign clear non-overlapping file ownership per vendor in `focus_notes`; otherwise prefer `sequential_dev`.
+- Workspace context: `has_repo=false` means the room uses its default workspace folder (and agents can still edit external paths explicitly named by the user) — it does NOT forbid write modes. Per-vendor git worktrees are only active when `has_repo=true && is_git_repo=true && edit_mode=isolated`. When `!has_repo || !is_git_repo || edit_mode=direct`, only choose `parallel_dev` if you assign clear non-overlapping file ownership per vendor in `focus_notes`; otherwise prefer `sequential_dev` (or `discuss` first when `auto_chat_enabled=true` and scope is still open).
 - For any currently running inflight_turns:
   - \"cancel_and_restart\": new user message contradicts, redirects, or supersedes that running turn.
   - \"keep_and_queue\": running turn is still valuable; queue the new turn after it.
   - \"keep_and_skip\": running turn already covers it or vendor is not needed for this message.
-- When `Explicit @mentions/targets` is not \"none\", you MUST preserve those exact enabled vendor(s) in `targets` (do NOT drop or substitute them, and do NOT use \"keep_and_skip\" for them); still choose the best `action`, `allow_write`, `inflight_actions`, and `focus_notes`.
+- When `Explicit @mentions/targets` is not \"none\", you MUST preserve that exact set of enabled vendor(s) in `targets` (do NOT drop or substitute them, and do NOT use \"keep_and_skip\" for them); for `sequential_dev`, you may order that exact set by task dependency. Still choose the best `action`, `allow_write`, `inflight_actions`, and `focus_notes`.
 - If `Active skill` is shown and notes no task arguments were provided (bare `/skill` with no task), prefer read-only \"discuss\" (or \"single\" with `allow_write=false`) so the agent confirms intent before editing files.
-- Only use vendor names from enabled_vendors: \"claude\", \"codex\", \"agy\".
+- Vendor neutrality: only pick vendor names present in `Enabled vendors`. Choose vendors and `sequential_dev` order purely by task fit and dependency order (e.g. producer/assets/schema before consumer), NEVER by any default vendor ordering.
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
 
 JSON schema:
-{\"action\":\"discuss|parallel_dev|sequential_dev|single\",\"targets\":[\"claude\"],\"allow_write\":false,\"inflight_actions\":{\"agy\":\"cancel_and_restart\"},\"focus_notes\":{\"claude\":\"optional brief focus\"},\"reason\":\"short reason\"}".to_string();
+{\"action\":\"discuss|parallel_dev|sequential_dev|single\",\"targets\":[\"<vendor>\"],\"allow_write\":false,\"inflight_actions\":{\"<running_vendor>\":\"cancel_and_restart\"},\"focus_notes\":{\"<vendor>\":\"optional brief focus\"},\"reason\":\"short reason\"}".to_string();
 
     let skill_line = snapshot
         .active_skill_hint
@@ -2648,7 +2666,7 @@ JSON schema:
         .unwrap_or_default();
 
     let user = format!(
-        "Room: {} (has_repo={}, is_git_repo={}, edit_mode={})\n\
+        "Room: {} (has_repo={}, is_git_repo={}, edit_mode={}, auto_chat_enabled={})\n\
          Enabled vendors: {}\n\
          Explicit @mentions/targets: {}\n\
          In-flight turns:\n{}\n\
@@ -2659,6 +2677,7 @@ JSON schema:
         snapshot.has_repo,
         snapshot.is_git_repo,
         snapshot.edit_mode.as_str(),
+        snapshot.auto_chat_enabled,
         vendor_list_str(&snapshot.enabled_vendors),
         vendor_list_str(&snapshot.explicit_targets),
         format_inflight_lines(&snapshot.inflight_turns),
@@ -2726,14 +2745,14 @@ RULES:
   - \"ask_user\": any message has `HAS_CHOICE_BLOCK`, open questions need user input, or ambiguity blocks proceeding.
   - \"handoff\": hand off to ONE `next_vendor` with a sharp 1-2 sentence `focus_note` stating exactly what new work to do (and what NOT to repeat). Set `\"allow_write\": true` when upgrading a `current_mode=readonly` discussion into single-vendor code/file edits (only if `user_requested_readonly=false` and zero open user questions remain). When already in `current_mode=write`, edits stay writable.
   - \"start_parallel_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into concurrent write-mode coding across `next_vendors` (enabled, non-blocked vendors) ONCE members aligned on a concrete plan, zero `HAS_CHOICE_BLOCK` or open user questions remain, `user_requested_readonly=false`, and the user wants implementation. You MUST assign clear non-overlapping file ownership per vendor in `focus_notes` (especially when `has_repo=false` or using a shared workspace).
-  - \"start_sequential_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into ordered write-mode relay across `next_vendors` when edits share files or depend on each other, once aligned with zero open user questions / `HAS_CHOICE_BLOCK` and `user_requested_readonly=false`.
+  - \"start_sequential_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into ordered write-mode relay across `next_vendors` when edits share files or depend on each other, once aligned with zero open user questions / `HAS_CHOICE_BLOCK` and `user_requested_readonly=false`. Instruct non-final legs in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E verification to the final leg.
 - Workspace & read-only guardrails: `has_repo=false` uses the room's default workspace (and external paths named by the user) and does NOT forbid write upgrades. When `user_requested_readonly=true` (or the user explicitly asked only to discuss/analyze/plan without edits), NEVER emit `start_parallel_dev`, `start_sequential_dev`, or `allow_write=true`. When `current_mode=write`, NEVER emit `start_parallel_dev` or `start_sequential_dev` (use `handoff` for single-vendor follow-up, `done`, or `ask_user`).
 - ANTI-REWORK: Distinguish hollow mutual echoes from genuine unresolved disagreements. If siblings merely exchanged thank-yous, acknowledgments, or one sibling already answered/resolved what another asked, return `done` (do NOT bounce work back and forth without genuinely new, concrete work remaining). However, if siblings mutually @mentioned each other with conflicting contracts, filenames, interfaces, or open technical questions that have NOT yet been aligned, hand off ONE turn (`handoff`) to reconcile the contract before closing or coding.
-- Never pick a vendor in `blocked_vendors` or outside `enabled_vendors`.
+- Never pick a vendor in `blocked_vendors` or outside `enabled_vendors`. Pick vendors and `next_vendors` order purely by task fit and dependency order (never fixed vendor order).
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
 
 JSON schema:
-{\"decision\":\"done|handoff|ask_user|start_parallel_dev|start_sequential_dev\",\"next_vendor\":\"codex\",\"next_vendors\":[\"claude\",\"agy\"],\"allow_write\":false,\"focus_note\":\"concrete next step\",\"focus_notes\":{\"claude\":\"file ownership & task\",\"agy\":\"non-overlapping task\"},\"reason\":\"short reason\"}".to_string();
+{\"decision\":\"done|handoff|ask_user|start_parallel_dev|start_sequential_dev\",\"next_vendor\":\"<vendor>\",\"next_vendors\":[\"<vendor_a>\",\"<vendor_b>\"],\"allow_write\":false,\"focus_note\":\"concrete next step\",\"focus_notes\":{\"<vendor_a>\":\"file ownership & task\",\"<vendor_b>\":\"non-overlapping task\"},\"reason\":\"short reason\"}".to_string();
 
     let round_label = if snapshot.max_rounds == 0 {
         format!("round {} (unlimited)", snapshot.current_round)
@@ -3665,7 +3684,7 @@ fn call_external_api_blocking(
             json!({
                 "model": model,
                 "temperature": 0,
-                "max_tokens": 600,
+                "max_tokens": 1400,
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt }
@@ -3705,7 +3724,7 @@ fn call_external_api_blocking(
             headers.push(("anthropic-version", "2023-06-01".to_string()));
             json!({
                 "model": model,
-                "max_tokens": 600,
+                "max_tokens": 1400,
                 "temperature": 0,
                 "system": system_prompt,
                 "messages": [

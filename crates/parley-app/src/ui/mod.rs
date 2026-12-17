@@ -107,18 +107,73 @@ pub struct Notice {
     pub seq: u64,
 }
 
+/// Whether a message belongs in the bottom Live Activity Dock rather than the committed transcript.
+pub(crate) fn is_active_dock_record(rec: &RoomMessageRecord) -> bool {
+    rec.display_seq.is_none() && rec.status.is_active()
+}
+
+/// Committed transcript ordering key: `(display_seq.unwrap_or(msg_id), msg_id)`.
+pub(crate) fn committed_order_key(rec: &RoomMessageRecord) -> (i64, i64) {
+    (rec.display_seq.unwrap_or(rec.msg_id), rec.msg_id)
+}
+
+/// Effective start timestamp for an in-flight run (prefers the first non-waiting execution step's
+/// timestamp over batch queue `created_at` so reloads don't count queue wait time).
+pub(crate) fn active_run_effective_start_ts(rec: &RoomMessageRecord) -> &str {
+    rec.steps
+        .iter()
+        .find(|s| !chat::is_waiting_queue_step(s) && !s.ts.is_empty())
+        .map(|s| s.ts.as_str())
+        .unwrap_or(rec.created_at.as_str())
+}
+
+/// Sort in-flight runs by `Streaming` first (`started_at`/`effective_start_ts` ASC), then `Queued`
+/// (`created_at` ASC) — never by `Vendor::ALL`.
+///
+/// Strict total order across mixed hydrated (`started_at: None`) and live (`started_at: Some`)
+/// runs: pre-existing hydrated streaming runs (`None`) always precede live-started runs (`Some`),
+/// eliminating transitivity cycles in `slice::sort_by`.
+pub(crate) fn compare_active_runs(a: &ChatMsg, b: &ChatMsg) -> std::cmp::Ordering {
+    let rank = |s: RoomMessageStatus| match s {
+        RoomMessageStatus::Streaming => 0u8,
+        RoomMessageStatus::Queued => 1u8,
+        _ => 2u8,
+    };
+    rank(a.rec.status)
+        .cmp(&rank(b.rec.status))
+        .then_with(|| {
+            if a.rec.status == RoomMessageStatus::Streaming
+                && b.rec.status == RoomMessageStatus::Streaming
+            {
+                match (a.started_at, b.started_at) {
+                    (None, Some(_)) => std::cmp::Ordering::Less,
+                    (Some(_), None) => std::cmp::Ordering::Greater,
+                    (None, None) => active_run_effective_start_ts(&a.rec)
+                        .cmp(active_run_effective_start_ts(&b.rec)),
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                }
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| a.rec.created_at.cmp(&b.rec.created_at))
+        .then_with(|| a.rec.msg_id.cmp(&b.rec.msg_id))
+}
+
 /// One message in the open room plus its live (streaming) state.
 pub struct ChatMsg {
     pub rec: RoomMessageRecord,
     /// Text streamed so far (`room.message.delta`), replaced by `content_md` when finished.
     pub live: String,
+    /// Local monotonic instant when this turn entered `Streaming` (used for live elapsed & dock order).
+    pub started_at: Option<Instant>,
     version: u64,
     md: RefCell<Option<(u64, Rc<Vec<Block>>, Option<Rc<choices::ChoiceExtract>>)>>,
 }
 
 impl ChatMsg {
     fn new(rec: RoomMessageRecord) -> Self {
-        Self { rec, live: String::new(), version: 0, md: RefCell::new(None) }
+        Self { rec, live: String::new(), started_at: None, version: 0, md: RefCell::new(None) }
     }
 
     pub fn text(&self) -> &str {
@@ -141,7 +196,7 @@ impl ChatMsg {
         }
         let raw = self.text();
         let (clean_md, ext) = if self.rec.sender.as_vendor().is_some() {
-            choices::extract_choices_from_markdown(raw)
+            choices::extract_choices_from_markdown(raw, self.rec.status.is_active())
         } else {
             (raw.to_string(), None)
         };
@@ -183,7 +238,12 @@ impl ChatMsg {
 pub struct RoomView {
     pub room: RoomRecord,
     pub members: Vec<RoomMemberRecord>,
+    /// Committed transcript messages (`display_seq.is_some()` or `!status.is_active()`),
+    /// ordered strictly by `(display_seq.unwrap_or(msg_id), msg_id)` ASC inside `list`.
     pub msgs: Vec<ChatMsg>,
+    /// In-flight `Queued` / `Streaming` agent turns (`display_seq.is_none() && status.is_active()`),
+    /// rendered in the bottom Live Activity Dock above the composer.
+    pub active_runs: Vec<ChatMsg>,
     pub has_more: bool,
     /// True when viewing a historical jumped-to search window that does not include the live tail.
     pub has_newer: bool,
@@ -197,8 +257,55 @@ impl RoomView {
         !self.room.repo_path.is_empty()
     }
 
+    /// Split hydrated messages into `(committed, active_runs)` ordered cleanly for Option A.
+    pub(crate) fn split_hydrated(hydrated: Vec<ChatMsg>) -> (Vec<ChatMsg>, Vec<ChatMsg>) {
+        let mut committed = Vec::new();
+        let mut active_runs = Vec::new();
+        for m in hydrated {
+            if is_active_dock_record(&m.rec) {
+                active_runs.push(m);
+            } else {
+                committed.push(m);
+            }
+        }
+        committed.sort_by_key(|m| committed_order_key(&m.rec));
+        active_runs.sort_by(compare_active_runs);
+        (committed, active_runs)
+    }
+
     pub fn index_of(&self, msg_id: i64) -> Option<usize> {
-        self.msgs.binary_search_by_key(&msg_id, |m| m.rec.msg_id).ok()
+        self.msgs.iter().rposition(|m| m.rec.msg_id == msg_id)
+    }
+
+    pub fn active_index_of(&self, msg_id: i64) -> Option<usize> {
+        self.active_runs.iter().position(|m| m.rec.msg_id == msg_id)
+    }
+
+    pub fn contains_msg(&self, msg_id: i64) -> bool {
+        self.index_of(msg_id).is_some() || self.active_index_of(msg_id).is_some()
+    }
+
+    pub fn find_msg(&self, msg_id: i64) -> Option<&ChatMsg> {
+        self.index_of(msg_id)
+            .map(|i| &self.msgs[i])
+            .or_else(|| self.active_index_of(msg_id).map(|i| &self.active_runs[i]))
+    }
+
+    pub fn has_active_runs(&self) -> bool {
+        !self.active_runs.is_empty() || self.msgs.iter().any(|m| m.rec.status.is_active())
+    }
+
+    pub fn sort_active_runs(&mut self) {
+        self.active_runs.sort_by(compare_active_runs);
+    }
+
+    fn committed_insert_pos(&self, key: (i64, i64)) -> usize {
+        match self
+            .msgs
+            .binary_search_by_key(&key, |m| committed_order_key(&m.rec))
+        {
+            Ok(ix) | Err(ix) => ix,
+        }
     }
 
     pub fn member(&self, v: Vendor) -> Option<&RoomMemberRecord> {
@@ -214,11 +321,12 @@ impl RoomView {
 
     /// True if any currently loaded active/streaming reply chains back to `user_msg_id`.
     pub fn has_active_descendant(&self, user_msg_id: i64) -> bool {
-        let mut by_id: HashMap<i64, Option<i64>> = HashMap::with_capacity(self.msgs.len());
-        for m in &self.msgs {
+        let mut by_id: HashMap<i64, Option<i64>> =
+            HashMap::with_capacity(self.msgs.len() + self.active_runs.len());
+        for m in self.msgs.iter().chain(self.active_runs.iter()) {
             by_id.insert(m.rec.msg_id, m.rec.reply_to_msg_id);
         }
-        for m in &self.msgs {
+        for m in self.active_runs.iter().chain(self.msgs.iter()) {
             if !m.rec.status.is_active() {
                 continue;
             }
@@ -238,11 +346,54 @@ impl RoomView {
         self.list.remeasure_items(ix + 1..ix + 2);
     }
 
-    /// Insert or replace by id, keeping messages ordered.
-    fn upsert(&mut self, rec: RoomMessageRecord) -> usize {
-        match self.msgs.binary_search_by_key(&rec.msg_id, |m| m.rec.msg_id) {
-            Ok(ix) => {
-                let m = &mut self.msgs[ix];
+    /// Route an incoming/updated record cleanly between the bottom Live Activity Dock (`active_runs`)
+    /// and the committed virtualized transcript (`msgs`, sorted by `(display_seq, msg_id)`).
+    pub(crate) fn upsert(&mut self, rec: RoomMessageRecord) {
+        let id = rec.msg_id;
+        if is_active_dock_record(&rec) {
+            // Defensive: if a legacy committed slot existed for this ID, remove it first.
+            if let Some(old_ix) = self.index_of(id) {
+                self.msgs.remove(old_ix);
+                self.list.splice(old_ix + 1..old_ix + 2, 0);
+            }
+            if let Some(aix) = self.active_index_of(id) {
+                let m = &mut self.active_runs[aix];
+                if rec.status == RoomMessageStatus::Streaming {
+                    m.started_at.get_or_insert_with(Instant::now);
+                } else if rec.status == RoomMessageStatus::Queued && m.live.is_empty() {
+                    m.started_at = None;
+                }
+                m.rec = rec;
+                m.touch();
+            } else {
+                let mut m = ChatMsg::new(rec);
+                if m.rec.status == RoomMessageStatus::Streaming {
+                    m.started_at = Some(Instant::now());
+                }
+                self.active_runs.push(m);
+            }
+            self.sort_active_runs();
+            return;
+        }
+
+        // Committed record (`display_seq.is_some()` or terminal status): promote out of `active_runs` if present.
+        let promoted_live = self.active_index_of(id).map(|aix| {
+            let prev = self.active_runs.remove(aix);
+            prev.live
+        });
+
+        let mut rec = rec;
+        if let Some(prev_live) = promoted_live {
+            if rec.content_md.is_empty() && !rec.status.is_active() && !prev_live.is_empty() {
+                rec.content_md = prev_live;
+            }
+        }
+
+        let new_key = committed_order_key(&rec);
+        if let Some(old_ix) = self.index_of(id) {
+            let old_key = committed_order_key(&self.msgs[old_ix].rec);
+            if old_key == new_key {
+                let m = &mut self.msgs[old_ix];
                 // A finished record without text keeps whatever streamed (cancelled turns).
                 if rec.content_md.is_empty() && !rec.status.is_active() && !m.live.is_empty() {
                     m.rec = RoomMessageRecord { content_md: m.live.clone(), ..rec };
@@ -251,22 +402,38 @@ impl RoomView {
                 }
                 if !m.rec.status.is_active() {
                     m.live.clear();
+                    m.started_at = None;
                 }
                 m.touch();
-                self.remeasure(ix);
-                ix
+                self.remeasure(old_ix);
+            } else {
+                let mut existing = self.msgs.remove(old_ix);
+                self.list.splice(old_ix + 1..old_ix + 2, 0);
+                if rec.content_md.is_empty() && !rec.status.is_active() && !existing.live.is_empty() {
+                    existing.rec = RoomMessageRecord { content_md: existing.live.clone(), ..rec };
+                } else {
+                    existing.rec = rec;
+                }
+                if !existing.rec.status.is_active() {
+                    existing.live.clear();
+                    existing.started_at = None;
+                }
+                existing.touch();
+                let new_ix = self.committed_insert_pos(committed_order_key(&existing.rec));
+                self.msgs.insert(new_ix, existing);
+                self.list.splice(new_ix + 1..new_ix + 1, 1);
             }
-            Err(ix) => {
-                self.msgs.insert(ix, ChatMsg::new(rec));
-                self.list.splice(ix + 1..ix + 1, 1);
-                ix
-            }
+        } else {
+            let ix = self.committed_insert_pos(new_key);
+            self.msgs.insert(ix, ChatMsg::new(rec));
+            self.list.splice(ix + 1..ix + 1, 1);
         }
     }
 
-    /// Remove deleted message IDs cleanly and update the virtualised list in-place.
+    /// Remove deleted message IDs cleanly from both committed `msgs` and `active_runs`.
     fn remove_msg_ids(&mut self, ids: &[i64]) {
         let set: HashSet<i64> = ids.iter().copied().collect();
+        self.active_runs.retain(|m| !set.contains(&m.rec.msg_id));
         let before_len = self.msgs.len();
         self.msgs.retain(|m| !set.contains(&m.rec.msg_id));
         if self.msgs.len() != before_len {
@@ -376,6 +543,8 @@ pub(crate) struct SendRestore {
     pub allow_write: bool,
     pub attach_files: Vec<String>,
     pub staged_images: Vec<StagedImage>,
+    /// Choice card message IDs optimistically marked submitted; rolled back if `dispatch` fails.
+    pub choice_msg_ids: Vec<i64>,
 }
 
 pub struct Mention {
@@ -587,6 +756,7 @@ pub struct Workbench {
     pub(crate) claude_pty_sync_in_flight: bool,
     pub(crate) pending_open_claude_pty: Option<PendingClaudePtyOpen>,
     pub(crate) modal: Option<Modal>,
+    pub(crate) edit_room_load_seq: u64,
     pub(crate) settings: settings::SettingsState,
     pub(crate) doctor: Load<DoctorReport>,
     pub(crate) usage: Load<UsageSnapshot>,
@@ -802,6 +972,7 @@ impl Workbench {
             claude_pty_sync_in_flight: false,
             pending_open_claude_pty: None,
             modal: None,
+            edit_room_load_seq: 0,
             settings,
             doctor: Load::Loading,
             usage: Load::Loading,
@@ -842,7 +1013,10 @@ impl Workbench {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 n += 1;
                 let alive = this.update(cx, |wb, cx| {
-                    if !wb.active.is_empty() || !wb.active_jobs.is_empty() {
+                    if !wb.active.is_empty()
+                        || !wb.active_jobs.is_empty()
+                        || wb.room.as_ref().is_some_and(|rv| !rv.active_runs.is_empty())
+                    {
                         cx.notify();
                     }
                     let mode = Self::engine(cx).config_snapshot().claude_execution_mode;
@@ -1050,6 +1224,12 @@ impl Workbench {
         }
     }
 
+    /// Clear transient popovers (member quick-switcher and collaboration mode picker) together.
+    pub(crate) fn clear_transient_popovers(&mut self) {
+        self.member_popover = None;
+        self.collab_popover_open = false;
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_tab(SettingsTab::General, window, cx);
     }
@@ -1060,8 +1240,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_room_load_seq = self.edit_room_load_seq.wrapping_add(1);
         self.room_menu = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.chat_selection.clear();
         self.settings.tab = tab;
         self.sync_arbiter_inputs_from_engine(cx);
@@ -1095,7 +1276,7 @@ impl Workbench {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.room_menu = Some(RoomMenuState {
             room_id,
             anchor,
@@ -1655,6 +1836,7 @@ impl Workbench {
         if let Some(pe) = self.pending_edit.take() {
             self.discard_staged_images(pe.saved_images, cx);
         }
+        self.renaming_room = None;
         self.chat_selection.clear();
         self.image_preview = None;
         self.pending_clear_image_cache = true;
@@ -1677,16 +1859,23 @@ impl Workbench {
                 wb.loading_room_id = None;
                 match res {
                     Ok(d) => {
-                        let n = d.messages.len();
-                        let list = ListState::new(n + 1, ListAlignment::Bottom, px(1600.));
-                        list.set_follow_mode(FollowMode::Tail);
                         let sticky = d.room.write_lock_sticky && !d.room.repo_path.is_empty();
-                        let msgs = wb.hydrate_messages(d.messages);
+                        let hydrated = wb.hydrate_messages(d.messages);
+                        let (msgs, active_runs) = RoomView::split_hydrated(hydrated);
+                        for m in &active_runs {
+                            if let Some(v) = m.vendor() {
+                                wb.active.entry(m.rec.msg_id).or_insert_with(|| (id.clone(), v));
+                            }
+                        }
+                        let committed_n = msgs.len();
+                        let list = ListState::new(committed_n + 1, ListAlignment::Bottom, px(1600.));
+                        list.set_follow_mode(FollowMode::Tail);
                         wb.room = Some(RoomView {
                             room: d.room,
                             members: d.members,
                             msgs,
-                            has_more: n >= PAGE,
+                            active_runs,
+                            has_more: committed_n >= PAGE,
                             has_newer: false,
                             loading_more: false,
                             list,
@@ -1707,6 +1896,7 @@ impl Workbench {
                 let active = rec.status.is_active();
                 let mut m = ChatMsg::new(rec);
                 if active {
+                    m.started_at = self.streaming_started_at.get(&id).copied();
                     if let Some((_, buf)) = self.live_buffers.get(&id) {
                         if !buf.is_empty() {
                             m.live = buf.clone();
@@ -1724,6 +1914,7 @@ impl Workbench {
         if fresh {
             self.notice = None;
             self.pending_edit = None;
+            self.renaming_room = None;
             let draft = self.drafts.remove(&id).unwrap_or_default();
             self.applying_history = true;
             self.composer.update(cx, |t, cx| {
@@ -1738,7 +1929,7 @@ impl Workbench {
             self.room_drawer_confirm_delete = false;
             self.drawer = None;
             self.file_drawer = None;
-            self.member_popover = None;
+            self.clear_transient_popovers();
             self.previews.clear();
             self.confirm = None;
             self.conflict_revert_files.clear();
@@ -1838,16 +2029,22 @@ impl Workbench {
                 wb.loading_room_id = None;
                 match res {
                     Ok((room, members, win)) => {
-                        let n = win.messages.len();
+                        let sticky = room.write_lock_sticky && !room.repo_path.is_empty();
+                        let hydrated = wb.hydrate_messages(win.messages);
+                        let (msgs, active_runs) = RoomView::split_hydrated(hydrated);
+                        for m in &active_runs {
+                            if let Some(v) = m.vendor() {
+                                wb.active.entry(m.rec.msg_id).or_insert_with(|| (room_id.clone(), v));
+                            }
+                        }
+                        let n = msgs.len();
                         let list = ListState::new(n + 1, ListAlignment::Top, px(1600.));
                         list.set_follow_mode(if win.has_newer {
                             FollowMode::Normal
                         } else {
                             FollowMode::Tail
                         });
-                        let sticky = room.write_lock_sticky && !room.repo_path.is_empty();
-                        let msgs = wb.hydrate_messages(win.messages);
-                        let target_ix = msgs.binary_search_by_key(&msg_id, |m| m.rec.msg_id).ok();
+                        let target_ix = msgs.iter().rposition(|m| m.rec.msg_id == msg_id);
                         if let Some(ix) = target_ix {
                             list.set_follow_mode(FollowMode::Normal);
                             list.scroll_to(ListOffset {
@@ -1859,6 +2056,7 @@ impl Workbench {
                             room,
                             members,
                             msgs,
+                            active_runs,
                             has_more: win.has_older,
                             has_newer: win.has_newer,
                             loading_more: false,
@@ -1888,7 +2086,13 @@ impl Workbench {
     pub(crate) fn load_earlier(&mut self, cx: &mut Context<Self>) {
         let seq = self.room_load_seq;
         let Some(rv) = self.room.as_mut() else { return };
-        let Some(first) = rv.msgs.first().map(|m| m.rec.msg_id) else { return };
+        let Some((first_id, first_key)) = rv
+            .msgs
+            .first()
+            .map(|m| (m.rec.msg_id, committed_order_key(&m.rec)))
+        else {
+            return;
+        };
         if rv.loading_more {
             return;
         }
@@ -1897,7 +2101,7 @@ impl Workbench {
         let id_check = id.clone();
         self.run_blocking(
             cx,
-            move |eng| eng.get_room_detail(&id, PAGE, Some(first)),
+            move |eng| eng.get_room_detail(&id, PAGE, Some(first_id)),
             move |wb, res, _| {
                 if wb.room_load_seq != seq {
                     return;
@@ -1906,16 +2110,17 @@ impl Workbench {
                     Ok(d) => {
                         let Some(rv) = wb.room.as_mut().filter(|r| {
                             r.room.room_id == id_check
-                                && r.msgs.first().map(|m| m.rec.msg_id) == Some(first)
+                                && r.msgs.first().map(|m| m.rec.msg_id) == Some(first_id)
                         }) else {
                             return;
                         };
-                        let older: Vec<ChatMsg> = d
+                        let mut older: Vec<ChatMsg> = d
                             .messages
                             .into_iter()
-                            .filter(|m| m.msg_id < first)
+                            .filter(|m| !is_active_dock_record(m) && committed_order_key(m) < first_key)
                             .map(ChatMsg::new)
                             .collect();
+                        older.sort_by_key(|m| committed_order_key(&m.rec));
                         let k = older.len();
                         rv.has_more = k >= PAGE;
                         rv.loading_more = false;
@@ -2050,20 +2255,40 @@ impl Workbench {
         let cur_rid = self.current_room_id().map(str::to_string);
         let mut changed = false;
         if let (Some(rid), Some(rv)) = (cur_rid, self.room.as_mut()) {
+            let mut active_reordered = false;
             for (id, (ev_rid, chunk)) in batch {
                 if ev_rid != rid || chunk.is_empty() {
                     continue;
                 }
-                if let Some(ix) = rv.index_of(id) {
+                if let Some(aix) = rv.active_index_of(id) {
+                    let m = &mut rv.active_runs[aix];
+                    if m.rec.status.is_active() {
+                        let was_queued = m.rec.status == RoomMessageStatus::Queued;
+                        m.live.push_str(&chunk);
+                        m.rec.status = RoomMessageStatus::Streaming;
+                        let started = *self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                        m.started_at.get_or_insert(started);
+                        m.touch();
+                        if was_queued {
+                            active_reordered = true;
+                        }
+                        changed = true;
+                    }
+                } else if let Some(ix) = rv.index_of(id) {
                     let m = &mut rv.msgs[ix];
                     if m.rec.status.is_active() {
                         m.live.push_str(&chunk);
                         m.rec.status = RoomMessageStatus::Streaming;
+                        let started = *self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                        m.started_at.get_or_insert(started);
                         m.touch();
                         rv.remeasure(ix);
                         changed = true;
                     }
                 }
+            }
+            if active_reordered {
+                rv.sort_active_runs();
             }
         }
         if changed {
@@ -2119,12 +2344,22 @@ impl Workbench {
                 let status = p.get("status").and_then(Value::as_str).unwrap_or("");
                 if status == "streaming" {
                     if let Some(rv) = self.room.as_mut() {
-                        if let Some(ix) = rv.index_of(id) {
+                        if let Some(aix) = rv.active_index_of(id) {
+                            let m = &mut rv.active_runs[aix];
+                            if m.rec.status == RoomMessageStatus::Queued {
+                                m.rec.status = RoomMessageStatus::Streaming;
+                                m.rec.steps.retain(|s| !chat::is_waiting_queue_step(s));
+                                let started = *self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                                m.started_at.get_or_insert(started);
+                                rv.sort_active_runs();
+                            }
+                        } else if let Some(ix) = rv.index_of(id) {
                             let m = &mut rv.msgs[ix];
                             if m.rec.status == RoomMessageStatus::Queued {
                                 m.rec.status = RoomMessageStatus::Streaming;
                                 m.rec.steps.retain(|s| !chat::is_waiting_queue_step(s));
-                                self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                                let started = *self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                                m.started_at.get_or_insert(started);
                                 rv.remeasure(ix);
                             }
                         }
@@ -2138,7 +2373,32 @@ impl Workbench {
                 let (Some(id), true) = (msg_id, here) else { return };
                 let Some(step) = p.get("step").cloned().and_then(|s| serde_json::from_value::<RoomStepRecord>(s).ok()) else { return };
                 if let Some(rv) = self.room.as_mut() {
-                    if let Some(ix) = rv.index_of(id) {
+                    if let Some(aix) = rv.active_index_of(id) {
+                        let m = &mut rv.active_runs[aix];
+                        let is_waiting = chat::is_waiting_queue_step(&step);
+                        if let Some(existing) = m.rec.steps.iter_mut().find(|s| s.id == step.id) {
+                            *existing = step;
+                        } else {
+                            m.rec.steps.push(step);
+                        }
+                        let mut reordered = false;
+                        if is_waiting && m.live.is_empty() && m.rec.status.is_active() {
+                            if m.rec.status != RoomMessageStatus::Queued {
+                                m.rec.status = RoomMessageStatus::Queued;
+                                m.started_at = None;
+                                self.streaming_started_at.remove(&id);
+                                reordered = true;
+                            }
+                        } else if m.rec.status == RoomMessageStatus::Queued && !is_waiting {
+                            m.rec.status = RoomMessageStatus::Streaming;
+                            let started = *self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                            m.started_at.get_or_insert(started);
+                            reordered = true;
+                        }
+                        if reordered {
+                            rv.sort_active_runs();
+                        }
+                    } else if let Some(ix) = rv.index_of(id) {
                         let m = &mut rv.msgs[ix];
                         let is_waiting = chat::is_waiting_queue_step(&step);
                         if let Some(existing) = m.rec.steps.iter_mut().find(|s| s.id == step.id) {
@@ -2148,10 +2408,12 @@ impl Workbench {
                         }
                         if is_waiting && m.live.is_empty() && m.rec.status.is_active() {
                             m.rec.status = RoomMessageStatus::Queued;
+                            m.started_at = None;
                             self.streaming_started_at.remove(&id);
                         } else if m.rec.status == RoomMessageStatus::Queued && !is_waiting {
                             m.rec.status = RoomMessageStatus::Streaming;
-                            self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                            let started = *self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                            m.started_at.get_or_insert(started);
                         }
                         rv.remeasure(ix);
                     }
@@ -2209,8 +2471,14 @@ impl Workbench {
                 if here {
                     if let Some(rv) = self.room.as_mut() {
                         // Don't stitch brand-new messages onto a disconnected historical search window.
-                        if !rv.has_newer || rv.index_of(id).is_some() {
+                        if !rv.has_newer || rv.contains_msg(id) {
                             rv.upsert(rec);
+                            if let Some(started) = self.streaming_started_at.get(&id).copied() {
+                                if let Some(aix) = rv.active_index_of(id) {
+                                    rv.active_runs[aix].started_at.get_or_insert(started);
+                                    rv.sort_active_runs();
+                                }
+                            }
                         }
                     }
                     // Remeasure any pending interactive choice cards so their active-peer notice
@@ -2619,7 +2887,7 @@ impl Workbench {
                     self.room = None;
                     self.drawer = None;
                     self.file_drawer = None;
-                    self.member_popover = None;
+                    self.clear_transient_popovers();
                     self.previews.clear();
                     self.confirm = None;
                     self.conflict_revert_files.clear();
@@ -2653,10 +2921,36 @@ impl Workbench {
     // --- activity ---
 
     pub(crate) fn replying_in(&self, room_id: &str) -> Vec<Vendor> {
-        let mut v: Vec<Vendor> = self.active.values().filter(|(r, _)| r == room_id).map(|(_, v)| *v).collect();
-        v.sort();
-        v.dedup();
-        v
+        let mut out: Vec<Vendor> = Vec::new();
+        // When `room_id` is open, lead with `active_runs` order (`Streaming` first, `started_at` ASC)
+        // instead of hardcoded `Vendor::ALL`.
+        if let Some(rv) = self.room.as_ref().filter(|rv| rv.room.room_id == room_id) {
+            for m in rv.active_runs.iter().chain(rv.msgs.iter().filter(|m| m.rec.status.is_active())) {
+                if let Some(v) = m.vendor() {
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        let mut extra: Vec<(Option<Instant>, i64, Vendor)> = self
+            .active
+            .iter()
+            .filter(|(_, (r, _))| r == room_id)
+            .map(|(mid, (_, v))| (self.streaming_started_at.get(mid).copied(), *mid, *v))
+            .collect();
+        extra.sort_by(|a, b| match (a.0, b.0) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.1.cmp(&b.1),
+        });
+        for (_, _, v) in extra {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
     }
 
     pub(crate) fn vendor_busy(&self, v: Vendor) -> usize {
@@ -3554,8 +3848,7 @@ impl Workbench {
             .iter()
             .map(|s| s.path.to_string_lossy().into_owned())
             .collect();
-        self.member_popover = None;
-        self.collab_popover_open = false;
+        self.clear_transient_popovers();
         let restore_allow_write = collab_mode.allows_write();
         let restore_files = self.attach_files.clone();
         let req = SendRoomMessageRequest {
@@ -3587,6 +3880,7 @@ impl Workbench {
             allow_write: restore_allow_write,
             attach_files: restore_files,
             staged_images,
+            choice_msg_ids: Vec::new(),
         };
         if let Some(edit) = pending_edit {
             self.dispatch_edit_resend(edit, req, restore, cx);
@@ -3684,7 +3978,12 @@ impl Workbench {
                             } else if let Some(rv) = wb.room.as_mut() {
                                 rv.upsert(result.user_message);
                                 for m in result.triggered_messages {
-                                    if rv.index_of(m.msg_id).is_none() {
+                                    if m.status.is_active() {
+                                        if let Some(v) = m.sender.as_vendor() {
+                                            wb.active.entry(m.msg_id).or_insert_with(|| (room_id.clone(), v));
+                                        }
+                                    }
+                                    if !rv.contains_msg(m.msg_id) {
                                         rv.upsert(m);
                                     }
                                 }
@@ -3777,6 +4076,7 @@ impl Workbench {
 
     pub(crate) fn is_room_busy(&self, room_id: &str) -> bool {
         self.active.values().any(|(r, _)| r == room_id)
+            || self.room.as_ref().is_some_and(|rv| rv.room.room_id == room_id && rv.has_active_runs())
             || self.auto.contains_key(room_id)
             || self.is_room_arbiter_routing(room_id)
     }
@@ -3831,7 +4131,12 @@ impl Workbench {
                         } else if let Some(rv) = wb.room.as_mut() {
                             rv.upsert(result.user_message);
                             for m in result.triggered_messages {
-                                if rv.index_of(m.msg_id).is_none() {
+                                if m.status.is_active() {
+                                    if let Some(v) = m.sender.as_vendor() {
+                                        wb.active.entry(m.msg_id).or_insert_with(|| (room_id.clone(), v));
+                                    }
+                                }
+                                if !rv.contains_msg(m.msg_id) {
                                     rv.upsert(m);
                                 }
                             }
@@ -3842,11 +4147,22 @@ impl Workbench {
                 Err(e) => {
                     wb.notify_user(Tone::Danger, e);
                     if let Some(r) = restore {
+                        if !r.choice_msg_ids.is_empty() {
+                            for mid in r.choice_msg_ids {
+                                wb.choice_submitted.remove(&mid);
+                                wb.remeasure_msg(mid);
+                            }
+                        }
                         wb.restore_staged_images(&room_id, r.staged_images, cx);
-                        if wb.composer.read(cx).text().is_empty() && wb.current_room_id() == Some(room_id.as_str()) {
+                        if !r.text.is_empty()
+                            && wb.composer.read(cx).text().is_empty()
+                            && wb.current_room_id() == Some(room_id.as_str())
+                        {
                             wb.composer.update(cx, |t, cx| t.set_text(r.text, cx));
                             wb.allow_write = r.allow_write;
-                            wb.attach_files = r.attach_files;
+                            if !r.attach_files.is_empty() {
+                                wb.attach_files = r.attach_files;
+                            }
                         }
                     }
                 }
@@ -4210,6 +4526,13 @@ impl Workbench {
             move |eng| eng.get_room_detail(&rid, 1, None),
             move |wb, res, _| {
                 if let Ok(detail) = res {
+                    if let Some(f) = wb
+                        .form_mut()
+                        .filter(|f| f.editing.as_deref() == Some(rid_check.as_str()))
+                    {
+                        f.cached_room = Some(detail.room.clone());
+                        f.cached_members = detail.members.clone();
+                    }
                     if let Some(rv) = wb.room.as_mut().filter(|rv| rv.room.room_id == rid_check) {
                         rv.members = detail.members;
                     }
@@ -4254,15 +4577,20 @@ impl Workbench {
                             if compact_first {
                                 wb.refresh_room_members(&room_check, cx);
                             }
-                            if let Some(rv) = wb.room.as_mut() {
-                                if !rv.has_newer {
-                                    for m in result.triggered_messages {
-                                        if rv.index_of(m.msg_id).is_none() {
-                                            rv.upsert(m);
+                            if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
+                                wb.load_room(room_check.clone(), false, cx);
+                            } else if let Some(rv) = wb.room.as_mut() {
+                                for m in result.triggered_messages {
+                                    if m.status.is_active() {
+                                        if let Some(v) = m.sender.as_vendor() {
+                                            wb.active.entry(m.msg_id).or_insert_with(|| (room_check.clone(), v));
                                         }
                                     }
-                                    rv.list.scroll_to_end();
+                                    if !rv.contains_msg(m.msg_id) {
+                                        rv.upsert(m);
+                                    }
                                 }
+                                rv.list.scroll_to_end();
                             }
                         }
                     }
@@ -4282,8 +4610,10 @@ impl Workbench {
             Ok(cleared) => {
                 if wb.current_room_id() == Some(room_check.as_str()) {
                     wb.refresh_room_members(&room_check, cx);
-                    if let Some(rv) = wb.room.as_mut() {
-                        if !rv.has_newer && rv.index_of(cleared.divider_message.msg_id).is_none() {
+                    if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
+                        wb.load_room(room_check.clone(), false, cx);
+                    } else if let Some(rv) = wb.room.as_mut() {
+                        if !rv.contains_msg(cleared.divider_message.msg_id) {
                             rv.upsert(cleared.divider_message);
                             rv.list.scroll_to_end();
                         }
@@ -4304,8 +4634,10 @@ impl Workbench {
             Ok(compacted) => {
                 if wb.current_room_id() == Some(room_check.as_str()) {
                     wb.refresh_room_members(&room_check, cx);
-                    if let (Some(rv), Some(divider)) = (wb.room.as_mut(), compacted.divider_message.clone()) {
-                        if !rv.has_newer && rv.index_of(divider.msg_id).is_none() {
+                    if wb.room.as_ref().is_some_and(|rv| rv.has_newer) {
+                        wb.load_room(room_check.clone(), false, cx);
+                    } else if let (Some(rv), Some(divider)) = (wb.room.as_mut(), compacted.divider_message.clone()) {
+                        if !rv.contains_msg(divider.msg_id) {
                             rv.upsert(divider);
                             rv.list.scroll_to_end();
                         }
@@ -4350,7 +4682,7 @@ impl Workbench {
     pub(crate) fn open_file_preview(&mut self, spec: String, cx: &mut Context<Self>) {
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         self.drawer = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.file_req_seq = self.file_req_seq.wrapping_add(1);
         let seq = self.file_req_seq;
         let scroll = ScrollHandle::new();
@@ -4407,7 +4739,7 @@ impl Workbench {
     fn open_diff_inner(&mut self, msg_id: i64, target_file: Option<String>, cx: &mut Context<Self>) {
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         self.file_drawer = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         let same = self.drawer.take().filter(|d| d.msg_id == msg_id);
         let (keep_file, keep_diff, keep_scroll) = match same {
             Some(d) => (d.file, d.diff, d.scroll),
@@ -4451,6 +4783,7 @@ impl Workbench {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
+            self.clear_transient_popovers();
             self.sync_claude_pty_previews(cx);
             self.focus_terminal(window, cx);
         } else {
@@ -4539,7 +4872,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.terminal_open = true;
         let explicit_sid = session_id.filter(|s| !s.trim().is_empty());
         let pending = if let Some(sid) = explicit_sid {
@@ -4591,7 +4924,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.modal = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.terminal_open = true;
         self.terminals
             .update(cx, |t, cx| t.open_vendor_login(vendor, window, cx));
@@ -5020,10 +5353,19 @@ fn notice_renders_in_timeline(has_room: bool, has_modal: bool, has_drawer: bool)
 fn turn_has_unsettled_card(rv: &RoomView, root_msg_id: i64) -> bool {
     let mut ids: HashSet<i64> = HashSet::new();
     ids.insert(root_msg_id);
-    // Single forward pass over sorted messages captures direct replies & auto-chat descendants.
-    for m in &rv.msgs {
-        if m.rec.reply_to_msg_id.is_some_and(|p| ids.contains(&p)) {
-            ids.insert(m.rec.msg_id);
+    // Fixed-point loop captures direct replies & multi-hop auto-chat descendants regardless of msg_id order.
+    loop {
+        let mut added = false;
+        for m in &rv.msgs {
+            if !ids.contains(&m.rec.msg_id)
+                && m.rec.reply_to_msg_id.is_some_and(|p| ids.contains(&p))
+            {
+                ids.insert(m.rec.msg_id);
+                added = true;
+            }
+        }
+        if !added {
+            break;
         }
     }
     rv.msgs.iter().filter(|m| ids.contains(&m.rec.msg_id)).any(|m| {
@@ -5543,22 +5885,26 @@ fn apply_arbiter_decision_event(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_arbiter_decision_event, apply_claude_quota_event_to_pauses, apply_usage_result,
-        build_slash_completions, format_completion_notification, mention_token,
-        merge_model_catalog_snapshot, merge_vendor_catalog_if_fresher, notice_renders_in_timeline,
-        parse_arbiter_decision_note, parse_auto_state_payload, parse_slash_target_arg,
-        should_poll_claude_pty_on_tick, slash_token, sync_auto_relay_cap_from_engine,
-        sync_quota_pause_from_engine, ArbiterActiveState, ArbiterCheckState, ArbiterLiveNote,
-        AutoState, Completion, Load,
+        active_run_effective_start_ts, apply_arbiter_decision_event,
+        apply_claude_quota_event_to_pauses, apply_usage_result, build_slash_completions, chat,
+        format_completion_notification, mention_token, merge_model_catalog_snapshot,
+        merge_vendor_catalog_if_fresher, notice_renders_in_timeline, parse_arbiter_decision_note,
+        parse_auto_state_payload, parse_slash_target_arg, should_poll_claude_pty_on_tick,
+        slash_token, sync_auto_relay_cap_from_engine, sync_quota_pause_from_engine,
+        ArbiterActiveState, ArbiterCheckState, ArbiterLiveNote, AutoState, ChatMsg, Completion,
+        Load, RoomView,
     };
     use crate::ui::Lang;
+    use gpui::{px, ListAlignment, ListState};
     use parley_core::{
         config::ClaudeExecutionMode, engine::QuotaPause, AgyUsageSnapshot, AutoRelayCapPauseState,
-        CatalogSource, ModelCatalogSnapshot, RoomMessageStatus, SkillCatalogSnapshot,
-        SkillDescriptor, SkillFormat, SkillOrigin, SkillScope, StatsSnapshot, UsageSnapshot,
-        Vendor, VendorModelCatalog, VendorQuotaSnapshot,
+        CatalogSource, ModelCatalogSnapshot, RoomCollabMode, RoomMessageRecord, RoomMessageStatus,
+        RoomRecord, RoomSender, RoomStepRecord, SkillCatalogSnapshot, SkillDescriptor, SkillFormat,
+        SkillOrigin, SkillScope, StatsSnapshot, UsageSnapshot, Vendor, VendorModelCatalog,
+        VendorQuotaSnapshot,
     };
     use std::collections::{BTreeMap, HashMap};
+    use std::time::{Duration, Instant};
 
     fn sample_cat(vendor: Vendor, fetched_at: &str, default_model: &str) -> VendorModelCatalog {
         VendorModelCatalog {
@@ -6447,5 +6793,289 @@ mod tests {
         assert!(en_both.contains("restored your prompt and image(s)"));
         let en_text_only = rewind_toast_message(Lang::En, 1, 0, true, false);
         assert!(en_text_only.contains("restored your prompt."));
+    }
+
+    fn test_room_record() -> RoomRecord {
+        RoomRecord {
+            room_id: "rm_test".into(),
+            title: "Test".into(),
+            repo_path: String::new(),
+            base_branch: String::new(),
+            edit_mode: parley_core::RoomEditMode::Isolated,
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: 0,
+            write_lock_sticky: false,
+            archived: false,
+            created_at: "2026-12-16T00:00:00Z".into(),
+            updated_at: "2026-12-16T00:00:00Z".into(),
+            last_message_at: "2026-12-16T00:00:00Z".into(),
+            message_count: 0,
+            last_message_preview: String::new(),
+            active_run_count: 0,
+            auto_chat_round: 0,
+            custom_system_prompt: String::new(),
+            title_is_default: false,
+            is_git_repo: false,
+            has_git_head: false,
+            collab_mode: RoomCollabMode::Auto,
+        }
+    }
+
+    fn test_msg(
+        msg_id: i64,
+        display_seq: Option<i64>,
+        sender: RoomSender,
+        status: RoomMessageStatus,
+        created_at: &str,
+        finished_at: &str,
+    ) -> RoomMessageRecord {
+        RoomMessageRecord {
+            msg_id,
+            display_seq,
+            room_id: "rm_test".into(),
+            sender,
+            status,
+            mode: parley_core::RoomTurnMode::Readonly,
+            content_md: String::new(),
+            mentions: Vec::new(),
+            reply_to_msg_id: None,
+            auto_round: 0,
+            attachment: None,
+            images: Vec::new(),
+            steps: Vec::new(),
+            duration_sec: 0.0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            error: String::new(),
+            created_at: created_at.into(),
+            finished_at: finished_at.into(),
+        }
+    }
+
+    #[test]
+    fn room_view_split_orders_active_runs_streaming_first_never_vendor_all_and_promotes_by_display_seq() {
+        // User #71 committed at display_seq 71; Claude #72 (Queued) and Agy #73 (Streaming)
+        // start in the same batch. Agy must sort BEFORE Claude because Streaming precedes Queued.
+        let user_71 = test_msg(71, Some(71), RoomSender::User, RoomMessageStatus::Done, "2026-12-16T02:00:00Z", "2026-12-16T02:00:00Z");
+        let mut claude_72 = test_msg(72, None, RoomSender::Vendor(Vendor::Claude), RoomMessageStatus::Queued, "2026-12-16T02:00:01Z", "");
+        claude_72.reply_to_msg_id = Some(71);
+        let mut agy_73 = test_msg(73, None, RoomSender::Vendor(Vendor::Agy), RoomMessageStatus::Streaming, "2026-12-16T02:00:01Z", "");
+        agy_73.reply_to_msg_id = Some(71);
+        agy_73.steps.push(RoomStepRecord {
+            id: 1,
+            msg_id: 73,
+            step_no: 1,
+            kind: "thinking".into(),
+            label: "Thinking".into(),
+            detail: String::new(),
+            ts: "2026-12-16T02:00:03Z".into(),
+        });
+
+        let (msgs, active_runs) = RoomView::split_hydrated(vec![
+            ChatMsg::new(claude_72.clone()),
+            ChatMsg::new(agy_73.clone()),
+            ChatMsg::new(user_71.clone()),
+        ]);
+        let mut rv = RoomView {
+            room: test_room_record(),
+            members: Vec::new(),
+            list: ListState::new(msgs.len() + 1, ListAlignment::Bottom, px(1600.)),
+            msgs,
+            active_runs,
+            has_more: false,
+            has_newer: false,
+            loading_more: false,
+        };
+
+        assert_eq!(rv.msgs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![71]);
+        // Agy (Streaming) is first, Claude (Queued) is second — never Vendor::ALL order.
+        assert_eq!(rv.active_runs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![73, 72]);
+        assert!(rv.has_active_descendant(71));
+
+        // Even when Claude ALSO transitions to Streaming AFTER Agy, Agy stays first (`started_at` ASC).
+        let t_earlier = Instant::now() - Duration::from_secs(5);
+        let t_later = Instant::now();
+        rv.active_runs[0].started_at = Some(t_earlier); // Agy #73
+        rv.active_runs[1].rec.status = RoomMessageStatus::Streaming;
+        rv.active_runs[1].started_at = Some(t_later); // Claude #72
+        rv.sort_active_runs();
+        assert_eq!(rv.active_runs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![73, 72]);
+
+        // 1. Fast Agy #73 finishes first with display_seq = Some(72) -> promoted out of dock to tail of `msgs`.
+        let mut agy_73_done = agy_73.clone();
+        agy_73_done.display_seq = Some(72);
+        agy_73_done.status = RoomMessageStatus::Done;
+        agy_73_done.content_md = "Agy reply".into();
+        agy_73_done.finished_at = "2026-12-16T02:00:08Z".into();
+        rv.upsert(agy_73_done);
+        assert_eq!(rv.msgs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![71, 73]);
+        assert_eq!(rv.active_runs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![72]);
+        assert!(rv.has_active_descendant(71));
+
+        // 2. Mid-run user #74 arrives with display_seq = Some(73) -> commits after #73 while #72 stays in dock.
+        let user_74 = test_msg(74, Some(73), RoomSender::User, RoomMessageStatus::Done, "2026-12-16T02:00:10Z", "2026-12-16T02:00:10Z");
+        rv.upsert(user_74);
+        assert_eq!(rv.msgs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![71, 73, 74]);
+        assert_eq!(rv.active_runs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![72]);
+
+        // 3. Slow Claude #72 cancels with empty `content_md` after streaming partial text and gets display_seq = Some(74):
+        //    promoted cleanly at the bottom AFTER #74, preserving its streamed live buffer!
+        rv.active_runs[0].live = "Partial Claude output".into();
+        let mut claude_72_cancelled = claude_72.clone();
+        claude_72_cancelled.display_seq = Some(74);
+        claude_72_cancelled.status = RoomMessageStatus::Cancelled;
+        claude_72_cancelled.finished_at = "2026-12-16T02:00:45Z".into();
+        rv.upsert(claude_72_cancelled);
+
+        assert_eq!(rv.msgs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![71, 73, 74, 72]);
+        assert!(rv.active_runs.is_empty());
+        assert!(!rv.has_active_descendant(71));
+        // `index_of` works even when `msg_id`s are out-of-order relative to `display_seq`!
+        assert_eq!(rv.index_of(73), Some(1));
+        assert_eq!(rv.index_of(72), Some(3));
+        assert_eq!(rv.msgs[3].text(), "Partial Claude output");
+    }
+
+    #[test]
+    fn completed_ai_timestamp_prefers_finished_at_and_active_start_skips_waiting_step() {
+        let done_ai = test_msg(
+            10,
+            Some(10),
+            RoomSender::Vendor(Vendor::Agy),
+            RoomMessageStatus::Done,
+            "2026-12-16T02:00:00Z",
+            "2026-12-16T02:05:12Z",
+        );
+        assert_eq!(chat::display_message_timestamp(&done_ai), "2026-12-16T02:05:12Z");
+
+        let done_ai_no_finish = test_msg(
+            11,
+            Some(11),
+            RoomSender::Vendor(Vendor::Claude),
+            RoomMessageStatus::Done,
+            "2026-12-16T02:00:00Z",
+            "",
+        );
+        assert_eq!(chat::display_message_timestamp(&done_ai_no_finish), "2026-12-16T02:00:00Z");
+
+        let mut active_ai = test_msg(
+            12,
+            None,
+            RoomSender::Vendor(Vendor::Codex),
+            RoomMessageStatus::Streaming,
+            "2026-12-16T02:00:00Z",
+            "",
+        );
+        active_ai.steps.push(RoomStepRecord {
+            id: 1,
+            msg_id: 12,
+            step_no: 1,
+            kind: "info".into(),
+            label: "Waiting for workspace lock".into(),
+            detail: "等待工作区锁".into(),
+            ts: "2026-12-16T02:00:01Z".into(),
+        });
+        active_ai.steps.push(RoomStepRecord {
+            id: 2,
+            msg_id: 12,
+            step_no: 2,
+            kind: "tool".into(),
+            label: "Read".into(),
+            detail: "src/main.rs".into(),
+            ts: "2026-12-16T02:04:00Z".into(),
+        });
+        assert_eq!(active_run_effective_start_ts(&active_ai), "2026-12-16T02:04:00Z");
+    }
+
+    #[test]
+    fn compare_active_runs_is_strict_total_order_across_mixed_hydrated_and_live_runs() {
+        use super::compare_active_runs;
+        use std::cmp::Ordering;
+
+        let t0 = Instant::now() - Duration::from_secs(10);
+        // Repro triple from verifier-8:
+        // A: hydrated (`started_at = None`), effective_start_ts = 02:00:05Z
+        // B: live (`started_at = Some(t0 + 2s)`), no non-waiting step -> created_at = 02:00:01Z
+        // C: live (`started_at = Some(t0 + 1s)`), first step = 02:00:10Z
+        let mut a = ChatMsg::new(test_msg(
+            101,
+            None,
+            RoomSender::Vendor(Vendor::Claude),
+            RoomMessageStatus::Streaming,
+            "2026-12-16T02:00:05Z",
+            "",
+        ));
+        a.started_at = None;
+
+        let mut b = ChatMsg::new(test_msg(
+            102,
+            None,
+            RoomSender::Vendor(Vendor::Codex),
+            RoomMessageStatus::Streaming,
+            "2026-12-16T02:00:01Z",
+            "",
+        ));
+        b.started_at = Some(t0 + Duration::from_secs(2));
+
+        let mut c_rec = test_msg(
+            103,
+            None,
+            RoomSender::Vendor(Vendor::Agy),
+            RoomMessageStatus::Streaming,
+            "2026-12-16T02:00:01Z",
+            "",
+        );
+        c_rec.steps.push(RoomStepRecord {
+            id: 1,
+            msg_id: 103,
+            step_no: 1,
+            kind: "thinking".into(),
+            label: "Thinking".into(),
+            detail: String::new(),
+            ts: "2026-12-16T02:00:10Z".into(),
+        });
+        let mut c = ChatMsg::new(c_rec);
+        c.started_at = Some(t0 + Duration::from_secs(1));
+
+        let d = ChatMsg::new(test_msg(
+            104,
+            None,
+            RoomSender::Vendor(Vendor::Claude),
+            RoomMessageStatus::Queued,
+            "2026-12-16T01:59:59Z",
+            "",
+        ));
+
+        let items = [&a, &b, &c, &d];
+        // Verify reflexivity, antisymmetry, and transitivity over every triple.
+        for x in &items {
+            assert_eq!(compare_active_runs(x, x), Ordering::Equal);
+            for y in &items {
+                assert_eq!(compare_active_runs(x, y), compare_active_runs(y, x).reverse());
+                for z in &items {
+                    if compare_active_runs(x, y) != Ordering::Greater
+                        && compare_active_runs(y, z) != Ordering::Greater
+                    {
+                        assert_ne!(
+                            compare_active_runs(x, z),
+                            Ordering::Greater,
+                            "transitivity violated for msg_ids ({}, {}, {})",
+                            x.rec.msg_id,
+                            y.rec.msg_id,
+                            z.rec.msg_id
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify expected order: hydrated A < live earlier C < live later B < queued D.
+        let mut sorted = vec![d, b, c, a];
+        sorted.sort_by(compare_active_runs);
+        assert_eq!(
+            sorted.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(),
+            vec![101, 103, 102, 104]
+        );
     }
 }

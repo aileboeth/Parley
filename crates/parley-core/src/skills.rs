@@ -2039,7 +2039,8 @@ fn scan_project_candidates(repo_root: &Path) -> Vec<DiscoveredCandidate> {
     }
 
     // 3. Optional repo-local `<repo>/.agents/skills.json` (strictly repo-contained relative entries).
-    let repo_skills_json = canon_repo_root.join(".agents").join("skills.json");
+    let repo_agents_dir = canon_repo_root.join(".agents");
+    let repo_skills_json = repo_agents_dir.join("skills.json");
     if repo_skills_json.is_file() {
         if let Ok(canon_manifest) =
             std::fs::canonicalize(&repo_skills_json).map(strip_verbatim_prefix)
@@ -2047,7 +2048,7 @@ fn scan_project_candidates(repo_root: &Path) -> Vec<DiscoveredCandidate> {
             if is_path_within(&canon_manifest, &canon_repo_root) {
                 scan_agy_skills_json(
                     &repo_skills_json,
-                    &canon_repo_root,
+                    &repo_agents_dir,
                     SkillOrigin::Shared,
                     SkillScope::Project,
                     true,
@@ -2343,51 +2344,77 @@ fn stat_stamp(path: PathBuf) -> PathMtimeStamp {
     }
 }
 
+fn push_skill_dir_stamps(out: &mut Vec<PathMtimeStamp>, skills_dir: PathBuf) {
+    let dir_stamp = stat_stamp(skills_dir.clone());
+    let exists = dir_stamp.exists;
+    out.push(dir_stamp);
+    if !exists {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&skills_dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    children.sort();
+    for child in children {
+        let skill_md = child.join("SKILL.md");
+        if skill_md.is_file() {
+            out.push(stat_stamp(skill_md));
+        } else {
+            let lower_md = child.join("skill.md");
+            if lower_md.is_file() {
+                out.push(stat_stamp(lower_md));
+            }
+        }
+    }
+}
+
 fn global_fingerprint(roots: &SkillRoots) -> Vec<PathMtimeStamp> {
-    let mut paths = Vec::new();
+    let mut out = Vec::new();
     for dir in [&roots.isolated_claude_dir, &roots.claude_dir]
         .into_iter()
         .flatten()
     {
-        paths.push(dir.join("skills"));
-        paths.push(dir.join("commands"));
-        paths.push(dir.join("settings.json"));
-        paths.push(dir.join("plugins").join("installed_plugins.json"));
+        push_skill_dir_stamps(&mut out, dir.join("skills"));
+        out.push(stat_stamp(dir.join("commands")));
+        out.push(stat_stamp(dir.join("settings.json")));
+        out.push(stat_stamp(dir.join("plugins").join("installed_plugins.json")));
     }
     if let Some(gdir) = &roots.gemini_config_dir {
-        paths.push(gdir.join("skills"));
-        paths.push(gdir.join("plugins"));
-        paths.push(gdir.join("config.json"));
-        paths.push(gdir.join("skills.json"));
+        push_skill_dir_stamps(&mut out, gdir.join("skills"));
+        out.push(stat_stamp(gdir.join("plugins")));
+        out.push(stat_stamp(gdir.join("config.json")));
+        out.push(stat_stamp(gdir.join("skills.json")));
     }
     if let Some(sdir) = &roots.shared_agents_skills_dir {
-        paths.push(sdir.clone());
+        push_skill_dir_stamps(&mut out, sdir.clone());
     }
     if let Some(xdir) = &roots.codex_dir {
-        paths.push(xdir.join("skills"));
-        paths.push(xdir.join("prompts"));
-        paths.push(xdir.join("config.toml"));
-        paths.push(xdir.join("plugins").join("cache"));
+        push_skill_dir_stamps(&mut out, xdir.join("skills"));
+        out.push(stat_stamp(xdir.join("prompts")));
+        out.push(stat_stamp(xdir.join("config.toml")));
+        out.push(stat_stamp(xdir.join("plugins").join("cache")));
     }
     if let Some(bdir) = &roots.agy_builtin_skills_dir {
-        paths.push(bdir.clone());
+        push_skill_dir_stamps(&mut out, bdir.clone());
     }
-    paths.into_iter().map(stat_stamp).collect()
+    out
 }
 
 fn repo_fingerprint(repo_root: &Path) -> Vec<PathMtimeStamp> {
-    [
-        repo_root.join(".claude").join("skills"),
-        repo_root.join(".claude").join("commands"),
-        repo_root.join(".agents").join("skills"),
-        repo_root.join(".agents").join("skills.json"),
-        repo_root.join(".agent").join("skills"),
-        repo_root.join(".gemini").join("skills"),
-        repo_root.join(".codex").join("skills"),
-    ]
-    .into_iter()
-    .map(stat_stamp)
-    .collect()
+    let mut out = Vec::new();
+    push_skill_dir_stamps(&mut out, repo_root.join(".claude").join("skills"));
+    out.push(stat_stamp(repo_root.join(".claude").join("commands")));
+    push_skill_dir_stamps(&mut out, repo_root.join(".agents").join("skills"));
+    out.push(stat_stamp(repo_root.join(".agents").join("skills.json")));
+    push_skill_dir_stamps(&mut out, repo_root.join(".agent").join("skills"));
+    push_skill_dir_stamps(&mut out, repo_root.join(".gemini").join("skills"));
+    push_skill_dir_stamps(&mut out, repo_root.join(".codex").join("skills"));
+    out
 }
 
 #[derive(Debug)]
@@ -2653,11 +2680,12 @@ pub fn resolve_skill_in_catalog(
 /// Returns `None` for built-in commands (`/compact`, `/clear`), file paths (`/usr/bin`),
 /// or normal prose where `/` does not appear at command position.
 pub fn parse_skill_invocation(text: &str) -> Option<SkillInvocation> {
-    const LEADING_MENTIONS: [&str; 7] = [
+    const LEADING_MENTIONS: [&str; 8] = [
         "antigravity",
         "claude-code",
         "claude",
         "codex",
+        "gemini",
         "agy",
         "everyone",
         "all",
@@ -2813,9 +2841,107 @@ fn parse_positional_args(arguments: &str) -> Vec<String> {
     out
 }
 
+/// Detect a Markdown fenced code block opener/closer at line start (` ``` ` or `~~~`, up to 3
+/// leading spaces). Returns `Some((fence_byte, run_len, line_end_idx))`.
+fn detect_markdown_fence_at_line_start(bytes: &[u8], line_start: usize) -> Option<(u8, usize, usize)> {
+    let mut p = line_start;
+    let mut spaces = 0usize;
+    while p < bytes.len() && bytes[p] == b' ' && spaces < 3 {
+        p += 1;
+        spaces += 1;
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[p];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut run = 0usize;
+    while p + run < bytes.len() && bytes[p + run] == ch {
+        run += 1;
+    }
+    if run < 3 {
+        return None;
+    }
+    let line_end = bytes[p + run..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|rel| p + run + rel)
+        .unwrap_or(bytes.len());
+    // CommonMark: backtick info strings cannot contain backticks.
+    if ch == b'`' && bytes[p + run..line_end].contains(&b'`') {
+        return None;
+    }
+    Some((ch, run, line_end))
+}
+
+fn is_closing_fence_line(bytes: &[u8], line_start: usize, fence_ch: u8, min_run: usize) -> Option<usize> {
+    let mut p = line_start;
+    let mut spaces = 0usize;
+    while p < bytes.len() && bytes[p] == b' ' && spaces < 3 {
+        p += 1;
+        spaces += 1;
+    }
+    let mut run = 0usize;
+    while p + run < bytes.len() && bytes[p + run] == fence_ch {
+        run += 1;
+    }
+    if run < min_run {
+        return None;
+    }
+    let line_end = bytes[p + run..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|rel| p + run + rel)
+        .unwrap_or(bytes.len());
+    let trailing = &bytes[p + run..line_end];
+    if trailing.iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r') {
+        Some(line_end)
+    } else {
+        None
+    }
+}
+
+/// Check if an inline backtick run of exact length `tick_len` starting at `open_end` has a
+/// matching closing run of exact length `tick_len` before a blank-line paragraph break or EOF.
+fn has_matching_inline_backticks(bytes: &[u8], open_end: usize, tick_len: usize) -> bool {
+    let mut p = open_end;
+    while p < bytes.len() {
+        if bytes[p] == b'\n' {
+            let next = p + 1;
+            if next < bytes.len() && (bytes[next] == b'\n' || (bytes[next] == b'\r' && bytes.get(next + 1) == Some(&b'\n'))) {
+                return false;
+            }
+            p += 1;
+            continue;
+        }
+        if bytes[p] == b'`' {
+            let mut run = 0usize;
+            while p + run < bytes.len() && bytes[p + run] == b'`' {
+                run += 1;
+            }
+            if run == tick_len {
+                return true;
+            }
+            p += run;
+            continue;
+        }
+        p += 1;
+    }
+    false
+}
+
 /// Single-pass substitution of `$ARGUMENTS`, `$ARGUMENTS[N]`, `$1..$9`, `${CLAUDE_SKILL_DIR}`,
 /// `${SKILL_DIR}`, and `${CLAUDE_PLUGIN_ROOT}` without double-expanding substituted values.
-/// Returns `(substituted_text, had_argument_placeholder)`.
+///
+/// Skips fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``) when matching
+/// `$ARGUMENTS`, `$ARGUMENTS[N]`, and `$1..$9` so shell/awk/regex snippets (`awk '{print $1}'`,
+/// `"$1"`) are never corrupted and never drop user arguments.
+///
+/// Returns `(substituted_text, all_arguments_consumed)` where `all_arguments_consumed` is `true`
+/// only if `$ARGUMENTS` was substituted outside code spans OR positional placeholders covered all
+/// supplied positional arguments (`pos_args.len() <= max_referenced_idx + 1`).
 fn substitute_skill_variables(
     body: &str,
     arguments: &str,
@@ -2825,20 +2951,77 @@ fn substitute_skill_variables(
     let pos_args = parse_positional_args(arguments);
     let effective_plugin_root = plugin_root.unwrap_or(base_dir);
     let mut out = String::with_capacity(body.len() + arguments.len() + 64);
-    let mut had_arg_placeholder = false;
+    let mut had_full_arguments = false;
+    let mut max_referenced_pos_idx: Option<usize> = None;
     let bytes = body.as_bytes();
     let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fenced_code: Option<(u8, usize)> = None;
+    let mut inline_code_ticks: usize = 0;
 
     while i < bytes.len() {
+        // Track Markdown fenced code blocks (` ``` ` / `~~~`) at line start when not in inline code.
+        if at_line_start && inline_code_ticks == 0 {
+            if let Some((fch, frun)) = fenced_code {
+                if let Some(line_end) = is_closing_fence_line(bytes, i, fch, frun) {
+                    let consume_to = if line_end < bytes.len() && bytes[line_end] == b'\n' {
+                        line_end + 1
+                    } else {
+                        line_end
+                    };
+                    out.push_str(&body[i..consume_to]);
+                    i = consume_to;
+                    fenced_code = None;
+                    at_line_start = true;
+                    continue;
+                }
+            } else if let Some((fch, frun, line_end)) = detect_markdown_fence_at_line_start(bytes, i)
+            {
+                let consume_to = if line_end < bytes.len() && bytes[line_end] == b'\n' {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+                out.push_str(&body[i..consume_to]);
+                i = consume_to;
+                fenced_code = Some((fch, frun));
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        // Track inline code spans (`` `...` ``) outside fenced code blocks.
+        if fenced_code.is_none() && bytes[i] == b'`' {
+            let mut run = 0usize;
+            while i + run < bytes.len() && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            if inline_code_ticks == 0 {
+                if has_matching_inline_backticks(bytes, i + run, run) {
+                    inline_code_ticks = run;
+                }
+            } else if run == inline_code_ticks {
+                inline_code_ticks = 0;
+            }
+            out.push_str(&body[i..i + run]);
+            i += run;
+            at_line_start = false;
+            continue;
+        }
+
         if bytes[i] != b'$' {
             let ch = body[i..].chars().next().expect("valid utf8 boundary");
             out.push(ch);
             i += ch.len_utf8();
+            at_line_start = ch == '\n';
             continue;
         }
+
+        at_line_start = false;
         let rest = &body[i..];
 
-        // `${CLAUDE_SKILL_DIR}`, `${SKILL_DIR}`, `${CLAUDE_PLUGIN_ROOT}`
+        // `${CLAUDE_SKILL_DIR}`, `${SKILL_DIR}`, `${CLAUDE_PLUGIN_ROOT}` expand even inside
+        // code blocks because skill instructions legitimately invoke `${CLAUDE_SKILL_DIR}/scripts/...`.
         if rest.starts_with("${CLAUDE_SKILL_DIR}") {
             out.push_str(base_dir);
             i += "${CLAUDE_SKILL_DIR}".len();
@@ -2855,6 +3038,14 @@ fn substitute_skill_variables(
             continue;
         }
 
+        // Skip `$ARGUMENTS`, `$ARGUMENTS[N]`, and `$1..$9` inside fenced or inline code spans.
+        let in_code_span = fenced_code.is_some() || inline_code_ticks > 0;
+        if in_code_span {
+            out.push('$');
+            i += 1;
+            continue;
+        }
+
         let prev_byte = i.checked_sub(1).map(|p| bytes[p]);
         let prev_ident_ok = prev_byte.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
 
@@ -2865,7 +3056,9 @@ fn substitute_skill_variables(
                     let idx_str = &after_idx[..close_br];
                     if !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
                         if let Ok(idx) = idx_str.parse::<usize>() {
-                            had_arg_placeholder = true;
+                            max_referenced_pos_idx = Some(
+                                max_referenced_pos_idx.map_or(idx, |m| m.max(idx)),
+                            );
                             if let Some(val) = pos_args.get(idx) {
                                 out.push_str(val);
                             }
@@ -2882,7 +3075,7 @@ fn substitute_skill_variables(
                 let boundary_ok =
                     next_byte.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
                 if boundary_ok {
-                    had_arg_placeholder = true;
+                    had_full_arguments = true;
                     out.push_str(arguments);
                     i += "$ARGUMENTS".len();
                     continue;
@@ -2903,8 +3096,10 @@ fn substitute_skill_variables(
                     let is_currency_num = matches!(next_byte, Some(b'.' | b','))
                         && after_next.is_some_and(|b| b.is_ascii_digit());
                     if boundary_ok && !is_currency_num {
-                        had_arg_placeholder = true;
                         let idx = (d - b'1') as usize;
+                        max_referenced_pos_idx = Some(
+                            max_referenced_pos_idx.map_or(idx, |m| m.max(idx)),
+                        );
                         if let Some(val) = pos_args.get(idx) {
                             out.push_str(val);
                         }
@@ -2919,7 +3114,9 @@ fn substitute_skill_variables(
         i += 1;
     }
 
-    (out, had_arg_placeholder)
+    let all_args_consumed = had_full_arguments
+        || max_referenced_pos_idx.is_some_and(|max_idx| pos_args.len() <= max_idx + 1);
+    (out, all_args_consumed)
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {

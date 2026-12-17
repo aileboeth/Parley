@@ -458,19 +458,7 @@ impl Workbench {
         let arbiter_on = Self::engine(cx).config_snapshot().arbiter.is_enabled();
         let set_drawer_collab = |m: RoomCollabMode| {
             move |wb: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                if wb.room.as_ref().map(|r| r.room.collab_mode) == Some(m) {
-                    return;
-                }
-                if let Some(rv_mut) = wb.room.as_mut() {
-                    rv_mut.room.collab_mode = m;
-                }
-                wb.patch_room(
-                    UpdateRoomRequest {
-                        collab_mode: Some(m),
-                        ..Default::default()
-                    },
-                    cx,
-                );
+                wb.set_room_collab_mode(m, cx);
             }
         };
         let collab_row = div()

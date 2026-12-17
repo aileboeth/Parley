@@ -15,7 +15,7 @@ use crate::config::{normalize_path, ParleyConfig};
 use crate::error::{ParleyError, Result};
 use crate::git_ops::build_seat_env;
 use crate::models::{CleanupResult, Vendor, VendorDiagnostic};
-use crate::runners::claude::sanitize_claude_env;
+use crate::runners::claude::{ensure_loopback_no_proxy, sanitize_claude_env};
 use crate::runners::{
     extract_json_fallback, extract_rate_limit_reset_hint, format_turn_timeout_error,
     resolve_turn_timeouts, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
@@ -329,16 +329,21 @@ impl CodexRunner {
         let ephemeral = req.is_ephemeral();
         let is_resume = !req.session_id.is_empty() && !ephemeral;
 
-        let mut argv = if is_resume {
-            vec![
-                exe,
-                "exec".to_string(),
-                "resume".to_string(),
-                req.session_id.clone(),
-            ]
-        } else {
-            vec![exe, "exec".to_string()]
-        };
+        let mut argv = vec![exe, "exec".to_string()];
+
+        // Forward additional directories before any `resume` subcommand (Codex clap defines
+        // `--add-dir` on `codex exec`, which applies to both fresh and `resume` invocations).
+        if !req.disable_all_tools {
+            for dir in crate::runners::dedup_normalized_dirs(&req.add_dirs) {
+                argv.push("--add-dir".to_string());
+                argv.push(dir.to_string_lossy().to_string());
+            }
+        }
+
+        if is_resume {
+            argv.push("resume".to_string());
+            argv.push(req.session_id.clone());
+        }
 
         // Attach local images via `-i <path>` BEFORE `--disable` so clap never confuses
         // the trailing `-` (stdin prompt) with a variadic `<FILE>...` argument.
@@ -421,6 +426,7 @@ impl CodexRunner {
         let mut cache_read_tokens: i64 = 0;
         let mut output_tokens: i64 = 0;
         let mut last_turn_context_tokens: Option<u64> = None;
+        let mut tool_steps_in_turn: u64 = 0;
         let mut error_msg = String::new();
         let mut turn_failed = false;
 
@@ -444,6 +450,9 @@ impl CodexRunner {
                         }
                     }
                 }
+                Some("turn.started") => {
+                    tool_steps_in_turn = 0;
+                }
                 Some("item.completed") => {
                     if let Some(item) = obj.get("item").and_then(Value::as_object) {
                         let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -453,16 +462,24 @@ impl CodexRunner {
                                     agent_messages.push(txt.to_string());
                                 }
                             }
+                        } else if matches!(
+                            itype,
+                            "command_execution" | "file_change" | "mcp_tool_call" | "web_search"
+                        ) {
+                            tool_steps_in_turn = tool_steps_in_turn.saturating_add(1);
                         }
                     }
                 }
                 Some("turn.completed") => {
+                    // A completed turn recovers from earlier transient `type: "error"` notices
+                    // (e.g. `Reconnecting... 1/5`).
+                    turn_failed = false;
+                    error_msg.clear();
                     if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
                         // OpenAI `cached_input_tokens` is a SUBSET of `input_tokens` —
                         // NEVER add them together! Store uncached input in `input_tokens`
                         // so downstream `input_tokens + cache_read_tokens` equals true total
-                        // input without double-counting, and record exact `raw_input` as
-                        // `last_turn_context_tokens`.
+                        // input without double-counting.
                         let raw_input = usage
                             .get("input_tokens")
                             .and_then(Value::as_i64)
@@ -481,10 +498,41 @@ impl CodexRunner {
                             .and_then(Value::as_i64)
                             .unwrap_or(0)
                             .max(0);
-                        last_turn_context_tokens = Some(raw_input as u64);
+                        // `turn.completed.usage.input_tokens` is cumulative across all tool steps
+                        // in the turn; prefer explicit `last_input_tokens` when present, keep
+                        // exact `raw_input` on single-step turns, and normalize multi-step turns
+                        // by `(tool_steps_in_turn + 1)` to prevent N× context window inflation.
+                        if let Some(last_in) = usage
+                            .get("last_input_tokens")
+                            .and_then(Value::as_u64)
+                            .filter(|&v| v > 0)
+                        {
+                            last_turn_context_tokens = Some(last_in);
+                        } else if raw_input > 0 {
+                            let step_divisor = tool_steps_in_turn.saturating_add(1);
+                            last_turn_context_tokens = Some((raw_input as u64) / step_divisor);
+                        }
+                    }
+                    tool_steps_in_turn = 0;
+                }
+                Some("error") => {
+                    let msg = obj
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("message").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let low = msg.trim().to_ascii_lowercase();
+                    let is_transient_reconnect =
+                        low.starts_with("reconnecting") || low.contains("reconnecting...");
+                    if !is_transient_reconnect {
+                        turn_failed = true;
+                        if !msg.is_empty() {
+                            error_msg = msg.to_string();
+                        }
                     }
                 }
-                Some("error") | Some("turn.failed") => {
+                Some("turn.failed") => {
                     turn_failed = true;
                     if let Some(msg) = obj
                         .get("error")
@@ -617,8 +665,7 @@ impl VendorRunner for CodexRunner {
         } else if let Some(bin) = exe.as_deref() {
             let mut env: HashMap<String, String> = std::env::vars().collect();
             sanitize_claude_env(&mut env);
-            env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
-            env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+            ensure_loopback_no_proxy(&mut env);
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             match run_process_in_job(RunProcessOptions {
                 cmd: ProcessCommand::Argv(vec![
@@ -789,8 +836,7 @@ impl VendorRunner for CodexRunner {
 
         let mut env: HashMap<String, String> = std::env::vars().collect();
         sanitize_claude_env(&mut env);
-        env.retain(|k, _| !k.eq_ignore_ascii_case("NO_PROXY"));
-        env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost,::1".to_string());
+        ensure_loopback_no_proxy(&mut env);
 
         let cfg = self.cfg();
         if should_use_codex_shadow_home(&cfg, None) {

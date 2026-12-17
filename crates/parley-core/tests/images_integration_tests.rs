@@ -730,6 +730,7 @@ fn historical_handoff_uses_concise_markers_without_leaking_paths() {
     };
     let old_msg = RoomMessageRecord {
         msg_id: 1,
+        display_seq: Some(1),
         room_id: "rm_hist".into(),
         sender: RoomSender::User,
         status: RoomMessageStatus::Done,

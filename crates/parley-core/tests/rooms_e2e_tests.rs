@@ -17,8 +17,9 @@ use parley_core::rooms::orchestrator::MAX_CONCURRENT_CLAUDE_EXECUTIONS;
 use parley_core::rooms::{
     parse_mentions, resolve_auto_chat_targets, resolve_user_targets, CreateRoomRequest,
     DeleteMessageScope, DeleteRoomMessageRequest, ForkRoomRequest, ReadRoomFileRequest,
-    RoomEditMode, RoomGcRequest, RoomMergeRequest, RoomMessageStatus, RoomSearchRequest,
-    RoomSender, RoomTurnMode, RoomWaitRequest, SendRoomMessageRequest, UpdateRoomRequest,
+    RoomCollabMode, RoomEditMode, RoomGcRequest, RoomMergeRequest, RoomMessageStatus,
+    RoomSearchRequest, RoomSender, RoomTurnMode, RoomWaitRequest, SendRoomMessageRequest,
+    UpdateRoomRequest,
 };
 use parley_core::runners::claude::ClaudeRunner;
 use parley_core::runners::codex::CodexRunner;
@@ -15752,6 +15753,1361 @@ async fn polish_core_regressions_storage_superseded_busy_delete_stop_loss_handof
             last_auto.payload["mode"], "write",
             "post-loop room.auto_chat.state must emit paused_mode=\"write\", not stale \"readonly\": {last_auto:?}"
         );
+        h.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn display_seq_out_of_order_completion_steps_pagination_fts_recovery_and_rewind() {
+    use parley_core::rooms::storage::{NewRoomMessage, RoomMessageFinish};
+
+    let tmp = TempDir::new().unwrap();
+    let claude_entered = Arc::new(AtomicBool::new(false));
+    let claude_release = Arc::new(AtomicBool::new(false));
+    let ce = claude_entered.clone();
+    let cr = claude_release.clone();
+
+    let claude_fn: ScriptFn = Arc::new(move |_req, _idx| {
+        ce.store(true, Ordering::SeqCst);
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while !cr.load(Ordering::SeqCst) && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_dseq_c", "CLAUDE_SLOW_FINISHED_SECOND"))
+    });
+    let agy_fn: ScriptFn = Arc::new(|_req, _idx| {
+        Ok(ok_turn(Vendor::Agy, "sid_dseq_a", "AGY_FAST_FINISHED_FIRST"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "DisplaySeq Ordering".to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Send turn 1 targeting both Claude (lower msg_id, slow) and Agy (higher msg_id, fast).
+    let sent1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "Compare approaches".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent1.user_message.display_seq, Some(1));
+    assert_eq!(sent1.triggered_messages.len(), 2);
+    assert!(sent1.triggered_messages.iter().all(|m| m.display_seq.is_none()));
+    let claude_mid = sent1
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Claude))
+        .unwrap()
+        .msg_id;
+    let agy_mid = sent1
+        .triggered_messages
+        .iter()
+        .find(|m| m.sender == RoomSender::Vendor(Vendor::Agy))
+        .unwrap()
+        .msg_id;
+    assert!(claude_mid < agy_mid);
+
+    // Wait for Agy to finish Done while Claude is still streaming.
+    for _ in 0..300 {
+        let m = h.engine.storage().get_room_message(agy_mid).unwrap().unwrap();
+        if m.status == RoomMessageStatus::Done && claude_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While Claude is still active (`display_seq: None`), `get_room_detail` returns committed
+    // rows first (`user`, `agy`) followed by active `claude` (`display_seq: None`).
+    let mid_detail = h.engine.get_room_detail(&rid, 30, None).unwrap();
+    let mid_ids: Vec<(i64, Option<i64>)> = mid_detail
+        .messages
+        .iter()
+        .map(|m| (m.msg_id, m.display_seq))
+        .collect();
+    assert_eq!(
+        mid_ids,
+        vec![
+            (sent1.user_message.msg_id, Some(1)),
+            (agy_mid, Some(2)),
+            (claude_mid, None),
+        ],
+        "committed rows in display_seq ASC followed by active row: {mid_ids:?}"
+    );
+
+    // Send mid-run User message #2 (`display_seq = 3`) while Claude (`claude_mid`) is STILL running!
+    let sent2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "@Antigravity quick follow-up".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent2.user_message.display_seq, Some(3));
+    let agy2_mid = sent2.triggered_messages[0].msg_id;
+    for _ in 0..300 {
+        let m = h.engine.storage().get_room_message(agy2_mid).unwrap().unwrap();
+        if m.status == RoomMessageStatus::Done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let agy2_rec = h.engine.storage().get_room_message(agy2_mid).unwrap().unwrap();
+    assert_eq!(agy2_rec.display_seq, Some(4));
+
+    // Attach steps to BOTH `claude_mid` (non-contiguous low msg_id) and `agy_mid` / `agy2_mid`.
+    h.engine
+        .storage()
+        .append_room_step(claude_mid, 1, "tool", "claude_step", "slow work")
+        .unwrap();
+    h.engine
+        .storage()
+        .append_room_step(agy_mid, 1, "tool", "agy_step", "fast work")
+        .unwrap();
+    h.engine
+        .storage()
+        .append_room_step(agy2_mid, 1, "tool", "agy2_step", "followup work")
+        .unwrap();
+
+    // Release slow Claude -> gets `display_seq = 5` (AFTER sent2 & agy2!).
+    claude_release.store(true, Ordering::SeqCst);
+    assert!(
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 5.0,
+            })
+            .await
+            .unwrap()
+            .settled
+    );
+
+    // Verify committed order is strictly by `display_seq`: [user1(1), agy1(2), user2(3), agy2(4), claude1(5)]
+    // AND non-contiguous `msg_id` (`claude_mid` is smaller than `agy_mid`/`user2`/`agy2`) STILL keeps its steps!
+    let full = h.engine.get_room_detail(&rid, 30, None).unwrap();
+    let seq_order: Vec<(i64, Option<i64>)> = full
+        .messages
+        .iter()
+        .map(|m| (m.msg_id, m.display_seq))
+        .collect();
+    assert_eq!(
+        seq_order,
+        vec![
+            (sent1.user_message.msg_id, Some(1)),
+            (agy_mid, Some(2)),
+            (sent2.user_message.msg_id, Some(3)),
+            (agy2_mid, Some(4)),
+            (claude_mid, Some(5)),
+        ],
+        "messages must order strictly by display_seq: {seq_order:?}"
+    );
+    // Test `attach_steps_for_messages` on a slice where `first_id > last_id` (`user2`, `agy2`, `claude1`)!
+    let tail_window = h
+        .engine
+        .storage()
+        .list_room_messages_around(&rid, agy2_mid, 1, 1)
+        .unwrap();
+    assert!(tail_window.has_older);
+    assert!(!tail_window.has_newer);
+    assert_eq!(
+        tail_window.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![sent2.user_message.msg_id, agy2_mid, claude_mid]
+    );
+    let claude_in_win = tail_window
+        .messages
+        .iter()
+        .find(|m| m.msg_id == claude_mid)
+        .unwrap();
+    assert!(
+        claude_in_win.steps.iter().any(|s| s.label == "claude_step"),
+        "attach_steps_for_messages must use IN(...) so out-of-order msg_id never drops steps: {:?}",
+        claude_in_win.steps
+    );
+    let agy2_in_win = tail_window
+        .messages
+        .iter()
+        .find(|m| m.msg_id == agy2_mid)
+        .unwrap();
+    assert!(agy2_in_win.steps.iter().any(|s| s.label == "agy2_step"));
+
+    // Pagination `before_msg_id` & `after_msg_id` must window by `display_seq`.
+    let before_claude = h
+        .engine
+        .storage()
+        .list_room_messages(&rid, 2, Some(claude_mid))
+        .unwrap();
+    assert_eq!(
+        before_claude.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![sent2.user_message.msg_id, agy2_mid]
+    );
+    let after_agy1 = h
+        .engine
+        .storage()
+        .list_room_messages_after(&rid, agy_mid, 2)
+        .unwrap();
+    assert!(after_agy1.has_older);
+    assert!(after_agy1.has_newer);
+    assert_eq!(
+        after_agy1.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![sent2.user_message.msg_id, agy2_mid]
+    );
+
+    // Rewind `FromHere` on `sent2` (`display_seq = 3`) MUST delete `sent2` & `agy2` while
+    // preserving delayed reply `claude_mid` (`display_seq = 5`, `reply_to = sent1` at `display_seq = 1`)!
+    let from_sent2 = h
+        .engine
+        .storage()
+        .list_room_messages_from(&rid, sent2.user_message.msg_id)
+        .unwrap();
+    let del_ids: Vec<i64> = from_sent2.iter().map(|m| m.msg_id).collect();
+    assert_eq!(
+        del_ids,
+        vec![sent2.user_message.msg_id, agy2_mid],
+        "FromHere on sent2 must NOT delete delayed reply claude_mid rooted at earlier sent1: {del_ids:?}"
+    );
+
+    // Active (`display_seq IS NULL`) rows must be excluded from FTS & LIKE search, and
+    // `recover_interrupted_room_messages` must assign monotonic `display_seq` on startup recovery.
+    let active_row = h
+        .engine
+        .storage()
+        .insert_room_message(&NewRoomMessage {
+            room_id: rid.clone(),
+            sender: RoomSender::Vendor(Vendor::Codex),
+            status: RoomMessageStatus::Streaming,
+            mode: RoomTurnMode::Readonly,
+            content_md: "UNCOMMITTED_UNIQUE_FTS_TOKEN_98765".to_string(),
+            mentions: Vec::new(),
+            reply_to_msg_id: Some(sent1.user_message.msg_id),
+            auto_round: 0,
+            attachment: None,
+            images: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(active_row.display_seq, None);
+    let fts_hits = h
+        .engine
+        .storage()
+        .search_room_messages(&parley_core::rooms::RoomSearchRequest {
+            query: "UNCOMMITTED_UNIQUE_FTS_TOKEN_98765".to_string(),
+            room_id: Some(rid.clone()),
+            include_archived: false,
+            limit: Some(10),
+        })
+        .unwrap();
+    assert!(
+        fts_hits.hits.is_empty(),
+        "active row with display_seq IS NULL must be excluded from search: {:?}",
+        fts_hits.hits
+    );
+    let recovered = h
+        .engine
+        .storage()
+        .recover_interrupted_room_messages()
+        .unwrap();
+    assert_eq!(recovered, 1);
+    let recovered_rec = h
+        .engine
+        .storage()
+        .get_room_message(active_row.msg_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_rec.status, RoomMessageStatus::Cancelled);
+    assert_eq!(
+        recovered_rec.display_seq,
+        Some(6),
+        "startup crash recovery must assign monotonic display_seq"
+    );
+    // Suppress unused import warning on RoomMessageFinish by verifying finish preserves existing seq.
+    let finished_again = h
+        .engine
+        .storage()
+        .finish_room_message(
+            active_row.msg_id,
+            &RoomMessageFinish {
+                status: RoomMessageStatus::Cancelled,
+                error: "still cancelled".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(finished_again.display_seq, Some(6));
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_turn_ceiling_refresh_and_stale_focus_note_update() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("direct_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let agy_entered = Arc::new(AtomicBool::new(false));
+    let agy_release = Arc::new(AtomicBool::new(false));
+    let ae = agy_entered.clone();
+    let ar = agy_release.clone();
+
+    let agy_fn: ScriptFn = Arc::new(move |_req, _idx| {
+        ae.store(true, Ordering::SeqCst);
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while !ar.load(Ordering::SeqCst) && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ok_turn(
+            Vendor::Agy,
+            "sid_qref_a",
+            "AGY_LATE_DELIVERABLE_48_SOUNDS @Claude please wire sound hooks.",
+        ))
+    });
+    let claude_fn: ScriptFn = Arc::new(|_req, idx| {
+        Ok(ok_turn(
+            Vendor::Claude,
+            "sid_qref_c",
+            &format!("Claude reply {idx}"),
+        ))
+    });
+
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.arbiter.mode = ArbiterMode::Cli;
+            cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+        },
+        &[],
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let cn = call_n.clone();
+    h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        handler: Arc::new(move |sys, _| {
+            if sys.contains("handoff") {
+                return Ok(r#"{"decision":"done","reason":"done"}"#.to_string());
+            }
+            match cn.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(r#"{"action":"single","targets":["claude"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"seed"}"#.to_string()),
+                1 => Ok(r#"{"action":"single","targets":["agy"],"allow_write":true,"inflight_actions":{},"focus_notes":{"agy":"生成音效"},"reason":"agy write"}"#.to_string()),
+                _ => Ok(r#"{"action":"single","targets":["claude"],"allow_write":true,"inflight_actions":{"agy":"keep_and_queue"},"focus_notes":{"claude":"仅修改按键绑定"},"reason":"queue claude"}"#.to_string()),
+            }
+        }),
+    })));
+
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Queued Ceiling Refresh".to_string(),
+            repo_path: ws.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            collab_mode: Some(RoomCollabMode::Auto),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Seed Claude's native session so the queued turn is a resumed delta turn.
+    send_and_wait(&h.engine, &rid, "Seed claude").await;
+
+    // Start Agy holding ExclusiveWrite FolderAccessLock.
+    let _t1 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "生成 48 个音效".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agy_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(agy_entered.load(Ordering::SeqCst));
+
+    // Send user message #74 while Agy holds ExclusiveWrite -> queues Claude with stale focus_note.
+    let _t2 = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.clone(),
+            text: "USER_KEYBIND_FOLLOWUP_74 把锁定改为鼠标中键".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Wait until Claude's queued turn enters `等待工作区锁...` step behind Agy!
+    let mut saw_ws_wait = false;
+    for _ in 0..200 {
+        let d = h.engine.get_room_detail(&rid, 30, None).unwrap();
+        if d.messages.iter().any(|m| {
+            m.sender == RoomSender::Vendor(Vendor::Claude)
+                && m.status.is_active()
+                && m.steps.iter().any(|s| s.label.contains("等待工作区锁"))
+        }) {
+            saw_ws_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_ws_wait, "Claude queued behind Agy ExclusiveWrite must emit 等待工作区锁 step");
+
+    // Release Agy -> Agy commits with `display_seq > #74.display_seq`, then Claude unblocks!
+    agy_release.store(true, Ordering::SeqCst);
+    assert!(
+        h.engine
+            .wait_for_room(RoomWaitRequest {
+                room_id: rid.clone(),
+                timeout_sec: 5.0,
+            })
+            .await
+            .unwrap()
+            .settled
+    );
+
+    let recs = h.recorded.lock().unwrap();
+    let claude_t2 = recs
+        .iter()
+        .filter(|r| r.vendor == Vendor::Claude)
+        .last()
+        .expect("Claude queued turn recorded");
+    let pos_user = claude_t2
+        .prompt
+        .find("USER_KEYBIND_FOLLOWUP_74")
+        .expect("Claude must see user follow-up");
+    let pos_agy = claude_t2
+        .prompt
+        .find("AGY_LATE_DELIVERABLE_48_SOUNDS")
+        .expect("Claude must see late-finishing Agy via refreshed ceiling_display_seq");
+    assert!(
+        pos_user < pos_agy,
+        "Claude delta must render #74 BEFORE late-finishing #73 (true display_seq order): {}",
+        claude_t2.prompt
+    );
+    assert!(
+        claude_t2
+            .prompt
+            .contains("completed AFTER this routing note was drafted"),
+        "stale arbiter focus_note must append Updated context caveat when peer finished while queued: {}",
+        claude_t2.prompt
+    );
+    drop(recs);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn semaphore_not_pinned_behind_agy_folder_lock() {
+    let tmp = TempDir::new().unwrap();
+    let ws1 = tmp.path().join("ws1");
+    std::fs::create_dir_all(&ws1).unwrap();
+
+    let agy_entered = Arc::new(AtomicBool::new(false));
+    let agy_release = Arc::new(AtomicBool::new(false));
+    let ae = agy_entered.clone();
+    let ar = agy_release.clone();
+
+    // Barrier for 3 concurrent Claude turns in Rooms 2, 3, 4: ALL 3 must enter simultaneously
+    // while Room 1's Claude is waiting on Room 1's Agy ExclusiveWrite lock!
+    let other_rooms_entered = Arc::new(AtomicUsize::new(0));
+    let other_rooms_release = Arc::new(AtomicBool::new(false));
+    let ore = other_rooms_entered.clone();
+    let orr = other_rooms_release.clone();
+
+    let agy_fn: ScriptFn = Arc::new(move |_req, _idx| {
+        ae.store(true, Ordering::SeqCst);
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while !ar.load(Ordering::SeqCst) && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ok_turn(Vendor::Agy, "sid_sem_a", "Agy done"))
+    });
+    let claude_fn: ScriptFn = Arc::new(move |req, _idx| {
+        if req.prompt.contains("OTHER_ROOM_CONCURRENT_PROBE") {
+            ore.fetch_add(1, Ordering::SeqCst);
+            let dl = std::time::Instant::now() + Duration::from_secs(8);
+            while !orr.load(Ordering::SeqCst) && std::time::Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_sem_c", "Claude done"))
+    });
+
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid1 = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Room 1 Holder".to_string(),
+            repo_path: ws1.to_string_lossy().to_string(),
+            edit_mode: RoomEditMode::Direct,
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    // Room 1 Agy grabs ExclusiveWrite lock.
+    let _ = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid1.clone(),
+            text: "@Antigravity hold lock".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if agy_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(agy_entered.load(Ordering::SeqCst));
+
+    // Room 1 Claude tries Write -> blocks on Room 1's FolderAccessLock (must DROP restricted permit!).
+    let _ = h
+        .engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid1.clone(),
+            text: "@Claude wait behind agy".to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        let d = h.engine.get_room_detail(&rid1, 10, None).unwrap();
+        if d.messages.iter().any(|m| {
+            m.sender == RoomSender::Vendor(Vendor::Claude)
+                && m.steps.iter().any(|s| s.label.contains("等待工作区锁"))
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Launch 3 concurrent Claude turns in Rooms 2, 3, 4. If Room 1 Claude had pinned a permit,
+    // only 2 of these 3 could ever enter concurrently!
+    let mut other_rids = Vec::new();
+    for i in 2..=4 {
+        let rid_i = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: format!("Room {i}"),
+                members: vec![Vendor::Claude],
+                auto_chat_enabled: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid_i.clone(),
+                text: format!("OTHER_ROOM_CONCURRENT_PROBE {i}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        other_rids.push(rid_i);
+    }
+
+    for _ in 0..300 {
+        if other_rooms_entered.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        other_rooms_entered.load(Ordering::SeqCst),
+        3,
+        "All 3 global Claude/Codex semaphore permits must remain free while Room 1 Claude waits on Agy's FolderAccessLock"
+    );
+
+    // Release everything cleanly and verify Room 1 Claude completes.
+    other_rooms_release.store(true, Ordering::SeqCst);
+    agy_release.store(true, Ordering::SeqCst);
+    for rid in std::iter::once(rid1.clone()).chain(other_rids.into_iter()) {
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid,
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_serial_choice_pause_error_abort_cancel_and_restart_and_no_newer_user_leak() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    let tmp = TempDir::new().unwrap();
+
+    // Part A: Leg 1 emits parley-choices -> Leg 2 MUST be cancelled/paused and never run.
+    {
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+        let ac = agy_calls.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(ok_turn(
+                Vendor::Claude,
+                "sid_ser_ch_c",
+                "Pick option:\n```parley-choices\n{\"id\":\"q1\",\"question\":\"Which?\",\"options\":[{\"id\":\"a\",\"label\":\"A\"}]}\n```",
+            ))
+        });
+        let agy_fn: ScriptFn = Arc::new(move |_req, _| {
+            ac.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Agy, "sid_ser_ch_a", "should not run"))
+        });
+        let ws = tmp.path().join("ws_a");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = make_harness(&tmp.path().join("pa"), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial Choice".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Sequential work".to_string(),
+                collab_mode: Some(RoomCollabMode::SequentialDev),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 0, "Leg 2 must not run after Leg 1 choice block");
+        let d = h.engine.get_room_detail(&rid, 20, None).unwrap();
+        let agy_m = d.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Agy)).unwrap();
+        assert_eq!(agy_m.status, RoomMessageStatus::Cancelled);
+        h.engine.shutdown().await;
+    }
+
+    // Part B: Leg 1 ends Error -> Leg 2 MUST be aborted and never run.
+    {
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+        let ac = agy_calls.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(TurnResult {
+                ok: false,
+                exit_code: 1,
+                error: "Leg 1 build failure".to_string(),
+                ..Default::default()
+            })
+        });
+        let agy_fn: ScriptFn = Arc::new(move |_req, _| {
+            ac.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Agy, "sid_ser_err_a", "should not run"))
+        });
+        let ws = tmp.path().join("ws_b");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = make_harness(&tmp.path().join("pb"), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial Error".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Sequential build".to_string(),
+                collab_mode: Some(RoomCollabMode::SequentialDev),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 0, "Leg 2 must not run after Leg 1 Error");
+        let d = h.engine.get_room_detail(&rid, 20, None).unwrap();
+        let agy_m = d.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Agy)).unwrap();
+        assert_eq!(agy_m.status, RoomMessageStatus::Cancelled);
+        h.engine.shutdown().await;
+    }
+
+    // Part C: CancelAndRestart on Leg 1 MUST also cancel queued Leg 2!
+    {
+        let c_entered = Arc::new(AtomicBool::new(false));
+        let ce = c_entered.clone();
+        let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+            if idx == 0 {
+                ce.store(true, Ordering::SeqCst);
+                let dl = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < dl {
+                    if req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        return Ok(TurnResult {
+                            ok: false,
+                            exit_code: -1,
+                            error: "Cancelled".to_string(),
+                            ..Default::default()
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(ok_turn(Vendor::Claude, "sid_ser_cr_c", "Claude restarted ok"))
+        });
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+        let xc = codex_calls.clone();
+        let codex_fn: ScriptFn = Arc::new(move |_req, _| {
+            xc.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Codex, "sid_ser_cr_x", "superseded leg 2"))
+        });
+        let agy_fn: ScriptFn = Arc::new(|_req, _| Ok(ok_turn(Vendor::Agy, "sid_ser_cr_a", "Agy ok")));
+        let ws = tmp.path().join("ws_c");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = make_harness(
+            &tmp.path().join("pc"),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+            },
+            &[],
+            claude_fn,
+            codex_fn,
+            agy_fn,
+        );
+        let call_n = Arc::new(AtomicUsize::new(0));
+        let cn = call_n.clone();
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("handoff") {
+                    return Ok(r#"{"decision":"done","reason":"done"}"#.to_string());
+                }
+                if cn.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(r#"{"action":"sequential_dev","targets":["claude","codex"],"allow_write":true,"inflight_actions":{},"focus_notes":{},"reason":"serial"}"#.to_string())
+                } else {
+                    Ok(r#"{"action":"single","targets":["agy"],"allow_write":false,"inflight_actions":{"claude":"cancel_and_restart"},"focus_notes":{},"reason":"redirect"}"#.to_string())
+                }
+            }),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial CancelAndRestart".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+                auto_chat_enabled: true,
+                collab_mode: Some(RoomCollabMode::Auto),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Start serial".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if c_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(c_entered.load(Ordering::SeqCst));
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Cancel and switch direction".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        assert_eq!(
+            codex_calls.load(Ordering::SeqCst),
+            0,
+            "Queued serial Leg 2 (Codex) MUST NOT run after CancelAndRestart cancelled Leg 1 (Claude)"
+        );
+        h.engine.shutdown().await;
+    }
+
+    // Part D: Concurrent newer user message during Leg 1 must NOT leak into Leg 2's prompt.
+    {
+        let c_entered = Arc::new(AtomicBool::new(false));
+        let c_release = Arc::new(AtomicBool::new(false));
+        let ce = c_entered.clone();
+        let cr = c_release.clone();
+        let claude_fn: ScriptFn = Arc::new(move |_req, _| {
+            ce.store(true, Ordering::SeqCst);
+            let dl = std::time::Instant::now() + Duration::from_secs(10);
+            while !cr.load(Ordering::SeqCst) && std::time::Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(ok_turn(Vendor::Claude, "sid_ser_leak_c", "LEG1_DELIVERABLE_111"))
+        });
+        let codex_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(ok_turn(Vendor::Codex, "sid_ser_leak_x", "LEG2_DONE"))
+        });
+        let agy_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(ok_turn(Vendor::Agy, "sid_ser_leak_a", "AGY_UNRELATED_DONE"))
+        });
+        let ws = tmp.path().join("ws_d");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = make_harness(&tmp.path().join("pd"), |_| {}, &[], claude_fn, codex_fn, agy_fn);
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial No Leak".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+                auto_chat_enabled: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Original serial task".to_string(),
+                targets: vec![Vendor::Claude, Vendor::Codex],
+                collab_mode: Some(RoomCollabMode::SequentialDev),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if c_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(c_entered.load(Ordering::SeqCst));
+        // Send unrelated newer user message targeting Agy while Leg 1 is running.
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "UNRELATED_NEWER_USER_MSG_888".to_string(),
+                targets: vec![Vendor::Agy],
+                collab_mode: Some(RoomCollabMode::Discuss),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        c_release.store(true, Ordering::SeqCst);
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        let recs = h.recorded.lock().unwrap();
+        let codex_leg2 = recs
+            .iter()
+            .find(|r| r.vendor == Vendor::Codex)
+            .expect("Codex Leg 2 ran");
+        assert!(
+            codex_leg2.prompt.contains("LEG1_DELIVERABLE_111"),
+            "Leg 2 must see Leg 1 deliverable: {}",
+            codex_leg2.prompt
+        );
+        assert!(
+            !codex_leg2.prompt.contains("UNRELATED_NEWER_USER_MSG_888"),
+            "Leg 2 must NOT leak concurrent unrelated newer user message: {}",
+            codex_leg2.prompt
+        );
+        drop(recs);
+        h.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn p1_p2_regressions_cancelled_write_fingerprint_serial_retry_and_deterministic_ping_pong() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. P1 #4: Cancelled Write turn that reached model (`api_calls > 0`) MUST persist
+    //    `last_state_fingerprint` so the next Readonly turn emits `Write permission back to READ-ONLY`.
+    {
+        let ws = tmp.path().join("ws_fp");
+        std::fs::create_dir_all(&ws).unwrap();
+        let claude_fn: ScriptFn = Arc::new(|_req, idx| match idx {
+            0 => Ok(ok_turn(Vendor::Claude, "sid_fp_c", "Turn 1 RO ok")),
+            1 => Ok(TurnResult {
+                ok: false,
+                exit_code: -1,
+                session_id: "sid_fp_c".to_string(),
+                raw_text: "Partial write work".to_string(),
+                error: "Cancelled".to_string(),
+                api_calls: Some(2),
+                last_turn_context_tokens: Some(12_000),
+                ..Default::default()
+            }),
+            _ => Ok(ok_turn(Vendor::Claude, "sid_fp_c", "Turn 3 RO ok")),
+        });
+        let h = make_harness(&tmp.path().join("h_fp"), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Fingerprint Persist".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude],
+                auto_chat_enabled: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+
+        // Turn 1: Readonly (establishes session + RO fingerprint)
+        send_and_wait(&h.engine, &rid, "Analyze").await;
+        // Turn 2: Write turn that reaches model (`api_calls: 2`) then fails/cancels!
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Edit code".to_string(),
+                allow_write: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        // Turn 3: Readonly -> MUST emit `Write permission back to READ-ONLY`!
+        send_and_wait(&h.engine, &rid, "Just discuss now").await;
+        let recs = h.recorded.lock().unwrap();
+        let t3 = recs
+            .iter()
+            .filter(|r| r.vendor == Vendor::Claude)
+            .last()
+            .expect("Turn 3 recorded");
+        assert!(
+            t3.prompt.contains("Write permission back to READ-ONLY"),
+            "Resumed RO turn after cancelled Write turn must emit READ-ONLY delta: {}",
+            t3.prompt
+        );
+        drop(recs);
+        h.engine.shutdown().await;
+    }
+
+    // 2. P2 #8: Deterministic auto-chat (`max_rounds == 0`) ping-pong guard stops Codex<->Agy loop.
+    {
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+        let xc = codex_calls.clone();
+        let ac = agy_calls.clone();
+        let codex_fn: ScriptFn = Arc::new(move |_req, idx| {
+            xc.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(
+                Vendor::Codex,
+                "sid_pp_x",
+                &format!("Codex round {idx}: @Antigravity please take another look"),
+            ))
+        });
+        let agy_fn: ScriptFn = Arc::new(move |_req, idx| {
+            ac.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(
+                Vendor::Agy,
+                "sid_pp_a",
+                &format!("Agy round {idx}: @Codex please double check"),
+            ))
+        });
+        let h = make_harness(&tmp.path().join("h_pp"), |_| {}, &[], noop_fn(), codex_fn, agy_fn);
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Deterministic PingPong".to_string(),
+                members: vec![Vendor::Codex, Vendor::Agy],
+                auto_chat_enabled: true,
+                auto_chat_max_rounds: Some(0), // unlimited
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        send_and_wait(&h.engine, &rid, "@Codex start loop").await;
+        let total = codex_calls.load(Ordering::SeqCst) + agy_calls.load(Ordering::SeqCst);
+        assert!(
+            total <= 12,
+            "Deterministic unlimited auto-chat ping-pong must stop cleanly within soft cap, got {total}"
+        );
+        h.engine.shutdown().await;
+    }
+
+    // 3. P2 #9: Retrying SequentialDev Leg 2 (`auto_round == 0`, Write) MUST still see Leg 1!
+    {
+        let ws = tmp.path().join("ws_retry");
+        std::fs::create_dir_all(&ws).unwrap();
+        let agy_attempt = Arc::new(AtomicUsize::new(0));
+        let aa = agy_attempt.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(ok_turn(Vendor::Claude, "sid_sr_c", "LEG1_OUTPUT_MARKER_555"))
+        });
+        let agy_fn: ScriptFn = Arc::new(move |_req, _| {
+            if aa.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(TurnResult {
+                    ok: false,
+                    exit_code: 1,
+                    error: "transient Leg 2 failure".to_string(),
+                    ..Default::default()
+                })
+            } else {
+                Ok(ok_turn(Vendor::Agy, "sid_sr_a", "Leg 2 retried ok"))
+            }
+        });
+        let h = make_harness(&tmp.path().join("h_sr"), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial Leg 2 Retry".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Agy],
+                auto_chat_enabled: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        let _ = h
+            .engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "Do serial steps".to_string(),
+                collab_mode: Some(RoomCollabMode::SequentialDev),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        let d = h.engine.get_room_detail(&rid, 20, None).unwrap();
+        let failed_leg2 = d
+            .messages
+            .iter()
+            .find(|m| m.sender == RoomSender::Vendor(Vendor::Agy) && m.status == RoomMessageStatus::Error)
+            .expect("failed Leg 2 msg");
+        let _ = h
+            .engine
+            .retry_room_message(&rid, failed_leg2.msg_id)
+            .await
+            .unwrap();
+        assert!(
+            h.engine
+                .wait_for_room(RoomWaitRequest {
+                    room_id: rid.clone(),
+                    timeout_sec: 5.0,
+                })
+                .await
+                .unwrap()
+                .settled
+        );
+        let recs = h.recorded.lock().unwrap();
+        let retried_leg2 = recs
+            .iter()
+            .filter(|r| r.vendor == Vendor::Agy)
+            .last()
+            .expect("retried Leg 2 recorded");
+        assert!(
+            retried_leg2.prompt.contains("LEG1_OUTPUT_MARKER_555"),
+            "Retried SequentialDev Leg 2 must see Leg 1's completed output: {}",
+            retried_leg2.prompt
+        );
+        drop(recs);
+        h.engine.shutdown().await;
+    }
+
+    // 4. P2 #12: Isolated RO overlay crash marker auto-resets dirty worktree on startup recovery.
+    {
+        let repo = tmp.path().join("ro_crash_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let h = make_harness(&tmp.path().join("h_ro"), |_| {}, &[], noop_fn(), noop_fn(), noop_fn());
+        let cfg = h.engine.config_snapshot();
+        let rcfg = parley_core::config::RepoConfig::default();
+        let wt_mgr = parley_core::git_ops::WorktreeManager::new(h.engine.storage().clone());
+        let slot = wt_mgr
+            .ensure_slot(&cfg, &repo, "claude", "main", &rcfg)
+            .unwrap();
+        let wt = PathBuf::from(&slot.worktree_path);
+        // Simulate a crash mid-RO-overlay: write dirty overlay file + crash marker in `.git`.
+        std::fs::write(wt.join("LEAKED_OVERLAY_FILE.txt"), "dirty").unwrap();
+        let dot_git_raw = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let gitdir = dot_git_raw
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            .unwrap()
+            .trim();
+        let gitdir_path = if Path::new(gitdir).is_absolute() {
+            PathBuf::from(gitdir)
+        } else {
+            wt.join(gitdir)
+        };
+        let marker = gitdir_path.join("parley-ro-overlay.marker");
+        std::fs::write(&marker, "msg_id=99\n").unwrap();
+        assert!(wt.join("LEAKED_OVERLAY_FILE.txt").exists());
+        assert!(marker.exists());
+
+        // Calling startup recovery (`recover_interrupted_room_messages`) must auto-clean the slot!
+        let _ = h.engine.storage().recover_interrupted_room_messages().unwrap();
+        assert!(
+            !wt.join("LEAKED_OVERLAY_FILE.txt").exists(),
+            "RO overlay crash recovery must clean leftover overlay files"
+        );
+        assert!(
+            !marker.exists(),
+            "RO overlay crash recovery must remove marker after cleaning"
+        );
+        h.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn run_serial_arbiter_stop_loss_skips_cancelled_leg2_and_preserves_uncancelled_leg3() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    let tmp = TempDir::new().unwrap();
+
+    // Case 1: 2-leg SequentialDev `[Claude, Codex]` with arbiter_managed; Claude emits explicit
+    // blocker and `decide_stop_loss` returns `cancel_vendors: ["codex"]` -> Codex MUST stay
+    // `Cancelled` and NEVER execute!
+    {
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+        let xc = codex_calls.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(ok_turn(
+                Vendor::Claude,
+                "sid_ser_sl2_c",
+                "Blocked pending schema decision; cannot proceed until you confirm option A or B.",
+            ))
+        });
+        let codex_fn: ScriptFn = Arc::new(move |_req, _| {
+            xc.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Codex, "sid_ser_sl2_x", "codex must not run"))
+        });
+        let ws = tmp.path().join("ws_sl2");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = make_harness(
+            &tmp.path().join("h_sl2"),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+            },
+            &[],
+            claude_fn,
+            codex_fn,
+            noop_fn(),
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("stop-loss") {
+                    Ok(r#"{"cancel_vendors":["codex"],"reason":"Leg 1 blocked pending user decision"}"#.to_string())
+                } else if sys.contains("handoff") {
+                    Ok(r#"{"decision":"done","reason":"done"}"#.to_string())
+                } else {
+                    Ok(r#"{"action":"sequential_dev","targets":["claude","codex"],"allow_write":true,"inflight_actions":{},"focus_notes":{},"reason":"serial"}"#.to_string())
+                }
+            }),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial StopLoss 2-Leg".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Codex],
+                auto_chat_enabled: true,
+                collab_mode: Some(RoomCollabMode::Auto),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        send_and_wait(&h.engine, &rid, "Sequential schema migration").await;
+        assert_eq!(
+            codex_calls.load(Ordering::SeqCst),
+            0,
+            "Stop-loss cancelled Leg 2 (Codex) MUST NOT execute"
+        );
+        let d = h.engine.get_room_detail(&rid, 20, None).unwrap();
+        let codex_m = d
+            .messages
+            .iter()
+            .find(|m| m.sender == RoomSender::Vendor(Vendor::Codex))
+            .expect("Codex message present");
+        assert_eq!(
+            codex_m.status,
+            RoomMessageStatus::Cancelled,
+            "Stop-loss cancelled Leg 2 must remain Cancelled, not flipped back to Done"
+        );
+        h.engine.shutdown().await;
+    }
+
+    // Case 2: 3-leg SequentialDev `[Claude, Codex, Agy]` where `decide_stop_loss` cancels ONLY
+    // Leg 2 (`codex`) while keeping Leg 3 (`agy`) -> Codex MUST NOT run (`Cancelled`), Agy MUST run (`Done`).
+    {
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+        let xc = codex_calls.clone();
+        let ac = agy_calls.clone();
+        let claude_fn: ScriptFn = Arc::new(|_req, _| {
+            Ok(ok_turn(
+                Vendor::Claude,
+                "sid_ser_sl3_c",
+                "Blocked pending frontend key; cannot proceed on Codex UI leg, but Agy docs still valid.",
+            ))
+        });
+        let codex_fn: ScriptFn = Arc::new(move |_req, _| {
+            xc.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Codex, "sid_ser_sl3_x", "codex must not run"))
+        });
+        let agy_fn: ScriptFn = Arc::new(move |_req, _| {
+            ac.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_turn(Vendor::Agy, "sid_ser_sl3_a", "Agy Leg 3 ran cleanly"))
+        });
+        let ws = tmp.path().join("ws_sl3");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = make_harness(
+            &tmp.path().join("h_sl3"),
+            |cfg| {
+                cfg.arbiter.mode = ArbiterMode::Cli;
+                cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+            },
+            &[],
+            claude_fn,
+            codex_fn,
+            agy_fn,
+        );
+        h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |sys, _| {
+                if sys.contains("stop-loss") {
+                    Ok(r#"{"cancel_vendors":["codex"],"reason":"cancel codex leg only; keep agy"}"#.to_string())
+                } else if sys.contains("handoff") {
+                    Ok(r#"{"decision":"done","reason":"done"}"#.to_string())
+                } else {
+                    Ok(r#"{"action":"sequential_dev","targets":["claude","codex","agy"],"allow_write":true,"inflight_actions":{},"focus_notes":{},"reason":"3-leg serial"}"#.to_string())
+                }
+            }),
+        })));
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Serial StopLoss 3-Leg".to_string(),
+                repo_path: ws.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Codex, Vendor::Agy],
+                auto_chat_enabled: true,
+                collab_mode: Some(RoomCollabMode::Auto),
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        send_and_wait(&h.engine, &rid, "3-leg sequential work").await;
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 0, "Cancelled Leg 2 must not execute");
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 1, "Uncancelled Leg 3 must still execute");
+        let d = h.engine.get_room_detail(&rid, 20, None).unwrap();
+        let codex_m = d.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Codex)).unwrap();
+        let agy_m = d.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Agy)).unwrap();
+        assert_eq!(codex_m.status, RoomMessageStatus::Cancelled);
+        assert_eq!(agy_m.status, RoomMessageStatus::Done);
         h.engine.shutdown().await;
     }
 }

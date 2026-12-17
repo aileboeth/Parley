@@ -54,13 +54,14 @@ process.stdin.on('end', () => {
     const rl = payload.rate_limits || payload.rateLimits;
     const costObj = payload.cost && typeof payload.cost === 'object' ? payload.cost : null;
     const sid = String(payload.session_id || payload.sessionId || '').trim();
+    const instId = String(process.env.PARLEY_CLAUDE_PTY_INSTANCE_ID || '').trim();
     const parseCost = (v) => {
       if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
       const n = Number(v);
       if (!Number.isFinite(n) || n < 0) return null;
       return Math.round(n * 1e6) / 1e6;
     };
-    const inCost = sid
+    const inCost = (sid || instId)
       ? parseCost(
           costObj && costObj.total_cost_usd != null ? costObj.total_cost_usd
             : costObj && costObj.totalCostUSD != null ? costObj.totalCostUSD
@@ -279,6 +280,37 @@ process.stdin.on('end', () => {
       }
     }
 
+    const instanceCosts = {};
+    if (existing.instance_costs && typeof existing.instance_costs === 'object' && !Array.isArray(existing.instance_costs)) {
+      for (const [k, v] of Object.entries(existing.instance_costs)) {
+        const c = parseCost(v);
+        if (k && c !== null) instanceCosts[k] = c;
+      }
+    }
+    if (inCost !== null && instId) {
+      const prevInst = instanceCosts[instId];
+      if (prevInst === undefined || inCost > prevInst + 1e-9) {
+        delete instanceCosts[instId];
+        instanceCosts[instId] = inCost;
+        costChanged = true;
+      } else {
+        delete instanceCosts[instId];
+        instanceCosts[instId] = prevInst;
+      }
+      const ikeys = Object.keys(instanceCosts);
+      let iexcess = ikeys.length - 32;
+      if (iexcess > 0) {
+        for (const k of ikeys) {
+          if (iexcess <= 0) break;
+          if (k !== instId) {
+            delete instanceCosts[k];
+            iexcess -= 1;
+            costChanged = true;
+          }
+        }
+      }
+    }
+
     if (hadExisting && !fiveRes.changed && !sevenRes.changed && !costChanged) {
       process.exit(0);
     }
@@ -298,6 +330,7 @@ process.stdin.on('end', () => {
     if (fiveRes.win) out.five_hour = fiveRes.win;
     if (sevenRes.win) out.seven_day = sevenRes.win;
     if (Object.keys(sessionCosts).length > 0) out.session_costs = sessionCosts;
+    if (Object.keys(instanceCosts).length > 0) out.instance_costs = instanceCosts;
 
     const dir = path.dirname(cachePath);
     fs.mkdirSync(dir, { recursive: true });
@@ -411,6 +444,7 @@ def main():
         return
     rl = payload.get("rate_limits") or payload.get("rateLimits")
     sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+    inst_id = str(os.environ.get("PARLEY_CLAUDE_PTY_INSTANCE_ID") or "").strip()
     def parse_cost(v):
         if v is None or v == "" or isinstance(v, bool):
             return None
@@ -429,7 +463,7 @@ def main():
         raw_cost = payload.get("total_cost_usd")
     if raw_cost is None:
         raw_cost = payload.get("totalCostUSD")
-    in_cost = parse_cost(raw_cost) if sid else None
+    in_cost = parse_cost(raw_cost) if (sid or inst_id) else None
     if not isinstance(rl, dict) and in_cost is None:
         return
     in_five = parse_window(rl.get("five_hour") or rl.get("fiveHour")) if isinstance(rl, dict) else None
@@ -574,6 +608,31 @@ def main():
                     excess -= 1
                     cost_changed = True
 
+    instance_costs = {}
+    if isinstance(existing.get("instance_costs"), dict):
+        for k, v in existing["instance_costs"].items():
+            c = parse_cost(v)
+            if k and c is not None:
+                instance_costs[str(k)] = c
+    if in_cost is not None and inst_id:
+        prev_inst = instance_costs.get(inst_id)
+        if prev_inst is None or in_cost > prev_inst + 1e-9:
+            instance_costs.pop(inst_id, None)
+            instance_costs[inst_id] = in_cost
+            cost_changed = True
+        else:
+            instance_costs.pop(inst_id, None)
+            instance_costs[inst_id] = prev_inst
+        iexcess = len(instance_costs) - 32
+        if iexcess > 0:
+            for k in list(instance_costs.keys()):
+                if iexcess <= 0:
+                    break
+                if k != inst_id:
+                    instance_costs.pop(k, None)
+                    iexcess -= 1
+                    cost_changed = True
+
     if had_existing and not fh_changed and not sd_changed and not cost_changed:
         return
 
@@ -595,6 +654,8 @@ def main():
         out["seven_day"] = seven_day
     if session_costs:
         out["session_costs"] = session_costs
+    if instance_costs:
+        out["instance_costs"] = instance_costs
 
     parent = os.path.dirname(cache_path)
     os.makedirs(parent, exist_ok=True)
@@ -661,12 +722,13 @@ try {
   if ($null -eq $rl) { $rl = Get-Prop $payload 'rateLimits' }
   $sid = ([string](Get-Prop $payload 'session_id')).Trim()
   if ([string]::IsNullOrEmpty($sid)) { $sid = ([string](Get-Prop $payload 'sessionId')).Trim() }
+  $instId = ([string]$env:PARLEY_CLAUDE_PTY_INSTANCE_ID).Trim()
   $costObj = Get-Prop $payload 'cost'
   $rawCost = Get-Prop $costObj 'total_cost_usd'
   if ($null -eq $rawCost) { $rawCost = Get-Prop $costObj 'totalCostUSD' }
   if ($null -eq $rawCost) { $rawCost = Get-Prop $payload 'total_cost_usd' }
   if ($null -eq $rawCost) { $rawCost = Get-Prop $payload 'totalCostUSD' }
-  $inCost = if (-not [string]::IsNullOrEmpty($sid)) { Parse-Cost $rawCost } else { $null }
+  $inCost = if ((-not [string]::IsNullOrEmpty($sid)) -or (-not [string]::IsNullOrEmpty($instId))) { Parse-Cost $rawCost } else { $null }
   if ($null -eq $rl -and $null -eq $inCost) { exit 0 }
 
   function Norm-Resets($val) {
@@ -898,6 +960,40 @@ try {
     }
   }
 
+  $instanceCosts = [ordered]@{}
+  $exInstCosts = Get-Prop $existing 'instance_costs'
+  if ($exInstCosts -is [System.Management.Automation.PSCustomObject]) {
+    foreach ($p in $exInstCosts.PSObject.Properties) {
+      $c = Parse-Cost $p.Value
+      if (-not [string]::IsNullOrEmpty($p.Name) -and $null -ne $c) {
+        $instanceCosts[$p.Name] = $c
+      }
+    }
+  }
+  if ($null -ne $inCost -and -not [string]::IsNullOrEmpty($instId)) {
+    if (-not $instanceCosts.Contains($instId) -or $inCost -gt ([double]$instanceCosts[$instId] + 1e-9)) {
+      if ($instanceCosts.Contains($instId)) { $instanceCosts.Remove($instId) }
+      $instanceCosts[$instId] = $inCost
+      $costChanged = $true
+    } else {
+      $prevInst = $instanceCosts[$instId]
+      $instanceCosts.Remove($instId)
+      $instanceCosts[$instId] = $prevInst
+    }
+    while ($instanceCosts.Count -gt 32) {
+      $removed = $false
+      foreach ($k in @($instanceCosts.Keys)) {
+        if ($k -ne $instId) {
+          $instanceCosts.Remove($k)
+          $costChanged = $true
+          $removed = $true
+          break
+        }
+      }
+      if (-not $removed) { break }
+    }
+  }
+
   if ($hadExisting -and -not $fiveRes.changed -and -not $sevenRes.changed -and -not $costChanged) { exit 0 }
 
   $fiveHour = $fiveRes.win
@@ -925,6 +1021,7 @@ try {
   if ($null -ne $fiveHour) { $out['five_hour'] = $fiveHour }
   if ($null -ne $sevenDay) { $out['seven_day'] = $sevenDay }
   if ($sessionCosts.Count -gt 0) { $out['session_costs'] = $sessionCosts }
+  if ($instanceCosts.Count -gt 0) { $out['instance_costs'] = $instanceCosts }
 
   $parent = Split-Path -Parent $cachePath
   if (-not [string]::IsNullOrEmpty($parent)) {
