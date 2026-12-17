@@ -2114,6 +2114,26 @@ impl Workbench {
                 }
                 return;
             }
+            "room.message.status" => {
+                let (Some(id), true) = (msg_id, here) else { return };
+                let status = p.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "streaming" {
+                    if let Some(rv) = self.room.as_mut() {
+                        if let Some(ix) = rv.index_of(id) {
+                            let m = &mut rv.msgs[ix];
+                            if m.rec.status == RoomMessageStatus::Queued {
+                                m.rec.status = RoomMessageStatus::Streaming;
+                                m.rec.steps.retain(|s| !chat::is_waiting_queue_step(s));
+                                self.streaming_started_at.entry(id).or_insert_with(Instant::now);
+                                rv.remeasure(ix);
+                            }
+                        }
+                    }
+                    if self.terminal_open {
+                        self.sync_claude_pty_previews(cx);
+                    }
+                }
+            }
             "room.message.step" => {
                 let (Some(id), true) = (msg_id, here) else { return };
                 let Some(step) = p.get("step").cloned().and_then(|s| serde_json::from_value::<RoomStepRecord>(s).ok()) else { return };

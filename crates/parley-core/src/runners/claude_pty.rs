@@ -102,7 +102,9 @@ const JSONL_POLL_INTERVAL_MS: u64 = 120;
 const PROMPT_CR_DELAY_MS: u64 = 120;
 const BRACKETED_PASTE_SINGLE_LINE_CR_DELAY_MS: u64 = 200;
 const BRACKETED_PASTE_PREFIX_PAUSE_MS: u64 = 60;
-const BRACKETED_PASTE_MULTILINE_CR_DELAY_MS: u64 = 280;
+const BRACKETED_PASTE_MULTILINE_CR_DELAY_MS: u64 = 450;
+const PTY_SUBMIT_VERIFY_INTERVAL_MS: u64 = 2_500;
+const PTY_SUBMIT_MAX_CR_RETRIES: u8 = 3;
 const PRE_INPUT_READY_WAIT_MS: u64 = 2_000;
 const PRE_INPUT_READY_POLL_MS: u64 = 100;
 const TURN_DURATION_STOP_WAIT_MS: u64 = 1_500;
@@ -2087,6 +2089,56 @@ pub fn detect_blocking_pty_dialog(screen_lines: &[String]) -> Option<(String, Se
     None
 }
 
+/// Returns `true` when the live `vt100` screen shows a prompt still sitting unsubmitted in
+/// Claude Code's bottom input box (e.g. Windows ConPTY Ink TUI swallowed `\r` right after a
+/// multiline `[Pasted text #1 +N lines]` paste while displaying `bypass permissions on` and
+/// zero `esc to interrupt` active indicator).
+pub fn detect_unsubmitted_pty_prompt(screen_lines: &[String]) -> bool {
+    let bottom = bottom_non_empty_rows(screen_lines, 10);
+    if bottom.is_empty() {
+        return false;
+    }
+    // If Claude is actively running a turn, never treat the screen as unsubmitted.
+    if bottom.iter().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("esc to interrupt") || low.contains("ctrl+c to interrupt")
+    }) {
+        return false;
+    }
+    let has_status_bar = has_active_pty_status_bar(&bottom);
+    let len = bottom.len();
+    for (idx, line) in bottom.iter().enumerate() {
+        let trimmed = line.trim();
+        let Some(after_glyph) = trimmed
+            .strip_prefix('❯')
+            .or_else(|| trimmed.strip_prefix('>'))
+        else {
+            continue;
+        };
+        let rest = after_glyph.trim_start_matches([' ', '\u{a0}']).trim();
+        if rest.is_empty()
+            || is_claude_prompt_placeholder(rest)
+            || is_confirmation_menu_choice(rest)
+            || rest.starts_with("1.")
+            || rest.starts_with("2.")
+            || rest.starts_with("3.")
+        {
+            continue;
+        }
+        let is_parley_paste_or_directive = rest.contains("[Pasted text #")
+            || rest.starts_with("Follow the user's request")
+            || rest.starts_with("Read the prompt");
+        let in_live_input_box = has_status_bar
+            && (idx + 4 >= len
+                || (idx > 0 && is_box_separator_line(bottom[idx - 1]))
+                || (idx + 1 < len && is_box_separator_line(bottom[idx + 1])));
+        if is_parley_paste_or_directive || in_live_input_box {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when the `vt100` screen indicates Claude Code's interactive prompt is ready.
 /// Callers must check [`detect_blocking_pty_dialog`] FIRST because confirmation menus also render `❯` / `>`.
 ///
@@ -2369,6 +2421,10 @@ pub(crate) struct JsonlTurnAccumulator {
     pub quota: Option<QuotaObservation>,
     pub rate_limit_hint: Option<String>,
     pub api_error_code: String,
+    /// True once any `user` record has landed in `.jsonl` for this turn (confirms the PTY
+    /// accepted `\r` submission; kept strictly separate from `saw_turn_activity` so late Turn N
+    /// Stop hooks still cannot prematurely finish Turn N+1).
+    pub saw_user_echo: bool,
     /// Per-turn activity fence: true ONLY once a non-sidechain real `assistant` step
     /// (content/thinking/usage/synthetic notice) or `fatal_error` has been observed for this turn.
     /// Deliberately NEVER set by echoed `user` prompt records so a late `Stop` hook from Turn N
@@ -2813,9 +2869,10 @@ impl JsonlTurnAccumulator {
                 }
             }
             Some("user") => {
-                // Never flip `saw_turn_activity` on echoed `user` prompt records: a slow Stop
-                // hook from Turn N can arrive right after Turn N+1's `user` line is written and
-                // before Turn N+1's first `assistant` step.
+                // Record that Claude persisted the submitted user prompt (disarms the post-submit
+                // retry-`\r` watchdog), while deliberately NEVER flipping `saw_turn_activity`: a
+                // slow Stop hook from Turn N can arrive right after Turn N+1's `user` line lands.
+                self.saw_user_echo = true;
                 self.flush_pending(&mut emit);
                 let has_tool_result = obj
                     .get("message")
@@ -4329,6 +4386,8 @@ impl ClaudePtyPool {
 
             let mut acc = JsonlTurnAccumulator::default();
             let mut last_activity = Instant::now();
+            let mut last_submit_check = Instant::now();
+            let mut submit_cr_retries: u8 = 0;
             let mut session_evicted = false;
 
             enum LoopExit {
@@ -4337,6 +4396,8 @@ impl ClaudePtyPool {
                 Cancelled,
                 TimedOut { idle: bool },
                 ChildExited,
+                BlockedDialog(String, SessionErrorKind),
+                StuckUnsubmitted,
             }
 
             let exit_reason = loop {
@@ -4527,6 +4588,36 @@ impl ClaudePtyPool {
                     break LoopExit::ChildExited;
                 }
 
+                // Post-submit verification watchdog: on Windows ConPTY, Ink TUI can occasionally
+                // drop `\r` right after a multi-line `[Pasted text #1 +N lines]` paste on a warm
+                // PTY, leaving the prompt sitting unsubmitted at `>`. While zero `.jsonl` user/
+                // assistant records have landed, check the live screen every 2.5s:
+                // 1) abort immediately if a blocking modal popped up;
+                // 2) re-send `\r` up to 3 times if the unsubmitted prompt is still in the box;
+                // 3) evict and cleanly relaunch once (or fail fast) instead of hanging until idle timeout.
+                if !acc.saw_user_echo
+                    && !acc.saw_turn_activity
+                    && acc.fatal_error.is_none()
+                    && last_submit_check.elapsed()
+                        >= Duration::from_millis(PTY_SUBMIT_VERIFY_INTERVAL_MS)
+                {
+                    let screen = session.screen_lines();
+                    if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen) {
+                        break LoopExit::BlockedDialog(dialog_err, kind);
+                    }
+                    if detect_unsubmitted_pty_prompt(&screen) {
+                        if submit_cr_retries < PTY_SUBMIT_MAX_CR_RETRIES {
+                            let _ = session.write_bytes(b"\r");
+                            submit_cr_retries += 1;
+                            last_submit_check = Instant::now();
+                        } else {
+                            break LoopExit::StuckUnsubmitted;
+                        }
+                    } else {
+                        last_submit_check = Instant::now();
+                    }
+                }
+
                 // Hard & idle timeout checks.
                 if let Some(limit) = hard_limit {
                     if turn_started.elapsed() >= limit {
@@ -4579,6 +4670,32 @@ impl ClaudePtyPool {
 
                 thread::sleep(Duration::from_millis(JSONL_POLL_INTERVAL_MS));
             };
+
+            if matches!(exit_reason, LoopExit::StuckUnsubmitted) {
+                drop(_mode_guard);
+                drop(_turn_serial);
+                self.inner.remove_session_if_same(&session_id, &session);
+                session.force_terminate();
+                drop(active_guard);
+                if from_existing_pool && !relaunch_attempted {
+                    relaunch_attempted = true;
+                    continue;
+                }
+                return Ok(TurnResult {
+                    ok: false,
+                    exit_code: 1,
+                    session_id: if is_resume_req {
+                        session_id
+                    } else {
+                        String::new()
+                    },
+                    error: "Claude Code interactive prompt remained unsubmitted after Enter retries."
+                        .to_string(),
+                    session_error_kind: Some(SessionErrorKind::Other),
+                    duration_sec: rounded_duration(turn_started),
+                    ..Default::default()
+                });
+            }
 
             // Flush any trailing `stop_reason: null` assistant text rows that ended without a
             // same-`msg_id` `tool_use` or explicit `stop_reason`.
@@ -4660,6 +4777,16 @@ impl ClaudePtyPool {
                     );
                     session_error_kind = Some(SessionErrorKind::Other);
                 }
+                LoopExit::BlockedDialog(ref dialog_err, ref kind) => {
+                    self.inner.remove_session_if_same(&session_id, &session);
+                    session.force_terminate();
+                    session_evicted = true;
+                    ok = false;
+                    exit_code = 1;
+                    error = dialog_err.clone();
+                    session_error_kind = Some(kind.clone());
+                }
+                LoopExit::StuckUnsubmitted => unreachable!("handled above before result assembly"),
                 LoopExit::ChildExited => {
                     ok = false;
                     exit_code = session.exit_code().unwrap_or(-1);
@@ -6743,5 +6870,50 @@ mod tests {
         let (gmsg, _) = detect_blocking_pty_dialog(&generic_screen).expect("should detect generic modal");
         assert!(gmsg.contains("unexpected modal/menu dialog"), "got: {gmsg}");
         assert!(gmsg.contains("Continue anyway"), "should include snippet for diagnostics: {gmsg}");
+    }
+
+    #[test]
+    fn detect_unsubmitted_pty_prompt_catches_stuck_paste_and_ignores_busy_or_placeholder() {
+        // Exact live screenshot repro: warm PTY with pasted multiline block sitting unsubmitted at `>`.
+        let stuck_paste = vec![
+            "* Churned for 10m 49s · done 9:47 AM".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "> Follow the user's request and instructions in the conversation pasted below: [Pasted text #1 +25 lines]".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ];
+        assert!(detect_unsubmitted_pty_prompt(&stuck_paste));
+
+        // Single-line unsubmitted prompt right above the live idle status bar.
+        let stuck_single = vec![
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "❯ rebuild dist jar now".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ? for shortcuts".to_string(),
+        ];
+        assert!(detect_unsubmitted_pty_prompt(&stuck_single));
+
+        // Idle placeholder must NOT trigger retry Enter.
+        let idle_placeholder = vec![
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "> Try \"create a util logging.py that…\"".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ];
+        assert!(!detect_unsubmitted_pty_prompt(&idle_placeholder));
+
+        // Actively running screen with `esc to interrupt` must NEVER trigger retry Enter.
+        let busy_working = vec![
+            "> Follow the user's request and instructions in the conversation pasted below: [Pasted text #1 +25 lines]".to_string(),
+            "✳ Thinking… (esc to interrupt)".to_string(),
+        ];
+        assert!(!detect_unsubmitted_pty_prompt(&busy_working));
+
+        // Plain history blockquote with no status bar and no Parley paste marker must NOT trigger.
+        let history_quote = vec![
+            "> Note: earlier markdown blockquote".to_string(),
+            "Some prose".to_string(),
+        ];
+        assert!(!detect_unsubmitted_pty_prompt(&history_quote));
     }
 }

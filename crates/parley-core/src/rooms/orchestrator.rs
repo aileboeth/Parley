@@ -8055,6 +8055,58 @@ impl ParleyEngine {
                             let effective_ceiling = batch_max_msg_id
                                 .max(latest_batch_msg_id)
                                 .max(self.latest_done_room_msg_id(&room_id));
+                            let names = batch_targets
+                                .iter()
+                                .map(|v| v.display_name())
+                                .collect::<Vec<_>>()
+                                .join(if is_parallel_dev { ", " } else { " → " });
+                            let prefix = if is_parallel_dev {
+                                format!("裁判转入并行开发（{names}）")
+                            } else {
+                                format!("裁判转入顺序接力开发（{names}）")
+                            };
+                            let summary = if decision.reason.is_empty() {
+                                prefix
+                            } else {
+                                format!("{prefix} — {}", decision.reason)
+                            };
+                            let focus_notes_json: serde_json::Map<String, serde_json::Value> =
+                                decision
+                                    .focus_notes
+                                    .iter()
+                                    .map(|(v, n)| (v.as_str().to_string(), json!(n)))
+                                    .collect();
+                            let target_strs: Vec<&str> =
+                                batch_targets.iter().map(|v| v.as_str()).collect();
+                            if ctrl.generation.load(Ordering::SeqCst) != my_generation
+                                || ctrl.is_deleting()
+                            {
+                                emit_handoff_cancelled("cancelled");
+                                break;
+                            }
+                            // Emit the arbiter handoff capsule BEFORE inserting the next-round
+                            // vendor placeholders so the capsule stays above the replies in timeline order.
+                            self.emit_arbiter_decision(
+                                &room_id,
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "handoff",
+                                    "active": false,
+                                    "summary": summary,
+                                    "reason": decision.reason,
+                                    "used_fallback": meta.used_fallback,
+                                    "backend_label": meta.backend_label,
+                                    "latency_ms": meta.latency_ms,
+                                    "decision": decision.decision.as_str(),
+                                    "next_vendor": batch_targets[0].as_str(),
+                                    "next_vendors": target_strs,
+                                    "allow_write": true,
+                                    "focus_note": decision.focus_note,
+                                    "focus_notes": focus_notes_json,
+                                    "round": next_round,
+                                }),
+                                Some(("handoff", summary.clone())),
+                            );
                             let mut batch_pairs: Vec<(Vendor, i64)> = Vec::new();
                             let mut aborted_mid_insert = false;
                             for &v in &batch_targets {
@@ -8128,30 +8180,6 @@ impl ParleyEngine {
                             } else {
                                 RoomCollabMode::SequentialDev
                             });
-
-                            let names = batch_targets
-                                .iter()
-                                .map(|v| v.display_name())
-                                .collect::<Vec<_>>()
-                                .join(if is_parallel_dev { ", " } else { " → " });
-                            let prefix = if is_parallel_dev {
-                                format!("裁判转入并行开发（{names}）")
-                            } else {
-                                format!("裁判转入顺序接力开发（{names}）")
-                            };
-                            let summary = if decision.reason.is_empty() {
-                                prefix
-                            } else {
-                                format!("{prefix} — {}", decision.reason)
-                            };
-                            let focus_notes_json: serde_json::Map<String, serde_json::Value> =
-                                decision
-                                    .focus_notes
-                                    .iter()
-                                    .map(|(v, n)| (v.as_str().to_string(), json!(n)))
-                                    .collect();
-                            let target_strs: Vec<&str> =
-                                batch_targets.iter().map(|v| v.as_str()).collect();
                             ctrl.auto_chat_round.store(round, Ordering::SeqCst);
                             if ctrl.generation.load(Ordering::SeqCst) != my_generation
                                 || ctrl.is_deleting()
@@ -8166,27 +8194,6 @@ impl ParleyEngine {
                                 emit_handoff_cancelled("cancelled");
                                 break;
                             }
-                            self.emit_arbiter_decision(
-                                &room_id,
-                                json!({
-                                    "room_id": room_id,
-                                    "phase": "handoff",
-                                    "active": false,
-                                    "summary": summary,
-                                    "reason": decision.reason,
-                                    "used_fallback": meta.used_fallback,
-                                    "backend_label": meta.backend_label,
-                                    "latency_ms": meta.latency_ms,
-                                    "decision": decision.decision.as_str(),
-                                    "next_vendor": batch_targets[0].as_str(),
-                                    "next_vendors": target_strs,
-                                    "allow_write": true,
-                                    "focus_note": decision.focus_note,
-                                    "focus_notes": focus_notes_json,
-                                    "round": round,
-                                }),
-                                Some(("handoff", summary.clone())),
-                            );
                             self.inner.events.emit(
                                 "room.auto_chat.state",
                                 json!({
@@ -8374,12 +8381,53 @@ impl ParleyEngine {
                             let effective_ceiling = batch_max_msg_id
                                 .max(reply_to_id)
                                 .max(self.latest_done_room_msg_id(&room_id));
+                            let summary = if upgraded_to_write {
+                                if decision.reason.is_empty() {
+                                    format!("裁判转入可写开发：交由 {}", next_vendor.display_name())
+                                } else {
+                                    format!(
+                                        "裁判转入可写开发：交由 {} — {}",
+                                        next_vendor.display_name(),
+                                        decision.reason
+                                    )
+                                }
+                            } else if decision.reason.is_empty() {
+                                format!("裁判交接：转交 {}", next_vendor.display_name())
+                            } else {
+                                format!(
+                                    "裁判交接：转交 {} — {}",
+                                    next_vendor.display_name(),
+                                    decision.reason
+                                )
+                            };
                             if ctrl.generation.load(Ordering::SeqCst) != my_generation
                                 || ctrl.is_deleting()
                             {
                                 emit_handoff_cancelled("cancelled");
                                 break;
                             }
+                            // Emit the handoff system capsule BEFORE inserting the next vendor's
+                            // placeholder so the timeline shows the capsule above the reply card.
+                            self.emit_arbiter_decision(
+                                &room_id,
+                                json!({
+                                    "room_id": room_id,
+                                    "phase": "handoff",
+                                    "active": false,
+                                    "summary": summary,
+                                    "reason": decision.reason,
+                                    "used_fallback": meta.used_fallback,
+                                    "backend_label": meta.backend_label,
+                                    "latency_ms": meta.latency_ms,
+                                    "decision": "handoff",
+                                    "next_vendor": next_vendor.as_str(),
+                                    "next_vendors": [next_vendor.as_str()],
+                                    "allow_write": auto_mode == RoomTurnMode::Write,
+                                    "focus_note": decision.focus_note,
+                                    "round": next_round,
+                                }),
+                                Some(("handoff", summary.clone())),
+                            );
                             let Ok(placeholder) =
                                 self.inner.storage.insert_room_message(&NewRoomMessage {
                                     room_id: room_id.clone(),
@@ -8430,26 +8478,6 @@ impl ParleyEngine {
                                 current_mode = RoomTurnMode::Write;
                                 current_collab = Some(RoomCollabMode::SequentialDev);
                             }
-
-                            let summary = if upgraded_to_write {
-                                if decision.reason.is_empty() {
-                                    format!("裁判转入可写开发：交由 {}", next_vendor.display_name())
-                                } else {
-                                    format!(
-                                        "裁判转入可写开发：交由 {} — {}",
-                                        next_vendor.display_name(),
-                                        decision.reason
-                                    )
-                                }
-                            } else if decision.reason.is_empty() {
-                                format!("裁判交接：转交 {}", next_vendor.display_name())
-                            } else {
-                                format!(
-                                    "裁判交接：转交 {} — {}",
-                                    next_vendor.display_name(),
-                                    decision.reason
-                                )
-                            };
                             ctrl.auto_chat_round.store(round, Ordering::SeqCst);
                             if ctrl.generation.load(Ordering::SeqCst) != my_generation
                                 || ctrl.is_deleting()
@@ -8468,26 +8496,6 @@ impl ParleyEngine {
                                 emit_handoff_cancelled("cancelled");
                                 break;
                             }
-                            self.emit_arbiter_decision(
-                                &room_id,
-                                json!({
-                                    "room_id": room_id,
-                                    "phase": "handoff",
-                                    "active": false,
-                                    "summary": summary,
-                                    "reason": decision.reason,
-                                    "used_fallback": meta.used_fallback,
-                                    "backend_label": meta.backend_label,
-                                    "latency_ms": meta.latency_ms,
-                                    "decision": "handoff",
-                                    "next_vendor": next_vendor.as_str(),
-                                    "next_vendors": [next_vendor.as_str()],
-                                    "allow_write": auto_mode == RoomTurnMode::Write,
-                                    "focus_note": decision.focus_note,
-                                    "round": round,
-                                }),
-                                Some(("handoff", summary.clone())),
-                            );
                             self.inner.events.emit(
                                 "room.auto_chat.state",
                                 json!({
@@ -9381,6 +9389,16 @@ impl ParleyEngine {
         self.inner
             .storage
             .update_room_message_status(msg_id, RoomMessageStatus::Streaming)?;
+        self.inner.events.emit(
+            "room.message.status",
+            json!({
+                "room_id": room_id,
+                "msg_id": msg_id,
+                "vendor": vendor.as_str(),
+                "status": "streaming",
+            }),
+            room_id,
+        );
 
         let room_data_dir = cfg.room_data_dir(room_id);
         std::fs::create_dir_all(&room_data_dir)?;
