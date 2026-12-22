@@ -1127,6 +1127,9 @@ pub struct Workbench {
     pub(crate) open_step_texts: HashSet<i64>,
     /// Collapsed/expanded tool groups `(msg_id, group_ix)` inside a message's process stream.
     pub(crate) open_tool_groups: HashSet<(i64, usize)>,
+    /// Running tool groups and steps the user folded away (by `motion::fold_key`). They are open
+    /// while they run and closed after, so folding one early must not count as opening it later.
+    pub(crate) folded_live: HashSet<u64>,
     pub(crate) expanded_tests: HashSet<i64>,
     pub(crate) expanded_forks: HashSet<i64>,
     pub(crate) expanded_user_msgs: HashSet<i64>,
@@ -1382,6 +1385,7 @@ impl Workbench {
             expanded_steps: HashSet::new(),
             open_step_texts: HashSet::new(),
             open_tool_groups: HashSet::new(),
+            folded_live: HashSet::new(),
             open_task_logs: HashSet::new(),
             whole_agent_lists: HashSet::new(),
             agent_panel: None,
@@ -2469,6 +2473,7 @@ impl Workbench {
         self.expanded_steps.clear();
         self.open_step_texts.clear();
         self.open_tool_groups.clear();
+        self.folded_live.clear();
         motion::clear_folds();
         self.expanded_tests.clear();
         self.expanded_forks.clear();

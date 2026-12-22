@@ -31,7 +31,7 @@ use super::room_modal::{
     model_button_label, resolve_member_model_effort, sanitize_effort_for_model,
     supported_efforts_for_model,
 };
-use super::selectable_text::{BlockKey, ChatSelectionHost, SelectableText};
+use super::selectable_text::{step_blocks, BlockKey, ChatSelectionHost, SelectableText, REPLY_BLOCKS};
 use super::settings::{default_login_cmd, SettingsTab};
 use super::terminal;
 use super::theme::{self, c};
@@ -2642,7 +2642,7 @@ impl Workbench {
         // Inner lines that must not wrap (the step in progress) are cut at this width, not the bubble.
         let bubble_max = ((self.chat_w - self.page_pad() * 2.).min(COL) - AVATAR - 12.).min(BUBBLE_W);
         let page_md_callbacks = md_callbacks.clone().on(markdown::Ground::Page);
-        let mut md_callbacks = md_callbacks.on(ground);
+        let mut md_callbacks = md_callbacks.on(ground).with_block_offset(REPLY_BLOCKS);
         if m.is_flowing() {
             md_callbacks.wet = vendor.map(|v| motion::Wet {
                 ages: std::rc::Rc::new(m.wet_ages()),
@@ -2771,7 +2771,7 @@ impl Workbench {
                             .child(SelectableText::new(
                                 BlockKey {
                                     msg_id: id,
-                                    block_ix: 1_000_000,
+                                    block_ix: REPLY_BLOCKS + 1_000_000,
                                 },
                                 StyledText::new(err_text.clone()),
                                 err_text.into(),
@@ -2916,7 +2916,7 @@ impl Workbench {
                     let full_ts = format::when(&s.ts);
                     let narr_cb = page_md_callbacks
                         .clone()
-                        .with_block_offset(3_000_000 + s.step_no.max(0) as usize * 1_000);
+                        .with_block_offset(step_blocks(s.step_no));
                     let text_col = div()
                         .flex_1()
                         .min_w(px(0.))
@@ -3022,7 +3022,7 @@ impl Workbench {
                                 .child(SelectableText::new(
                                     BlockKey {
                                         msg_id,
-                                        block_ix: 2_000_000 + s.step_no.max(0) as usize,
+                                        block_ix: step_blocks(s.step_no),
                                     },
                                     StyledText::new(full_ss.clone()),
                                     full_ss,
@@ -3058,8 +3058,12 @@ impl Workbench {
                         continue;
                     }
                     let key = (msg_id, group_ix);
-                    let toggled = self.open_tool_groups.contains(&key);
-                    let is_open = if is_live_group { !toggled } else { toggled };
+                    let grp_fold_key = motion::fold_key("group", msg_id, group_ix);
+                    let is_open = if is_live_group {
+                        !self.folded_live.contains(&grp_fold_key)
+                    } else {
+                        self.open_tool_groups.contains(&key)
+                    };
                     let (count_label, tools_summary) = summarize_tool_group(&steps, l);
                     let dur_label = duration_sec
                         .filter(|&d| d >= 1.0)
@@ -3104,8 +3108,8 @@ impl Workbench {
                             .cursor_pointer()
                             .child(motion::face(theme::p().R_CONTROL))
                             .on_click(cx.listener(move |wb, _, _, cx| {
-                                if !wb.open_tool_groups.remove(&key) {
-                                    wb.open_tool_groups.insert(key);
+                                if !wb.folded_live.remove(&grp_fold_key) {
+                                    wb.folded_live.insert(grp_fold_key);
                                 }
                                 cx.notify();
                             }))
@@ -3186,7 +3190,6 @@ impl Workbench {
                             })
                     };
 
-                    let grp_fold_key = motion::fold_key("group", msg_id, group_ix);
                     let grp_max_w = (max_w - 8.).max(1.);
                     let grp_child = motion::fold_active(grp_fold_key, is_open).then(|| {
                         self.step_rows_list(msg_id, &steps, is_live_group, grp_max_w, cx)
@@ -3301,13 +3304,14 @@ impl Workbench {
             let full = step_full_text(s);
             let openable = full.lines().count() > 1 || full.chars().count() > 30;
             let is_last_live = auto_open_last && row_ix + 1 == shown_len;
+            let step_id = s.id;
+            let step_fold_key = motion::fold_key("step", step_id, 0);
             let open = openable
                 && if is_last_live {
-                    !self.open_step_texts.contains(&s.id)
+                    !self.folded_live.contains(&step_fold_key)
                 } else {
-                    self.open_step_texts.contains(&s.id)
+                    self.open_step_texts.contains(&step_id)
                 };
-            let step_id = s.id;
             let mono = matches!(s.kind.as_str(), "command" | "tool");
             let is_tool_err = is_tool_error_detail(Some(s), detail_opt.as_deref());
             let icon_color = if s.kind == "skill" {
@@ -3330,7 +3334,11 @@ impl Workbench {
                             .rounded(px(theme::p().R_CONTROL))
                             .hover(|st| st.bg(c(theme::p().HOVER)))
                             .on_click(cx.listener(move |wb, _, _, cx| {
-                                if !wb.open_step_texts.remove(&step_id) {
+                                if is_last_live {
+                                    if !wb.folded_live.remove(&step_fold_key) {
+                                        wb.folded_live.insert(step_fold_key);
+                                    }
+                                } else if !wb.open_step_texts.remove(&step_id) {
                                     wb.open_step_texts.insert(step_id);
                                 }
                                 wb.remeasure_msg(msg_id);
@@ -3374,7 +3382,6 @@ impl Workbench {
                     }),
             );
             if openable {
-                let step_fold_key = motion::fold_key("step", step_id, 0);
                 let step_child = motion::fold_active(step_fold_key, open).then(|| {
                     let text = SharedString::from(full);
                     let scroll = super::components::own_scroll("step-full", step_id);
@@ -3402,7 +3409,7 @@ impl Workbench {
                                 .child(SelectableText::new(
                                     BlockKey {
                                         msg_id,
-                                        block_ix: 2_000_000 + s.step_no.max(0) as usize,
+                                        block_ix: step_blocks(s.step_no),
                                     },
                                     StyledText::new(text.clone()),
                                     text,
@@ -3425,8 +3432,7 @@ impl Workbench {
         col
     }
 
-    /// What a member did, one line per step. A step opens to its full text on click.
-    #[allow(dead_code)]
+    /// What a subagent did, one line per step. A step opens to its full text on click.
     pub(crate) fn step_list(&self, msg_id: i64, steps: &[RoomStepRecord], cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
         // Subagents have a list of their own.

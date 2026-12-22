@@ -3908,6 +3908,26 @@ fn narration_preview(text: &str, max_chars: usize) -> String {
     format!("{}…", &trimmed[..end])
 }
 
+/// Narration steps whose text the finished reply starts with. A draft becomes narration as soon as
+/// a tool runs, but only the end of the turn tells whether it was the answer after all.
+fn narration_repeated_in_reply(drafts: &[(i64, String)], reply: &str) -> Vec<i64> {
+    for first in 0..drafts.len() {
+        let mut rest = reply.trim_start();
+        let mut ids = Vec::new();
+        for (id, draft) in &drafts[first..] {
+            let Some(after) = rest.strip_prefix(draft.trim()) else {
+                break;
+            };
+            ids.push(*id);
+            rest = after.trim_start();
+        }
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    Vec::new()
+}
+
 /// True when a finished member message produced real, non-reverted repository changes.
 fn message_made_code_progress(m: &RoomMessageRecord) -> bool {
     m.status == RoomMessageStatus::Done
@@ -9891,7 +9911,7 @@ impl ParleyEngine {
                         && det_handoff_history[n - 2] == next_vendor;
                     // Catch sustained 2-vendor ping-pong (`A-B-A-B-...` across 5 full exchanges)
                     // while still allowing legitimate multi-turn collaborative chains up to 10 hops
-                    // (and capping all unlimited chains at `DETERMINISTIC_UNLIMITED_SOFT_CAP = 12`).
+                    // (and capping all unlimited chains at `DETERMINISTIC_UNLIMITED_SOFT_CAP`).
                     let is_ping_pong = n >= 10
                         && next_vendor != det_handoff_history[n - 1]
                         && (0..10).all(|k| {
@@ -11254,6 +11274,9 @@ impl ParleyEngine {
             let step_counter_cb = step_counter.clone();
             let active_thinking_cb = active_thinking.clone();
             let in_flight_steps_cb = in_flight_steps.clone();
+            // Streamed drafts that became narration: (step id, whole text).
+            let promoted_drafts: Arc<Mutex<Vec<(i64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let promoted_drafts_cb = promoted_drafts.clone();
             let agy_cp_tracker_cb = agy_cp_tracker.clone();
             let agy_checkpoints_cb = agy_checkpoints.clone();
             let subagents = Arc::new(Mutex::new(SubagentBoard::new(
@@ -11341,6 +11364,10 @@ impl ParleyEngine {
                                 "Narration",
                                 &narration,
                             ) {
+                                promoted_drafts_cb
+                                    .lock()
+                                    .expect("promoted_drafts lock")
+                                    .push((step.id, draft));
                                 events_cb.emit_ephemeral(
                                     "room.message.step",
                                     json!({
@@ -11585,15 +11612,17 @@ impl ParleyEngine {
                                 detail,
                             } => {
                                 flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
-                                if kind != "info" {
-                                    promote_streamed_to_narration();
-                                }
                                 let existing = step_progress_key.as_ref().and_then(|k| {
                                     in_flight_steps_cb
                                         .lock()
                                         .expect("in_flight_steps lock")
                                         .remove(k)
                                 });
+                                // A step that was already running only ends here; the text since
+                                // then is not about it.
+                                if kind != "info" && existing.is_none() {
+                                    promote_streamed_to_narration();
+                                }
                                 let step_opt = if let Some(prev) = existing {
                                     storage_cb
                                         .update_room_step(prev.id, &label, &detail)
@@ -11621,7 +11650,11 @@ impl ParleyEngine {
                             }
                             RoomStreamChunk::SessionId(_) => {}
                             RoomStreamChunk::Subagent { update, fallback } => {
-                                promote_streamed_to_narration();
+                                // Only the call that starts one follows a piece of narration; news
+                                // from a running subagent can arrive in the middle of the answer.
+                                if !update.prompt.is_empty() {
+                                    promote_streamed_to_narration();
+                                }
                                 let known = subagents_cb.lock().expect("subagent board").apply(update);
                                 let Some((kind, label, detail)) = fallback.filter(|_| !known) else {
                                     continue;
@@ -12140,6 +12173,7 @@ impl ParleyEngine {
                             saw_delta.store(false, Ordering::SeqCst);
                             streamed_buf.lock().expect("streamed_buf lock").clear();
                             in_flight_steps.lock().expect("in_flight_steps lock").clear();
+                            promoted_drafts.lock().expect("promoted_drafts lock").clear();
                             *agy_cp_tracker.lock().expect("agy_cp_tracker lock") =
                                 Default::default();
                             agy_checkpoints.lock().expect("agy_checkpoints lock").clear();
@@ -12174,6 +12208,7 @@ impl ParleyEngine {
                             saw_delta.store(false, Ordering::SeqCst);
                             streamed_buf.lock().expect("streamed_buf lock").clear();
                             in_flight_steps.lock().expect("in_flight_steps lock").clear();
+                            promoted_drafts.lock().expect("promoted_drafts lock").clear();
                             *agy_cp_tracker.lock().expect("agy_cp_tracker lock") =
                                 Default::default();
                             agy_checkpoints.lock().expect("agy_checkpoints lock").clear();
@@ -14308,6 +14343,12 @@ impl ParleyEngine {
             } else {
                 streamed_partial.trim().to_string()
             };
+            for step_id in narration_repeated_in_reply(
+                &promoted_drafts.lock().expect("promoted_drafts lock"),
+                &content_md,
+            ) {
+                let _ = self.inner.storage.delete_room_step(step_id);
+            }
 
             let status = if cancelled {
                 ctrl.mark_committing_terminal(msg_id);

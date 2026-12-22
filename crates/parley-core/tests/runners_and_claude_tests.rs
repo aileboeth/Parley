@@ -3232,3 +3232,84 @@ fn three_vendor_narration_and_agy_multiphase_clean_final_text() {
         .iter()
         .any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(_))));
 }
+
+fn agy_reply(cancelled: bool, rows: &[(i64, &str, &str, &str)], response: Option<&str>) -> String {
+    let mut stdout_lines: Vec<String> = rows
+        .iter()
+        .map(|(index, state, step_type, text)| {
+            let mut step = serde_json::json!({
+                "conversation_id": "c1", "step_index": index, "state": state, "step_type": step_type,
+            });
+            if *step_type == "agent_response" {
+                step["text_delta"] = serde_json::json!(text);
+            } else {
+                step["tool_name"] = serde_json::json!(text);
+            }
+            serde_json::json!({"event": "step_update", "step_update": step}).to_string()
+        })
+        .collect();
+    if let Some(response) = response {
+        stdout_lines.push(
+            serde_json::json!({"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": response}})
+                .to_string(),
+        );
+    }
+    let proc_res = ProcessResult {
+        exit_code: 0,
+        stdout_lines,
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled,
+        duration_sec: 1.0,
+    };
+    AgyRunner::parse_stream_json_with_observed(&proc_res, "").0.raw_text
+}
+
+#[test]
+fn agy_tool_row_inside_one_answer_does_not_cut_it() {
+    let rows = [
+        (4, "ACTIVE", "tool", "run_command"),
+        (5, "ACTIVE", "agent_response", "前半段，"),
+        (4, "DONE", "tool", "run_command"),
+        (5, "ACTIVE", "agent_response", "后半段。"),
+    ];
+    assert_eq!(agy_reply(false, &rows, Some("前半段，后半段。")), "前半段，后半段。");
+}
+
+#[test]
+fn agy_task_or_choice_block_before_a_tool_call_is_kept() {
+    let task = "交给后台：\n```parley-task\n{\"title\":\"t\",\"command\":\"python a.py\"}\n```\n";
+    let rows = [
+        (1, "DONE", "agent_response", task),
+        (2, "DONE", "tool", "update_steps"),
+        (3, "DONE", "agent_response", "等结果。"),
+    ];
+    let whole = format!("{task}等结果。");
+    let reply = agy_reply(false, &rows, Some(&whole));
+    assert!(parley_core::rooms::tasks::contains_task_block(&reply), "{reply}");
+}
+
+#[test]
+fn agy_answer_followed_by_a_tool_call_is_still_the_answer() {
+    let rows = [
+        (1, "DONE", "agent_response", "先看代码。\n"),
+        (2, "DONE", "tool", "read_file"),
+        (3, "DONE", "agent_response", "结论：没问题。\n"),
+        (4, "DONE", "tool", "update_steps"),
+    ];
+    assert_eq!(agy_reply(false, &rows, Some("先看代码。\n结论：没问题。\n")), "结论：没问题。");
+    // Stopped while the last tool was running: what it said last must not vanish.
+    assert_eq!(agy_reply(true, &rows, None), "结论：没问题。");
+    assert_eq!(agy_reply(true, &rows[..2], None), "先看代码。");
+}
+
+#[test]
+fn agy_result_that_is_not_the_streamed_text_wins() {
+    let rows = [
+        (1, "DONE", "agent_response", "先看代码。\n"),
+        (2, "DONE", "tool", "read_file"),
+        (3, "DONE", "agent_response", "整理结果。\n"),
+    ];
+    assert_eq!(agy_reply(false, &rows, Some("{\"approved\":true}")), "{\"approved\":true}");
+}

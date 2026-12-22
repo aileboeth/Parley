@@ -712,6 +712,7 @@ impl AgyRunner {
         let mut deltas: Vec<String> = Vec::new();
         let mut response_phases: Vec<String> = Vec::new();
         let mut current_phase = String::new();
+        let mut current_phase_step: Option<i64> = None;
         let mut saw_work_since_response = false;
         let mut per_step_usage: HashMap<String, (i64, i64, i64)> = HashMap::new();
         let mut anon_step_usage_seq: usize = 0;
@@ -755,10 +756,18 @@ impl AgyRunner {
                         if st.eq_ignore_ascii_case("agent_response") {
                             if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
                                 if !delta.is_empty() {
-                                    if saw_work_since_response && !current_phase.trim().is_empty() {
+                                    let step = su.get("step_index").and_then(Value::as_i64);
+                                    // A tool row in the middle of one answer (a background command
+                                    // that ends meanwhile) does not start a new one.
+                                    let same_answer = step.is_some() && step == current_phase_step;
+                                    if saw_work_since_response
+                                        && !same_answer
+                                        && !current_phase.trim().is_empty()
+                                    {
                                         response_phases.push(std::mem::take(&mut current_phase));
-                                        saw_work_since_response = false;
                                     }
+                                    saw_work_since_response = false;
+                                    current_phase_step = step;
                                     current_phase.push_str(delta);
                                     deltas.push(delta.to_string());
                                 }
@@ -894,19 +903,22 @@ impl AgyRunner {
             response_phases.push(current_phase);
         }
 
-        let raw_text = if response_phases.len() >= 2 && !saw_work_since_response {
-            // Multi-phase Antigravity turns emit mid-turn progress updates as separate
-            // `agent_response` steps before tool calls, and `result.response` concatenates all of
-            // them onto the final answer. Keep only the clean post-tool conclusion here; earlier
-            // updates were already persisted as timestamped `narration` steps.
-            response_phases
-                .last()
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
-        } else if proc_res.cancelled && saw_work_since_response && response_text.is_empty() {
-            // Cancelled while running a tool after an earlier progress update (already promoted to
-            // a narration step); avoid duplicating it into the cancelled reply bubble.
-            String::new()
+        // Multi-phase Antigravity turns emit mid-turn progress updates as separate
+        // `agent_response` steps before tool calls, and `result.response` concatenates all of
+        // them onto the final answer. Keep only what was said last; earlier updates were already
+        // persisted as timestamped `narration` steps. Two cases keep everything: a `response`
+        // that is not that concatenation (structured output), and an earlier update that hands
+        // Parley a task or a choice card, which are read from the reply only.
+        let conclusion = response_phases
+            .split_last()
+            .filter(|(_, earlier)| {
+                !earlier.is_empty() && !earlier.iter().any(|p| crate::rooms::prompt::ends_relay(p))
+            })
+            .map(|(last, _)| last.trim())
+            .filter(|last| response_text.is_empty() || response_text.trim_end().ends_with(last));
+
+        let raw_text = if let Some(conclusion) = conclusion {
+            conclusion.to_string()
         } else if !response_text.is_empty() {
             response_text.trim().to_string()
         } else {

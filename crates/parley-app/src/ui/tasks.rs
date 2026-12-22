@@ -11,7 +11,7 @@ use super::chat::{small_btn, small_solid};
 use super::components::{brand, glyph, icon, own_scroll, tip, OwnWheel, Tone};
 use super::format;
 use super::i18n::Lang;
-use super::selectable_text::{BlockKey, SelectableText};
+use super::selectable_text::{BlockKey, SelectableText, REPLY_BLOCKS};
 use super::theme::{self, c};
 use super::Workbench;
 
@@ -336,7 +336,7 @@ impl Workbench {
                     .line_height(px(18.))
                     .text_color(c(p.TEXT_2))
                     .child(SelectableText::new(
-                        BlockKey { msg_id: id, block_ix: 1_600_000 },
+                        BlockKey { msg_id: id, block_ix: REPLY_BLOCKS + 1_600_000 },
                         StyledText::new(shown.clone()),
                         shown,
                         self.chat_selection.clone(),

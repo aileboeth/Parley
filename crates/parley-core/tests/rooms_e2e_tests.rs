@@ -17797,3 +17797,60 @@ async fn clicked_files_open_from_anywhere_but_not_credentials() {
     assert!(h.engine.read_room_file(jailed).is_err());
     h.engine.shutdown().await;
 }
+
+/// The final answer is shown once: not in the reply and again as a narration step above it.
+#[tokio::test(flavor = "multi_thread")]
+async fn final_answer_never_shows_up_a_second_time_as_narration() {
+    let tmp = TempDir::new().unwrap();
+    // A background subagent reports in while Claude is writing its answer.
+    let claude_fn: ScriptFn = Arc::new(|req, _| {
+        let cb = req.on_stdout_line.clone().unwrap();
+        let delta = |t: &str| {
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}})
+                .to_string()
+        };
+        cb(1, &delta("Answer, first half, "));
+        cb(2, &json!({"type": "parley_subagent_step", "session_id": "s", "agent_id": "a1", "status": "completed", "label": "Scout", "detail": "done"}).to_string());
+        cb(3, &delta("second half."));
+        Ok(ok_turn(Vendor::Claude, "s", "Answer, first half, second half."))
+    });
+    // Antigravity ticks off its plan after the answer.
+    let agy_fn: ScriptFn = Arc::new(|req, _| {
+        let cb = req.on_stdout_line.clone().unwrap();
+        let row = |index: i64, state: &str, kind: &str, text: &str| {
+            json!({"event": "step_update", "step_update": {"conversation_id": "g", "step_index": index, "state": state,
+                "step_type": kind, "text_delta": text, "tool_name": if kind == "tool" { text } else { "" }}})
+            .to_string()
+        };
+        cb(1, &row(1, "DONE", "agent_response", "Reading the code."));
+        cb(2, &row(2, "ACTIVE", "tool", "read_file"));
+        cb(3, &row(2, "DONE", "tool", "read_file"));
+        cb(4, &row(3, "DONE", "agent_response", "Conclusion: fine."));
+        cb(5, &row(4, "ACTIVE", "tool", "update_steps"));
+        cb(6, &row(4, "DONE", "tool", "update_steps"));
+        Ok(ok_turn(Vendor::Agy, "g", "Conclusion: fine."))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), agy_fn);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "NarrationOnce".to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "@Claude @Antigravity test").await;
+    let messages = h.engine.get_room_detail(&rid, 50, None).unwrap().messages;
+    let of = |v: Vendor| messages.iter().find(|m| m.sender == RoomSender::Vendor(v)).unwrap();
+    let narrations = |v: Vendor| -> Vec<&str> {
+        of(v).steps.iter().filter(|s| s.kind == "narration").map(|s| s.detail.as_str()).collect()
+    };
+    assert_eq!(of(Vendor::Claude).content_md, "Answer, first half, second half.");
+    assert_eq!(narrations(Vendor::Claude), Vec::<&str>::new());
+    assert_eq!(of(Vendor::Agy).content_md, "Conclusion: fine.");
+    assert_eq!(narrations(Vendor::Agy), ["Reading the code."]);
+    assert_eq!(of(Vendor::Agy).steps.iter().filter(|s| s.kind == "tool").count(), 2);
+    h.engine.shutdown().await;
+}
