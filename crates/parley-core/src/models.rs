@@ -275,6 +275,9 @@ pub struct SettingsSnapshot {
     pub notify_on_complete: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Fixed HTTP proxy for all of Parley's traffic; empty follows the system.
+    #[serde(default)]
+    pub network_proxy: String,
     #[serde(default = "default_true")]
     pub isolate_codex_home: bool,
     #[serde(default)]
@@ -344,6 +347,9 @@ pub struct GlobalSettingsUpdate {
     pub notify_on_complete: Option<bool>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
+    /// A port, `host:port` or `http://host:port`; empty follows the system.
+    #[serde(default)]
+    pub network_proxy: Option<String>,
     #[serde(default)]
     pub isolate_codex_home: Option<bool>,
     #[serde(default)]

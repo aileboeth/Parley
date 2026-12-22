@@ -10,7 +10,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
 use parley_core::{RoomMessageStatus, RoomSender, SendRoomMessageRequest, Vendor};
 use serde_json::Value;
 
-use super::chat::{small_btn, small_solid};
+use super::chat::{small_btn, small_btn_disabled, small_solid};
 use super::components::{brand, icon, live_dot, tip};
 use super::format;
 use super::i18n::Lang;
@@ -421,6 +421,8 @@ impl Workbench {
                 entry.push(opt_ix);
                 entry.sort_unstable();
             }
+        } else if entry.as_slice() == [opt_ix] {
+            entry.clear();
         } else {
             entry.clear();
             entry.push(opt_ix);
@@ -531,7 +533,7 @@ impl Workbench {
 
         if !jumped_old {
             if let Some(rv_mut) = self.room.as_mut() {
-                rv_mut.list.set_follow_mode(gpui::FollowMode::Tail);
+                rv_mut.follow_tail();
             }
         }
         if !extra_note.is_empty() {
@@ -590,6 +592,7 @@ impl Workbench {
                 .gap(px(6.))
                 .text_size(px(theme::p().TEXT_SM))
                 .text_color(c(theme::p().MUTED))
+                .child(live_dot())
                 .child(icon("list", 13., theme::p().BLUE_INK))
                 .child(l.t("正在整理交互选项…", "Preparing interactive options…"))
                 .into_any_element(),
@@ -915,18 +918,24 @@ impl Workbench {
                                     .child(l.t("忽略", "Skip")),
                             )
                             .child(if answered > 0 {
+                                let submit_lbl: SharedString = if answered < total {
+                                    format!("{} ({answered}/{total})", l.t("提交选择", "Submit choices")).into()
+                                } else {
+                                    l.t("提交选择", "Submit choices").into()
+                                };
                                 small_solid(SharedString::from(format!("choice-submit-{msg_id}")), false)
                                     .on_click(cx.listener(move |wb, _, _, cx| {
                                         wb.submit_choice_cards(vec![msg_id], cx);
                                     }))
                                     .child(icon("check", 12., theme::p().ON_INK))
-                                    .child(l.t("提交选择", "Submit choices"))
+                                    .child(submit_lbl)
                                     .into_any_element()
                             } else {
-                                small_btn(SharedString::from(format!("choice-submit-dis-{msg_id}")), false)
-                                    .opacity(0.55)
-                                    .child(l.t("请先点选选项", "Select an option"))
-                                    .into_any_element()
+                                small_btn_disabled(
+                                    SharedString::from(format!("choice-submit-dis-{msg_id}")),
+                                    l.t("请先点选选项", "Select an option"),
+                                )
+                                .into_any_element()
                             });
                     }
                     card = card.child(footer);
@@ -961,8 +970,14 @@ impl Workbench {
             let (ans, tot) = self.choice_card_progress(*mid, block);
             total_answered += ans;
             let done = ans == tot && tot > 0;
+            let target_mid = *mid;
+            let jump_tip = match l {
+                Lang::Zh => format!("点击定位到 {} 的选项卡片", owner.display_name(l)),
+                Lang::En => format!("Click to jump to {}'s options", owner.display_name(l)),
+            };
             badges = badges.child(
                 div()
+                    .id(("multi-choice-jump", target_mid as usize))
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -974,6 +989,12 @@ impl Workbench {
                     .border_color(c(if done { theme::p().GREEN_LINE } else { theme::p().BORDER_CONTROL }))
                     .text_size(px(theme::p().TEXT_XS))
                     .text_color(c(if done { theme::p().GREEN_INK } else { theme::p().TEXT_2 }))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(c(theme::p().FOCUS_BORDER)))
+                    .tooltip(tip(jump_tip))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.jump_to_msg_in_room(target_mid, cx);
+                    }))
                     .child(match *owner {
                         ChoiceCardOwner::Vendor(v) => brand(v, 12.).into_any_element(),
                         ChoiceCardOwner::Arbiter => icon(
@@ -1026,10 +1047,11 @@ impl Workbench {
                                 .child(l.t("全部提交", "Submit all"))
                                 .into_any_element()
                         } else {
-                            small_btn("multi-choice-submit-disabled", false)
-                                .opacity(0.6)
-                                .child(l.t("点选上方卡片后提交", "Pick options above"))
-                                .into_any_element()
+                            small_btn_disabled(
+                                "multi-choice-submit-disabled",
+                                l.t("点选上方卡片后提交", "Pick options above"),
+                            )
+                            .into_any_element()
                         }),
                 )
                 .when_some(active_notice, |d, notice| {

@@ -1189,7 +1189,7 @@ impl Render for TerminalPanel {
                 if preview.screen_lines.is_empty() {
                     lines_col = lines_col.child(
                         div()
-                            .font_family(theme::p().FONT_UI)
+                            .font_family(super::fonts::ui())
                             .text_color(c(theme::p().MUTED))
                             .child(l.t("暂无屏幕输出。", "No screen output yet.")),
                     );

@@ -179,7 +179,7 @@ impl Workbench {
 
         let mut files = div()
             .id("diff-files")
-            .w(px(220.))
+            .w(px(196.))
             .flex_none()
             .h_full()
             .overflow_y_scroll()
@@ -318,7 +318,7 @@ impl Workbench {
                     .h(px(22.))
                     .px(px(7.))
                     .rounded(px(4.))
-                    .font_family(theme::p().FONT_UI)
+                    .font_family(super::fonts::ui())
                     .text_size(px(theme::p().TEXT_XS))
                     .text_color(c(if path_copied {
                         theme::p().GREEN_INK
@@ -359,7 +359,7 @@ impl Workbench {
                     .h(px(22.))
                     .px(px(7.))
                     .rounded(px(4.))
-                    .font_family(theme::p().FONT_UI)
+                    .font_family(super::fonts::ui())
                     .text_size(px(theme::p().TEXT_XS))
                     .text_color(c(if diff_copied {
                         theme::p().GREEN_INK
@@ -403,7 +403,7 @@ impl Workbench {
             body = body.child(
                 div()
                     .p(px(14.))
-                    .font_family(theme::p().FONT_UI)
+                    .font_family(super::fonts::ui())
                     .text_color(c(theme::p().MUTED))
                     .child(l.t(
                         "二进制文件，不显示内容。",
@@ -461,7 +461,7 @@ impl Workbench {
             body = body.child(
                 div()
                     .p(px(14.))
-                    .font_family(theme::p().FONT_UI)
+                    .font_family(super::fonts::ui())
                     .text_color(c(theme::p().MUTED))
                     .child(l.t(
                         "这个文件的改动太长，后面已截断。",
@@ -483,7 +483,7 @@ impl Workbench {
             .flex_1()
             .min_w(px(0.))
             .flex()
-            .child(files)
+            .when(diff.files.len() > 1 || diff.truncated, |d| d.child(files))
             .child(diff_pane)
             .into_any_element()
     }

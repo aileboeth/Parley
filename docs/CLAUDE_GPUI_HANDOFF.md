@@ -221,7 +221,19 @@ Not changed (design questions left for the user): merging `failed` / `cancelled`
 | File | What it holds |
 | :--- | :--- |
 | `mod.rs` | `Workbench` root view: state, event loop on `subscribe_events()` (live log coalescing, durable events reload lists/detail), async helpers `run_async` / `run_blocking`, key bindings |
-| `rail.rs` | 232 px sidebar: Parley mark, search (Ctrl+K), nav with counts, repos with swatches, vendor status lines (running job, agy quota, sign-in state) |
+| `rail.rs` | 232 px text-only sidebar (Ctrl+B folds it): chats grouped by project (pinned first, foldable, archived last), state dot in the gutter, one line per vendor with activity / sign-in / quota |
+| `titlebar.rs` | Integrated title bar: caption buttons and drag regions (`main.rs` opens the window with `appears_transparent: true`) |
+| `header.rs` | Room header: title / rename, project chip, relay or arbiter status, diff / terminal / room-info buttons |
+| `composer.rs` | One composer for rooms and home: `+` menu, collaboration mode, members, send / stop; `pop_place` puts popups above it in a room, below it on home |
+| `motion.rs` | Motion kit, all on springs: `enter` (staggered entrance), `Morph` (panel grows out of its trigger or card), `ghost` (its way back), `Tilt` (card leans to the pointer with a light), `Face` (button ground that gives way), `odometer` / `ticker`, `Grow` (bubble that swells with its text), `Wet` (new text dries from the brand colour to ink), `shimmer`, working ring. `ChatMsg::pace` lets text out, `write_on_from` continues after a reply is done. `Workbench::track_moves` in `mod.rs` starts layout transitions. Loops must be timed SVG transforms (no re-render); respect `cx.reduce_motion()` |
+| `ui/fonts.rs` | Settings → 字体: MiSans (default), Noto Sans SC, LXGW WenKai, Noto Serif SC, LXGW Neo XiHei, embedded as `assets/fonts/*.lz` (56 MB; made by `tools/pack-fonts.ps1`, never modify the fonts: licences). Only the chosen one is loaded. GPUI fallback families must be installed fonts, so an embedded CJK face has to be the primary family. `components::OwnWheel` = nested scroll box; x-only boxes need `restrict_scroll_to_axis()`. |
+| `ui/quota.rs` | Quota rings at the sidebar's foot and the card they open; the only place that shows quota. One home per thing: title = room menu (rename, pin, archive, delete), top-right icon = room info (folder, instructions, clear, fork), composer = members and models, Settings = sign-in and app options. |
+| `ui/welcome.rs` | First-launch tour: hello, terms, basics, CLI check + proxy. `prefs.terms_seen` vs `TERMS_VERSION`; raise the version when the terms change. Settings → 存储与更新 reopens it. |
+| `ui/proxy.rs` + `parley-core/src/network.rs` | Settings → 账号与网络 → 固定端口 (`[network] proxy` in config.toml, HTTP only, no credentials). Applied to the process environment, so every child and the HTTP clients follow it; `portable-pty` children need `network::child_env()`. A change retires warm Claude PTY sessions. |
+| Settings rules | Rare options sit under 协作与权限 → 高级. Removed from the UI and shown only while not at their default: Claude auto-compact cap, Claude / Codex home isolation. The dialog keeps one height so the tabs stay put. |
+| `home.rs` | Screen without an open room: a sentence with pickers (project, members, mode) + composer; the first message creates the room. Composer state is keyed by `HOME_KEY` |
+| `command.rs` | Ctrl+K palette (chats, message hits, actions) and the Ctrl+/ shortcut sheet |
+| `chat.rs` | Group chat in bubbles; `markdown::Ground` picks text colours for page / light bubble / dark bubble (list item 0 = intro, `1..=n` = committed messages, `n + 1` = live tail). The first of several overlapping replies draws them all in member order (`reply_row`, `runs_beside`), the later ones render an empty slot, so indices stay one per message; member / mode popups, docked diff / file panel, terminal |
 | `jobs.rs` | Job list (filters, search) and detail: breadcrumb, chips, 7-step stepper (progress line springs per job id), review note, state callouts, merge preview card, tabs (log / changes / tests / turns / findings), footer actions, new-job / follow-up / review forms |
 | `diff_view.rs` | Structured diff (file list + hunks); a safety-blocked job shows `blocked.patch` parsed with `diff_parser::parse_unified_diff` |
 | `consult.rs` | Consult list, form and the verbatim side-by-side answer columns (fields or full text; never summarised) |
@@ -233,7 +245,9 @@ Not changed (design questions left for the user): merging `failed` / `cancelled`
 
 Assets (`crates/parley-app/assets/`, embedded): lobe-icons brand marks (MIT), Lucide icons (ISC), status glyphs and the Parley mark. Fonts are the Windows system faces (Segoe UI, Cascadia Mono; CJK falls back to Microsoft YaHei UI).
 
-**Keys**: Ctrl+N new job · Ctrl+K search · Ctrl+1/2/3 jobs/consult/terminal · Ctrl+, settings.
+**Keys** (`mod.rs::init`, listed in the app under Ctrl+/): Ctrl+N new chat · Ctrl+Shift+N full form · Ctrl+K / Ctrl+F palette · Ctrl+B sidebar · Ctrl+D latest change · Ctrl+` terminal · Ctrl+, settings · Ctrl+. stop.
+
+**Live runs (2026-12-21)**: the bottom Live Activity Dock is gone. `active_runs` stay separate from `msgs` (same finish ordering) but render as the last timeline item; `RoomView::list_len` is `committed + 2`. No remeasure call is needed while streaming: GPUI re-measures visible list items every frame.
 
 **Testing the UI on the user's machine**: run against a sandbox `PARLEY_HOME` with synthetic jobs. Never send keystrokes (SendKeys and the like type into whatever window has focus: once that was the user's own Claude Code terminal). Capture with `PrintWindow(hwnd, PW_RENDERFULLCONTENT)`, which reads only the app's window; when a click is needed, post `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` to the app's own HWND (verified by process id), never global input.
 

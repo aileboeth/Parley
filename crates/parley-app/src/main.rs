@@ -52,6 +52,8 @@ fn open_main_window_with_room(cx: &mut App, ipc_online: bool, focus_room: Option
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Parley".into()),
+                // The UI draws its own title bar (ui/titlebar.rs) so the sidebar reaches the top.
+                appears_transparent: true,
                 ..Default::default()
             }),
             window_min_size: Some(size(px(900.0), px(580.0))),

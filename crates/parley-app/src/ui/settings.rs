@@ -1,18 +1,18 @@
-//! Settings: four calm tabs (General, Agents & login, Permissions & timeouts, Storage & updates),
-//! language, look, global hotkey (unbound by default), close-to-tray + native notifications,
-//! session hygiene & storage GC, vendor diagnostics + 3-vendor terminal login, model catalog
-//! status, and GitHub Releases auto-update + repository links.
+//! Settings in four tabs: General, Accounts & network, Teamwork & permissions, Storage & updates.
+//! What only matters in special cases sits folded under "高级"; options that lost their place here
+//! still appear there while they differ from their default, so nothing works unseen.
 
 use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use parley_core::{
     config::ClaudeExecutionMode, detect_install_kind, open_external_url, ArbiterApiConfig,
     ArbiterApiConfigUpdate, ArbiterApiProvider, ArbiterCliConfig, ArbiterCliConfigUpdate,
-    ArbiterConfigUpdate, ArbiterMode, ArbiterTestRequest, ArbiterTestResult, CatalogSource,
+    ArbiterConfigUpdate, ArbiterMode, ArbiterTestRequest, ArbiterTestResult,
     ClaudeWritePermission, GlobalSettingsUpdate, InstallKind, RoomGcReport, RoomGcRequest,
-    StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor, VendorQuotaSnapshot,
-    ENGINE_VERSION, RELEASES_URL, REPO_URL,
+    StagedUpdate, UpdateCheckResult, UpdateDownloadProgress, Vendor,
+    ENGINE_VERSION, REPO_URL,
 };
 
+use super::components::OwnWheel;
 use super::chat::small_btn;
 use super::components::{
     brand, button, button_disabled, button_icon, callout, check_box, chip, glyph, grow, icon,
@@ -26,6 +26,7 @@ use super::room_modal::{
     sanitize_effort_for_model, supported_efforts_for_model,
 };
 use super::text_input::{InputEvent, TextInput};
+use super::fonts::FontKind;
 use super::theme::{self, c, ThemeKind};
 use super::{Load, Workbench};
 use crate::host::ParleyHost;
@@ -112,11 +113,18 @@ pub struct SettingsState {
     pub arbiter_api_model: Entity<TextInput>,
     pub arbiter_api_key: Entity<TextInput>,
     pub arbiter_cli_dropdown: Option<ArbiterCliDropdown>,
+    pub arbiter_cli_dropdown_dismissed: Option<(ArbiterCliDropdown, std::time::Instant)>,
     pub arbiter_testing: bool,
     pub arbiter_test_seq: u64,
     pub arbiter_test_result: Option<ArbiterTestResult>,
     pub arbiter_saving: bool,
     pub arbiter_save_seq: u64,
+    pub proxy: Entity<TextInput>,
+    /// The choice shown before it is saved; `None` shows what is in force.
+    pub proxy_fixed: Option<bool>,
+    pub proxy_busy: bool,
+    pub proxy_status: Option<(bool, SharedString)>,
+    pub advanced_open: bool,
     pub gc_busy: bool,
     pub gc_report: Option<RoomGcReport>,
     pub install_kind: InstallKind,
@@ -162,7 +170,22 @@ impl SettingsState {
         let key_ph = arbiter_api_key_placeholder(arb.has_api_key, lang);
         let arbiter_api_key = cx.new(|cx| TextInput::single(cx, key_ph).mono().masked());
 
+        let proxy = cx.new(|cx| {
+            let mut t = TextInput::single(cx, lang.t("端口，例如 7890", "Port, e.g. 7890")).mono();
+            t.set_text(initial.network_proxy.clone(), cx);
+            t
+        });
+
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(&proxy, |wb, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit => wb.save_proxy(cx),
+            InputEvent::Cancel if wb.welcome.is_none() => {
+                if !wb.close_modal_dropdown(cx) {
+                    wb.try_close_modal(cx);
+                }
+            }
+            _ => {}
+        }));
         subs.push(cx.subscribe(&hotkey, |wb, input, ev: &InputEvent, cx| match ev {
             InputEvent::Submit => {
                 let spec = input.read(cx).text().trim().to_string();
@@ -194,11 +217,17 @@ impl SettingsState {
             arbiter_api_model,
             arbiter_api_key,
             arbiter_cli_dropdown: None,
+            arbiter_cli_dropdown_dismissed: None,
             arbiter_testing: false,
             arbiter_test_seq: 0,
             arbiter_test_result: None,
             arbiter_saving: false,
             arbiter_save_seq: 0,
+            proxy,
+            proxy_fixed: None,
+            proxy_busy: false,
+            proxy_status: None,
+            advanced_open: false,
             gc_busy: false,
             gc_report: None,
             install_kind: detect_install_kind(),
@@ -1204,11 +1233,8 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn render_settings_body(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// Stays put above the page that scrolls.
+    pub(crate) fn render_settings_tabs(&self, cx: &mut Context<Self>) -> gpui::Div {
         let l = self.lang;
         let tab = self.settings.tab;
         let has_update_dot = self.settings.update.has_attention();
@@ -1221,11 +1247,13 @@ impl Workbench {
             })
         }).unwrap_or(false);
 
-        let tab_bar = div()
+        div()
             .flex()
             .flex_wrap()
             .items_center()
-            .pb(px(4.))
+            .px(px(24.))
+            .pt(px(16.))
+            .pb(px(12.))
             .child(
                 segmented()
                     .child(
@@ -1236,7 +1264,7 @@ impl Workbench {
                             })),
                     )
                     .child(
-                        segment("set-tab-agents", l.t("代理与登录", "Agents & login"), tab == SettingsTab::Agents)
+                        segment("set-tab-agents", l.t("账号与网络", "Accounts & network"), tab == SettingsTab::Agents)
                             .when(has_agent_attention && tab != SettingsTab::Agents, |d| {
                                 d.gap(px(5.)).child(div().size(px(5.)).rounded_full().bg(c(theme::p().AMBER_INK)))
                             })
@@ -1246,7 +1274,7 @@ impl Workbench {
                             })),
                     )
                     .child(
-                        segment("set-tab-perms", l.t("权限与超时", "Permissions & timeouts"), tab == SettingsTab::Permissions)
+                        segment("set-tab-perms", l.t("协作与权限", "Teamwork & permissions"), tab == SettingsTab::Permissions)
                             .on_click(cx.listener(|wb, _, _, cx| {
                                 wb.settings.tab = SettingsTab::Permissions;
                                 cx.notify();
@@ -1262,9 +1290,11 @@ impl Workbench {
                                 cx.notify();
                             })),
                     ),
-            );
+            )
+    }
 
-        let content = match tab {
+    pub(crate) fn render_settings_body(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let content = match self.settings.tab {
             SettingsTab::General => self.render_settings_general(cx),
             SettingsTab::Agents => self.render_settings_agents(cx),
             SettingsTab::Permissions => self.render_settings_permissions(cx),
@@ -1275,11 +1305,8 @@ impl Workbench {
             .w_full()
             .min_w(px(0.))
             .px(px(24.))
-            .py(px(18.))
-            .flex()
-            .flex_col()
-            .gap(px(22.))
-            .child(tab_bar)
+            .pt(px(8.))
+            .pb(px(28.))
             .child(content)
     }
 
@@ -1294,26 +1321,49 @@ impl Workbench {
         );
 
         let look = theme::kind();
-        let serif = self.prefs.serif_ai;
-        let look_row = div()
+        let look_row = div().flex().child(segmented().children(ThemeKind::ALL.map(|k| {
+            let name = match k {
+                ThemeKind::Crisp => l.t("素白", "White"),
+                ThemeKind::Ivory => l.t("米白", "Ivory"),
+            };
+            segment(name, name, look == k).on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(k, cx)))
+        })));
+
+        let font = super::fonts::kind();
+        let font_row = div()
             .w_full()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
+            .child(div().flex().child(segmented().children(FontKind::choices().map(|k| {
+                segment(k.name(l), k.name(l), font == k).on_click(cx.listener(move |wb, _, _, cx| wb.set_font(k, cx)))
+            }))))
             .child(
-                div().flex().child(
-                    segmented()
-                        .child(segment("look-crisp", l.t("清爽工具", "Crisp"), look == ThemeKind::Crisp).on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(ThemeKind::Crisp, serif, cx))))
-                        .child(segment("look-ivory", l.t("米白", "Ivory"), look == ThemeKind::Ivory).on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(ThemeKind::Ivory, serif, cx)))),
-                ),
-            )
-            .when(look == ThemeKind::Ivory, |d| {
-                d.child(
-                    check_box("serif-ai", serif, l.t("AI 回复用衬线字（像 claude.ai 的对话）", "Set AI replies in a serif (like claude.ai)"))
-                        .on_click(cx.listener(move |wb, _, _, cx| wb.set_theme(ThemeKind::Ivory, !serif, cx))),
-                )
-            });
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(10.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().MUTED))
+                    .child(font.about(l))
+                    .child(
+                        div()
+                            .id("font-licenses")
+                            .cursor_pointer()
+                            .underline()
+                            .hover(|s| s.text_color(c(theme::p().TEXT)))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let home = cx.global::<ParleyHost>().engine.config_snapshot().parley_home.clone();
+                                let file = home.join("font-licenses.txt");
+                                match std::fs::write(&file, super::fonts::LICENSES) {
+                                    Ok(()) => cx.open_with_system(&file),
+                                    Err(e) => tracing::warn!("Could not write the font licences: {e}"),
+                                }
+                            }))
+                            .child(l.t("字体授权", "Font licences")),
+                    ),
+            );
 
         let hotkey_status = self.settings.hotkey_status.clone();
         let hotkey_row = div()
@@ -1392,8 +1442,22 @@ impl Workbench {
             .child(section(l.t("界面语言", "Language"), None, lang_row))
             .child(section(
                 l.t("界面风格", "Look"),
-                Some(l.t("清爽工具：冷白、细线，像 Linear / Raycast。米白：米白底、墨黑字、陶土橙点缀、衬线标题，像 anthropic.com。切换马上生效。", "Crisp: cool white and hairlines, like Linear / Raycast. Ivory: ivory ground, ink text, a clay accent and serif titles, like anthropic.com. Applies at once.")),
+                Some(l.t("点一下马上生效。", "Applies at once.")),
                 look_row,
+            ))
+            .child(section(l.t("字体", "Font"), None, font_row))
+            .child(section(
+                l.t("动画", "Animations"),
+                None,
+                check_box(
+                    "motion",
+                    self.prefs.motion,
+                    l.t(
+                        "界面动画（系统里关掉「动画效果」时，这里开着也不会动）",
+                        "Animate the interface (stays off while Windows has animation effects off)",
+                    ),
+                )
+                .on_click(cx.listener(|wb, _, _, cx| wb.set_motion(!wb.prefs.motion, cx))),
             ))
             .child(section(
                 l.t("全局快捷键", "Global hotkey"),
@@ -1405,7 +1469,6 @@ impl Workbench {
 
     fn render_settings_agents(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let l = self.lang;
-        let claude_mode = Self::engine(cx).config_snapshot().claude_execution_mode;
         let refreshing_models = self.is_refreshing_models();
 
         let mut vendors = div()
@@ -1431,14 +1494,9 @@ impl Workbench {
                         facts.push(format!("{} {m}", l.t("默认模型", "default")));
                     }
                     if let Some(cat) = cat {
-                        let src = match cat.source {
-                            CatalogSource::LiveCli => l.t("实时检测", "live"),
-                            CatalogSource::LocalCache => l.t("本地缓存", "cached"),
-                            CatalogSource::Fallback => l.t("内置列表", "fallback"),
-                        };
                         facts.push(match l {
-                            Lang::Zh => format!("{} 个可选模型（{src}）", cat.models.len()),
-                            Lang::En => format!("{} models ({src})", cat.models.len()),
+                            Lang::Zh => format!("{} 个可选模型", cat.models.len()),
+                            Lang::En => format!("{} models", cat.models.len()),
                         });
                     }
                     if let Some(p) = &d.model_provider {
@@ -1451,55 +1509,9 @@ impl Workbench {
                             facts.push(format!("{} {e}", l.t("推理强度", "effort")));
                         }
                     }
-                    if let Some(am) = &d.auth_method {
-                        if !am.is_empty() {
-                            match &d.plan_tier {
-                                Some(tier) if !tier.is_empty() => facts.push(format!("{am} ({tier})")),
-                                _ => facts.push(am.clone()),
-                            }
-                        }
+                    if let Some(tier) = d.plan_tier.as_ref().filter(|t| !t.is_empty()) {
+                        facts.push(tier.clone());
                     }
-                    if d.isolated_from_ide == Some(true) {
-                        facts.push(l.t("独立目录隔离", "isolated home").into());
-                    } else if v == Vendor::Claude && d.available {
-                        facts.push(l.t("复用本机 Claude 登录", "system default login").into());
-                    }
-                    let quota_line: Option<(String, u32)> = self.usage.ready().and_then(|u| match v {
-                        Vendor::Agy if u.agy.available => {
-                            let fmt_pool = |pool: parley_core::usage::AgyQuotaPool, title: &str| -> Option<String> {
-                                let rows = parley_core::usage::agy_pool_rows(&u.agy.quotas, pool);
-                                let parts: Vec<String> = rows
-                                    .iter()
-                                    .filter_map(|r| {
-                                        let pct = r.remaining_pct?;
-                                        let m = r.metric.to_ascii_lowercase();
-                                        let lbl = if m.contains("five") || m.contains("5") {
-                                            l.t("5小时", "5h")
-                                        } else if m.contains("week") || m.contains("7") {
-                                            l.t("每周", "weekly")
-                                        } else {
-                                            r.metric.as_str()
-                                        };
-                                        Some(format!("{lbl} {pct:.0}%"))
-                                    })
-                                    .collect();
-                                (!parts.is_empty()).then(|| format!("{title}：{}", parts.join(" · ")))
-                            };
-                            let mut segs = Vec::new();
-                            if let Some(g) = fmt_pool(parley_core::usage::AgyQuotaPool::Gemini, "Gemini") {
-                                segs.push(g);
-                            }
-                            if let Some(c) = fmt_pool(parley_core::usage::AgyQuotaPool::ClaudeAndGpt, "Claude/GPT") {
-                                segs.push(c);
-                            }
-                            (!segs.is_empty()).then(|| (segs.join("  |  "), theme::p().GREEN_INK))
-                        }
-                        Vendor::Claude => format_settings_vendor_quota_line(Vendor::Claude, &u.claude, claude_mode, l)
-                            .map(|(txt, is_live)| (txt, if is_live { theme::p().GREEN_INK } else { theme::p().MUTED })),
-                        Vendor::Codex => format_settings_vendor_quota_line(Vendor::Codex, &u.codex, claude_mode, l)
-                            .map(|(txt, is_live)| (txt, if is_live { theme::p().GREEN_INK } else { theme::p().MUTED })),
-                        _ => None,
-                    });
                     let (glyph_name, state) = if !d.available {
                         ("failed", l.t("没找到", "Not found"))
                     } else if d.auth_initialized == Some(false) {
@@ -1543,11 +1555,16 @@ impl Workbench {
                                             .gap(px(8.))
                                             .child(div().font_weight(FontWeight::SEMIBOLD).child(format::vendor_name(v)))
                                             .child(glyph(glyph_name, 13.))
-                                            .child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(state)),
+                                            .child(
+                                                div()
+                                                    .id(("vendor-state", v as usize))
+                                                    .text_size(px(theme::p().TEXT_SM))
+                                                    .text_color(c(theme::p().MUTED))
+                                                    .when(!d.binary.is_empty(), |el| el.tooltip(tip(d.binary.clone())))
+                                                    .child(state),
+                                            ),
                                     )
-                                    .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().FAINT)).truncate().child(if d.binary.is_empty() { "—".to_string() } else { d.binary.clone() }))
                                     .when(!facts.is_empty(), |el| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(facts.join(" · "))))
-                                    .when_some(quota_line, |el, (ql, color)| el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(color)).child(ql)))
                                     .when(needs_login, |el| {
                                         el.child(div().text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().MUTED)).child(login_hint))
                                     })
@@ -1578,24 +1595,18 @@ impl Workbench {
             .items_center()
             .gap(px(8.))
             .child(if refreshing_models {
-                button_disabled("refresh-models-btn", l.t("正在刷新模型…", "Refreshing models…"))
+                button_disabled("recheck", l.t("正在检测…", "Checking…"))
             } else {
-                button_icon("refresh-models-btn", "refresh", l.t("刷新模型列表", "Refresh models"), BtnKind::Secondary)
-                    .on_click(cx.listener(|wb, _, _, cx| wb.refresh_models(None, true, cx)))
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .text_size(px(theme::p().TEXT_SM))
-                    .text_color(c(theme::p().MUTED))
-                    .child(l.t(
-                        "自动从本地配置与官方 CLI 读取可用模型和推理强度，不消耗任何额度。",
-                        "Auto-discovers available models and reasoning efforts from official CLIs using zero tokens.",
-                    )),
-            );
-
-        let arbiter_card = self.render_arbiter_settings_card(cx);
+                button_icon("recheck", "refresh", l.t("重新检测", "Check again"), BtnKind::Secondary)
+                    .tooltip(tip(l.t("安装、登录状态和可用模型", "Installation, sign-in and available models")))
+                    .on_click(cx.listener(|wb, _, _, cx| {
+                        wb.doctor = Load::Loading;
+                        wb.load_doctor(cx);
+                        wb.load_usage(true, cx);
+                        wb.refresh_models(None, true, cx);
+                        cx.notify();
+                    }))
+            });
 
         div()
             .w_full()
@@ -1604,21 +1615,14 @@ impl Workbench {
             .flex_col()
             .gap(px(24.))
             .child(section(
-                l.t("三家代理与模型检测", "Vendors & model discovery"),
+                l.t("三家账号", "The three accounts"),
                 Some(l.t(
-                    "对话始终在各家官方客户端内运行；Claude 额度通过官方 statusLine 与本轮回报在本地更新，Codex 读取本地会话日志，Antigravity 使用 agy usage，绝不读取第三方凭据或向额度接口发起额外请求。",
-                    "Chats run in each official CLI; Claude quota updates locally via official statusLine & turn telemetry, Codex reads local session logs, and Antigravity uses agy usage — zero third-party credential reads or extra quota HTTP requests.",
+                    "用的是你电脑上装好的官方命令行，登录也是它们自己的。",
+                    "Parley uses the official CLIs installed on your computer, with their own sign-in.",
                 )),
                 div().flex().flex_col().gap(px(12.)).child(vendors).child(actions),
             ))
-            .child(section(
-                l.t("智能裁判（自动调度与直接止损）", "Smart Arbiter (Auto routing & stop-loss)"),
-                Some(l.t(
-                    "开启后，新建群聊默认使用「自动（裁判）」模式：按消息意图判别讨论/开发/接力、必要时直接止损多余并发成员，并避免自动互聊重复返工；你随时可在聊天框左下角手动切换覆盖。",
-                    "When enabled, new rooms default to Auto (Arbiter): routes discuss/dev/relay automatically, triggers direct stop-loss when a peer raises choices, and avoids duplicate handoffs. Override manually anytime in chat.",
-                )),
-                arbiter_card,
-            ))
+            .child(section(l.t("网络代理", "Network proxy"), None, self.render_proxy_block(cx)))
     }
 
     fn render_arbiter_settings_card(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1716,7 +1720,7 @@ impl Workbench {
                         .text_size(px(theme::p().TEXT_SM))
                         .text_color(c(theme::p().TEXT_2))
                         .child(l.t(
-                            "关闭后不运行裁判进程，也不发任何外部请求；群聊按你手动选定的并行讨论 / 并行开发 / 顺序接力运行。",
+                            "关闭后不运行裁判进程，也不发任何外部请求；群聊按你手动选定的一起讨论 / 同时开发 / 轮流接力运行。",
                             "No arbiter process or API request runs while off; rooms follow whichever mode you select manually in the composer.",
                         )),
                 );
@@ -1782,6 +1786,13 @@ impl Workbench {
                             .px(px(10.))
                             .bg(c(theme::p().BG))
                             .on_click(cx.listener(|wb, _, _, cx| {
+                                if let Some((prev, at)) = wb.settings.arbiter_cli_dropdown_dismissed.take() {
+                                    if prev == ArbiterCliDropdown::Model
+                                        && at.elapsed() < std::time::Duration::from_millis(300)
+                                    {
+                                        return;
+                                    }
+                                }
                                 wb.settings.arbiter_cli_dropdown =
                                     if wb.settings.arbiter_cli_dropdown == Some(ArbiterCliDropdown::Model) {
                                         None
@@ -1802,6 +1813,13 @@ impl Workbench {
                             .px(px(10.))
                             .bg(c(theme::p().BG))
                             .on_click(cx.listener(|wb, _, _, cx| {
+                                if let Some((prev, at)) = wb.settings.arbiter_cli_dropdown_dismissed.take() {
+                                    if prev == ArbiterCliDropdown::Effort
+                                        && at.elapsed() < std::time::Duration::from_millis(300)
+                                    {
+                                        return;
+                                    }
+                                }
                                 wb.settings.arbiter_cli_dropdown =
                                     if wb.settings.arbiter_cli_dropdown == Some(ArbiterCliDropdown::Effort) {
                                         None
@@ -1839,6 +1857,7 @@ impl Workbench {
                         .p(px(4.))
                         .max_h(px(200.))
                         .overflow_y_scroll()
+                        .own_wheel("arb-cli-model-drop", 0)
                         .rounded(px(theme::p().R_CONTROL))
                         .border_1()
                         .border_color(c(theme::p().BORDER_CONTROL))
@@ -1846,7 +1865,14 @@ impl Workbench {
                         .shadow_sm()
                         .flex()
                         .flex_col()
-                        .gap(px(1.));
+                        .gap(px(1.))
+                        .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
+                            if let Some(prev) = wb.settings.arbiter_cli_dropdown.take() {
+                                wb.settings.arbiter_cli_dropdown_dismissed =
+                                    Some((prev, std::time::Instant::now()));
+                                cx.notify();
+                            }
+                        }));
                     if let Some(c_ref) = cat.as_ref() {
                         for (ix, opt) in c_ref.models.iter().enumerate() {
                             let opt_id = opt.id.clone();
@@ -1863,6 +1889,7 @@ impl Workbench {
                             list = list.child(
                                 div()
                                     .id(("arb-mopt", ix))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
@@ -1903,7 +1930,14 @@ impl Workbench {
                         .shadow_sm()
                         .flex()
                         .flex_wrap()
-                        .gap(px(4.));
+                        .gap(px(4.))
+                        .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
+                            if let Some(prev) = wb.settings.arbiter_cli_dropdown.take() {
+                                wb.settings.arbiter_cli_dropdown_dismissed =
+                                    Some((prev, std::time::Instant::now()));
+                                cx.notify();
+                            }
+                        }));
                     for (ix, eff) in supported_efforts.into_iter().enumerate() {
                         let is_sel = eff.eq_ignore_ascii_case(&ui_effort);
                         let (resolved_model, resolved_effort) =
@@ -2254,6 +2288,60 @@ impl Workbench {
                 );
             }
         };
+        let perm_row = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(
+                                segmented()
+                                    .child(
+                                        segment(
+                                            "claude-perm-full",
+                                            l.t("全权限（推荐）", "Full access (recommended)"),
+                                            claude_perm == ClaudeWritePermission::FullAccess,
+                                        )
+                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-perm-safe",
+                                            l.t("安全写入", "Safe write"),
+                                            claude_perm == ClaudeWritePermission::SafeWrite,
+                                        )
+                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::SafeWrite))),
+                                    )
+                                    .child(
+                                        segment(
+                                            "claude-perm-edits",
+                                            l.t("仅改文件", "Edits only"),
+                                            claude_perm == ClaudeWritePermission::EditsOnly,
+                                        )
+                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::EditsOnly))),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2))
+                    .child(claude_write_permission_desc(claude_perm, l)),
+            );
         let claude_row = div()
             .w_full()
             .min_w(px(0.))
@@ -2268,7 +2356,7 @@ impl Workbench {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(l.t("Claude 执行模式", "Claude execution mode")),
+                            .child(l.t("Claude 运行方式", "How Claude runs")),
                     )
                     .child(
                         div()
@@ -2283,8 +2371,8 @@ impl Workbench {
                                         segment(
                                             "claude-exec-pty",
                                             l.t(
-                                                "交互式终端 ConPTY（推荐 · 原生 5h 额度）",
-                                                "Interactive ConPTY (Recommended · Native 5h quota)",
+                                                "交互式（推荐）",
+                                                "Interactive (recommended)",
                                             ),
                                             claude_exec_mode == ClaudeExecutionMode::InteractivePty,
                                         )
@@ -2295,7 +2383,7 @@ impl Workbench {
                                     .child(
                                         segment(
                                             "claude-exec-headless",
-                                            l.t("无头模式 -p（回退）", "Headless -p (Fallback)"),
+                                            l.t("逐条命令（备用）", "One command per turn (fallback)"),
                                             claude_exec_mode == ClaudeExecutionMode::HeadlessPrint,
                                         )
                                         .on_click(cx.listener(set_claude_exec_mode(
@@ -2332,7 +2420,7 @@ impl Workbench {
                                     .flex_1()
                                     .min_w(px(140.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(l.t("Claude 自动互聊护栏上限", "Claude auto-relay cap")),
+                                    .child(l.t("Claude 自动接话次数", "Claude auto-replies in a row")),
                             )
                             .child(
                                 segmented()
@@ -2404,68 +2492,12 @@ impl Workbench {
                     ),
             )
             .child(
-                div()
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(c(theme::p().BORDER_SOFT))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(l.t("写轮次命令权限", "Write-turn command permissions")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w(px(0.))
-                            .child(
-                                segmented()
-                                    .child(
-                                        segment(
-                                            "claude-perm-full",
-                                            l.t("全权限（推荐）", "Full access (recommended)"),
-                                            claude_perm == ClaudeWritePermission::FullAccess,
-                                        )
-                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::FullAccess))),
-                                    )
-                                    .child(
-                                        segment(
-                                            "claude-perm-safe",
-                                            l.t("安全写入", "Safe write"),
-                                            claude_perm == ClaudeWritePermission::SafeWrite,
-                                        )
-                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::SafeWrite))),
-                                    )
-                                    .child(
-                                        segment(
-                                            "claude-perm-edits",
-                                            l.t("仅改文件", "Edits only"),
-                                            claude_perm == ClaudeWritePermission::EditsOnly,
-                                        )
-                                        .on_click(cx.listener(set_claude_perm(ClaudeWritePermission::EditsOnly))),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .text_size(px(theme::p().TEXT_SM))
-                    .text_color(c(theme::p().TEXT_2))
-                    .child(claude_write_permission_desc(claude_perm, l)),
-            )
-            .child(
                 check_box(
                     "claude-load-instructions",
                     claude_instructions,
                     l.t(
-                        "加载项目里的 CLAUDE.md 与 .claude/rules（阻断仓库 Hook；继承你的 Claude 设置时，你的全局 CLAUDE.md 由 Claude Code 自己加载）",
-                        "Load the project's CLAUDE.md & .claude/rules (repo hooks stay blocked; when inheriting your Claude setup, Claude Code loads your global CLAUDE.md itself)",
+                        "读取项目里的 CLAUDE.md 和 .claude/rules（不执行项目自带的 Hook）",
+                        "Read the project's CLAUDE.md and .claude/rules (its hooks stay blocked)",
                     ),
                 )
                 .min_w(px(0.))
@@ -2486,8 +2518,8 @@ impl Workbench {
                     "claude-inherit-mcp-skills",
                     inherit_mcp,
                     l.t(
-                        "继承本机 MCP、Skills 与插件（推荐，与原生 Claude Code 一致）",
-                        "Inherit user MCP servers, skills & plugins (recommended, native parity)",
+                        "使用你给 Claude Code 装的 MCP、Skills 和插件（推荐）",
+                        "Use the MCP servers, skills and plugins of your Claude Code (recommended)",
                     ),
                 )
                 .min_w(px(0.))
@@ -2502,7 +2534,8 @@ impl Workbench {
                     );
                 }))
             })
-            .child({
+            // Native compaction is the rule; an old cap stays visible until it is taken off.
+            .when(settings.claude_autocompact_tokens != 0, |d| d.child({
                 let cur_compact = settings.claude_autocompact_tokens;
                 let set_compact = |toks: u64| {
                     move |wb: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -2557,7 +2590,7 @@ impl Workbench {
                                 "Claude, Codex, and Antigravity all default to native context management (no idle forced rollovers; use /compact in chat anytime). Pick a lower cap here only if you want Claude to auto-compact earlier.",
                             )),
                     )
-            });
+            }));
 
         let idle_sec = settings.idle_timeout_sec;
         let max_turn_sec = settings.max_turn_timeout_sec;
@@ -2691,6 +2724,71 @@ impl Workbench {
                     )),
             );
 
+        let isolate_claude = settings.isolate_claude_home;
+        let isolate_codex = settings.isolate_codex_home;
+        let isolation = (isolate_claude || !isolate_codex).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .when(isolate_claude, |d| {
+                    d.child(
+                        check_box("isolate-claude", true, l.t(
+                            "Claude 用单独的账号目录（关掉就用你电脑上已登录的 Claude Code）",
+                            "Claude has its own account folder (turn off to use the Claude Code sign-in of this computer)",
+                        ))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.update_global_settings(
+                                GlobalSettingsUpdate { isolate_claude_home: Some(false), ..Default::default() },
+                                true,
+                                cx,
+                            );
+                        })),
+                    )
+                })
+                .when(!isolate_codex, |d| {
+                    d.child(
+                        check_box("isolate-codex", false, l.t(
+                            "Codex 的会话单独存放，不混进你自己的 ~/.codex（推荐打开）",
+                            "Keep Codex sessions apart from your own ~/.codex (recommended)",
+                        ))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.update_global_settings(
+                                GlobalSettingsUpdate { isolate_codex_home: Some(true), ..Default::default() },
+                                true,
+                                cx,
+                            );
+                        })),
+                    )
+                })
+        });
+
+        let arbiter_card = self.render_arbiter_settings_card(cx);
+        let open = self.settings.advanced_open;
+        let fold = div()
+            .id("settings-advanced")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .text_size(px(theme::p().TEXT_LG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .on_click(cx.listener(|wb, _, _, cx| {
+                wb.settings.advanced_open = !wb.settings.advanced_open;
+                cx.notify();
+            }))
+            .child(l.t("高级", "Advanced"))
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., theme::p().ICON))
+            .when(!open, |d| {
+                d.child(
+                    div()
+                        .text_size(px(theme::p().TEXT_SM))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(c(theme::p().MUTED))
+                        .child(l.t("一般不用动", "Rarely needed")),
+                )
+            });
+
         div()
             .w_full()
             .min_w(px(0.))
@@ -2698,40 +2796,40 @@ impl Workbench {
             .flex_col()
             .gap(px(24.))
             .child(section(
-                l.t("直接改模式：改代码期间出现的提交", "Direct edit: commits made during a turn"),
+                l.t("智能裁判", "Smart arbiter"),
                 Some(l.t(
-                    "直接改模式下，AI 改代码的这一轮里仓库要是多了新提交，Parley 分不出是 AI 做的还是你做的。",
-                    "In a direct-edit room Parley cannot tell whether a commit made during a write turn came from the AI or from you.",
+                    "打开后，由它判断该讨论、分头做还是轮流接力，并叫停重复的工作。每个群也可以在输入框下面单独改。",
+                    "Decides whether to discuss, build in parallel or take turns, and stops duplicate work. Each chat can override it below the input.",
                 )),
-                direct_row,
+                arbiter_card,
             ))
             .child(section(
-                l.t("Claude Code 执行模式、权限与护栏", "Claude Code mode, permissions & guardrails"),
-                Some(l.t(
-                    "选择 Claude 的本地运行方式、自动互聊轮次护栏、写轮次命令放行等级，以及项目规范与压缩策略。",
-                    "Configure Claude's local execution mode, auto-relay guardrail cap, write-turn permissions, project instructions, and compaction.",
-                )),
-                claude_row,
+                l.t("Claude 改代码时的权限", "What Claude may do while coding"),
+                None,
+                perm_row,
             ))
-            .child(section(
-                l.t("单轮超时", "Turn timeouts"),
-                Some(l.t(
-                    "适用于所有群聊（包含纯讨论群）。",
-                    "Applies to all rooms, including discussion-only rooms.",
-                )),
-                timeout_row,
-            ))
+            .child(fold)
+            .when(open, |d| {
+                d.child(section(l.t("Claude Code", "Claude Code"), None, claude_row))
+                    .child(section(
+                        l.t("直接改模式：改代码期间多出来的提交", "Direct edit: commits made during a turn"),
+                        Some(l.t(
+                            "这一轮里仓库多了新提交时，Parley 分不出是 AI 做的还是你做的。",
+                            "Parley cannot tell whether a commit made during a turn came from the AI or from you.",
+                        )),
+                        direct_row,
+                    ))
+                    .child(section(l.t("多久没动静就停", "Turn timeouts"), None, timeout_row))
+                    .when_some(isolation, |d, row| d.child(section(l.t("会话目录", "Session folders"), None, row)))
+            })
     }
 
     fn render_settings_storage_updates(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let l = self.lang;
         let host = cx.global::<ParleyHost>();
         let settings = host.engine.settings();
-        let pipe = host.pipe_name.clone();
         let update_banner = self.render_update_banner(cx);
 
-        let isolate_codex = settings.isolate_codex_home;
-        let isolate_claude = settings.isolate_claude_home;
         let gc_busy = self.settings.gc_busy;
         let gc_report = self.settings.gc_report.clone();
         let hygiene_row = div()
@@ -2741,32 +2839,6 @@ impl Workbench {
             .flex_col()
             .gap(px(10.))
             .child(
-                check_box("isolate-claude", isolate_claude, l.t(
-                    "隔离 Claude 账号目录（默认关闭，直接复用你本机已登录的 Claude Code；开启后在独立目录单独登录）",
-                    "Isolate Claude account directory (off by default to reuse your existing Claude Code login; when on, sign in separately)",
-                ))
-                .on_click(cx.listener(move |wb, _, _, cx| {
-                    wb.update_global_settings(
-                        GlobalSettingsUpdate { isolate_claude_home: Some(!isolate_claude), ..Default::default() },
-                        true,
-                        cx,
-                    );
-                })),
-            )
-            .child(
-                check_box("isolate-codex", isolate_codex, l.t(
-                    "隔离 Codex 会话目录（同步认证与配置，会话留在 Parley 内部，不污染个人 ~/.codex 与 TokenPulse）",
-                    "Isolate Codex sessions inside Parley (syncs auth & config, keeps personal ~/.codex and TokenPulse clean)",
-                ))
-                .on_click(cx.listener(move |wb, _, _, cx| {
-                    wb.update_global_settings(
-                        GlobalSettingsUpdate { isolate_codex_home: Some(!isolate_codex), ..Default::default() },
-                        true,
-                        cx,
-                    );
-                })),
-            )
-            .child(
                 div()
                     .flex()
                     .items_center()
@@ -2774,13 +2846,13 @@ impl Workbench {
                     .child(if gc_busy {
                         button_disabled("gc-preview", l.t("扫描中…", "Scanning…"))
                     } else {
-                        button("gc-preview", l.t("扫描可清理项", "Preview GC"), BtnKind::Secondary)
+                        button("gc-preview", l.t("看看能清多少", "See what can go"), BtnKind::Secondary)
                             .on_click(cx.listener(|wb, _, _, cx| wb.run_storage_gc(true, cx)))
                     })
                     .child(if gc_busy {
                         button_disabled("gc-apply", l.t("清理中…", "Cleaning…"))
                     } else {
-                        button("gc-apply", l.t("立即清理", "Clean now"), BtnKind::Primary)
+                        button("gc-apply", l.t("清理", "Clean up"), BtnKind::Secondary)
                             .on_click(cx.listener(|wb, _, _, cx| wb.run_storage_gc(false, cx)))
                     }),
             )
@@ -2887,21 +2959,25 @@ impl Workbench {
                     .child(chip().child(kind_label))
                     .child(div().flex_1())
                     .child(
-                        button("about-repo", l.t("GitHub 仓库", "GitHub Repo"), BtnKind::Secondary)
-                            .on_click(cx.listener(|wb, _, _, cx| wb.open_external(REPO_URL, cx))),
+                        button("about-tour", l.t("新手教程", "Tour"), BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.open_welcome(super::welcome::Page::Hello, cx))),
                     )
                     .child(
-                        button("about-releases", "Releases", BtnKind::Secondary)
-                            .on_click(cx.listener(|wb, _, _, cx| wb.open_external(RELEASES_URL, cx))),
-                    ),
+                        button("about-terms", l.t("免责声明", "Terms"), BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.open_welcome(super::welcome::Page::Terms, cx))),
+                    )
+                    .child(
+                        button("about-repo", "GitHub", BtnKind::Secondary)
+                            .on_click(cx.listener(|wb, _, _, cx| wb.open_external(REPO_URL, cx))),
+                    )
             )
             .child(
                 check_box(
                     "auto-check-updates",
                     auto_update,
                     l.t(
-                        "启动时静默检查更新（仅访问 GitHub Releases API，下载强制校验 SHA256SUMS.txt，无遥测）",
-                        "Quietly check for updates on launch (GitHub Releases API only, mandatory SHA256SUMS.txt verification, zero telemetry)",
+                        "启动时检查更新（只访问 GitHub，下载后会校验）",
+                        "Check for updates on launch (GitHub only, downloads are verified)",
                     ),
                 )
                 .on_click(cx.listener(move |wb, _, _, cx| {
@@ -2929,9 +3005,6 @@ impl Workbench {
                     .when_some(update_status_el, |d, el| d.child(grow().child(el))),
             );
 
-        let install_dir_str = parley_core::config::parley_install_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
         let data_home_str = settings.parley_home.clone();
         let has_env_override = std::env::var("PARLEY_HOME")
             .ok()
@@ -2943,7 +3016,6 @@ impl Workbench {
             .map(|m| !m.eq_ignore_ascii_case(&data_home_str))
             .unwrap_or(false);
         let open_data_path = data_home_str.clone();
-        let open_inst_path = install_dir_str.clone();
 
         let storage_box = div()
             .flex()
@@ -2954,14 +3026,6 @@ impl Workbench {
             .border_1()
             .border_color(c(theme::p().BORDER))
             .bg(c(theme::p().CARD_BG))
-            .child(kv(
-                l.t("程序安装目录", "Program folder"),
-                if install_dir_str.is_empty() {
-                    "—".to_string()
-                } else {
-                    install_dir_str.clone()
-                },
-            ))
             .child(kv(l.t("当前数据目录", "Data folder"), data_home_str.clone()))
             .when(restart_needed, |d| {
                 let target = custom_marker.clone().unwrap_or_default();
@@ -2991,12 +3055,6 @@ impl Workbench {
                         button_icon("open-data-dir", "folder-plus", l.t("打开数据目录", "Open data folder"), BtnKind::Secondary)
                             .on_click(cx.listener(move |wb, _, _, cx| wb.open_local_folder(open_data_path.clone(), cx))),
                     )
-                    .when(!install_dir_str.is_empty(), |d| {
-                        d.child(
-                            button("open-inst-dir", l.t("打开程序目录", "Open install folder"), BtnKind::Secondary)
-                                .on_click(cx.listener(move |wb, _, _, cx| wb.open_local_folder(open_inst_path.clone(), cx))),
-                        )
-                    })
                     .child(
                         button("change-data-dir", l.t("更改数据目录…", "Change data folder…"), BtnKind::Secondary)
                             .on_click(cx.listener(|wb, _, _, cx| wb.pick_custom_data_home(cx))),
@@ -3007,22 +3065,7 @@ impl Workbench {
                                 .on_click(cx.listener(|wb, _, _, cx| wb.reset_custom_data_home(cx))),
                         )
                     }),
-            )
-            .child(div().text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().MUTED)).child(
-                l.t(
-                    "程序本体与数据目录分开存放；每个群聊还可以单独绑定任意本地文件夹（或不绑定文件夹，直接使用群默认工作区）。",
-                    "Executables and user data are separate; each room can also bind any local folder or work in its default room workspace.",
-                ),
-            ));
-
-        let env = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(kv(l.t("当前版本", "Version"), format!("v{ENGINE_VERSION} ({})", self.settings.install_kind.as_str())))
-            .child(kv(l.t("项目仓库", "Repository"), REPO_URL))
-            .child(kv(l.t("命名管道", "Named pipe"), format!("{pipe} · {}", if self.ipc_online { l.t("在线", "online") } else { l.t("离线", "offline") })))
-            .when_some(self.doctor.ready().map(|d| d.proxy_env.https_proxy.clone()).filter(|p| !p.is_empty()), |d, p| d.child(kv("HTTPS_PROXY", p)));
+            );
 
         div()
             .w_full()
@@ -3033,20 +3076,19 @@ impl Workbench {
             .when_some(update_banner, |d, banner| d.child(banner))
             .child(section(
                 l.t("关于与更新", "About & updates"),
-                Some(l.t("从官方 GitHub Releases 检测更新，自动匹配当前安装版或便携版资产并强制校验 SHA-256。", "Checks official GitHub Releases, matches your installed or portable build, and enforces SHA-256 verification.")),
+                None,
                 about_row,
             ))
             .child(section(
-                l.t("程序与数据目录", "Install & data folders"),
-                Some(l.t("安装目录只放程序本体；聊天记录、缓存与默认工作区存放在数据目录中，可独立移到其他磁盘。", "Install folder holds executables only; transcripts, caches, and default workspaces live in the data folder and can move to another drive.")),
+                l.t("数据存放位置", "Where data is kept"),
+                Some(l.t("聊天记录、缓存和默认工作区都在这里，可以移到别的磁盘。", "Chats, caches and default workspaces; it can move to another drive.")),
                 storage_box,
             ))
             .child(section(
-                l.t("会话隔离与存储清理", "Session hygiene & GC"),
-                Some(l.t("管理 Claude / Codex 目录隔离、裁剪超限事件日志与过期溢出文件，以及清理孤儿分支和残留目录。", "Control Claude / Codex home isolation and reclaim excess event logs, expired spill transcripts, orphan branches and leftover session dirs.")),
+                l.t("清理", "Clean up"),
+                Some(l.t("清掉过期的日志和临时文件、没人用的分支和残留目录，不会删聊天记录。", "Removes expired logs and temporary files, unused branches and leftover folders; chats stay.")),
                 hygiene_row,
             ))
-            .child(section(l.t("运行环境", "Environment"), None, env))
     }
 }
 
@@ -3104,74 +3146,16 @@ const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
 const ARBITER_TIMEOUT_PRESETS: [u64; 4] = [15, 30, 45, 60];
 const CLAUDE_AUTO_RELAY_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
 
-fn format_settings_vendor_quota_line(
-    v: Vendor,
-    q: &VendorQuotaSnapshot,
-    claude_mode: ClaudeExecutionMode,
-    l: Lang,
-) -> Option<(String, bool)> {
-    if q.available && !q.windows.is_empty() {
-        let parts: Vec<String> = q
-            .windows
-            .iter()
-            .map(|w| {
-                let lbl = match w.label.as_str() {
-                    "5h" => l.t("5小时", "5h"),
-                    "weekly" => l.t("每周", "weekly"),
-                    other => other,
-                };
-                format!("{lbl} {:.0}%", w.remaining_pct)
-            })
-            .collect();
-        return Some((
-            format!("{}：{}", l.t("剩余额度", "Quota"), parts.join(" · ")),
-            true,
-        ));
-    }
-    match (v, q.status.as_str()) {
-        (Vendor::Claude, "pending") => Some((
-            match claude_mode {
-                ClaudeExecutionMode::InteractivePty => l.t(
-                    "额度：待首轮对话后通过官方 statusLine 更新",
-                    "Quota: updates after first Claude turn via official statusLine",
-                ),
-                ClaudeExecutionMode::HeadlessPrint => l.t(
-                    "额度：待首轮对话后从本轮回报更新",
-                    "Quota: updates after first Claude turn from turn telemetry",
-                ),
-            }
-            .to_string(),
-            false,
-        )),
-        (Vendor::Codex, "custom_provider") => Some((
-            l.t(
-                "额度：自定义 API 服务商（无订阅额度）",
-                "Quota: custom API provider (no subscription quota)",
-            )
-            .to_string(),
-            false,
-        )),
-        (Vendor::Codex, "pending") => Some((
-            l.t(
-                "额度：待首轮对话后从本地会话日志更新",
-                "Quota: updates after first Codex turn from local session logs",
-            )
-            .to_string(),
-            false,
-        )),
-        _ => None,
-    }
-}
 
 fn claude_execution_mode_desc(mode: ClaudeExecutionMode, l: Lang) -> &'static str {
     match mode {
         ClaudeExecutionMode::InteractivePty => l.t(
-            "在本地 ConPTY 终端内运行未修改的原生交互式 claude.exe，原生支持 5 小时额度 statusLine 与自动压缩（推荐）。",
-            "Runs unmodified interactive claude.exe locally inside ConPTY for native 5h quota statusLine and native auto-compact (recommended).",
+            "和你自己在终端里开 Claude Code 一样，额度显示（statusLine）和自动压缩都是原生的；底层是 ConPTY。",
+            "The same as opening Claude Code in a terminal yourself, with its native 5h quota statusLine and auto-compact; runs inside ConPTY.",
         ),
         ClaudeExecutionMode::HeadlessPrint => l.t(
-            "使用无头 `claude -p` 逐轮执行，作为 ConPTY 异常时的兼容回退路径。",
-            "Runs per-turn headless `claude -p` invocations as a compatibility fallback when ConPTY is unavailable.",
+            "每一轮跑一次 claude -p。只在交互式（ConPTY）出问题时用。",
+            "Runs headless claude -p once per turn; only for when the interactive mode (ConPTY) fails.",
         ),
     }
 }
@@ -3190,7 +3174,7 @@ fn claude_auto_relay_preset_label(rounds: u32, l: Lang) -> &'static str {
 
 fn claude_auto_relay_helper_text(l: Lang) -> &'static str {
     l.t(
-        "默认不限轮次，90% 5h 额度自动刹车；如需额外护栏可设固定轮次上限，达到后暂停 Claude 自动互聊并弹出「继续」按钮。",
+        "默认不限次数，5 小时额度用到 90% 会自动停下。设了次数的话，到了就暂停，等你点「继续」。",
         "Unlimited by default with automatic 90% 5h quota braking; optionally set a round cap to pause Claude auto-relay with a one-click Continue button.",
     )
 }
@@ -3208,16 +3192,16 @@ fn custom_claude_auto_relay_hint(rounds: u32, l: Lang) -> Option<String> {
 fn claude_write_permission_desc(perm: ClaudeWritePermission, l: Lang) -> &'static str {
     match perm {
         ClaudeWritePermission::SafeWrite => l.t(
-            "可编辑文件并自动放行常见只读查询与构建/测试命令，拦截直接执行的破坏性或外网 shell 命令（防误操作护栏，非沙箱隔离；构建/测试脚本仍会执行仓库代码）。",
+            "能改文件，也能跑常见的查询、构建和测试命令；会拦下危险的和联网的命令。这是防误操作，不是沙箱，构建和测试脚本照样会执行项目里的代码。",
             "Edits files and auto-allows common read-only, build, and test commands while blocking direct destructive or network shell commands (footgun guard, not a sandbox — build/test scripts still run repository code).",
         ),
         ClaudeWritePermission::EditsOnly => l.t(
-            "仅允许读写项目文件，禁用写轮次里的终端命令执行；需要最严格本地约束时选这个。",
+            "只能改项目里的文件，不能跑命令。最严格。",
             "Allows file edits only and blocks shell commands during write turns; pick this for the strictest local control.",
         ),
         ClaudeWritePermission::FullAccess => l.t(
-            "允许 Claude 在写轮次里不经确认执行任意终端命令（仅在受信任仓库且明确需要时开启）。",
-            "Lets Claude run any shell command without prompts during write turns (enable only in trusted repositories).",
+            "Claude 改代码时可以直接跑任何命令，不逐条询问。请只在你信任的项目里用。",
+            "Claude runs any shell command without asking while it codes. Use it only in repositories you trust.",
         ),
     }
 }
@@ -3286,6 +3270,7 @@ fn custom_max_turn_timeout_hint(sec: u64, l: Lang) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parley_core::CatalogSource;
 
     #[test]
     fn settings_tabs_default_and_login_commands() {
@@ -3345,73 +3330,9 @@ mod tests {
             assert!(!claude_write_permission_desc(perm, Lang::Zh).is_empty());
             assert!(!claude_write_permission_desc(perm, Lang::En).is_empty());
         }
-        assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::Zh).contains("非沙箱"));
+        assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::Zh).contains("不是沙箱"));
         assert!(claude_write_permission_desc(ClaudeWritePermission::SafeWrite, Lang::En).contains("not a sandbox"));
         assert!(IDLE_TIMEOUT_PRESETS.contains(&600));
-    }
-
-    #[test]
-    fn settings_vendor_quota_handles_pending_as_muted_informational() {
-        let pending = VendorQuotaSnapshot {
-            available: false,
-            status: "pending".into(),
-            plan: String::new(),
-            fetched_at: String::new(),
-            windows: Vec::new(),
-            source: "Claude local telemetry".into(),
-            error: String::new(),
-        };
-        let (zh, live_zh) = format_settings_vendor_quota_line(
-            Vendor::Claude,
-            &pending,
-            ClaudeExecutionMode::InteractivePty,
-            Lang::Zh,
-        )
-        .unwrap();
-        assert!(!live_zh, "pending status should use muted tone, not live green or danger");
-        assert!(zh.contains("statusLine"));
-
-        let (en, live_en) = format_settings_vendor_quota_line(
-            Vendor::Claude,
-            &pending,
-            ClaudeExecutionMode::InteractivePty,
-            Lang::En,
-        )
-        .unwrap();
-        assert!(!live_en);
-        assert!(en.contains("statusLine"));
-
-        let (hp_zh, hp_live_zh) = format_settings_vendor_quota_line(
-            Vendor::Claude,
-            &pending,
-            ClaudeExecutionMode::HeadlessPrint,
-            Lang::Zh,
-        )
-        .unwrap();
-        assert!(!hp_live_zh);
-        assert!(!hp_zh.contains("statusLine"));
-        assert!(hp_zh.contains("本轮回报"));
-
-        let (hp_en, hp_live_en) = format_settings_vendor_quota_line(
-            Vendor::Claude,
-            &pending,
-            ClaudeExecutionMode::HeadlessPrint,
-            Lang::En,
-        )
-        .unwrap();
-        assert!(!hp_live_en);
-        assert!(!hp_en.contains("statusLine"));
-        assert!(hp_en.contains("turn telemetry"));
-
-        let (codex_en, codex_live) = format_settings_vendor_quota_line(
-            Vendor::Codex,
-            &pending,
-            ClaudeExecutionMode::InteractivePty,
-            Lang::En,
-        )
-        .unwrap();
-        assert!(!codex_live);
-        assert!(codex_en.contains("local session"));
     }
 
     #[test]
@@ -3431,7 +3352,7 @@ mod tests {
         assert_eq!(claude_auto_relay_preset_label(0, Lang::En), "Unlimited (default)");
         assert_eq!(claude_auto_relay_preset_label(3, Lang::Zh), "3");
         assert_eq!(claude_auto_relay_preset_label(3, Lang::En), "3");
-        assert!(claude_auto_relay_helper_text(Lang::Zh).contains("默认不限轮次"));
+        assert!(claude_auto_relay_helper_text(Lang::Zh).contains("默认不限次数"));
         assert!(claude_auto_relay_helper_text(Lang::Zh).contains("90%"));
         assert!(claude_auto_relay_helper_text(Lang::En).contains("Unlimited by default"));
         assert!(claude_auto_relay_helper_text(Lang::En).contains("90%"));

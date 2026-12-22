@@ -11,7 +11,9 @@ Download directly from [GitHub Releases](https://github.com/aileboeth/Parley/rel
 - **`Parley-<ver>-x64-setup.exe`** — Standard Windows installer (choose your install folder, desktop/Start Menu shortcuts, optional `parley-cli.exe` on `PATH`, clean uninstall).
 - **`Parley-<ver>-x64-portable.exe`** — Standalone single-file desktop app (double-click to run, no installation needed).
 
-Built-in auto-update checks official GitHub Releases on launch (configurable in Settings → About & updates), matches your installed or portable build, and enforces `SHA256SUMS.txt` SHA-256 verification before installing.
+Built-in auto-update checks official GitHub Releases on launch (configurable in Settings → Storage & updates), matches your installed or portable build, and enforces `SHA256SUMS.txt` SHA-256 verification before installing.
+
+A short tour on first launch covers the terms, the basics and whether the three CLIs are ready. Settings → Accounts & network can send everything Parley starts through one fixed HTTP proxy port.
 
 ---
 
@@ -37,6 +39,7 @@ crates/
 └── parley-app/    # GPUI 0.3 desktop workbench (`Parley.exe`) + tray/hotkey/folder picker
 tools/
 ├── installer/parley.nsi  # NSIS Windows installer script (custom path, shortcuts, optional PATH, uninstall)
+├── pack-fonts.ps1        # Packs the UI fonts for embedding (crates/parley-app/assets/fonts)
 └── build-release.ps1     # Builds release binaries, NSIS setup installer, portable exe, and SHA256SUMS
 docs/
 ├── CLAUDE_CHAT_HANDOFF.md   # Multi-AI Group Chat frontend contract & API handoff
@@ -65,6 +68,10 @@ cargo test --workspace `
   --config "source.crates-io.replace-with='rsproxy'" `
   --config "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'"
 ```
+
+### Fonts
+
+The app embeds Inter, Noto Sans SC, Noto Serif SC, LXGW WenKai (SIL OFL 1.1), LXGW Neo XiHei (IPA) and, in the released binaries, MiSans by Xiaomi. MiSans may be shipped inside an app but not passed on by itself, so it is not in this repository: builds from source use Noto Sans SC instead, or MiSans once you download it from [Xiaomi](https://hyperos.mi.com/font/) and run `tools\pack-fonts.ps1`. Licence texts: `crates/parley-app/assets/fonts/LICENSES.txt`.
 
 ---
 

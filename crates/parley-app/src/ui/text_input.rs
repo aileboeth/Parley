@@ -315,6 +315,17 @@ impl TextInput {
         self.pre_mark_snapshot = None;
     }
 
+    /// Insert text at the current selection (replacing any selection) and put caret after it.
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = clamp_range(&self.content, self.selected_range.clone());
+        let text = if self.multiline {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.replace(['\r', '\n'], " ")
+        };
+        self.replace_range(range, &text, cx);
+    }
+
     /// Replace a byte range (e.g. a half-typed `@co`) and put the caret after the new text.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         let start = clamp_char_boundary(&self.content, range.start);
@@ -484,20 +495,15 @@ impl TextInput {
     }
 
     fn line_start(&self, offset: usize) -> usize {
-        let cur = clamp_char_boundary(&self.content, offset);
-        self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0)
+        line_bounds(&self.content, offset).start
     }
 
     fn line_end(&self, offset: usize) -> usize {
-        let cur = clamp_char_boundary(&self.content, offset);
-        self.content[cur..]
-            .find('\n')
-            .map(|i| cur + i)
-            .unwrap_or(self.content.len())
+        line_bounds(&self.content, offset).end
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_range.is_some() {
+        if should_propagate_home_end(self.marked_range.is_some(), self.content.is_empty()) {
             cx.propagate();
             return;
         }
@@ -506,7 +512,7 @@ impl TextInput {
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_range.is_some() {
+        if should_propagate_home_end(self.marked_range.is_some(), self.content.is_empty()) {
             cx.propagate();
             return;
         }
@@ -525,6 +531,10 @@ impl TextInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let current = self.snapshot();
         if let Some(prev) = self.history.undo(current) {
             self.apply_snapshot(prev);
@@ -535,6 +545,10 @@ impl TextInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let current = self.snapshot();
         if let Some(next) = self.history.redo(current) {
             self.apply_snapshot(next);
@@ -642,6 +656,10 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            cx.propagate();
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else { return };
         match classify_clipboard_paste(&item, self.accept_images) {
             PastePayload::Image(img) => {
@@ -706,7 +724,9 @@ impl TextInput {
         let offset = self.offset_for_window_point(event.position);
         if event.modifiers.shift {
             self.select_to(offset, cx);
-        } else if event.click_count >= 2 {
+        } else if event.click_count >= 3 {
+            self.select_line_at(offset, cx);
+        } else if event.click_count == 2 {
             self.select_word_at(offset, cx);
         } else {
             self.move_to(offset, cx);
@@ -732,7 +752,11 @@ impl TextInput {
         let delta = event.delta.pixel_delta(window.line_height());
         let content_h = layout.lines.last().map(|l| l.y + l.height).unwrap_or(px(0.));
         let max = (content_h - layout.bounds.size.height).max(px(0.));
+        let prev_y = self.scroll.y;
         self.scroll.y = (self.scroll.y - delta.y).clamp(px(0.), max);
+        if max > px(0.) && self.scroll.y != prev_y {
+            cx.stop_propagation();
+        }
         cx.notify();
     }
 
@@ -742,6 +766,7 @@ impl TextInput {
         let offset = clamp_char_boundary(&self.content, offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.history_active = false;
         if self.capture_nav {
             cx.emit(InputEvent::Changed);
         }
@@ -751,6 +776,7 @@ impl TextInput {
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = clamp_char_boundary(&self.content, offset);
         self.selected_range = clamp_range(&self.content, self.selected_range.clone());
+        self.history_active = false;
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -766,7 +792,28 @@ impl TextInput {
         cx.notify();
     }
 
+    fn select_line_at(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history_active = false;
+        if self.masked {
+            self.selected_range = 0..self.content.len();
+            self.selection_reversed = false;
+            if self.capture_nav {
+                cx.emit(InputEvent::Changed);
+            }
+            cx.notify();
+            return;
+        }
+        let range = line_bounds(&self.content, offset);
+        self.selected_range = range;
+        self.selection_reversed = false;
+        if self.capture_nav {
+            cx.emit(InputEvent::Changed);
+        }
+        cx.notify();
+    }
+
     fn select_word_at(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history_active = false;
         if self.masked {
             self.selected_range = 0..self.content.len();
             self.selection_reversed = false;
@@ -1540,6 +1587,20 @@ fn classify_clipboard_paste(item: &ClipboardItem, accept_images: bool) -> PasteP
     item.text().map(PastePayload::Text).unwrap_or(PastePayload::None)
 }
 
+fn should_propagate_home_end(has_marked_range: bool, is_empty: bool) -> bool {
+    has_marked_range || is_empty
+}
+
+fn line_bounds(content: &str, offset: usize) -> Range<usize> {
+    let cur = clamp_char_boundary(content, offset);
+    let start = content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = content[cur..]
+        .find('\n')
+        .map(|i| cur + i)
+        .unwrap_or(content.len());
+    start..end
+}
+
 fn vertical_key_event(
     capture_nav: bool,
     is_empty: bool,
@@ -2117,5 +2178,23 @@ mod tests {
             classify_clipboard_paste(&mixed_paths, false),
             PastePayload::Text("C:/tmp/notes.txtC:/tmp/shot.PNGC:/tmp/diagram.webp".into())
         );
+    }
+
+    #[test]
+    fn line_bounds_and_empty_home_end_propagation() {
+        use super::{line_bounds, should_propagate_home_end};
+
+        assert!(should_propagate_home_end(true, false));
+        assert!(should_propagate_home_end(false, true));
+        assert!(!should_propagate_home_end(false, false));
+
+        let multi = "first line\n第二行测试\nthird";
+        assert_eq!(&multi[line_bounds(multi, 0)], "first line");
+        assert_eq!(&multi[line_bounds(multi, 5)], "first line");
+        assert_eq!(&multi[line_bounds(multi, 10)], "first line");
+        assert_eq!(&multi[line_bounds(multi, 11)], "第二行测试");
+        assert_eq!(&multi[line_bounds(multi, 14)], "第二行测试");
+        assert_eq!(&multi[line_bounds(multi, multi.len())], "third");
+        assert_eq!(line_bounds("", 0), 0..0);
     }
 }

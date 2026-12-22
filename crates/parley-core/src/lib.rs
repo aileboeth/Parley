@@ -15,6 +15,7 @@ pub mod events;
 pub mod git_ops;
 pub mod model_catalog;
 pub mod models;
+pub mod network;
 pub mod rooms;
 pub mod runners;
 pub mod safety;

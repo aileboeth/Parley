@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::fonts::FontKind;
 use super::i18n::Lang;
 use super::theme::ThemeKind;
 
@@ -20,9 +21,23 @@ pub struct UiPrefs {
     /// Look: "crisp" (清爽工具, default) or "ivory" (米白).
     #[serde(default)]
     pub theme: ThemeKind,
-    /// In the ivory look, set AI replies in the serif reading face.
+    #[serde(default)]
+    pub font: FontKind,
+    /// `welcome::TERMS_VERSION` the user has been through; 0 shows the tour.
+    #[serde(default)]
+    pub terms_seen: u32,
+    /// Room IDs pinned to the top of the sidebar list.
+    #[serde(default)]
+    pub pinned_rooms: Vec<String>,
+    /// Sidebar hidden (Ctrl+B).
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// Project groups folded in the sidebar (repo paths; empty string = no project).
+    #[serde(default)]
+    pub folded_projects: Vec<String>,
+    /// Animations (they also stay off while Windows has its own animation effects off).
     #[serde(default = "default_true")]
-    pub serif_ai: bool,
+    pub motion: bool,
 }
 
 fn default_true() -> bool {
@@ -31,7 +46,18 @@ fn default_true() -> bool {
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { lang: Lang::default(), last_repo: None, last_room: None, theme: ThemeKind::default(), serif_ai: true }
+        Self {
+            lang: Lang::default(),
+            last_repo: None,
+            last_room: None,
+            theme: ThemeKind::default(),
+            font: FontKind::default(),
+            terms_seen: 0,
+            pinned_rooms: Vec::new(),
+            sidebar_collapsed: false,
+            folded_projects: Vec::new(),
+            motion: true,
+        }
     }
 }
 
@@ -53,5 +79,27 @@ impl UiPrefs {
                 tracing::warn!("Could not save UI preferences: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_prefs_pinned_rooms_defaults_and_roundtrips() {
+        let legacy: UiPrefs = serde_json::from_str(r#"{"lang":"zh","serif_ai":true}"#).unwrap();
+        assert!(legacy.pinned_rooms.is_empty());
+        assert!(!legacy.sidebar_collapsed);
+        assert_eq!(legacy.font, FontKind::MiSans);
+        assert!(legacy.folded_projects.is_empty());
+
+        let prefs = UiPrefs {
+            pinned_rooms: vec!["room-a".into(), "room-b".into()],
+            ..UiPrefs::default()
+        };
+        let raw = serde_json::to_string(&prefs).unwrap();
+        let back: UiPrefs = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.pinned_rooms, vec!["room-a", "room-b"]);
     }
 }

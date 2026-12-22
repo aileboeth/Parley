@@ -1,14 +1,16 @@
 //! Structured cards attached under an agent's message: code changes (isolated branch or
 //! direct edit), safety blocks, read-only violations and test results, with their actions
-//! (diff, merge preview + merge, revert this turn, discard / apply a held patch, ask a peer).
+//! (diff, merge preview + merge, revert this turn, discard / apply a held patch).
 
-use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledText};
 use parley_core::{RoomAttachment, RoomEditMode, RoomMergeRequest, UnblockAction};
 
+use super::components::OwnWheel;
 use super::chat::{small_btn, small_solid};
-use super::components::{brand, code, glyph, icon, tip, Tone};
-use super::format;
+use super::components::{glyph, icon, tip, Tone};
 use super::i18n::Lang;
+use super::motion;
+use super::selectable_text::{BlockKey, SelectableText};
 use super::theme::{self, c};
 use super::{ChatMsg, Load, RoomView, Workbench};
 
@@ -53,22 +55,25 @@ impl Workbench {
             _ => (None, theme::p().TEXT, icon("git-branch", 14., theme::p().ICON).into_any_element(), l.t("代码改动", "Code change").into()),
         };
 
+        let mut branch_tip: Option<String> = None;
+        // An ordinary change is two short rows; files and tests are one click away in the diff.
+        // Anything that needs a decision keeps its details in view.
+        let compact = att.kind == "code_change" && !direct_branch_only && att.hard_blocks.is_empty() && att.warnings.is_empty();
         let mut head = div()
+            .id("card-head")
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.))
             .px(px(12.))
-            .py(px(9.))
-            .border_b_1()
-            .border_color(c(theme::p().BORDER))
+            .when(compact, |d| d.pt(px(10.)))
+            .when(!compact, |d| d.py(px(9.)).border_b_1().border_color(c(theme::p().BORDER)))
             .text_size(px(12.5))
             .when_some(head_bg, |d, bg| d.bg(c(bg)).rounded_t(px(theme::p().R_CARD)))
             .child(head_icon)
             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(theme::p().TEXT_MD)).text_color(c(head_ink)).child(head_text));
         if att.kind == "code_change" && att.edit_mode == RoomEditMode::Isolated && !att.branch_name.is_empty() {
-            head = head
-                .child(code(att.branch_name.clone()).min_w(px(0.)).max_w(px(280.)).truncate())
-                .when(!att.base_branch.is_empty(), |d| d.child(div().flex_none().text_color(c(theme::p().FAINT)).child(format!("→ {}", att.base_branch))));
+            branch_tip = Some(format!("{} → {}", att.branch_name, att.base_branch));
         }
         head = head.child(div().flex_1());
         let files = att.changed_files.len().max(att.total_files);
@@ -102,6 +107,8 @@ impl Workbench {
             );
         }
 
+        let head = head.when_some(branch_tip, |d, t| d.tooltip(tip(t)));
+
         let mut card = div()
             .id(("card", id as usize))
             .mt(px(10.))
@@ -117,11 +124,10 @@ impl Workbench {
                 _ => theme::p().BORDER_CONTROL,
             }))
             .bg(c(theme::p().CARD_BG))
-            .shadow_xs()
             .child(head);
 
         // Files (click any file to jump directly to it inside the Diff drawer).
-        if !att.changed_files.is_empty() {
+        if !compact && !att.changed_files.is_empty() {
             let clickable = card_has_diff(att);
             let mut list = div().flex().flex_col().py(px(5.));
             for (fix, f) in att.changed_files.iter().take(MAX_FILES).enumerate() {
@@ -129,12 +135,14 @@ impl Workbench {
                 list = list.child(
                     div()
                         .id(("card-file", fix))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
                         .px(px(12.))
-                        .py(px(2.))
+                        .py(px(3.))
                         .font_family(theme::p().FONT_MONO)
                         .text_size(px(theme::p().TEXT_SM))
                         .text_color(c(theme::p().TEXT_2))
-                        .truncate()
                         .when(clickable, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
@@ -143,25 +151,31 @@ impl Workbench {
                                     wb.open_diff_at_file(id, path.clone(), cx);
                                 }))
                         })
-                        .child(f.clone()),
+                        .child(icon("file", 12., theme::p().FAINT))
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(f.clone()))
+                        .when(clickable, |d| d.child(icon("chevron-right", 11., theme::p().FAINT))),
                 );
             }
             if att.changed_files.len() > MAX_FILES {
                 list = list.child(
                     div()
                         .id("card-files-more")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
                         .px(px(12.))
-                        .py(px(2.))
+                        .py(px(3.))
                         .text_size(px(theme::p().TEXT_SM))
-                        .text_color(c(theme::p().FAINT))
+                        .text_color(c(if clickable { theme::p().BLUE_INK } else { theme::p().FAINT }))
                         .when(clickable, |d| {
                             d.cursor_pointer()
-                                .hover(|s| s.text_color(c(theme::p().TEXT)))
+                                .hover(|s| s.bg(c(theme::p().HOVER)))
                                 .on_click(cx.listener(move |wb, _, _, cx| wb.open_diff(id, cx)))
                         })
+                        .when(clickable, |d| d.child(icon("eye", 11., theme::p().BLUE_INK)))
                         .child(match l {
-                            Lang::Zh => format!("还有 {} 个文件，看 Diff", att.changed_files.len() - MAX_FILES),
-                            Lang::En => format!("{} more files in the diff", att.changed_files.len() - MAX_FILES),
+                            Lang::Zh => format!("还有 {} 个文件，查看完整 Diff", att.changed_files.len() - MAX_FILES),
+                            Lang::En => format!("{} more files · view full diff", att.changed_files.len() - MAX_FILES),
                         }),
                 );
             }
@@ -188,13 +202,14 @@ impl Workbench {
         }
 
         // Test output on demand.
-        if att.test_exit_code.is_some() && !att.test_output.trim().is_empty() {
+        if (!compact || att.test_exit_code != Some(0)) && att.test_exit_code.is_some() && !att.test_output.trim().is_empty() {
             let open = self.expanded_tests.contains(&id);
             let copy_key = format!("test-{id}");
             let copied = self.is_copied(&copy_key);
             let full_output = att.test_output.clone();
             card = card.child(
                 div()
+                    .mt(px(6.))
                     .border_t_1()
                     .border_color(c(theme::p().BORDER_SOFT))
                     .child(
@@ -229,6 +244,7 @@ impl Workbench {
                             .when(open, |d| {
                                 d.child(
                                     small_btn("copy-test-output", true)
+                                        .when(copied, |d| d.text_color(c(theme::p().GREEN_INK)))
                                         .on_click(cx.listener(move |wb, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(full_output.clone()));
                                             wb.mark_copied(copy_key.clone(), cx);
@@ -241,42 +257,71 @@ impl Workbench {
                     .when(open, |d| {
                         let tail: Vec<&str> = att.test_output.lines().collect();
                         let start = tail.len().saturating_sub(60);
+                        let shown = SharedString::from(tail[start..].join("\n"));
+                        let selectable_out = SelectableText::new(
+                            BlockKey { msg_id: id, block_ix: 1_500_000 },
+                            StyledText::new(shown.clone()),
+                            shown,
+                            self.chat_selection.clone(),
+                        );
                         d.child(
                             div()
-                                .id("test-output")
                                 .mx(px(12.))
                                 .mb(px(10.))
-                                .px(px(10.))
-                                .py(px(8.))
                                 .rounded(px(theme::p().R_CONTROL))
                                 .bg(c(theme::p().SUBTLE))
                                 .border_1()
                                 .border_color(c(theme::p().BORDER))
-                                .overflow_x_scroll()
-                                .font_family(theme::p().FONT_MONO)
-                                .text_size(px(theme::p().TEXT_SM))
-                                .line_height(px(18.))
-                                .text_color(c(theme::p().TEXT_2))
-                                .whitespace_nowrap()
-                                .child(tail[start..].join("\n")),
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .when(start > 0, |box_d| {
+                                    box_d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .border_b_1()
+                                            .border_color(c(theme::p().BORDER_SOFT))
+                                            .text_size(px(theme::p().TEXT_XS))
+                                            .text_color(c(theme::p().FAINT))
+                                            .child(match l {
+                                                Lang::Zh => format!("已省略前面 {start} 行 · 点击「复制输出」获取完整日志"),
+                                                Lang::En => format!("{start} earlier lines omitted · click Copy output for full log"),
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("test-output")
+                                        .max_h(px(320.))
+                                        .overflow_scroll()
+                                        .own_wheel("test-output", id)
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .font_family(theme::p().FONT_MONO)
+                                        .text_size(px(theme::p().TEXT_SM))
+                                        .line_height(px(18.))
+                                        .text_color(c(theme::p().TEXT_2))
+                                        .whitespace_nowrap()
+                                        .child(div().flex_shrink_0().child(selectable_out)),
+                                ),
                         )
                     }),
             );
         }
 
-        card.when_some(self.card_actions(m, rv, false, cx), |card, actions| {
+        let card = card.when_some(self.card_actions(m, rv, false, cx), |card, actions| {
             card.child(
                 div()
-                    .border_t_1()
-                    .border_color(c(theme::p().BORDER))
-                    .bg(c(theme::p().SUBTLE))
-                    .rounded_b(px(theme::p().R_CARD))
+                    .when(!compact, |d| d.border_t_1().border_color(c(theme::p().BORDER)))
                     .px(px(10.))
                     .py(px(8.))
                     .child(actions),
             )
-        })
-        .into_any_element()
+        });
+        let light = m.vendor().map(motion::vendor_light).unwrap_or(theme::p().BLUE);
+        motion::tilt(id, light, theme::p().R_CARD, card).into_any_element()
     }
 
     /// Actions and state line for a message's card; shared by the card and the diff drawer.
@@ -284,14 +329,13 @@ impl Workbench {
         let l = self.lang;
         let att = m.rec.attachment.as_ref()?;
         let id = m.rec.msg_id;
-        let author = m.vendor();
         let archived = rv.room.archived;
         let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).w_full().min_w(px(0.)).text_size(px(theme::p().TEXT_SM));
         let mut confirm_bar: Option<(u32, String)> = None;
         let mut has_content = false;
 
         if !in_drawer && card_has_diff(att) {
-            let label = if att.kind == "safety_blocked" { l.t("查看补丁", "View patch") } else { l.t("查看 Diff", "View diff") };
+            let label = if att.kind == "safety_blocked" { l.t("查看补丁", "View patch") } else { l.t("看改动", "View changes") };
             row = row.child(
                 small_btn("view-diff", false)
                     .on_click(cx.listener(move |wb, _, _, cx| wb.open_diff(id, cx)))
@@ -318,24 +362,6 @@ impl Workbench {
                 let discarded = att.unblocked_action == "discard";
                 let settled = att.merged || discarded;
                 let confirming = !archived && !settled && self.confirm == Some((id, "discard_change"));
-                if let (Some(a), false) = (author, archived || settled || confirming) {
-                    for other in rv.enabled_members().into_iter().filter(|v| *v != a) {
-                        row = row.child(
-                            small_btn(("review", other as usize), false)
-                                .tooltip(tip(match l {
-                                    Lang::Zh => format!("让 {} 评一下这次改动", format::member_name(other)),
-                                    Lang::En => format!("Ask {} to review this change", format::member_name(other)),
-                                }))
-                                .on_click(cx.listener(move |wb, _, _, cx| wb.ask_member(id, other, false, cx)))
-                                .child(brand(other, 13.))
-                                .child(match l {
-                                    Lang::Zh => format!("让 {} 评一下", format::member_name(other)),
-                                    Lang::En => format!("Ask {}", format::member_name(other)),
-                                }),
-                        );
-                        has_content = true;
-                    }
-                }
                 row = row.child(div().flex_1().min_w(px(6.)));
                 // A held patch you applied ("apply_patch") is still waiting to be merged.
                 if let (true, Some(s)) = (settled, state) {
@@ -580,9 +606,10 @@ impl Workbench {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .min_w(px(0.))
+                .flex_1()
+                .min_w(px(180.))
                 .max_w_full()
-                .child(div().id("preview-err").min_w(px(0.)).max_w(px(320.)).truncate().tooltip(tip(e.clone())).text_color(c(theme::p().RED_INK)).child(e.clone()))
+                .child(div().id("preview-err").flex_1().min_w(px(140.)).text_color(c(theme::p().RED_INK)).child(e.clone()))
                 .child(small_btn("preview-retry", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("重试", "Retry")))
                 .into_any_element(),
             Some(Load::Ready(p)) => {
@@ -647,10 +674,11 @@ impl Workbench {
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.))
-                        .min_w(px(0.))
+                        .flex_1()
+                        .min_w(px(180.))
                         .max_w_full()
                         .child(glyph("review", 13.))
-                        .child(div().id("preview-why").min_w(px(0.)).max_w(px(340.)).truncate().tooltip(tip(why.clone())).text_color(c(theme::p().AMBER_INK)).child(why))
+                        .child(div().id("preview-why").flex_1().min_w(px(140.)).text_color(c(theme::p().AMBER_INK)).child(why))
                         .child(small_btn("preview-again", false).on_click(cx.listener(move |wb, _, _, cx| wb.preview_merge(id, cx))).child(l.t("再检查", "Check again")))
                         .into_any_element()
                 }

@@ -380,6 +380,10 @@ impl TerminalManager {
         // Preserve proxy safety defaults inside embedded shells as well.
         cmd.env("NO_PROXY", "127.0.0.1,localhost,::1");
         cmd.env("no_proxy", "127.0.0.1,localhost,::1");
+        // `portable-pty` starts from the registry's variables, not from this process.
+        for (k, v) in crate::network::child_env() {
+            cmd.env(k, v);
+        }
         cmd.env("TERM", "xterm-256color");
         for blocked in crate::runners::claude::CLAUDE_HOST_ENV_VARS {
             cmd.env_remove(blocked);

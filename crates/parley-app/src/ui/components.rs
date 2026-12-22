@@ -1,13 +1,46 @@
 //! Shared primitives for the "清爽工具" look: icons, brand marks, status glyphs, buttons,
 //! chips, segmented controls, check boxes and callouts.
 
+use std::{cell::RefCell, collections::HashMap};
+
 use gpui::{
-    div, img, prelude::*, px, svg, AnyView, App, Context, Div, ElementId, FontWeight, Img,
-    SharedString, Stateful, Svg, Window,
+    div, img, prelude::*, px, svg, AnimationExt, AnyView, App, Context, Div, ElementId, FontWeight, Img,
+    ScrollHandle, SharedString, SpringAnimation, Stateful, Svg, Window,
 };
 use parley_core::Vendor;
 
+use super::motion;
 use super::theme::{self, c};
+
+thread_local! {
+    static OWN_SCROLLS: RefCell<HashMap<(&'static str, i64), ScrollHandle>> = RefCell::default();
+}
+
+/// A scrolling box inside something that scrolls too. GPUI hands the wheel to both; this one keeps
+/// it until it reaches its end, then lets the outer one go on.
+pub trait OwnWheel: StatefulInteractiveElement + Sized {
+    fn own_wheel(self, name: &'static str, id: i64) -> Self {
+        let scroll = OWN_SCROLLS.with(|m| m.borrow_mut().entry((name, id)).or_default().clone());
+        self.track_scroll(&scroll).on_scroll(move |e, window, cx| {
+            // Runs after the box itself has moved.
+            let dy = f32::from(e.delta.pixel_delta(window.line_height()).y);
+            if keeps_wheel(f32::from(scroll.offset().y) - dy, f32::from(scroll.max_offset().y), dy) {
+                cx.stop_propagation();
+            }
+        })
+    }
+}
+
+impl<E: StatefulInteractiveElement> OwnWheel for E {}
+
+/// `before`: offset ahead of this wheel step, 0 at the top and `-max` at the bottom.
+fn keeps_wheel(before: f32, max: f32, dy: f32) -> bool {
+    if dy < 0. {
+        before > 0.5 - max
+    } else {
+        dy > 0. && before < -0.5
+    }
+}
 
 /// Small ink tooltip bubble.
 pub struct Tip(SharedString);
@@ -19,10 +52,10 @@ impl Render for Tip {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(theme::p().R_CONTROL))
-            .bg(c(theme::p().INK))
-            .text_color(c(theme::p().ON_INK))
+            .bg(c(theme::p().TIP_BG))
+            .text_color(c(0xFFFFFF))
             .text_size(px(theme::p().TEXT_SM))
-            .font_family(theme::p().FONT_UI)
+            .map(super::fonts::face)
             .child(self.0.clone())
     }
 }
@@ -36,58 +69,31 @@ pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> A
 /// 26×15 toggle switch (ink when on). The caller adds the id and `.on_click`.
 pub fn switch(on: bool, enabled: bool) -> Div {
     let t = theme::p();
-    let track = if !enabled {
-        t.SWITCH_DISABLED
-    } else if on {
-        t.INK
-    } else {
-        t.SWITCH_OFF
-    };
+    let off = if enabled { t.SWITCH_OFF } else { t.SWITCH_DISABLED };
+    let layer = |col: u32| div().absolute().inset_0().rounded(px(8.)).bg(c(col));
     div()
         .relative()
         .flex_none()
         .w(px(26.))
         .h(px(15.))
-        .rounded(px(8.))
-        .bg(c(track))
+        .child(layer(off))
+        // The ink fades in while the knob travels; both ride the same spring.
+        .child(layer(t.INK).with_spring(
+            "switch-track",
+            SpringAnimation::new(motion::snappy()).to(if on && enabled { 1.0f32 } else { 0. }).with_epsilon(0.01),
+            |el, v| el.opacity(v.clamp(0., 1.)),
+        ))
         .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(px(if on { 13. } else { 2. }))
-                .size(px(11.))
-                .rounded_full()
-                .bg(c(t.KNOB))
-                .shadow_xs(),
+            div().absolute().top(px(2.)).h(px(11.)).rounded_full().bg(c(t.KNOB)).shadow_xs().with_spring(
+                "switch-knob",
+                SpringAnimation::new(motion::bouncy()).to(if on { 1.0f32 } else { 0. }).with_epsilon(0.005),
+                |el, v| {
+                    // Stretches a little while it moves, like a drop.
+                    let stretch = (v * (1. - v)).max(0.) * 12.;
+                    el.left(px(2. + v * 11. - stretch / 2.)).w(px(11. + stretch))
+                },
+            ),
         )
-}
-
-/// Brand mark on a white hairline tile (message avatars, member toggles).
-pub fn avatar(vendor: Vendor, tile: f32) -> Div {
-    div()
-        .size(px(tile))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px((tile * theme::p().AVATAR_ROUND).round()))
-        .border_1()
-        .border_color(c(theme::p().BORDER))
-        .bg(c(theme::p().CARD_BG))
-        .child(brand(vendor, (tile * 0.6).round()))
-}
-
-/// The user's own avatar: a grey tile with a person glyph.
-pub fn user_avatar(tile: f32) -> Div {
-    div()
-        .size(px(tile))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px((tile * theme::p().AVATAR_ROUND).round()))
-        .bg(c(theme::p().SEGMENT_BG))
-        .child(icon("user", (tile * 0.55).round(), theme::p().MUTED))
 }
 
 /// Square icon-only button (28px), quiet until hovered.
@@ -99,21 +105,39 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, active: bool) -
         .flex()
         .items_center()
         .justify_center()
+        .relative()
         .rounded(px(theme::p().R_CONTROL))
         .cursor_pointer()
         .when(active, |d| d.bg(c(theme::p().SEGMENT_BG)))
-        .hover(|s| s.bg(c(theme::p().HOVER)))
+        .child(motion::face(theme::p().R_CONTROL))
         .child(icon(name, 16., if active { theme::p().TEXT } else { theme::p().ICON }))
 }
 
-/// Small "live" dot (blue / clay) with a soft halo.
+/// Slightly larger `icon_button` for the title strip and the sidebar head.
+pub fn bar_button(id: impl Into<ElementId>, name: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .relative()
+        .rounded(px(theme::p().R_CONTROL + 1.))
+        .cursor_pointer()
+        .when(active, |d| d.bg(c(theme::p().SELECTED)))
+        .when(!active, |d| d.child(motion::face(theme::p().R_CONTROL + 1.)))
+        .child(icon(name, 16., if active { theme::p().TEXT } else { theme::p().ICON }))
+}
+
+/// Small "live" dot (blue / clay) that sends out ripples.
 pub fn live_dot() -> Div {
     div()
+        .relative()
         .size(px(6.))
         .flex_none()
-        .rounded_full()
-        .bg(c(theme::p().BLUE))
-        .shadow(theme::focus_ring())
+        .child(motion::ping(6., theme::p().BLUE))
+        .child(div().size_full().rounded_full().bg(c(theme::p().BLUE)))
 }
 
 pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
@@ -132,11 +156,6 @@ pub fn brand(vendor: Vendor, size: f32) -> Img {
         Vendor::Agy => "brands/antigravity.svg",
     };
     img(path).size(px(size)).flex_none()
-}
-
-/// The Parley mark: two overlapping rounded squares (two parties at one table).
-pub fn parley_mark(size: f32) -> Img {
-    img("brands/parley.svg").size(px(size)).flex_none()
 }
 
 /// Circular status glyph (full-colour SVG): queued, running, review, blocked, failed, ok,
@@ -168,50 +187,33 @@ pub fn button_icon(id: impl Into<ElementId>, name: &'static str, label: impl Int
         BtnKind::Secondary => theme::p().ICON,
         BtnKind::Danger => theme::p().RED_TEXT,
     };
-    button_base(id, kind).pl(px(8.)).child(icon(name, 14., tint)).child(label.into())
+    button_base(id, kind).pl(px(11.)).child(icon(name, 14., tint)).child(label.into())
 }
 
 /// Button shell without content, for a leading brand mark: add the mark, then the label.
 pub fn button_base(id: impl Into<ElementId>, kind: BtnKind) -> Stateful<Div> {
+    let r = 14.; // Fully round at this height.
     let base = div()
         .id(id)
+        .relative()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(6.))
         .h(px(28.))
-        .px(px(10.))
-        .rounded(px(theme::p().R_CONTROL))
+        .px(px(14.))
         .text_size(px(theme::p().TEXT_MD))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer();
-    match kind {
-        BtnKind::Primary => base
-            .bg(c(theme::p().INK))
-            .text_color(c(theme::p().ON_INK))
-            .shadow_xs()
-            .hover(|s| s.bg(c(theme::p().INK_HOVER)))
-            .active(|s| s.bg(c(theme::p().INK_ACTIVE))),
-        BtnKind::Secondary => base
-            .bg(c(theme::p().CARD_BG))
-            .border_1()
-            .border_color(c(theme::p().BORDER_CONTROL))
-            .text_color(c(theme::p().TEXT))
-            .shadow_xs()
-            .hover(|s| s.bg(c(theme::p().HOVER)))
-            .active(|s| s.bg(c(theme::p().NAV_SELECTED))),
-        BtnKind::Danger => base
-            .text_color(c(theme::p().RED_TEXT))
-            .hover(|s| s.bg(c(theme::p().RED_TINT)))
-            .active(|s| s.bg(c(theme::p().RED_LINE))),
-        BtnKind::Confirm => base
-            .bg(c(theme::p().RED))
-            .text_color(c(theme::p().ON_INK))
-            .shadow_xs()
-            .hover(|s| s.bg(c(theme::p().RED_HOVER)))
-            .active(|s| s.bg(c(theme::p().RED_ACTIVE))),
-    }
+    let p = theme::p();
+    let (ground, ink) = match kind {
+        BtnKind::Primary => (motion::face(r).solid(p.INK, p.INK_HOVER), p.ON_INK),
+        BtnKind::Secondary => (motion::face(r).outlined(), p.TEXT),
+        BtnKind::Danger => (motion::face(r).tinted(p.RED_TINT), p.RED_TEXT),
+        BtnKind::Confirm => (motion::face(r).solid(p.RED, p.RED_HOVER), p.ON_INK),
+    };
+    base.text_color(c(ink)).child(ground.give(1.4))
 }
 
 /// Same footprint as a button, quiet and inert.
@@ -222,8 +224,8 @@ pub fn button_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>)
         .flex_none()
         .items_center()
         .h(px(28.))
-        .px(px(10.))
-        .rounded(px(theme::p().R_CONTROL))
+        .px(px(14.))
+        .rounded_full()
         .bg(c(theme::p().SUBTLE))
         .border_1()
         .border_color(c(theme::p().BORDER))
@@ -274,32 +276,35 @@ pub fn field_label(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// One segment of a segmented control (the caller adds `.on_click`).
+/// One choice of a `segmented` row (the caller adds `.on_click`).
 pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(9.))
-        .h(px(22.))
+        .relative()
+        .h(px(28.))
+        .px(px(12.))
         .flex()
+        .flex_none()
         .items_center()
-        .rounded(px(4.))
-        .text_size(px(theme::p().TEXT_SM))
+        .text_size(px(theme::p().TEXT_MD))
         .cursor_pointer()
-        .when(on, |d| d.bg(c(theme::p().BG)).text_color(c(theme::p().TEXT)).font_weight(FontWeight::MEDIUM).shadow(theme::segment_shadow()))
+        .when(on, |d| d.child(motion::chosen()).text_color(c(theme::p().BLUE_INK)).font_weight(FontWeight::MEDIUM))
         .when(!on, |d| d.text_color(c(theme::p().MUTED)).hover(|s| s.text_color(c(theme::p().TEXT))))
         .child(label.into())
 }
 
-/// Track that holds segments.
+/// A row of choices. No track: only the chosen one has a ground, a pill in the accent tint, and it
+/// glides to the next.
+#[track_caller]
 pub fn segmented() -> Div {
     div()
+        .relative()
+        .min_w(px(0.))
         .flex()
-        .flex_none()
+        .flex_wrap()
         .items_center()
-        .p(px(2.))
         .gap(px(2.))
-        .rounded(px(theme::p().R_CONTROL))
-        .bg(c(theme::p().SEGMENT_BG))
+        .child(motion::choice_ground(std::panic::Location::caller()))
 }
 
 pub fn check_box(id: impl Into<ElementId>, checked: bool, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -380,4 +385,17 @@ pub fn kbd(text: &'static str) -> Div {
 /// A flexible text cell that is allowed to shrink and wrap inside a flex row.
 pub fn grow() -> Div {
     div().flex_1().min_w(px(0.))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_inner_box_keeps_the_wheel_until_its_end() {
+        assert!(super::keeps_wheel(0., 100., -20.));
+        assert!(super::keeps_wheel(-50., 100., 20.));
+        assert!(!super::keeps_wheel(-100., 100., -20.), "at the bottom the outer one goes on");
+        assert!(!super::keeps_wheel(0., 100., 20.), "at the top too");
+        assert!(!super::keeps_wheel(0., 0., -20.), "nothing to scroll");
+        assert!(!super::keeps_wheel(-50., 100., 0.), "sideways");
+    }
 }

@@ -22,6 +22,11 @@ if (-not $verMatch.Success) {
 $Version = $verMatch.Groups[1].Value
 Write-Host "[parley] Building release v$Version ..."
 
+# The default font is not in the repository (licence); a release must not go out without it.
+if (-not (Test-Path (Join-Path $RepoRoot 'crates\parley-app\assets\fonts\MiSans.lz'))) {
+    throw "MiSans.lz is missing. Get MiSans from https://hyperos.mi.com/font/ and run tools\pack-fonts.ps1."
+}
+
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {

@@ -432,6 +432,7 @@ impl ParleyEngine {
     pub fn open(mut config: ParleyConfig) -> Result<Self> {
         config.ensure_dirs()?;
         config.load_global_overrides();
+        crate::network::apply(&config.network_proxy);
         let shared_config = Arc::new(RwLock::new(config));
         let mut runners: HashMap<Vendor, Arc<dyn VendorRunner>> = HashMap::new();
         runners.insert(
@@ -1445,6 +1446,7 @@ impl ParleyEngine {
     pub fn update_settings(&self, req: GlobalSettingsUpdate) -> Result<SettingsSnapshot> {
         let mut claude_home_switched = false;
         let mut claude_mode_switched = false;
+        let mut proxy_switched = false;
         let (snap, prev_isolate_claude_home, next_isolate_claude_home) = {
             let mut cfg = self.inner.config.write().expect("config write lock");
             let mut next = cfg.clone();
@@ -1489,6 +1491,11 @@ impl ParleyEngine {
             }
             if let Some(auto_upd) = req.auto_check_updates {
                 next.auto_check_updates = auto_upd;
+            }
+            if let Some(proxy) = req.network_proxy {
+                next.network_proxy = crate::network::normalize_proxy(&proxy)
+                    .map_err(|e| ParleyError::InvalidInput(e.to_string()))?;
+                proxy_switched = next.network_proxy != cfg.network_proxy;
             }
             if let Some(iso) = req.isolate_codex_home {
                 next.isolate_codex_home = iso;
@@ -1594,7 +1601,12 @@ impl ParleyEngine {
                 "",
             );
         }
-        if claude_home_switched || claude_mode_switched {
+        if proxy_switched {
+            crate::network::apply(&snap.network_proxy);
+        }
+        // Warm Claude sessions keep the environment they were started with, so a new proxy retires
+        // them too; a running turn finishes first.
+        if claude_home_switched || claude_mode_switched || proxy_switched {
             // Synchronously detach / bump PTY pool generation BEFORE `update_settings` returns so
             // any turn started immediately after the switch is never retired by a delayed shutdown.
             if let Some(runner) = self.inner.runners.get(&Vendor::Claude) {

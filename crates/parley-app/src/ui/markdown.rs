@@ -20,11 +20,65 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 use super::components::{icon, tip};
 use super::i18n::Lang;
+use super::motion;
 use super::selectable_text::{BlockKey, ChatSelectionHandle, SelectableText};
 use super::theme::{self, c};
 
+/// What the text sits on; decides the colours of code, links and quiet marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ground {
+    #[default]
+    Page,
+    /// A member's light bubble.
+    Bubble,
+    /// The user's own dark bubble.
+    Dark,
+}
+
+impl Ground {
+    fn code_bg(self) -> u32 {
+        match self {
+            Ground::Page => theme::p().CODE_BG,
+            Ground::Bubble => theme::p().BUBBLE_CODE,
+            Ground::Dark => 0x3D3D3A,
+        }
+    }
+
+    fn code_ink(self) -> u32 {
+        match self {
+            Ground::Dark => 0xF2F1ED,
+            _ => theme::p().TEXT_2,
+        }
+    }
+
+    pub fn link(self) -> u32 {
+        match self {
+            Ground::Dark => 0xA9CBFF,
+            _ => theme::p().BLUE_INK,
+        }
+    }
+
+    pub fn quiet(self) -> u32 {
+        match self {
+            Ground::Dark => 0xB9B8B2,
+            _ => theme::p().MUTED,
+        }
+    }
+
+    pub fn line(self) -> u32 {
+        match self {
+            Ground::Page => theme::p().BORDER,
+            Ground::Bubble => theme::p().BUBBLE_CODE,
+            Ground::Dark => 0x4A4A47,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct MarkdownCallbacks {
+    pub ground: Ground,
+    /// The last characters of a reply that is being written.
+    pub wet: Option<motion::Wet>,
     pub on_open_url: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     pub on_open_file: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     pub selection: Option<ChatSelectionHandle>,
@@ -35,6 +89,16 @@ impl MarkdownCallbacks {
     pub fn with_selection(mut self, selection: ChatSelectionHandle, msg_id: i64) -> Self {
         self.selection = Some(selection);
         self.msg_id = Some(msg_id);
+        self
+    }
+
+    /// For a piece with `chars` characters of the document after it.
+    fn before(&self, chars: usize) -> Self {
+        Self { wet: self.wet.as_ref().and_then(|w| w.after(chars)), ..self.clone() }
+    }
+
+    pub fn on(mut self, ground: Ground) -> Self {
+        self.ground = ground;
         self
     }
 }
@@ -984,7 +1048,7 @@ fn code_block_hash(msg_id: Option<i64>, lang: &str, text: &str, counter: usize) 
 
 // --- rendering ---
 
-fn highlight(style: Style) -> HighlightStyle {
+fn highlight(style: Style, ground: Ground) -> HighlightStyle {
     let mut h = HighlightStyle::default();
     if style.bold {
         h.font_weight = Some(FontWeight::SEMIBOLD);
@@ -993,26 +1057,33 @@ fn highlight(style: Style) -> HighlightStyle {
         h.font_style = Some(FontStyle::Italic);
     }
     if style.code {
-        h.background_color = Some(Hsla::from(c(theme::p().CODE_BG)));
-        h.color = Some(Hsla::from(c(theme::p().TEXT_2)));
+        h.background_color = Some(Hsla::from(c(ground.code_bg())));
+        h.color = Some(Hsla::from(c(ground.code_ink())));
     }
     if style.strike {
         h.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None });
     }
     if style.link {
-        h.color = Some(Hsla::from(c(theme::p().BLUE_INK)));
+        h.color = Some(Hsla::from(c(ground.link())));
         h.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
     }
     if style.mention {
-        h.color = Some(Hsla::from(c(theme::p().BLUE_INK)));
+        h.color = Some(Hsla::from(c(ground.link())));
         h.font_weight = Some(FontWeight::MEDIUM);
     }
     h
 }
 
-pub fn render_inline(inline: &Inline) -> StyledText {
+pub fn render_inline(inline: &Inline, ground: Ground, wet: Option<&motion::Wet>) -> StyledText {
     let text: SharedString = inline.text.clone().into();
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = inline.spans.iter().map(|(r, s)| (r.clone(), highlight(*s))).collect();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = inline.spans.iter().map(|(r, s)| (r.clone(), highlight(*s, ground))).collect();
+    if let Some(wet) = wet {
+        let ink = Hsla::from(c(theme::p().TEXT));
+        let fresh = wet.colours(&inline.text, |at| {
+            highlights.iter().find(|(r, _)| r.contains(&at)).and_then(|(_, h)| h.color).unwrap_or(ink)
+        });
+        highlights = gpui::combine_highlights(highlights, fresh).collect();
+    }
     let mono: Vec<(Range<usize>, SharedString)> = inline
         .spans
         .iter()
@@ -1036,7 +1107,7 @@ fn render_inline_with_callbacks(
     callbacks: &MarkdownCallbacks,
     separator_before: &'static str,
 ) -> AnyElement {
-    let styled = render_inline(inline);
+    let styled = render_inline(inline, callbacks.ground, callbacks.wet.as_ref());
     let mut handled_links: Vec<(Range<usize>, LinkTarget)> = Vec::new();
     for (r, t) in &inline.links {
         let handled = match t {
@@ -1126,6 +1197,18 @@ pub fn render_markdown_with_callbacks(
     render_blocks(blocks, l, &callbacks, &mut counter, 0, false).into_any_element()
 }
 
+/// Characters a block shows, to find the end of a document that is being written.
+fn block_chars(b: &Block) -> usize {
+    match b {
+        Block::Para(i) | Block::Heading(_, i) => i.text.chars().count(),
+        Block::List { items, .. } => items.iter().flatten().map(block_chars).sum(),
+        Block::Quote(inner) => inner.iter().map(block_chars).sum(),
+        Block::Code { text, .. } => text.chars().count(),
+        Block::Rule => 0,
+        Block::Table { head, rows } => head.iter().chain(rows.iter().flatten()).map(|i| i.text.chars().count()).sum(),
+    }
+}
+
 fn render_blocks(
     blocks: &[Block],
     l: Lang,
@@ -1134,9 +1217,15 @@ fn render_blocks(
     depth: usize,
     in_list: bool,
 ) -> gpui::Div {
-    let mut col = div().flex().flex_col().gap(px(8.)).min_w(px(0.));
+    let mut col = div().flex().flex_col().flex_shrink_0().gap(px(8.)).min_w(px(0.));
+    let mut rest = if callbacks.wet.is_some() { blocks.iter().map(block_chars).sum::<usize>() } else { 0 };
     for b in blocks {
-        col = col.child(render_block(b, l, callbacks, counter, depth, in_list));
+        if callbacks.wet.is_some() {
+            rest -= block_chars(b);
+            col = col.child(render_block(b, l, &callbacks.before(rest), counter, depth, in_list));
+        } else {
+            col = col.child(render_block(b, l, callbacks, counter, depth, in_list));
+        }
     }
     col
 }
@@ -1169,7 +1258,7 @@ fn render_block(
             div()
                 .min_w(px(0.))
                 .pt(px(if *level <= 2 { 4. } else { 2. }))
-                .font_family(theme::p().FONT_DISPLAY)
+                .font_family(super::fonts::display())
                 .text_size(px(size))
                 .line_height(px(lh))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1178,7 +1267,16 @@ fn render_block(
         }
         Block::List { ordered, start, items } => {
             let mut list = div().flex().flex_col().gap(px(4.));
+            let mut rest = if callbacks.wet.is_some() { block_chars(block) } else { 0 };
             for (ix, item) in items.iter().enumerate() {
+                let own;
+                let callbacks = if callbacks.wet.is_some() {
+                    rest -= item.iter().map(block_chars).sum::<usize>();
+                    own = callbacks.before(rest);
+                    &own
+                } else {
+                    callbacks
+                };
                 let marker: SharedString = if *ordered {
                     format!("{}.", start + ix as u64).into()
                 } else if depth % 2 == 0 {
@@ -1190,7 +1288,7 @@ fn render_block(
                     div()
                         .flex()
                         .items_start()
-                        .child(div().w(px(22.)).flex_none().text_color(c(theme::p().MUTED)).child(marker))
+                        .child(div().w(px(22.)).flex_none().text_color(c(callbacks.ground.quiet())).child(marker))
                         .child(
                             render_blocks(item, l, callbacks, counter, depth + 1, true)
                                 .flex_1()
@@ -1205,8 +1303,8 @@ fn render_block(
             .min_w(px(0.))
             .pl(px(12.))
             .border_l_2()
-            .border_color(c(theme::p().BORDER_CONTROL))
-            .text_color(c(theme::p().MUTED))
+            .border_color(c(callbacks.ground.line()))
+            .text_color(c(callbacks.ground.quiet()))
             .child(render_blocks(inner, l, callbacks, counter, depth, false))
             .into_any_element(),
         Block::Code { lang, text } => {
@@ -1220,24 +1318,40 @@ fn render_block(
             {
                 let key = BlockKey { msg_id, block_ix: block_id };
                 let plain = SharedString::from(text.clone());
-                SelectableText::new(key, StyledText::new(plain.clone()), plain, selection.clone())
+                let mut styled = StyledText::new(plain.clone());
+                if let Some(wet) = &callbacks.wet {
+                    let ink = Hsla::from(c(theme::p().TEXT));
+                    styled = styled.with_highlights(wet.colours(&plain, |_| ink));
+                }
+                SelectableText::new(key, styled, plain, selection.clone())
                     .with_separator_before("\n\n")
                     .into_any_element()
             } else {
                 SharedString::from(text.clone()).into_any_element()
             };
+            let line_count = if text.is_empty() { 0 } else { text.lines().count() };
+            let lang_label: SharedString = if lang.is_empty() {
+                "code".into()
+            } else {
+                lang.clone().into()
+            };
+            let line_badge: Option<SharedString> = (line_count >= 5).then(|| match l {
+                Lang::Zh => format!("· {line_count} 行").into(),
+                Lang::En => format!("· {line_count} lines").into(),
+            });
             div()
                 .flex()
                 .flex_col()
                 .rounded(px(theme::p().R_CARD))
                 .border_1()
                 .border_color(c(theme::p().BORDER))
-                .bg(c(theme::p().SUBTLE))
+                .bg(c(if callbacks.ground == Ground::Page { theme::p().SUBTLE } else { theme::p().CARD_BG }))
                 .overflow_hidden()
                 .child(
                     div()
                         .flex()
                         .items_center()
+                        .gap(px(6.))
                         .h(px(28.))
                         .pl(px(12.))
                         .pr(px(4.))
@@ -1245,7 +1359,16 @@ fn render_block(
                         .border_color(c(theme::p().BORDER_SOFT))
                         .text_size(px(theme::p().TEXT_XS))
                         .text_color(c(theme::p().FAINT))
-                        .child(div().flex_1().child(if lang.is_empty() { SharedString::from("") } else { SharedString::from(lang.clone()) }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(div().font_family(theme::p().FONT_MONO).child(lang_label))
+                                .when_some(line_badge, |d, b| d.child(div().text_color(c(theme::p().DISABLED)).child(b))),
+                        )
                         .child(
                             div()
                                 .id(("md-copy", block_id))
@@ -1257,7 +1380,7 @@ fn render_block(
                                 .rounded(px(4.))
                                 .cursor_pointer()
                                 .when(copied, |d| d.text_color(c(theme::p().GREEN_INK)))
-                                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT)))
+                                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(if copied { theme::p().GREEN_INK } else { theme::p().TEXT })))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                                     let seq = CODE_COPY_FLASH.with(|s| {
@@ -1292,7 +1415,7 @@ fn render_block(
                                     if copied { theme::p().GREEN_INK } else { theme::p().ICON },
                                 ))
                                 .child(if copied {
-                                    l.t("已复制 ✓", "Copied ✓")
+                                    l.t("已复制", "Copied")
                                 } else {
                                     l.t("复制", "Copy")
                                 }),
@@ -1302,6 +1425,8 @@ fn render_block(
                     div()
                         .id(("md-code", block_id))
                         .overflow_x_scroll()
+                        // A plain wheel belongs to the chat; Shift + wheel moves this sideways.
+                        .restrict_scroll_to_axis()
                         .px(px(14.))
                         .py(px(10.))
                         .font_family(theme::p().FONT_MONO)
@@ -1313,12 +1438,17 @@ fn render_block(
                 )
                 .into_any_element()
         }
-        Block::Rule => div().h(px(1.)).my(px(4.)).bg(c(theme::p().BORDER)).into_any_element(),
+        Block::Rule => div().h(px(1.)).my(px(4.)).bg(c(callbacks.ground.line())).into_any_element(),
         Block::Table { head, rows } => {
             *counter += 1;
             let table_id = *counter;
+            // A table is its own white card, whatever it sits on.
+            let on_card = MarkdownCallbacks { wet: None, ..callbacks.clone().on(Ground::Page) };
+            let callbacks = &on_card;
             let col_widths = estimate_table_col_widths(head, rows);
-            let total_w: f32 = col_widths.iter().sum();
+            // Columns give way and wrap before the table has to scroll sideways.
+            let floor = |w: f32| w.min(TABLE_COL_MIN);
+            let total_w: f32 = col_widths.iter().map(|w| floor(*w)).sum();
             let mut table = div()
                 .flex()
                 .flex_col()
@@ -1330,9 +1460,10 @@ fn render_block(
                 for (col_ix, &col_w) in col_widths.iter().enumerate() {
                     let sep = if col_ix == 0 { "\n\n" } else { "\t" };
                     let mut cell = div()
-                        .flex_1()
-                        .flex_basis(px(0.))
-                        .min_w(px(col_w))
+                        .flex_grow(1.)
+                        .flex_shrink(1.)
+                        .flex_basis(px(col_w))
+                        .min_w(px(floor(col_w)))
                         .overflow_hidden()
                         .px(px(10.))
                         .py(px(6.))
@@ -1355,9 +1486,10 @@ fn render_block(
                         "\n"
                     };
                     let mut cell = div()
-                        .flex_1()
-                        .flex_basis(px(0.))
-                        .min_w(px(col_w))
+                        .flex_grow(1.)
+                        .flex_shrink(1.)
+                        .flex_basis(px(col_w))
+                        .min_w(px(floor(col_w)))
                         .overflow_hidden()
                         .px(px(10.))
                         .py(px(6.));
@@ -1373,14 +1505,20 @@ fn render_block(
                 .w_full()
                 .min_w(px(0.))
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .rounded(px(theme::p().R_CARD))
                 .border_1()
                 .border_color(c(theme::p().BORDER))
+                .bg(c(theme::p().CARD_BG))
+                .text_color(c(theme::p().TEXT))
                 .child(table)
                 .into_any_element()
         }
     }
 }
+
+/// Narrowest a table column gets before the table scrolls sideways.
+const TABLE_COL_MIN: f32 = 112.;
 
 fn estimate_table_col_widths(head: &[Inline], rows: &[Vec<Inline>]) -> Vec<f32> {
     let col_count = head

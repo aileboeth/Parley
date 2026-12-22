@@ -1307,6 +1307,9 @@ pub struct ParleyConfig {
     pub notify_on_complete: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// Fixed HTTP proxy (`http://host:port`), see [`crate::network`]; empty follows the system.
+    #[serde(default)]
+    pub network_proxy: String,
     #[serde(default = "default_isolate_codex_home")]
     pub isolate_codex_home: bool,
     #[serde(default = "default_isolate_claude_home")]
@@ -1386,6 +1389,7 @@ impl Default for ParleyConfig {
             minimize_to_tray: true,
             notify_on_complete: default_notify_on_complete(),
             auto_check_updates: default_auto_check_updates(),
+            network_proxy: String::new(),
             isolate_codex_home: default_isolate_codex_home(),
             isolate_claude_home: default_isolate_claude_home(),
             agy_context_window_tokens: default_agy_context_window_tokens(),
@@ -1412,6 +1416,7 @@ struct GlobalConfigFile {
     vendor_models: Option<BTreeMap<String, BTreeMap<String, String>>>,
     routing_table: Option<Vec<RoutingRule>>,
     desktop: Option<DesktopConfigSection>,
+    network: Option<NetworkConfigSection>,
     runtime: Option<RuntimeConfigSection>,
     rooms: Option<RoomsConfigSection>,
     arbiter: Option<ArbiterConfigFileSection>,
@@ -1443,6 +1448,11 @@ struct DesktopConfigSection {
     minimize_to_tray: Option<bool>,
     notify_on_complete: Option<bool>,
     auto_check_updates: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NetworkConfigSection {
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1643,6 +1653,12 @@ impl ParleyConfig {
                 self.auto_check_updates = auto_upd;
             }
         }
+        if let Some(proxy) = parsed.network.and_then(|n| n.proxy) {
+            // A value that does not parse shows up as "follow the system" in Settings.
+            if let Ok(proxy) = crate::network::normalize_proxy(&proxy) {
+                self.network_proxy = proxy;
+            }
+        }
         if let Some(v) = parsed
             .runtime
             .as_ref()
@@ -1818,6 +1834,10 @@ impl ParleyConfig {
         lines.push(format!("auto_check_updates = {}", self.auto_check_updates));
         lines.push(String::new());
 
+        lines.push("[network]".to_string());
+        lines.push(format!("proxy = {}", toml_str(&self.network_proxy)));
+        lines.push(String::new());
+
         lines.push("[runtime]".to_string());
         lines.push(format!(
             "config_version = {CURRENT_GLOBAL_CONFIG_VERSION}"
@@ -1941,6 +1961,7 @@ impl ParleyConfig {
             minimize_to_tray: self.minimize_to_tray,
             notify_on_complete: self.notify_on_complete,
             auto_check_updates: self.auto_check_updates,
+            network_proxy: self.network_proxy.clone(),
             isolate_codex_home: self.isolate_codex_home,
             isolate_claude_home: self.isolate_claude_home,
             agy_context_window_tokens: self.agy_context_window_tokens,

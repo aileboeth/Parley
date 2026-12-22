@@ -31,7 +31,7 @@ Every agent stays inside its own official client, keeping its subscription and p
 
 ## Capabilities and Constraints
 
-- Minimal two-pane layout: left sidebar (rooms list, repo/pure-chat badges, vendor live state & quota, terminal/settings triggers) + right main timeline (natural Markdown messages, collapsible tool/thinking step capsules, inline diff/safety/test/merge cards, bottom composer with `@` mention & `@file` completion and one-shot write toggle).
+- Two-pane layout: foldable left sidebar (chats grouped by project, vendor live state & quota, settings) + main timeline (natural Markdown messages, expandable activity steps, inline diff/safety/test/merge cards, replies streaming in place, bottom composer with `@` member / file and `/` skill completion). Diffs and files open in a panel docked beside the chat; a home screen starts a chat from its first message; Ctrl+K reaches every chat, message and action.
 - Embedded ConPTY terminal (for isolated Claude login or quick repo shell) and diagnostics/settings stay in collapsible drawers/modals rather than competing with the chat stage.
 - Legacy `delegate` / `consult` / `review` APIs and `parley.exe` CLI stay intact and backward-compatible (consult answers remain verbatim, never summarized).
 - Live streaming deltas (`room.message.delta`, `room.message.step`) plus durable room & job events with replay.

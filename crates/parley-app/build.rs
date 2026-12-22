@@ -20,6 +20,13 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/parley.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
+    // Not in the repository (see .gitignore), so a build must do without it: an empty file means
+    // "not included".
+    let fonts = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("fonts");
+    println!("cargo:rerun-if-changed={}", fonts.display());
+    let misans = std::fs::read(fonts.join("MiSans.lz")).unwrap_or_default();
+    std::fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("MiSans.lz"), misans).expect("write MiSans.lz");
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

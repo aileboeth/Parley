@@ -11,6 +11,7 @@ use parley_core::{
     UpdateRoomMemberRequest, UpdateRoomRequest, Vendor, VendorModelCatalog, VendorModelOption,
 };
 
+use super::components::OwnWheel;
 use super::chat::small_btn;
 use super::components::{
     brand, button, button_disabled, button_icon, check_box, field_label, icon, icon_button,
@@ -57,6 +58,9 @@ pub struct RoomForm {
     pub custom_model_inputs: [Entity<TextInput>; 3],
     /// Expanded model or effort dropdown inside the Members card.
     pub open_dropdown: Option<(usize, ModalDropdown)>,
+    /// Debounce guard so clicking the toggle button while a dropdown is open closes it cleanly
+    /// instead of re-opening right after `on_mouse_down_out`.
+    pub dropdown_dismissed: Option<((usize, ModalDropdown), std::time::Instant)>,
     /// Whether the collapsible "More models" overflow section is expanded per vendor.
     pub show_overflow: [bool; 3],
     pub auto_chat: bool,
@@ -381,6 +385,7 @@ impl Workbench {
             custom_model_mode: [false; 3],
             custom_model_inputs,
             open_dropdown: None,
+            dropdown_dismissed: None,
             show_overflow: [false; 3],
             auto_chat: true,
             max_rounds: 0,
@@ -902,6 +907,7 @@ impl Workbench {
                     move |wb, res, cx| match res {
                         Ok(_) => {
                             wb.modal = None;
+                            wb.pending_focus = true;
                             if repo_changed {
                                 wb.invalidate_room_skills(&room_id);
                             }
@@ -912,7 +918,6 @@ impl Workbench {
                                 }
                                 wb.load_room(room_id, false, cx);
                                 wb.refresh_repo_dirty(cx);
-                                wb.pending_focus = true;
                             }
                         }
                         Err(e) => {
@@ -1058,6 +1063,7 @@ impl Workbench {
                 Ok(room) => {
                     if matches!(wb.modal, Some(Modal::EditRoom(_))) {
                         wb.modal = None;
+                        wb.pending_focus = true;
                     }
                     wb.room_menu = None;
                     wb.reload_rooms(cx);
@@ -1093,8 +1099,8 @@ impl Workbench {
         let engine = Self::engine(cx);
         self.run_async(cx, async move { engine.reset_room_sessions(&id, vendor).await }, move |wb, res, cx| match res {
             Ok(_) => {
-                if vendor.is_none() && close_modal_on_all {
-                    wb.modal = None;
+                if vendor.is_none() && close_modal_on_all && wb.modal.take().is_some() {
+                    wb.pending_focus = true;
                 }
                 wb.refresh_room_members(&id_done, cx);
                 let msg = match (l, vendor) {
@@ -1216,6 +1222,7 @@ impl Workbench {
                     == Some(id_done.as_str())
                 {
                     wb.modal = None;
+                    wb.pending_focus = true;
                 }
                 if wb.room_menu.as_ref().map(|m| m.room_id.as_str()) == Some(id_done.as_str()) {
                     wb.room_menu = None;
@@ -1257,46 +1264,34 @@ impl Workbench {
             Modal::NewRoom(f) | Modal::EditRoom(f) => f.error.clone(),
             Modal::Settings => None,
         };
-        let (title, width, body, footer): (SharedString, f32, AnyElement, AnyElement) = match self.modal.as_ref()? {
+        let (title, width, body, footer): (SharedString, f32, AnyElement, Option<AnyElement>) = match self.modal.as_ref()? {
             Modal::Settings => (
                 l.t("设置", "Settings").into(),
                 680.,
-                self.render_settings_body(window, cx).into_any_element(),
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(button("recheck", l.t("重新检测", "Check again"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| {
-                        wb.doctor = Load::Loading;
-                        wb.load_doctor(cx);
-                        wb.load_usage(true, cx);
-                        wb.refresh_models(None, true, cx);
-                        cx.notify();
-                    })))
-                    .child(button("settings-done", l.t("完成", "Done"), BtnKind::Primary).on_click(cx.listener(|wb, _, _, cx| {
-                        wb.settings.arbiter_cli_dropdown = None;
-                        wb.modal = None;
-                        wb.pending_focus = true;
-                        cx.notify();
-                    })))
-                    .into_any_element(),
+                self.render_settings_body(cx).into_any_element(),
+                None,
             ),
             Modal::NewRoom(_) => (
                 l.t("新建群", "New room").into(),
                 640.,
                 self.render_room_form(cx),
-                self.room_form_footer(false, cx),
+                Some(self.room_form_footer(false, cx)),
             ),
             Modal::EditRoom(_) => (
                 l.t("群设置", "Room settings").into(),
                 640.,
                 self.render_room_form(cx),
-                self.room_form_footer(true, cx),
+                Some(self.room_form_footer(true, cx)),
             ),
         };
 
+        // Settings keep one height, so the tabs do not move under the pointer.
+        let tab = matches!(self.modal, Some(Modal::Settings)).then_some(self.settings.tab);
+        let tabs = tab.map(|_| self.render_settings_tabs(cx));
         let card = div()
             .id("modal-card")
             .w(px(width))
+            .when(tab.is_some(), |d| d.h(px(720.)))
             .max_w(relative(0.94))
             .max_h(relative(0.90))
             .overflow_hidden()
@@ -1307,7 +1302,10 @@ impl Workbench {
             .border_1()
             .border_color(c(theme::p().BORDER_CONTROL))
             .shadow_lg()
-            .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|wb, ev: &gpui::MouseDownEvent, window, cx| {
+                if super::titlebar::over_controls(ev.position, window) {
+                    return;
+                }
                 wb.try_close_modal(cx);
             }))
             .child(
@@ -1323,8 +1321,8 @@ impl Workbench {
                     .child(
                         div()
                             .flex_1()
-                            .font_family(theme::p().FONT_DISPLAY)
-                            .text_size(px(theme::p().TITLE_SIZE.max(15.)))
+                            .font_family(super::fonts::display())
+                            .text_size(px(super::fonts::title_size().max(15.)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
@@ -1332,7 +1330,8 @@ impl Workbench {
                         wb.try_close_modal(cx);
                     }))),
             )
-            .child(div().id("modal-body").flex_1().w_full().min_w(px(0.)).min_h(px(0.)).overflow_y_scroll().child(body))
+            .children(tabs)
+            .child(div().id(("modal-body", tab.map_or(0, |t| t as usize + 1))).flex_1().w_full().min_w(px(0.)).min_h(px(0.)).overflow_y_scroll().child(body))
             // Pinned error strip directly above the footer so validation/save errors are never hidden below the scroll fold.
             .when_some(form_error, |d, err| {
                 d.child(
@@ -1349,18 +1348,20 @@ impl Workbench {
                         )),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(c(theme::p().BORDER))
-                    .child(footer),
-            );
+            .when_some(footer, |d, footer| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .px(px(18.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(c(theme::p().BORDER))
+                        .child(footer),
+                )
+            });
 
         Some(
             div()
@@ -1375,7 +1376,7 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(card)
+                .child(super::motion::enter(card, "modal-in", 0, 26.))
                 .into_any_element(),
         )
     }
@@ -1404,6 +1405,7 @@ impl Workbench {
         let row = |id: SharedString, on: bool| {
             div()
                 .id(id)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -1434,6 +1436,7 @@ impl Workbench {
             .p(px(4.))
             .max_h(px(164.))
             .overflow_y_scroll()
+            .own_wheel("repo-choices", 0)
             .rounded(px(theme::p().R_CARD))
             .border_1()
             .border_color(c(theme::p().BORDER))
@@ -1495,6 +1498,7 @@ impl Workbench {
         repo_list = repo_list.child(
             div()
                 .id("repo-pick")
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -1696,6 +1700,13 @@ impl Workbench {
                     .when(open_dropdown.is_none(), |d| d.tooltip(tip(model_label.clone())))
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         if let Some(f) = wb.form_mut() {
+                            if let Some((prev, at)) = f.dropdown_dismissed.take() {
+                                if prev == (ix, ModalDropdown::Model)
+                                    && at.elapsed() < std::time::Duration::from_millis(300)
+                                {
+                                    return;
+                                }
+                            }
                             f.open_dropdown = if f.open_dropdown == Some((ix, ModalDropdown::Model)) {
                                 None
                             } else {
@@ -1742,6 +1753,13 @@ impl Workbench {
                     })
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         if let Some(f) = wb.form_mut() {
+                            if let Some((prev, at)) = f.dropdown_dismissed.take() {
+                                if prev == (ix, ModalDropdown::Effort)
+                                    && at.elapsed() < std::time::Duration::from_millis(300)
+                                {
+                                    return;
+                                }
+                            }
                             f.open_dropdown = if f.open_dropdown == Some((ix, ModalDropdown::Effort)) {
                                 None
                             } else {
@@ -1945,15 +1963,15 @@ impl Workbench {
         let arbiter_on = Self::engine(cx).config_snapshot().arbiter.is_enabled();
         let collab_desc = match collab_mode {
             RoomCollabMode::Auto if arbiter_on => l.t(
-                "由裁判自动判断每轮走讨论、并行开发、顺序接力或单点回复，并支持直接止损与防返工。",
+                "由裁判看每轮内容，决定讨论还是动手、谁来做，够了就及时停。",
                 "Arbiter routes each turn automatically with direct stop-loss and anti-rework.",
             ),
             RoomCollabMode::Auto => l.t(
-                "裁判当前未开启（默认按并行讨论运行）；可在「设置 → 代理与登录」启用裁判，或随时在输入框手动切换模式。",
+                "裁判还没开，会按「一起讨论」进行。可在「设置 → 代理与登录」里开启。",
                 "Arbiter is currently off (falls back to parallel discuss); enable it in Settings → Agents & login or override in chat.",
             ),
             RoomCollabMode::Discuss => l.t(
-                "全员同时只读盲评出主意，不改文件。",
+                "各自独立出主意，不改文件。",
                 "All members brainstorm read-only in parallel with zero anchor bias.",
             ),
             RoomCollabMode::ParallelDev => l.t(
@@ -1982,19 +2000,19 @@ impl Workbench {
                 div().flex().child(
                     segmented()
                         .child(
-                            segment("modal-collab-auto", l.t("自动（裁判）", "Auto (Arbiter)"), collab_mode == RoomCollabMode::Auto)
+                            segment("modal-collab-auto", l.t("自动安排", "Auto"), collab_mode == RoomCollabMode::Auto)
                                 .on_click(cx.listener(set_collab(RoomCollabMode::Auto))),
                         )
                         .child(
-                            segment("modal-collab-discuss", l.t("并行讨论", "Discuss"), collab_mode == RoomCollabMode::Discuss)
+                            segment("modal-collab-discuss", l.t("一起讨论", "Discuss"), collab_mode == RoomCollabMode::Discuss)
                                 .on_click(cx.listener(set_collab(RoomCollabMode::Discuss))),
                         )
                         .child(
-                            segment("modal-collab-parallel", l.t("并行开发", "Parallel dev"), collab_mode == RoomCollabMode::ParallelDev)
+                            segment("modal-collab-parallel", l.t("同时开发", "Build in parallel"), collab_mode == RoomCollabMode::ParallelDev)
                                 .on_click(cx.listener(set_collab(RoomCollabMode::ParallelDev))),
                         )
                         .child(
-                            segment("modal-collab-seq", l.t("顺序接力", "Sequential"), collab_mode == RoomCollabMode::SequentialDev)
+                            segment("modal-collab-seq", l.t("轮流接力", "Take turns"), collab_mode == RoomCollabMode::SequentialDev)
                                 .on_click(cx.listener(set_collab(RoomCollabMode::SequentialDev))),
                         ),
                 ),
@@ -2111,6 +2129,7 @@ impl Workbench {
                                 .w_full()
                                 .min_w(px(0.))
                                 .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.))
@@ -2256,6 +2275,7 @@ impl Workbench {
                             .gap(px(8.))
                             .child(button_icon("clear-context", "rotate-ccw", l.t("清空上下文 (/clear)", "Clear context (/clear)"), BtnKind::Secondary).on_click(cx.listener(move |wb, _, _, cx| {
                                 wb.modal = None;
+                                wb.pending_focus = true;
                                 wb.clear_context_for_room(editing_id.clone(), None, cx);
                             })))
                             .child(button_icon("fork-room", "git-branch", l.t("带摘要开新群", "Fork with summary"), BtnKind::Secondary).on_click(cx.listener(|wb, _, _, cx| wb.fork_editing_room(cx))))
@@ -2325,6 +2345,7 @@ impl Workbench {
             .p(px(4.))
             .max_h(px(230.))
             .overflow_y_scroll()
+            .own_wheel("modal-model-drop", ix as i64)
             .rounded(px(theme::p().R_CONTROL))
             .border_1()
             .border_color(c(theme::p().BORDER_CONTROL))
@@ -2332,13 +2353,22 @@ impl Workbench {
             .shadow_sm()
             .flex()
             .flex_col()
-            .gap(px(1.));
+            .gap(px(1.))
+            .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
+                if let Some(f) = wb.form_mut() {
+                    if let Some(prev) = f.open_dropdown.take() {
+                        f.dropdown_dismissed = Some((prev, std::time::Instant::now()));
+                        cx.notify();
+                    }
+                }
+            }));
 
         let is_default_sel = selected.trim().is_empty();
         let cat_for_default = cat_clone.clone();
         list = list.child(
             div()
                 .id(("modal-mopt-def", ix))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -2390,6 +2420,7 @@ impl Workbench {
                 .map(|p| format!("{p:.0}%"));
             div()
                 .id((prefix, ix * 1000 + oix))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -2454,6 +2485,7 @@ impl Workbench {
             list = list.child(
                 div()
                     .id(("modal-mopt-more", ix))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -2490,6 +2522,7 @@ impl Workbench {
         list = list.child(
             div()
                 .id(("modal-mopt-custom", ix))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -2547,6 +2580,7 @@ impl Workbench {
             None => l.t("默认强度", "Default effort").to_string(),
         };
         let mut row = div()
+            .id(("modal-effort-drop", ix))
             .ml(px(24.))
             .p(px(6.))
             .rounded(px(theme::p().R_CONTROL))
@@ -2557,7 +2591,15 @@ impl Workbench {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.));
+            .gap(px(6.))
+            .on_mouse_down_out(cx.listener(|wb, _, _, cx| {
+                if let Some(f) = wb.form_mut() {
+                    if let Some(prev) = f.open_dropdown.take() {
+                        f.dropdown_dismissed = Some((prev, std::time::Instant::now()));
+                        cx.notify();
+                    }
+                }
+            }));
 
         let is_def = selected_effort.trim().is_empty();
         row = row.child(

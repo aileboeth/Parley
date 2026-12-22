@@ -1,18 +1,27 @@
-//! Parley group-chat workbench UI: a rooms sidebar beside one calm chat stage where the user,
-//! Claude Code, Codex and Antigravity talk in one timeline. Code changes, safety blocks and
-//! tests arrive as cards under the agent's message; diffs, file previews, the terminal and
-//! settings open in drawers and dialogs.
+//! Parley group-chat workbench UI: a sidebar of chats grouped by project beside one calm stage
+//! where the user, Claude Code, Codex and Antigravity talk in one timeline (replies stream in
+//! place at its end). Code changes, safety blocks and tests arrive as cards under the agent's
+//! message; diffs and files open in a panel docked beside the chat, everything else is one
+//! Ctrl+K away.
 
 pub mod assets;
 mod cards;
 mod chat;
 mod choices;
+mod command;
 pub mod components;
+mod composer;
 mod diff_view;
+pub mod fonts;
 pub mod format;
+mod header;
+mod home;
 pub mod i18n;
 pub mod markdown;
+mod motion;
 pub mod prefs;
+mod proxy;
+mod quota;
 mod rail;
 mod room_drawer;
 mod room_modal;
@@ -21,8 +30,10 @@ mod settings;
 mod terminal;
 pub mod text_input;
 pub mod theme;
+mod titlebar;
+mod welcome;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -31,15 +42,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
+    Bounds,
+    AnimationExt,
     actions, div, point, prelude::*, px, App, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, FollowMode, KeyBinding, ListAlignment, ListOffset, ListState, Pixels, Point,
-    Resource, RetainAllImageCache, ScrollHandle, SharedString, Subscription, Task, Window,
+    Focusable, FollowMode, FontWeight, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, Pixels, Point, Resource, RetainAllImageCache, ScrollHandle, SharedString,
+    Subscription, Task, Window,
 };
 use parley_core::{
     config::ClaudeExecutionMode, AutoRelayCapPauseState, DeleteMessageScope,
     DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus, ListSkillsRequest,
     MergePreview, ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest, RepoDetail,
-    RoomCollabMode, RoomFilePreview, RoomImageAttachment, RoomMemberRecord, RoomMessageRecord,
+    RoomCollabMode, RoomDetail, RoomFilePreview, RoomImageAttachment, RoomMemberRecord, RoomMessageRecord,
     RoomMessageStatus, RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord,
     RoomWorkspaceHealth, SendRoomMessageRequest, SkillCatalogSnapshot, SkillOrigin, SkillScope,
     StagedImage, StructuredDiff, UpdateDownloadProgress, UpdateRoomMemberRequest,
@@ -49,6 +63,8 @@ use serde_json::Value;
 
 use crate::host::ParleyHost;
 use components::Tone;
+use composer::ComposerMenu;
+use home::HOME_KEY;
 use i18n::Lang;
 use markdown::{Block, MarkdownCallbacks};
 use prefs::UiPrefs;
@@ -61,7 +77,23 @@ use theme::c;
 
 actions!(
     parley_workbench,
-    [NewRoom, FocusSearch, ToggleTerminal, ShowSettings, StopRoom, CloseOverlay, CopyChatSelection]
+    [
+        NewRoom,
+        NewRoomForm,
+        FocusSearch,
+        ToggleSidebar,
+        ToggleLatestChange,
+        ShowShortcuts,
+        ToggleTerminal,
+        ShowSettings,
+        StopRoom,
+        CloseOverlay,
+        CopyChatSelection,
+        ScrollTimelineUp,
+        ScrollTimelineDown,
+        ScrollTimelineTop,
+        JumpToLatest
+    ]
 );
 
 /// Messages loaded per page when a room opens or "earlier messages" is clicked.
@@ -71,12 +103,23 @@ pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewRoom, Some("Workbench")),
+        KeyBinding::new("ctrl-shift-n", NewRoomForm, Some("Workbench")),
+        KeyBinding::new("ctrl-/", ShowShortcuts, Some("Workbench")),
+        // The shell needs these two itself.
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some("Workbench && !Terminal && !TerminalPanel")),
+        KeyBinding::new("ctrl-d", ToggleLatestChange, Some("Workbench && !Terminal && !TerminalPanel")),
         KeyBinding::new("ctrl-k", FocusSearch, Some("Workbench")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("Workbench")),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some("Workbench")),
         KeyBinding::new("ctrl-,", ShowSettings, Some("Workbench")),
         KeyBinding::new("ctrl-.", StopRoom, Some("Workbench")),
         KeyBinding::new("escape", CloseOverlay, Some("Workbench && !ImeComposing")),
         KeyBinding::new("ctrl-c", CopyChatSelection, Some("Workbench && !Terminal && !TerminalPanel")),
+        KeyBinding::new("pageup", ScrollTimelineUp, Some("Workbench && !ImeComposing && !Terminal && !TerminalPanel")),
+        KeyBinding::new("pagedown", ScrollTimelineDown, Some("Workbench && !ImeComposing && !Terminal && !TerminalPanel")),
+        KeyBinding::new("home", ScrollTimelineTop, Some("Workbench && !ImeComposing && !Terminal && !TerminalPanel")),
+        KeyBinding::new("end", JumpToLatest, Some("Workbench && !ImeComposing && !Terminal && !TerminalPanel")),
+        KeyBinding::new("ctrl-end", JumpToLatest, Some("Workbench && !ImeComposing && !Terminal && !TerminalPanel")),
     ]);
 }
 
@@ -107,7 +150,8 @@ pub struct Notice {
     pub seq: u64,
 }
 
-/// Whether a message belongs in the bottom Live Activity Dock rather than the committed transcript.
+/// Whether a message is still in flight, so it renders in the live tail of the timeline instead of
+/// at a committed position.
 pub(crate) fn is_active_dock_record(rec: &RoomMessageRecord) -> bool {
     rec.display_seq.is_none() && rec.status.is_active()
 }
@@ -165,15 +209,37 @@ pub struct ChatMsg {
     pub rec: RoomMessageRecord,
     /// Text streamed so far (`room.message.delta`), replaced by `content_md` when finished.
     pub live: String,
-    /// Local monotonic instant when this turn entered `Streaming` (used for live elapsed & dock order).
+    /// Local monotonic instant when this turn entered `Streaming` (used for live elapsed & live order).
     pub started_at: Option<Instant>,
+    /// When it arrived while the room was open; it plays its entrance for a moment after that.
+    born: Option<Instant>,
+    /// How much of `live` is on screen (bytes) and when that last moved: replies flow at an even
+    /// pace although their text comes in bursts.
+    shown: Cell<usize>,
+    paced_at: Cell<Option<Instant>>,
+    /// Finished, but its text is still being written out. Claude and Codex hand over their answer
+    /// in one piece when they are done, so most replies are drawn this way.
+    writing: Cell<bool>,
+    /// When `shown` passed which byte, for the last second: new text is drawn wet.
+    trail: RefCell<std::collections::VecDeque<(usize, Instant)>>,
     version: u64,
     md: RefCell<Option<(u64, Rc<Vec<Block>>, Option<Rc<choices::ChoiceExtract>>)>>,
 }
 
 impl ChatMsg {
     fn new(rec: RoomMessageRecord) -> Self {
-        Self { rec, live: String::new(), started_at: None, version: 0, md: RefCell::new(None) }
+        Self {
+            rec,
+            live: String::new(),
+            started_at: None,
+            born: None,
+            shown: Cell::new(0),
+            paced_at: Cell::new(None),
+            writing: Cell::new(false),
+            trail: RefCell::default(),
+            version: 0,
+            md: RefCell::new(None),
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -182,6 +248,92 @@ impl ChatMsg {
         } else {
             &self.rec.content_md
         }
+    }
+
+    /// Text to draw: a running reply shows what has flowed out so far.
+    fn visible(&self) -> &str {
+        let text = self.text();
+        if !self.is_flowing() || self.shown.get() >= text.len() {
+            return text;
+        }
+        // The final text can differ from what was streamed, so find a safe place to cut.
+        let mut end = self.shown.get();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        settled_prefix(&text[..end])
+    }
+
+    /// Running, or finished with text still to be written out.
+    pub(crate) fn is_flowing(&self) -> bool {
+        self.rec.status.is_active() || self.writing.get()
+    }
+
+    /// Carry on writing where the running reply `prev` left off.
+    fn write_on_from(&self, prev: &ChatMsg) {
+        self.shown.set(prev.shown.get());
+        self.trail.replace(prev.trail.take());
+        self.writing.set(self.vendor().is_some() && self.rec.status == RoomMessageStatus::Done && !self.rec.content_md.is_empty());
+    }
+
+    /// Let more of the text out; true while there is something left to animate. A backlog clears
+    /// fast at first and eases out, within about two seconds however long it is.
+    pub(crate) fn pace(&self, at_once: bool) -> bool {
+        let (shown, len) = (self.shown.get(), self.text().len());
+        let now = Instant::now();
+        let last = self.paced_at.replace(Some(now));
+        let mut trail = self.trail.borrow_mut();
+        while trail.front().is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > motion::DRYING) {
+            trail.pop_front();
+        }
+        if at_once || shown >= len {
+            self.shown.set(len);
+            // Nothing new, but the last words are still drying.
+            let drying = !at_once && !trail.is_empty();
+            if !drying {
+                self.writing.set(false);
+            }
+            return drying;
+        }
+        let dt = last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.016).clamp(0.004, 0.1);
+        let step = (((len - shown) as f32 / 0.45).max(260.) * dt).ceil() as usize;
+        let mut to = (shown + step.max(1)).min(len);
+        while !self.text().is_char_boundary(to) {
+            to += 1;
+        }
+        self.shown.set(to);
+        trail.push_back((to, now));
+        true
+    }
+
+    /// Seconds since each of the last visible characters appeared, newest first.
+    pub(crate) fn wet_ages(&self) -> Vec<f32> {
+        let trail = self.trail.borrow();
+        let (Some(oldest), now) = (trail.front().copied(), Instant::now()) else { return Vec::new() };
+        let mut step = trail.len();
+        let mut out = Vec::new();
+        for (at, _) in self.visible().char_indices().rev() {
+            // The step that uncovered this character is the first one that ends after it.
+            while step > 0 && trail[step - 1].0 > at {
+                step -= 1;
+            }
+            let Some((_, when)) = trail.get(step) else { break };
+            if step == 0 && at + 64 < oldest.0 {
+                break;
+            }
+            out.push(now.duration_since(*when).as_secs_f32());
+        }
+        out
+    }
+
+    /// Arrived within the last moments and still sliding into place.
+    pub(crate) fn is_arriving(&self) -> bool {
+        self.born.is_some_and(|b| b.elapsed() < Duration::from_millis(750))
+    }
+
+    /// Cache key of the parsed text: content version plus how much of it is out.
+    fn parse_key(&self) -> u64 {
+        (self.version << 32) | self.visible().len() as u64
     }
 
     pub fn is_arbiter_decision(&self) -> bool {
@@ -198,19 +350,19 @@ impl ChatMsg {
             .md
             .borrow()
             .as_ref()
-            .map(|(v, _, _)| *v == self.version)
+            .map(|(v, _, _)| *v == self.parse_key())
             .unwrap_or(false);
         if already_fresh {
             return;
         }
-        let raw = self.text();
+        let raw = self.visible();
         let (clean_md, ext) = if self.rec.sender.as_vendor().is_some() || self.is_arbiter_decision() {
-            choices::extract_choices_from_markdown(raw, self.rec.status.is_active())
+            choices::extract_choices_from_markdown(raw, self.is_flowing())
         } else {
             (raw.to_string(), None)
         };
         let blocks = Rc::new(markdown::parse(&clean_md));
-        *self.md.borrow_mut() = Some((self.version, blocks, ext.map(Rc::new)));
+        *self.md.borrow_mut() = Some((self.parse_key(), blocks, ext.map(Rc::new)));
     }
 
     /// Parsed Markdown (with any `parley-choices` block stripped cleanly), cached until text changes.
@@ -244,6 +396,203 @@ impl ChatMsg {
     }
 }
 
+/// `text` without a bold or inline-code run that has opened on the last line but not closed yet, so
+/// the raw marks never flash by while a reply is being written. A run that stays open for long is
+/// shown as it is.
+fn settled_prefix(text: &str) -> &str {
+    const PATIENCE: usize = 90;
+    let in_fence = text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+    let start = text.rfind('\n').map_or(0, |i| i + 1);
+    let line = &text[start..];
+    if in_fence || line.trim_start().starts_with("```") {
+        return text;
+    }
+    let open = ["**", "`"]
+        .into_iter()
+        .filter(|mark| line.matches(mark).count() % 2 == 1)
+        .filter_map(|mark| line.rfind(mark))
+        .min();
+    match open {
+        Some(at) if line.len() - at < PATIENCE => &text[..start + at],
+        _ => text,
+    }
+}
+
+/// Which big parts are open, to notice changes and animate between them.
+#[derive(Clone, PartialEq)]
+struct Layout {
+    room: Option<String>,
+    panel: Option<i64>,
+    info: bool,
+    rail_hidden: bool,
+    terminal: bool,
+}
+
+/// State of the layout animations (see `Workbench::track_moves`).
+pub(crate) struct Moves {
+    layout: Option<Layout>,
+    /// Columns glide until then; otherwise they follow window and drag sizes exactly.
+    until: Instant,
+    /// Counts panels opened, so each one plays its own transition.
+    pub(crate) panel_seq: usize,
+    pub(crate) info_seq: usize,
+    pub(crate) room_seq: usize,
+    /// Where the docked panel is right now.
+    pub(crate) panel_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Closing panel: number, its bounds, the message whose card it returns to, and where it
+    /// leaves if that card is out of sight.
+    pub(crate) ghost: Option<(usize, Bounds<Pixels>, i64, Bounds<Pixels>)>,
+    /// Resting height of the terminal sheet, and the drag in progress.
+    pub(crate) sheet_h: f32,
+    pub(crate) sheet_drag: Option<SheetDrag>,
+}
+
+pub(crate) struct SheetDrag {
+    from_y: f32,
+    from_h: f32,
+    pub(crate) h: f32,
+    last: (f32, Instant),
+    velocity: f32,
+}
+
+impl Default for Moves {
+    fn default() -> Self {
+        Self {
+            layout: None,
+            until: Instant::now(),
+            panel_seq: 0,
+            info_seq: 0,
+            room_seq: 0,
+            panel_at: Rc::default(),
+            ghost: None,
+            sheet_h: 320.,
+            sheet_drag: None,
+        }
+    }
+}
+
+impl Moves {
+    pub(crate) fn gliding(&self) -> bool {
+        Instant::now() < self.until
+    }
+}
+
+impl Workbench {
+    /// Compare the open parts with the last frame; start the matching transition on a change.
+    fn track_moves(&mut self, window: &Window) {
+        let now = Layout {
+            room: self.current_room_id().map(str::to_string),
+            panel: match (&self.drawer, &self.file_drawer) {
+                (Some(d), _) => Some(d.msg_id),
+                (None, Some(_)) => Some(-1),
+                _ => None,
+            },
+            info: self.room_drawer_open,
+            rail_hidden: self.prefs.sidebar_collapsed,
+            terminal: self.terminal_open,
+        };
+        let Some(was) = self.moves.layout.replace(now.clone()) else { return };
+        if was == now {
+            return;
+        }
+        let same_room = was.room == now.room;
+        if !same_room {
+            self.moves.room_seq += 1;
+        }
+        if now.panel.is_some() && was.panel.is_none() {
+            self.moves.panel_seq += 1;
+            self.moves.ghost = None;
+        }
+        if now.info && !was.info {
+            self.moves.info_seq += 1;
+        }
+        if let (Some(id), None, true, Some(at)) = (was.panel, now.panel, same_room, self.moves.panel_at.get()) {
+            let out = Bounds { origin: gpui::point(window.viewport_size().width, at.origin.y), size: at.size };
+            self.moves.ghost = Some((self.moves.panel_seq, at, id, out));
+        }
+        if same_room || was.rail_hidden != now.rail_hidden {
+            self.moves.until = Instant::now() + motion::GLIDE;
+        }
+    }
+
+    /// Tallest the terminal sheet may rest.
+    pub(crate) fn sheet_max(&self, window: &Window) -> f32 {
+        (window.viewport_size().height / px(1.) - titlebar::BAR_H - 230.).max(320.)
+    }
+
+    pub(crate) fn grab_sheet(&mut self, y: Pixels) {
+        let y = y / px(1.);
+        let h = self.moves.sheet_h;
+        self.moves.sheet_drag = Some(SheetDrag { from_y: y, from_h: h, h, last: (y, Instant::now()), velocity: 0. });
+    }
+
+    fn drag_sheet(&mut self, ev: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.moves.sheet_drag.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(gpui::MouseButton::Left) {
+            // Let go outside the window.
+            self.release_sheet(window, cx);
+            return;
+        }
+        let max = self.sheet_max(window);
+        if let Some(d) = self.moves.sheet_drag.as_mut() {
+            let y = ev.position.y / px(1.);
+            let dt = d.last.1.elapsed().as_secs_f32();
+            if dt > 0.004 {
+                // Smoothed, so one jittery sample does not throw the sheet.
+                d.velocity = d.velocity * 0.4 + (d.last.0 - y) / dt * 0.6;
+                d.last = (y, Instant::now());
+            }
+            d.h = motion::rubber(d.from_h + d.from_y - y, max);
+            cx.notify();
+        }
+    }
+
+    fn release_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.moves.sheet_drag.take() else { return };
+        // Held still before letting go: no throw.
+        let velocity = if d.last.1.elapsed() > Duration::from_millis(90) { 0. } else { d.velocity };
+        if (d.h - d.from_h).abs() > 3. {
+            let rest = motion::sheet_anchor(d.h, velocity, &[0., 320., self.sheet_max(window)]);
+            self.moves.until = Instant::now() + motion::GLIDE;
+            if rest == 0. {
+                self.toggle_terminal(window, cx);
+            } else {
+                self.moves.sheet_h = rest;
+            }
+        }
+        cx.notify();
+    }
+}
+
+/// Exact scrolled-away-from-tail detector for a GPUI 0.3 `ListState`.
+///
+/// Unlike `ListState::is_scrolled_to_end()`, this stays accurate even when offscreen top items
+/// are unmeasured (`has_unknown_height == true`), because `bounds_for_item(last_ix)` is computed
+/// relative to `scroll_top_y` (cancelling out unmeasured items above the viewport).
+pub(crate) fn is_scrolled_away_from_tail(list: &ListState, has_newer: bool) -> bool {
+    if has_newer {
+        return true;
+    }
+    let count = list.item_count();
+    if count <= 1 || list.is_following_tail() {
+        return false;
+    }
+    let vp = list.viewport_bounds();
+    if vp.size.height <= px(0.) {
+        return false;
+    }
+    let top = list.logical_scroll_top();
+    if top.item_ix >= count {
+        return false;
+    }
+    match list.bounds_for_item(count - 1) {
+        Some(b) => b.bottom() > vp.bottom() + px(40.),
+        None => true,
+    }
+}
+
 pub struct RoomView {
     pub room: RoomRecord,
     pub members: Vec<RoomMemberRecord>,
@@ -251,19 +600,38 @@ pub struct RoomView {
     /// ordered strictly by `(display_seq.unwrap_or(msg_id), msg_id)` ASC inside `list`.
     pub msgs: Vec<ChatMsg>,
     /// In-flight `Queued` / `Streaming` agent turns (`display_seq.is_none() && status.is_active()`),
-    /// rendered in the bottom Live Activity Dock above the composer.
+    /// rendered together as the last item of `list`.
     pub active_runs: Vec<ChatMsg>,
     pub has_more: bool,
     /// True when viewing a historical jumped-to search window that does not include the live tail.
     pub has_newer: bool,
     pub loading_more: bool,
-    /// Item 0 is the room intro / "earlier messages" row; item `i + 1` is `msgs[i]`.
+    /// Count of new committed non-user messages that arrived while scrolled away from the tail.
+    pub unread_below: usize,
+    /// Item 0 is the room intro / "earlier messages" row; item `i + 1` is `msgs[i]`; one last item
+    /// (always present, see `list_len`) holds every active run.
     pub list: ListState,
 }
 
 impl RoomView {
     pub fn is_bound(&self) -> bool {
         !self.room.repo_path.is_empty()
+    }
+
+    pub fn is_scrolled_away_from_tail(&self) -> bool {
+        is_scrolled_away_from_tail(&self.list, self.has_newer)
+    }
+
+    /// Items in `list` for `committed` messages: the intro, the messages, the live tail.
+    fn list_len(committed: usize) -> usize {
+        committed + 2
+    }
+
+    /// Re-engage tail following, snap the timeline to the bottom, and clear the unread counter.
+    pub fn follow_tail(&mut self) {
+        self.unread_below = 0;
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
     }
 
     /// Split hydrated messages into `(committed, active_runs)` ordered cleanly for Option A.
@@ -355,7 +723,7 @@ impl RoomView {
         self.list.remeasure_items(ix + 1..ix + 2);
     }
 
-    /// Route an incoming/updated record cleanly between the bottom Live Activity Dock (`active_runs`)
+    /// Route an incoming/updated record cleanly between the live tail (`active_runs`)
     /// and the committed virtualized transcript (`msgs`, sorted by `(display_seq, msg_id)`).
     pub(crate) fn upsert(&mut self, rec: RoomMessageRecord) {
         let id = rec.msg_id;
@@ -376,6 +744,7 @@ impl RoomView {
                 m.touch();
             } else {
                 let mut m = ChatMsg::new(rec);
+                m.born = Some(Instant::now());
                 if m.rec.status == RoomMessageStatus::Streaming {
                     m.started_at = Some(Instant::now());
                 }
@@ -387,14 +756,13 @@ impl RoomView {
 
         // Committed record (`display_seq.is_some()` or terminal status): promote out of `active_runs` if present.
         let promoted_live = self.active_index_of(id).map(|aix| {
-            let prev = self.active_runs.remove(aix);
-            prev.live
+            self.active_runs.remove(aix)
         });
 
         let mut rec = rec;
-        if let Some(prev_live) = promoted_live {
-            if rec.content_md.is_empty() && !rec.status.is_active() && !prev_live.is_empty() {
-                rec.content_md = prev_live;
+        if let Some(prev) = &promoted_live {
+            if rec.content_md.is_empty() && !rec.status.is_active() && !prev.live.is_empty() {
+                rec.content_md = prev.live.clone();
             }
         }
 
@@ -434,7 +802,12 @@ impl RoomView {
             }
         } else {
             let ix = self.committed_insert_pos(new_key);
-            self.msgs.insert(ix, ChatMsg::new(rec));
+            let mut m = ChatMsg::new(rec);
+            match &promoted_live {
+                Some(prev) => m.write_on_from(prev),
+                None => m.born = Some(Instant::now()),
+            }
+            self.msgs.insert(ix, m);
             self.list.splice(ix + 1..ix + 1, 1);
         }
     }
@@ -603,13 +976,11 @@ impl RenameTarget {
 pub struct InlineRename {
     pub target: RenameTarget,
     pub input: Entity<TextInput>,
-    pub _sub: Subscription,
+    pub _subs: Vec<Subscription>,
 }
 
 pub struct MemberPopover {
     pub vendor: Vendor,
-    /// When true, anchored above the composer toolbar instead of below the top room header.
-    pub anchor_bottom: bool,
     pub model_picker_open: bool,
     pub show_overflow: bool,
     pub custom_model_mode: bool,
@@ -694,8 +1065,10 @@ pub struct Workbench {
     pub(crate) composer: Entity<TextInput>,
     pub(crate) allow_write: bool,
     pub(crate) mention: Option<Mention>,
+    pub(crate) mention_dismissed_pos: Option<usize>,
     pub(crate) suppress_mention_once: bool,
     pub(crate) attach_files: Vec<String>,
+    pub(crate) draft_attach_files: HashMap<String, Vec<String>>,
     pub(crate) draft_images: HashMap<String, Vec<StagedImage>>,
     pub(crate) drafts: HashMap<String, String>,
     pub(crate) pending_edit: Option<PendingEdit>,
@@ -728,6 +1101,7 @@ pub struct Workbench {
     pub(crate) expanded_steps: HashSet<i64>,
     pub(crate) expanded_tests: HashSet<i64>,
     pub(crate) expanded_forks: HashSet<i64>,
+    pub(crate) expanded_user_msgs: HashSet<i64>,
     pub(crate) choice_selections: HashMap<(i64, usize), Vec<usize>>,
     pub(crate) choice_submitted: HashSet<i64>,
     pub(crate) choice_dismissed: HashSet<i64>,
@@ -737,18 +1111,47 @@ pub struct Workbench {
     pub(crate) conflict_revert_files: HashMap<i64, Vec<String>>,
     pub(crate) unread_rooms: HashMap<String, UnreadKind>,
     pub(crate) search_hits: Vec<RoomSearchHit>,
+    pub(crate) search_sel: usize,
     pub(crate) search_seq: u64,
     pub(crate) search_task: Option<Task<()>>,
     pub(crate) highlighted_msg: Option<(i64, u64)>,
     pub(crate) highlight_seq: u64,
+    pub(crate) highlight_timer_task: Option<Task<()>>,
 
     // copy feedback
     pub(crate) copied_key: Option<(String, u64)>,
     pub(crate) copy_seq: u64,
+    pub(crate) copy_timer_task: Option<Task<()>>,
+    pub(crate) copy_toast: Option<(SharedString, u64)>,
+    pub(crate) copy_toast_seq: u64,
+    pub(crate) copy_toast_task: Option<Task<()>>,
+
+    // double-Esc stop arm
+    pub(crate) esc_stop_armed: Option<(String, Instant)>,
 
     // overlays & popovers
+    /// Popup open from the composer or the home project row.
+    pub(crate) menu: Option<ComposerMenu>,
+    pub(crate) menu_dismissed: Option<(ComposerMenu, Instant)>,
+    pub(crate) palette_open: bool,
+    pub(crate) palette_scroll: ScrollHandle,
+    pub(crate) shortcuts_open: bool,
+    /// Dragged width of the diff / file panel (session only).
+    pub(crate) panel_w: Option<f32>,
+    /// Width of the chat page, set on every render; decides columns and side margins.
+    pub(crate) chat_w: f32,
+    pub(crate) moves: Moves,
+    /// The diff / file panel covers the chat (narrow window); set on every render.
+    pub(crate) panel_full: bool,
+
+    // home screen (no room open)
+    pub(crate) home_repo: Option<String>,
+    pub(crate) home_members: Option<Vec<Vendor>>,
+    pub(crate) home_mode: Option<RoomCollabMode>,
+    pub(crate) home_creating: bool,
+
     pub(crate) room_drawer_open: bool,
-    pub(crate) room_drawer_confirm_delete: bool,
+    pub(crate) room_drawer_confirm_action: Option<&'static str>,
     pub(crate) room_drawer_init_git_busy: bool,
     pub(crate) drawer: Option<DiffDrawer>,
     pub(crate) file_drawer: Option<FilePreviewDrawer>,
@@ -769,6 +1172,8 @@ pub struct Workbench {
     pub(crate) settings: settings::SettingsState,
     pub(crate) doctor: Load<DoctorReport>,
     pub(crate) usage: Load<UsageSnapshot>,
+    /// The refresh button of the quota card is waiting for an answer.
+    pub(crate) quota_refreshing: bool,
     pub(crate) usage_req_seq: u64,
     pub(crate) claude_usage_followup_seq: u64,
     pub(crate) claude_usage_followup_task: Option<Task<()>>,
@@ -776,9 +1181,13 @@ pub struct Workbench {
     pub(crate) notice: Option<Notice>,
     pub(crate) notice_seq: u64,
     pub(crate) notice_timer_seq: u64,
+    pub(crate) notice_timer_task: Option<Task<()>>,
     pub(crate) was_window_active: bool,
     /// Move keyboard focus back to the composer on the next render (after a dialog closes).
     pub(crate) pending_focus: bool,
+    /// The welcome tour, covering everything while open.
+    pub(crate) welcome: Option<welcome::Welcome>,
+    welcome_focus: FocusHandle,
     pub(crate) _subs: Vec<Subscription>,
     pub(crate) _tasks: Vec<Task<()>>,
 }
@@ -819,44 +1228,39 @@ impl Workbench {
         let parley_home = cfg_snap.parley_home.clone();
         let staging_dir = cfg_snap.staging_dir();
         let prefs = UiPrefs::load(&parley_home);
-        theme::set(prefs.theme, prefs.serif_ai);
+        theme::set(prefs.theme);
+        fonts::set(prefs.font, cx);
+        let first_run = prefs.terms_seen != welcome::TERMS_VERSION;
         let lang = prefs.lang;
         let model_catalog = host.engine.model_catalog();
         let initial_rooms = host.engine.list_rooms(true, None).unwrap_or_default();
         let mut events = host.subscribe_events();
         crate::desktop::set_tray_lang(cx, lang == Lang::Zh);
+        cx.set_reduce_motion(!(prefs.motion && motion::system_allows_motion()));
         let settings = settings::SettingsState::new(window, cx, lang);
         let terminals = cx.new(|cx| TerminalPanel::new(cx, lang));
 
-        let search = cx.new(|cx| TextInput::single(cx, lang.t("搜索群聊", "Search rooms")).bare());
-        let search_sub = cx.subscribe(&search, |wb, input, ev: &InputEvent, cx| match ev {
-            InputEvent::Submit => {
-                if let Some(id) = wb.visible_rooms(cx).first().map(|r| r.room_id.clone()) {
-                    wb.open_room(id, cx);
-                    wb.pending_focus = true;
-                } else if let Some(hit) = wb.search_hits.first().cloned() {
-                    wb.jump_to_message_deferred(hit.room_id, hit.msg_id, cx);
-                    wb.pending_focus = true;
-                }
-            }
-            InputEvent::Cancel => {
-                input.update(cx, |t, cx| t.set_text("", cx));
-                wb.search_hits.clear();
-                wb.pending_focus = true;
-                cx.notify();
-            }
-            _ => {
+        let search = cx.new(|cx| TextInput::single(cx, search_placeholder(lang)).bare());
+        let search_sub = cx.subscribe_in(&search, window, |wb, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit | InputEvent::Accept => wb.palette_run_selected(window, cx),
+            InputEvent::NavUp => wb.palette_move(-1, cx),
+            InputEvent::NavDown => wb.palette_move(1, cx),
+            InputEvent::Cancel => wb.close_palette(cx),
+            InputEvent::Changed => {
+                wb.search_sel = 0;
+                wb.palette_scroll = ScrollHandle::new();
                 wb.schedule_search_hits(cx);
                 cx.notify();
             }
+            _ => {}
         });
 
         let composer = cx.new(|cx| {
-            TextInput::multi(cx, "", 2)
+            TextInput::multi(cx, "", 1)
                 .auto_grow(10)
                 .enter_to_submit(true)
                 .accept_images(true)
-                .text_px(14., 22.)
+                .text_px(14.5, 23.)
                 .bare()
         });
         let composer_sub = cx.subscribe(&composer, |wb, _, ev: &InputEvent, cx| {
@@ -920,8 +1324,10 @@ impl Workbench {
             composer,
             allow_write: true,
             mention: None,
+            mention_dismissed_pos: None,
             suppress_mention_once: false,
             attach_files: Vec::new(),
+            draft_attach_files: HashMap::new(),
             draft_images: HashMap::new(),
             drafts: HashMap::new(),
             pending_edit: None,
@@ -948,6 +1354,7 @@ impl Workbench {
             expanded_steps: HashSet::new(),
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),
+            expanded_user_msgs: HashSet::new(),
             choice_selections: HashMap::new(),
             choice_submitted: HashSet::new(),
             choice_dismissed: HashSet::new(),
@@ -957,14 +1364,34 @@ impl Workbench {
             conflict_revert_files: HashMap::new(),
             unread_rooms: HashMap::new(),
             search_hits: Vec::new(),
+            search_sel: 0,
             search_seq: 0,
             search_task: None,
             highlighted_msg: None,
             highlight_seq: 0,
+            highlight_timer_task: None,
             copied_key: None,
             copy_seq: 0,
+            copy_timer_task: None,
+            copy_toast: None,
+            copy_toast_seq: 0,
+            copy_toast_task: None,
+            esc_stop_armed: None,
+            menu: None,
+            menu_dismissed: None,
+            palette_open: false,
+            palette_scroll: ScrollHandle::new(),
+            shortcuts_open: false,
+            panel_w: None,
+            chat_w: 1000.,
+            moves: Moves::default(),
+            panel_full: false,
+            home_repo: None,
+            home_members: None,
+            home_mode: None,
+            home_creating: false,
             room_drawer_open: false,
-            room_drawer_confirm_delete: false,
+            room_drawer_confirm_action: None,
             room_drawer_init_git_busy: false,
             drawer: None,
             file_drawer: None,
@@ -985,14 +1412,18 @@ impl Workbench {
             settings,
             doctor: Load::Loading,
             usage: Load::Loading,
+            quota_refreshing: false,
             usage_req_seq: 0,
             claude_usage_followup_seq: 0,
             claude_usage_followup_task: None,
             notice: None,
             notice_seq: 0,
             notice_timer_seq: 0,
+            notice_timer_task: None,
             was_window_active: true,
             pending_focus: false,
+            welcome: first_run.then_some(welcome::Welcome { page: welcome::Page::Hello, reread: false }),
+            welcome_focus: cx.focus_handle(),
             _subs: vec![search_sub, composer_sub, composer_blur_sub, term_exit_sub, term_close_sub],
             _tasks: Vec::new(),
         };
@@ -1077,7 +1508,8 @@ impl Workbench {
             }
             None => {
                 wb.update_placeholder(cx);
-                window.focus(&wb.focus_handle, cx);
+                let fh = wb.composer.focus_handle(cx);
+                window.focus(&fh, cx);
             }
         }
         wb
@@ -1162,16 +1594,16 @@ impl Workbench {
         }
         let seq = n.seq;
         self.notice_timer_seq = seq;
-        cx.spawn(async move |this, cx| {
+        self.notice_timer_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.notice.as_ref().map(|n| n.seq) == Some(seq) {
                     wb.notice = None;
+                    wb.notice_timer_task = None;
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn is_copied(&self, key: &str) -> bool {
@@ -1183,16 +1615,68 @@ impl Workbench {
         let seq = self.copy_seq;
         self.copied_key = Some((key, seq));
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        self.copy_timer_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.copied_key.as_ref().map(|(_, s)| *s) == Some(seq) {
                     wb.copied_key = None;
+                    wb.copy_timer_task = None;
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
+    }
+
+    pub(crate) fn show_copy_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.copy_toast_seq = self.copy_toast_seq.wrapping_add(1);
+        let seq = self.copy_toast_seq;
+        self.copy_toast = Some((msg.into(), seq));
+        cx.notify();
+        self.copy_toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.copy_toast.as_ref().map(|(_, s)| *s) == Some(seq) {
+                    wb.copy_toast = None;
+                    wb.copy_toast_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn render_copy_toast(&self) -> Option<gpui::Div> {
+        let (text, _) = self.copy_toast.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(96.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(motion::enter(
+                    div()
+                        .id("copy-toast")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(px(16.))
+                        .bg(c(theme::p().CARD_BG))
+                        .border_1()
+                        .border_color(c(theme::p().GREEN_LINE))
+                        .shadow_md()
+                        .text_size(px(theme::p().TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(theme::p().GREEN_INK))
+                        .child(components::icon("check", 13., theme::p().GREEN_INK))
+                        .child(text.clone()),
+                    "toast-in",
+                    0,
+                    18.,
+                )),
+        )
     }
 
     fn highlight_msg(&mut self, msg_id: i64, cx: &mut Context<Self>) {
@@ -1200,23 +1684,23 @@ impl Workbench {
         let seq = self.highlight_seq;
         self.highlighted_msg = Some((msg_id, seq));
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        self.highlight_timer_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(2200)).await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.highlighted_msg == Some((msg_id, seq)) {
                     wb.highlighted_msg = None;
+                    wb.highlight_timer_task = None;
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn notice_in_timeline(&self) -> bool {
         notice_renders_in_timeline(
             self.room.is_some(),
             self.modal.is_some() || self.image_preview.is_some(),
-            self.drawer.is_some() || self.file_drawer.is_some(),
+            self.panel_full && (self.drawer.is_some() || self.file_drawer.is_some()),
         )
     }
 
@@ -1233,8 +1717,9 @@ impl Workbench {
         }
     }
 
-    /// Clear transient popovers (member quick-switcher and collaboration mode picker) together.
+    /// Close every popup that hangs off the composer.
     pub(crate) fn clear_transient_popovers(&mut self) {
+        self.menu = None;
         self.member_popover = None;
         self.collab_popover_open = false;
     }
@@ -1320,7 +1805,7 @@ impl Workbench {
             t
         });
         let sub = cx.subscribe(&input, |wb, _, ev: &InputEvent, cx| match ev {
-            InputEvent::Submit => wb.commit_rename_room(cx),
+            InputEvent::Submit => wb.commit_rename_room(true, cx),
             InputEvent::Cancel => {
                 wb.renaming_room = None;
                 wb.pending_focus = true;
@@ -1329,17 +1814,33 @@ impl Workbench {
             _ => {}
         });
         let fh = input.focus_handle(cx);
+        let blur_sub = cx.on_blur(&fh, window, |wb, _, cx| {
+            if wb.renaming_room.is_some() {
+                wb.commit_rename_room(false, cx);
+            }
+        });
         window.focus(&fh, cx);
-        self.renaming_room = Some(InlineRename { target, input, _sub: sub });
+        self.renaming_room = Some(InlineRename {
+            target,
+            input,
+            _subs: vec![sub, blur_sub],
+        });
         cx.notify();
     }
 
-    pub(crate) fn commit_rename_room(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn commit_rename_room(&mut self, refocus_composer: bool, cx: &mut Context<Self>) {
         let Some(rn) = self.renaming_room.take() else { return };
         let rid = rn.target.room_id().to_string();
         let new_title = rn.input.read(cx).text().trim().to_string();
-        self.pending_focus = true;
-        if new_title.is_empty() {
+        if refocus_composer {
+            self.pending_focus = true;
+        }
+        let unchanged = self
+            .rooms
+            .iter()
+            .find(|r| r.room_id == rid)
+            .is_some_and(|r| r.title == new_title);
+        if new_title.is_empty() || unchanged {
             cx.notify();
             return;
         }
@@ -1382,41 +1883,15 @@ impl Workbench {
             return;
         }
         self.room_menu = None;
-        self.member_popover = None;
+        self.clear_transient_popovers();
         self.collab_popover_open = true;
         cx.notify();
     }
 
-    pub(crate) fn toggle_member_popover(
-        &mut self,
-        vendor: Vendor,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_member_popover_at(vendor, false, window, cx);
-    }
-
-    pub(crate) fn toggle_member_popover_at(
-        &mut self,
-        vendor: Vendor,
-        anchor_bottom: bool,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((prev, at)) = self.member_popover_dismissed.take() {
-            if prev == vendor && at.elapsed() < Duration::from_millis(300) {
-                return;
-            }
-        }
-        if self.member_popover.as_ref().map(|p| (p.vendor, p.anchor_bottom))
-            == Some((vendor, anchor_bottom))
-        {
-            self.member_popover = None;
-            cx.notify();
-            return;
-        }
+    /// Open one member's card: model, reasoning effort, context and session actions.
+    pub(crate) fn open_member_card(&mut self, vendor: Vendor, _window: &mut Window, cx: &mut Context<Self>) {
         self.room_menu = None;
-        self.collab_popover_open = false;
+        self.clear_transient_popovers();
         let l = self.lang;
         let saved = self
             .room
@@ -1457,7 +1932,6 @@ impl Workbench {
         });
         self.member_popover = Some(MemberPopover {
             vendor,
-            anchor_bottom,
             model_picker_open: false,
             show_overflow: false,
             custom_model_mode: is_custom,
@@ -1546,6 +2020,7 @@ impl Workbench {
         self.usage_req_seq = self.usage_req_seq.wrapping_add(1);
         let seq = self.usage_req_seq;
         self.run_blocking(cx, move |eng| eng.usage(force, None), move |wb, res, _| {
+            wb.quota_refreshing = false;
             apply_usage_result(&mut wb.usage, wb.usage_req_seq, seq, res);
         });
     }
@@ -1777,7 +2252,6 @@ impl Workbench {
             self.search_hits.clear();
             return;
         }
-        let include_archived = self.show_archived;
         self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(120)).await;
             let _ = this.update(cx, |wb, cx| {
@@ -1787,7 +2261,7 @@ impl Workbench {
                 let req = RoomSearchRequest {
                     query: q,
                     room_id: None,
-                    include_archived,
+                    include_archived: true,
                     limit: Some(12),
                 };
                 wb.run_blocking(
@@ -1806,17 +2280,53 @@ impl Workbench {
         }));
     }
 
-    pub(crate) fn visible_rooms(&self, cx: &App) -> Vec<RoomRecord> {
-        let q = self.search.read(cx).text().trim().to_lowercase();
-        self.rooms
-            .iter()
-            .filter(|r| q.is_empty() || r.title.to_lowercase().contains(&q) || r.last_message_preview.to_lowercase().contains(&q))
-            .cloned()
-            .collect()
+    pub(crate) fn is_room_pinned(&self, room_id: &str) -> bool {
+        self.prefs.pinned_rooms.iter().any(|id| id == room_id)
+    }
+
+    pub(crate) fn toggle_pin_room(&mut self, room_id: String, cx: &mut Context<Self>) {
+        toggle_pinned_id(&mut self.prefs.pinned_rooms, &room_id);
+        self.save_prefs_async(cx);
+        cx.notify();
+    }
+
+    fn attach_list_scroll_handler(&self, list: &ListState, cx: &Context<Self>) {
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |ev, _window, cx| {
+            let at_bottom = ev.is_following_tail || !ev.is_scrolled;
+            let _ = weak.update(cx, |wb, cx| {
+                if at_bottom {
+                    if let Some(rv) = wb.room.as_mut() {
+                        rv.unread_below = 0;
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 
     pub(crate) fn current_room_id(&self) -> Option<&str> {
         self.room.as_ref().map(|r| r.room.room_id.as_str())
+    }
+
+    fn save_current_room_draft(&mut self, prev: &str, cx: &mut Context<Self>) {
+        let text = self
+            .abandon_pending_edit_for_room(prev, cx)
+            .unwrap_or_else(|| self.composer.read(cx).text().to_string());
+        let attached: Vec<String> = std::mem::take(&mut self.attach_files)
+            .into_iter()
+            .filter(|f| text.contains(f.as_str()))
+            .collect();
+        if text.trim().is_empty() {
+            self.drafts.remove(prev);
+        } else {
+            self.drafts.insert(prev.to_string(), text);
+        }
+        if attached.is_empty() {
+            self.draft_attach_files.remove(prev);
+        } else {
+            self.draft_attach_files.insert(prev.to_string(), attached);
+        }
     }
 
     pub(crate) fn open_room(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1825,6 +2335,12 @@ impl Workbench {
             crate::desktop::update_tray_tooltip(cx, "Parley Workbench");
         }
         if self.current_room_id() == Some(id.as_str()) {
+            // Cancel any superseded in-flight switch to another room so it cannot hijack this room.
+            if self.loading_room_id.is_some() {
+                self.room_load_seq = self.room_load_seq.wrapping_add(1);
+                self.loading_room_id = None;
+            }
+            self.pending_focus = true;
             if self.room.as_ref().map(|rv| rv.has_newer).unwrap_or(false) {
                 self.load_room(id, false, cx);
             } else {
@@ -1832,16 +2348,8 @@ impl Workbench {
             }
             return;
         }
-        if let Some(prev) = self.current_room_id().map(str::to_string) {
-            let text = self
-                .abandon_pending_edit_for_room(&prev, cx)
-                .unwrap_or_else(|| self.composer.read(cx).text().to_string());
-            if text.trim().is_empty() {
-                self.drafts.remove(&prev);
-            } else {
-                self.drafts.insert(prev, text);
-            }
-        }
+        let prev = self.composer_key();
+        self.save_current_room_draft(&prev, cx);
         if let Some(pe) = self.pending_edit.take() {
             self.discard_staged_images(pe.saved_images, cx);
         }
@@ -1849,6 +2357,7 @@ impl Workbench {
         self.chat_selection.clear();
         self.image_preview = None;
         self.pending_clear_image_cache = true;
+        self.pending_focus = true;
         self.load_room(id, true, cx);
     }
 
@@ -1867,34 +2376,81 @@ impl Workbench {
                 }
                 wb.loading_room_id = None;
                 match res {
-                    Ok(d) => {
-                        let sticky = d.room.write_lock_sticky && !d.room.repo_path.is_empty();
-                        let hydrated = wb.hydrate_messages(d.messages);
-                        let (msgs, active_runs) = RoomView::split_hydrated(hydrated);
-                        for m in &active_runs {
-                            if let Some(v) = m.vendor() {
-                                wb.active.entry(m.rec.msg_id).or_insert_with(|| (id.clone(), v));
-                            }
-                        }
-                        let committed_n = msgs.len();
-                        let list = ListState::new(committed_n + 1, ListAlignment::Bottom, px(1600.));
-                        list.set_follow_mode(FollowMode::Tail);
-                        wb.room = Some(RoomView {
-                            room: d.room,
-                            members: d.members,
-                            msgs,
-                            active_runs,
-                            has_more: committed_n >= PAGE,
-                            has_newer: false,
-                            loading_more: false,
-                            list,
-                        });
-                        wb.finish_room_load(id, fresh, sticky, cx);
-                    }
+                    Ok(d) => wb.show_room(d, fresh, cx),
                     Err(e) => wb.notify_user(Tone::Danger, e),
                 }
             },
         );
+    }
+
+    /// Put a loaded (or just created) room on the stage at its live tail.
+    pub(crate) fn show_room(&mut self, d: RoomDetail, fresh: bool, cx: &mut Context<Self>) {
+        let id = d.room.room_id.clone();
+        let sticky = d.room.write_lock_sticky && !d.room.repo_path.is_empty();
+        let hydrated = self.hydrate_messages(d.messages);
+        let (msgs, active_runs) = RoomView::split_hydrated(hydrated);
+        for m in &active_runs {
+            if let Some(v) = m.vendor() {
+                self.active.entry(m.rec.msg_id).or_insert_with(|| (id.clone(), v));
+            }
+        }
+        let committed_n = msgs.len();
+        let list = ListState::new(RoomView::list_len(committed_n), ListAlignment::Bottom, px(1600.));
+        list.set_follow_mode(FollowMode::Tail);
+        self.attach_list_scroll_handler(&list, cx);
+        self.room = Some(RoomView {
+            room: d.room,
+            members: d.members,
+            msgs,
+            active_runs,
+            has_more: committed_n >= PAGE,
+            has_newer: false,
+            loading_more: false,
+            unread_below: 0,
+            list,
+        });
+        self.finish_room_load(id, fresh, sticky, cx);
+    }
+
+    /// Take the open room off the stage and drop everything that belonged to it.
+    pub(crate) fn leave_room(&mut self, cx: &mut Context<Self>) {
+        self.room = None;
+        self.drawer = None;
+        self.file_drawer = None;
+        self.clear_transient_popovers();
+        self.previews.clear();
+        self.confirm = None;
+        self.conflict_revert_files.clear();
+        self.attach_files.clear();
+        self.room_drawer_confirm_action = None;
+        self.esc_stop_armed = None;
+        self.expanded_steps.clear();
+        self.expanded_tests.clear();
+        self.expanded_forks.clear();
+        self.expanded_user_msgs.clear();
+        self.workspace_health = None;
+        self.health_busy.clear();
+        self.abort_op_confirm = false;
+        self.chat_selection.clear();
+        self.image_preview = None;
+        self.pending_clear_image_cache = true;
+        self.history_idx = None;
+        self.composer.update(cx, |t, _| t.set_history_active(false));
+    }
+
+    /// Fill the composer with the draft kept under `key` (a room id or the home key).
+    pub(crate) fn restore_draft(&mut self, key: &str, cx: &mut Context<Self>) {
+        let draft = self.drafts.remove(key).unwrap_or_default();
+        self.applying_history = true;
+        self.composer.update(cx, |t, cx| {
+            t.set_text(draft, cx);
+            t.set_history_active(false);
+        });
+        self.applying_history = false;
+        self.history_idx = None;
+        self.close_mention(cx);
+        self.mention_dismissed_pos = None;
+        self.attach_files = self.draft_attach_files.remove(key).unwrap_or_default();
     }
 
     fn hydrate_messages(&self, records: Vec<RoomMessageRecord>) -> Vec<ChatMsg> {
@@ -1909,6 +2465,7 @@ impl Workbench {
                     if let Some((_, buf)) = self.live_buffers.get(&id) {
                         if !buf.is_empty() {
                             m.live = buf.clone();
+                            m.shown.set(m.live.len());
                             m.rec.status = RoomMessageStatus::Streaming;
                             m.touch();
                         }
@@ -1924,18 +2481,12 @@ impl Workbench {
             self.notice = None;
             self.pending_edit = None;
             self.renaming_room = None;
-            let draft = self.drafts.remove(&id).unwrap_or_default();
-            self.applying_history = true;
-            self.composer.update(cx, |t, cx| {
-                t.set_text(draft, cx);
-                t.set_history_active(false);
-            });
-            self.applying_history = false;
-            self.history_idx = None;
+            self.restore_draft(&id, cx);
             self.allow_write = true;
-            self.close_mention(cx);
-            self.attach_files.clear();
-            self.room_drawer_confirm_delete = false;
+            self.room_drawer_confirm_action = None;
+            self.esc_stop_armed = None;
+            self.copied_key = None;
+            self.copy_timer_task = None;
             self.drawer = None;
             self.file_drawer = None;
             self.clear_transient_popovers();
@@ -1945,6 +2496,7 @@ impl Workbench {
             self.expanded_steps.clear();
             self.expanded_tests.clear();
             self.expanded_forks.clear();
+            self.expanded_user_msgs.clear();
             self.choice_selections.clear();
             self.choice_submitted.clear();
             self.choice_dismissed.clear();
@@ -1972,19 +2524,7 @@ impl Workbench {
     }
 
     /// Jump directly to a specific message ID (used by `Ctrl+K` search hits).
-    pub(crate) fn jump_to_message(
-        &mut self,
-        room_id: String,
-        msg_id: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.jump_to_message_deferred(room_id, msg_id, cx);
-        let fh = self.composer.focus_handle(cx);
-        window.focus(&fh, cx);
-    }
-
-    fn jump_to_message_deferred(&mut self, room_id: String, msg_id: i64, cx: &mut Context<Self>) {
+    pub(crate) fn jump_to_message_deferred(&mut self, room_id: String, msg_id: i64, cx: &mut Context<Self>) {
         self.unread_rooms.remove(&room_id);
         if self.unread_rooms.is_empty() {
             crate::desktop::update_tray_tooltip(cx, "Parley Workbench");
@@ -1993,7 +2533,11 @@ impl Workbench {
         if self.current_room_id() == Some(room_id.as_str()) {
             if let Some(ix) = self.room.as_ref().and_then(|rv| rv.index_of(msg_id)) {
                 if let Some(rv) = self.room.as_ref() {
-                    rv.list.set_follow_mode(FollowMode::Normal);
+                    if rv.has_newer {
+                        rv.list.set_follow_mode(FollowMode::Normal);
+                    } else {
+                        rv.list.pause_following_tail();
+                    }
                     rv.list.scroll_to_reveal_item(ix + 1);
                 }
                 self.highlight_msg(msg_id, cx);
@@ -2003,16 +2547,8 @@ impl Workbench {
 
         let switching = self.current_room_id() != Some(room_id.as_str());
         if switching {
-            if let Some(prev) = self.current_room_id().map(str::to_string) {
-                let text = self
-                    .abandon_pending_edit_for_room(&prev, cx)
-                    .unwrap_or_else(|| self.composer.read(cx).text().to_string());
-                if text.trim().is_empty() {
-                    self.drafts.remove(&prev);
-                } else {
-                    self.drafts.insert(prev, text);
-                }
-            }
+            let prev = self.composer_key();
+            self.save_current_room_draft(&prev, cx);
             if let Some(pe) = self.pending_edit.take() {
                 self.discard_staged_images(pe.saved_images, cx);
             }
@@ -2047,20 +2583,26 @@ impl Workbench {
                             }
                         }
                         let n = msgs.len();
-                        let list = ListState::new(n + 1, ListAlignment::Top, px(1600.));
-                        list.set_follow_mode(if win.has_newer {
-                            FollowMode::Normal
+                        let list = if win.has_newer {
+                            let l = ListState::new(RoomView::list_len(n), ListAlignment::Top, px(1600.));
+                            l.set_follow_mode(FollowMode::Normal);
+                            l
                         } else {
-                            FollowMode::Tail
-                        });
+                            let l = ListState::new(RoomView::list_len(n), ListAlignment::Bottom, px(1600.));
+                            l.set_follow_mode(FollowMode::Tail);
+                            l
+                        };
                         let target_ix = msgs.iter().rposition(|m| m.rec.msg_id == msg_id);
                         if let Some(ix) = target_ix {
-                            list.set_follow_mode(FollowMode::Normal);
+                            if !win.has_newer {
+                                list.pause_following_tail();
+                            }
                             list.scroll_to(ListOffset {
                                 item_ix: ix + 1,
                                 offset_in_item: px(0.),
                             });
                         }
+                        wb.attach_list_scroll_handler(&list, cx);
                         wb.room = Some(RoomView {
                             room,
                             members,
@@ -2069,6 +2611,7 @@ impl Workbench {
                             has_more: win.has_older,
                             has_newer: win.has_newer,
                             loading_more: false,
+                            unread_below: 0,
                             list,
                         });
                         wb.finish_room_load(room_id, switching, sticky, cx);
@@ -2080,14 +2623,31 @@ impl Workbench {
         );
     }
 
+    pub(crate) fn jump_to_msg_in_room(&mut self, msg_id: i64, cx: &mut Context<Self>) {
+        if let Some(rv) = self.room.as_ref() {
+            if let Some(ix) = rv.index_of(msg_id) {
+                if rv.has_newer {
+                    rv.list.set_follow_mode(FollowMode::Normal);
+                } else {
+                    rv.list.pause_following_tail();
+                }
+                rv.list.scroll_to_reveal_item(ix + 1);
+                self.highlight_msg(msg_id, cx);
+                return;
+            }
+        }
+        if let Some(rid) = self.current_room_id().map(str::to_string) {
+            self.jump_to_message_deferred(rid, msg_id, cx);
+        }
+    }
+
     pub(crate) fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
-        let Some(rv) = self.room.as_ref() else { return };
+        let Some(rv) = self.room.as_mut() else { return };
         if rv.has_newer {
             let rid = rv.room.room_id.clone();
             self.load_room(rid, false, cx);
         } else {
-            rv.list.scroll_to_end();
-            rv.list.set_follow_mode(FollowMode::Tail);
+            rv.follow_tail();
             cx.notify();
         }
     }
@@ -2152,29 +2712,42 @@ impl Workbench {
     pub(crate) fn update_placeholder(&mut self, cx: &mut Context<Self>) {
         let l = self.lang;
         let text = match &self.room {
-            None => l.t("先在左边新建一个群", "Create a room on the left first"),
+            None => l.t(
+                "要做什么，或者想问什么",
+                "What to do, or what you want to know",
+            ),
             Some(rv) if rv.room.archived => l.t("这个群已归档，恢复后才能发消息", "This room is archived; restore it to send messages"),
-            Some(rv) if rv.is_bound() => l.t(
-                "发给全部成员。@ 提及成员或文件，/ 使用技能或命令，可粘贴/拖入图片",
-                "To everyone. @ member or file, / skills or commands, paste/drop images",
-            ),
-            Some(_) => l.t(
-                "发给全部成员。@ 提及成员，/ 使用技能或命令，可粘贴/拖入图片",
-                "To everyone. @ member, / skills or commands, paste/drop images",
-            ),
+            Some(rv) if rv.is_bound() => l.t("接着问，或者 @ 某一位、某个文件", "Ask on, or @ a member or file"),
+            Some(_) => l.t("接着问，或者 @ 某一位", "Ask on, or @ one member"),
         };
         self.composer.update(cx, |t, cx| t.set_placeholder(text, cx));
     }
 
-    /// Switch between 清爽工具 and 米白 (and the serif AI body); applies at once.
-    pub(crate) fn set_theme(&mut self, kind: theme::ThemeKind, serif_ai: bool, cx: &mut Context<Self>) {
-        theme::set(kind, serif_ai);
+    /// Switch between 素白 and 米白; applies at once.
+    pub(crate) fn set_theme(&mut self, kind: theme::ThemeKind, cx: &mut Context<Self>) {
+        theme::set(kind);
         self.prefs.theme = kind;
-        self.prefs.serif_ai = serif_ai;
         self.save_prefs_async(cx);
         if let Some(rv) = &self.room {
             rv.list.remeasure();
         }
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_font(&mut self, kind: fonts::FontKind, cx: &mut Context<Self>) {
+        fonts::set(kind, cx);
+        self.prefs.font = kind;
+        self.save_prefs_async(cx);
+        if let Some(rv) = &self.room {
+            rv.list.remeasure();
+        }
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_motion(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.motion = on;
+        self.save_prefs_async(cx);
+        cx.set_reduce_motion(!(on && motion::system_allows_motion()));
         cx.refresh_windows();
     }
 
@@ -2187,7 +2760,7 @@ impl Workbench {
         self.settings.hotkey.update(cx, |t, cx| {
             t.set_placeholder(lang.t("例如 Ctrl+Alt+P；留空表示不绑定", "e.g. Ctrl+Alt+P; leave empty to unbind"), cx)
         });
-        self.search.update(cx, |t, cx| t.set_placeholder(lang.t("搜索群聊", "Search rooms"), cx));
+        self.search.update(cx, |t, cx| t.set_placeholder(search_placeholder(lang), cx));
         self.update_placeholder(cx);
         if let Some(rv) = &self.room {
             rv.list.remeasure();
@@ -2481,7 +3054,14 @@ impl Workbench {
                     if let Some(rv) = self.room.as_mut() {
                         // Don't stitch brand-new messages onto a disconnected historical search window.
                         if !rv.has_newer || rv.contains_msg(id) {
+                            let was_committed = rv.index_of(id).is_some();
+                            let will_commit = !is_active_dock_record(&rec);
+                            let is_non_user = rec.sender != RoomSender::User;
+                            let scrolled_away = rv.is_scrolled_away_from_tail();
                             rv.upsert(rec);
+                            if will_commit && !was_committed && is_non_user && scrolled_away {
+                                rv.unread_below = rv.unread_below.saturating_add(1);
+                            }
                             if let Some(started) = self.streaming_started_at.get(&id).copied() {
                                 if let Some(aix) = rv.active_index_of(id) {
                                     rv.active_runs[aix].started_at.get_or_insert(started);
@@ -2585,6 +3165,7 @@ impl Workbench {
                     self.expanded_steps.remove(id);
                     self.expanded_tests.remove(id);
                     self.expanded_forks.remove(id);
+                    self.expanded_user_msgs.remove(id);
                     self.choice_selections.retain(|(m, _), _| m != id);
                     self.choice_submitted.remove(id);
                     self.choice_dismissed.remove(id);
@@ -2859,6 +3440,12 @@ impl Workbench {
                 self.quota_paused.remove(&room_id);
                 self.auto_relay_cap_paused.remove(&room_id);
                 self.drafts.remove(&room_id);
+                self.draft_attach_files.remove(&room_id);
+                let prev_pin_len = self.prefs.pinned_rooms.len();
+                self.prefs.pinned_rooms.retain(|id| id != &room_id);
+                if self.prefs.pinned_rooms.len() != prev_pin_len {
+                    self.save_prefs_async(cx);
+                }
                 self.invalidate_room_skills(&room_id);
                 self.skills_req_seq.remove(&room_id);
                 if let Some(staged) = self.draft_images.remove(&room_id) {
@@ -2893,25 +3480,8 @@ impl Workbench {
                     }
                 }
                 if here {
-                    self.room = None;
-                    self.drawer = None;
-                    self.file_drawer = None;
-                    self.clear_transient_popovers();
-                    self.previews.clear();
-                    self.confirm = None;
-                    self.conflict_revert_files.clear();
-                    self.attach_files.clear();
-                    self.expanded_steps.clear();
-                    self.expanded_tests.clear();
-                    self.expanded_forks.clear();
-                    self.workspace_health = None;
-                    self.health_busy.clear();
-                    self.abort_op_confirm = false;
-                    self.chat_selection.clear();
-                    self.image_preview = None;
-                    self.pending_clear_image_cache = true;
-                    self.history_idx = None;
-                    self.composer.update(cx, |t, _| t.set_history_active(false));
+                    self.leave_room(cx);
+                    self.restore_draft(HOME_KEY, cx);
                     if let Some(next) = self.rooms.iter().find(|r| !r.archived).map(|r| r.room_id.clone()) {
                         self.open_room(next, cx);
                     } else {
@@ -2971,6 +3541,8 @@ impl Workbench {
     fn on_composer_event(&mut self, ev: InputEvent, cx: &mut Context<Self>) {
         match ev {
             InputEvent::Changed => {
+                self.mention_dismissed_pos = None;
+                self.esc_stop_armed = None;
                 if !self.applying_history {
                     self.history_idx = None;
                     self.composer.update(cx, |t, _| t.set_history_active(false));
@@ -3031,6 +3603,7 @@ impl Workbench {
         self.history_idx = next_idx;
         let text = next_idx.map(|i| prompts[i].clone()).unwrap_or_default();
         self.applying_history = true;
+        self.suppress_mention_once = true;
         self.composer.update(cx, |t, cx| {
             t.set_text(text, cx);
             t.set_history_active(next_idx.is_some());
@@ -3041,15 +3614,19 @@ impl Workbench {
 
     pub(crate) fn remove_attached_file(&mut self, path: &str, cx: &mut Context<Self>) {
         self.attach_files.retain(|f| f != path);
-        let cur = self.composer.read(cx).text().to_string();
-        let next = cur
-            .replace(&format!("@{path} "), "")
-            .replace(&format!("@{path}"), "")
-            .replace(&format!("＠{path} "), "")
-            .replace(&format!("＠{path}"), "");
-        if next != cur {
-            self.composer.update(cx, |t, cx| t.set_text(next, cx));
-        }
+        let needles = [
+            format!("@{path} "),
+            format!("@{path}"),
+            format!("＠{path} "),
+            format!("＠{path}"),
+        ];
+        self.composer.update(cx, |t, cx| {
+            for needle in &needles {
+                while let Some(pos) = t.text().find(needle.as_str()) {
+                    t.replace_range(pos..pos + needle.len(), "", cx);
+                }
+            }
+        });
         cx.notify();
     }
 
@@ -3088,15 +3665,17 @@ impl Workbench {
         };
         self.skills_in_flight.insert(room_id.clone());
         let engine = Self::engine(cx);
-        let req_room = room_id.clone();
+        let home = room_id == HOME_KEY;
+        let req_room = (!home).then(|| room_id.clone());
+        let req_repo = if home { self.home_repo.clone() } else { None };
         let done_room = room_id;
         self.run_async(
             cx,
             async move {
                 engine
                     .list_skills(ListSkillsRequest {
-                        room_id: Some(req_room),
-                        repo_path: None,
+                        room_id: req_room,
+                        repo_path: req_repo,
                         refresh: force,
                         include_builtin: false,
                     })
@@ -3110,15 +3689,19 @@ impl Workbench {
                 wb.skills_in_flight.remove(&done_room);
                 if let Ok(snap) = res {
                     wb.room_skills.insert(done_room.clone(), (Instant::now(), snap));
-                    // Refresh ONLY if the user still has the completion popup open (never re-open
-                    // an already accepted `/compact` or `Esc`-dismissed popover).
-                    if wb.mention.is_some() && wb.current_room_id() == Some(done_room.as_str()) {
-                        let (text, caret) = {
+                    // Refresh when cursor is still on a slash token (unless explicitly dismissed by Esc),
+                    // even if `wb.mention` was closed while waiting for the first async skill scan.
+                    if wb.composer_key() == done_room {
+                        let (text, caret, has_sel) = {
                             let t = wb.composer.read(cx);
-                            (t.text().to_string(), t.cursor())
+                            (t.text().to_string(), t.cursor(), t.has_selection())
                         };
-                        if slash_token(&text, caret).is_some() {
-                            wb.update_mention(cx);
+                        if !has_sel {
+                            if let Some((pos, _)) = slash_token(&text, caret) {
+                                if wb.mention_dismissed_pos != Some(pos) {
+                                    wb.update_mention(cx);
+                                }
+                            }
                         }
                     }
                 }
@@ -3137,8 +3720,7 @@ impl Workbench {
             self.close_mention(cx);
             return;
         }
-        let Some(rv) = self.room.as_ref() else { return };
-        let room_id = rv.room.room_id.clone();
+        let room_id = self.composer_key();
 
         // 1. Slash command / skill completion at start of composer or after leading `@Vendor`.
         if let Some((slash_start, sq)) = slash_token(&text, caret) {
@@ -3151,7 +3733,8 @@ impl Workbench {
                 self.load_room_skills(room_id.clone(), false, cx);
             }
             let catalog = self.room_skills.get(&room_id).map(|(_, snap)| snap);
-            let allow_builtins = text[..slash_start].trim().is_empty();
+            // `/clear` and `/compact` act on a room's sessions, so not on the home screen.
+            let allow_builtins = room_id != HOME_KEY && text[..slash_start].trim().is_empty();
             let items = build_slash_completions(&sq, allow_builtins, catalog, self.lang);
             if !items.is_empty() {
                 let (sel, scroll) = match self.mention.as_ref().filter(|m| m.start == slash_start) {
@@ -3178,16 +3761,14 @@ impl Workbench {
             self.close_mention(cx);
             return;
         };
-        let Some(rv) = self.room.as_ref() else { return };
         let q = query.to_lowercase();
-        let mut items: Vec<Completion> = rv
-            .enabled_members()
+        let mut items: Vec<Completion> = self
+            .composer_members()
             .into_iter()
             .filter(|v| member_aliases(*v).iter().any(|a| a.starts_with(&q)))
             .map(Completion::Member)
             .collect();
-        if rv.is_bound() && !q.is_empty() {
-            let repo = rv.room.repo_path.clone();
+        if let Some(repo) = self.composer_repo().filter(|_| !q.is_empty()) {
             match self.repo_files.get(&repo) {
                 Some(Load::Ready(files)) => {
                     let mut hits: Vec<&String> = files.iter().filter(|f| f.to_lowercase().contains(&q)).collect();
@@ -3362,18 +3943,18 @@ impl Workbench {
                     Ok(f) => Load::Ready(Rc::new(f)),
                     Err(e) => Load::Failed(e),
                 });
-                let still_in_repo = wb
-                    .room
-                    .as_ref()
-                    .map(|rv| rv.room.repo_path == loaded_repo)
-                    .unwrap_or(false);
-                if still_in_repo && wb.mention.is_some() {
-                    let (text, caret) = {
+                let still_in_repo = wb.composer_repo().is_some_and(|r| r == loaded_repo);
+                if still_in_repo {
+                    let (text, caret, has_sel) = {
                         let t = wb.composer.read(cx);
-                        (t.text().to_string(), t.cursor())
+                        (t.text().to_string(), t.cursor(), t.has_selection())
                     };
-                    if mention_token(&text, caret).is_some() {
-                        wb.update_mention(cx);
+                    if !has_sel {
+                        if let Some((pos, _)) = mention_token(&text, caret) {
+                            if wb.mention_dismissed_pos != Some(pos) {
+                                wb.update_mention(cx);
+                            }
+                        }
                     }
                 }
             },
@@ -3412,6 +3993,7 @@ impl Workbench {
         // Suppress the deferred `InputEvent::Changed` re-scan so accepting `/compact` or `/clear`
         // closes the popup cleanly and lets a subsequent Enter submit without looping.
         self.suppress_mention_once = true;
+        self.mention_dismissed_pos = None;
         self.composer.update(cx, |t, cx| {
             t.set_capture_nav(false);
             t.replace_range(m.start..caret, &insert, cx);
@@ -3422,7 +4004,26 @@ impl Workbench {
 
     // --- draft images & lightbox preview ---
 
+    /// Members the composer can address: the open room's, or the home screen's pick.
+    fn composer_members(&self) -> Vec<Vendor> {
+        match self.room.as_ref() {
+            Some(rv) => rv.enabled_members(),
+            None => self.home_member_list(),
+        }
+    }
+
+    /// Project folder whose files `@` completes.
+    fn composer_repo(&self) -> Option<String> {
+        match self.room.as_ref() {
+            Some(rv) => rv.is_bound().then(|| rv.room.repo_path.clone()),
+            None => self.home_repo.clone(),
+        }
+    }
+
     fn is_room_writable(&self, room_id: &str) -> bool {
+        if room_id == HOME_KEY {
+            return true;
+        }
         self.rooms
             .iter()
             .find(|r| r.room_id == room_id)
@@ -3480,21 +4081,18 @@ impl Workbench {
     }
 
     pub(crate) fn current_draft_images(&self) -> &[StagedImage] {
-        let Some(rid) = self.current_room_id() else {
-            return &[];
-        };
+        let rid = self.current_room_id().unwrap_or(HOME_KEY);
         self.draft_images.get(rid).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub(crate) fn stage_clipboard_image(&mut self, img: Arc<gpui::Image>, cx: &mut Context<Self>) {
         let l = self.lang;
-        let Some(rv) = self.room.as_ref() else { return };
-        if rv.room.archived {
+        if self.room.as_ref().is_some_and(|rv| rv.room.archived) {
             self.notify_user(Tone::Warn, l.t("这个群已归档，恢复后才能添加图片。", "This room is archived; restore it before attaching images."));
             cx.notify();
             return;
         }
-        let room_id = rv.room.room_id.clone();
+        let room_id = self.composer_key();
         let existing = self.draft_images.get(&room_id).map(Vec::len).unwrap_or(0);
         if existing >= MAX_IMAGES_PER_MESSAGE {
             self.notify_user_auto(
@@ -3552,13 +4150,12 @@ impl Workbench {
 
     pub(crate) fn stage_local_image_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let l = self.lang;
-        let Some(rv) = self.room.as_ref() else { return };
-        if rv.room.archived {
+        if self.room.as_ref().is_some_and(|rv| rv.room.archived) {
             self.notify_user(Tone::Warn, l.t("这个群已归档，恢复后才能添加图片。", "This room is archived; restore it before attaching images."));
             cx.notify();
             return;
         }
-        let room_id = rv.room.room_id.clone();
+        let room_id = self.composer_key();
         self.stage_local_image_paths_for_room(room_id, paths, cx);
     }
 
@@ -3662,11 +4259,10 @@ impl Workbench {
     }
 
     pub(crate) fn pick_draft_images(&mut self, cx: &mut Context<Self>) {
-        let Some(rv) = self.room.as_ref() else { return };
-        if rv.room.archived {
+        if self.room.as_ref().is_some_and(|rv| rv.room.archived) {
             return;
         }
-        let target_room_id = rv.room.room_id.clone();
+        let target_room_id = self.composer_key();
         let title = self.lang.t("选择要发送的图片", "Choose images to attach").to_string();
         self.run_blocking(
             cx,
@@ -3762,8 +4358,7 @@ impl Workbench {
     }
 
     pub(crate) fn composer_targets(&self, cx: &App) -> (Vec<Vendor>, bool) {
-        let Some(rv) = self.room.as_ref() else { return (Vec::new(), false) };
-        let enabled = rv.enabled_members();
+        let enabled = self.composer_members();
         let text = self.composer.read(cx).text();
         let (targets, mentioned) = parley_core::resolve_user_targets(text, &[], &enabled);
         let explicit = !mentioned.is_empty();
@@ -3771,6 +4366,10 @@ impl Workbench {
     }
 
     pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
+        if self.room.is_none() {
+            self.send_home(cx);
+            return;
+        }
         let l = self.lang;
         let text = self.composer.read(cx).text().trim().to_string();
         let has_images = !self.current_draft_images().is_empty();
@@ -3809,6 +4408,7 @@ impl Workbench {
             }
             self.composer.update(cx, |t, cx| t.set_text("", cx));
             self.attach_files.clear();
+            self.draft_attach_files.remove(&room_id);
             self.compact_context_for_room(room_id, vendor, cx);
             return;
         }
@@ -3833,6 +4433,7 @@ impl Workbench {
             }
             self.composer.update(cx, |t, cx| t.set_text("", cx));
             self.attach_files.clear();
+            self.draft_attach_files.remove(&room_id);
             self.clear_context_for_room(room_id, vendor, cx);
             return;
         }
@@ -3877,13 +4478,14 @@ impl Workbench {
             .take()
             .filter(|pe| pe.room_id == rid);
         if !jumped_old {
-            if let Some(rv) = self.room.as_ref() {
-                rv.list.set_follow_mode(FollowMode::Tail);
+            if let Some(rv) = self.room.as_mut() {
+                rv.follow_tail();
             }
         }
         self.auto_relay_cap_paused.remove(&req.room_id);
         self.composer.update(cx, |t, cx| t.set_text("", cx));
         self.attach_files.clear();
+        self.draft_attach_files.remove(&rid);
         let restore = SendRestore {
             text,
             allow_write: restore_allow_write,
@@ -3996,7 +4598,7 @@ impl Workbench {
                                         rv.upsert(m);
                                     }
                                 }
-                                rv.list.scroll_to_end();
+                                rv.follow_tail();
                             }
                             if !edit.saved_draft.trim().is_empty()
                                 && wb.composer.read(cx).text().is_empty()
@@ -4149,7 +4751,7 @@ impl Workbench {
                                     rv.upsert(m);
                                 }
                             }
-                            rv.list.scroll_to_end();
+                            rv.follow_tail();
                         }
                     }
                 }
@@ -4179,50 +4781,35 @@ impl Workbench {
         });
     }
 
-    pub(crate) fn ask_member(&mut self, msg_id: i64, target: Vendor, implement: bool, cx: &mut Context<Self>) {
+    pub(crate) fn implement_proposal(&mut self, msg_id: i64, author: Vendor, cx: &mut Context<Self>) {
         let l = self.lang;
         let Some(rv) = self.room.as_ref() else { return };
         let Some(ix) = rv.index_of(msg_id) else { return };
         let msg = &rv.msgs[ix];
-        let author = match msg.rec.sender {
+        let source_author = match msg.rec.sender {
             RoomSender::Vendor(v) => format::member_name(v),
             _ => l.t("我", "my"),
         };
-        let has_change = msg.rec.attachment.as_ref().map(|a| a.kind == "code_change").unwrap_or(false);
-        let name = format::member_name(target);
-        let text = if implement {
-            match l {
-                Lang::Zh => format!("@{name} 按 {author} 上面这条的方案实现。"),
-                Lang::En => format!("@{name} please implement {author}'s proposal above."),
-            }
-        } else if has_change {
-            match l {
-                Lang::Zh => format!("@{name} 请评一下 {author} 这次的改动。"),
-                Lang::En => format!("@{name} please review {author}'s change above."),
-            }
-        } else {
-            match l {
-                Lang::Zh => format!("@{name} 你怎么看 {author} 上面这条？"),
-                Lang::En => format!("@{name} what do you think of {author}'s message above?"),
-            }
+        let name = format::member_name(author);
+        let text = match l {
+            Lang::Zh => format!("@{name} 按 {source_author} 上面这条的方案实现。"),
+            Lang::En => format!("@{name} please implement {source_author}'s proposal above."),
         };
         let req = SendRoomMessageRequest {
             room_id: rv.room.room_id.clone(),
             text,
-            targets: vec![target],
-            allow_write: implement,
+            targets: vec![author],
+            allow_write: true,
             reply_to_msg_id: Some(msg_id),
             files: Vec::new(),
             images: Vec::new(),
             timeout_sec: None,
-            collab_mode: Some(if implement {
-                RoomCollabMode::SequentialDev
-            } else {
-                RoomCollabMode::Discuss
-            }),
+            collab_mode: Some(RoomCollabMode::SequentialDev),
         };
         if !rv.has_newer {
-            rv.list.set_follow_mode(FollowMode::Tail);
+            if let Some(rv_mut) = self.room.as_mut() {
+                rv_mut.follow_tail();
+            }
         }
         self.dispatch(req, None, cx);
     }
@@ -4300,11 +4887,13 @@ impl Workbench {
                                 wb.discard_staged_images(r.restored_images, cx);
                             }
                         }
-                        if wb.current_room_id() == Some(rid_check.as_str()) && (has_text || has_images) {
+                        if wb.current_room_id() == Some(rid_check.as_str()) {
                             if has_text {
                                 wb.applying_history = true;
+                                wb.suppress_mention_once = true;
                                 wb.composer.update(cx, |t, cx| {
-                                    t.set_text(r.restored_text.clone(), cx);
+                                    let len = t.text().len();
+                                    t.replace_range(0..len, &r.restored_text, cx);
                                     t.set_history_active(false);
                                 });
                                 wb.applying_history = false;
@@ -4599,7 +5188,7 @@ impl Workbench {
                                         rv.upsert(m);
                                     }
                                 }
-                                rv.list.scroll_to_end();
+                                rv.follow_tail();
                             }
                         }
                     }
@@ -4624,7 +5213,7 @@ impl Workbench {
                     } else if let Some(rv) = wb.room.as_mut() {
                         if !rv.contains_msg(cleared.divider_message.msg_id) {
                             rv.upsert(cleared.divider_message);
-                            rv.list.scroll_to_end();
+                            rv.follow_tail();
                         }
                     }
                 }
@@ -4648,7 +5237,7 @@ impl Workbench {
                     } else if let (Some(rv), Some(divider)) = (wb.room.as_mut(), compacted.divider_message.clone()) {
                         if !rv.contains_msg(divider.msg_id) {
                             rv.upsert(divider);
-                            rv.list.scroll_to_end();
+                            rv.follow_tail();
                         }
                     }
                 }
@@ -4677,6 +5266,8 @@ impl Workbench {
         let wb_url = cx.weak_entity();
         let wb_file = cx.weak_entity();
         MarkdownCallbacks {
+            ground: Default::default(),
+            wet: None,
             on_open_url: Some(Rc::new(move |url, _window, cx| {
                 let _ = wb_url.update(cx, |wb, cx| wb.open_external(&url, cx));
             })),
@@ -4940,68 +5531,96 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Dismiss the topmost transient UI overlay; returns true if anything was dismissed.
-    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.image_preview.take().is_some() {
-            return true;
-        }
-        if self.close_modal_dropdown(cx) {
-            return true;
-        }
-        if self.modal.is_some() {
-            return self.try_close_modal(cx);
-        }
-        if self.renaming_room.take().is_some() {
-            return true;
-        }
-        if let Some(m) = self.room_menu.as_mut() {
+    /// Dismiss the topmost transient overlay (palette, modals, popovers, panels, edits, terminal).
+    /// Returns true if an overlay was dismissed (and clears any armed double-Esc stop state).
+    fn dismiss_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        let dismissed = if self.palette_open {
+            self.close_palette(cx);
+            true
+        } else if std::mem::take(&mut self.shortcuts_open) {
+            true
+        } else if self.image_preview.take().is_some() {
+            true
+        } else if self.close_modal_dropdown(cx) {
+            true
+        } else if self.modal.is_some() {
+            self.try_close_modal(cx)
+        } else if self.renaming_room.take().is_some() {
+            true
+        } else if let Some(m) = self.room_menu.as_mut() {
             if !m.deleting {
                 self.room_menu = None;
+            }
+            true
+        } else if self.menu.take().is_some() {
+            true
+        } else if self.collab_popover_open {
+            self.collab_popover_open = false;
+            true
+        } else if self.member_popover.take().is_some() {
+            true
+        } else if self.mention.is_some() {
+            self.mention_dismissed_pos = self.mention.as_ref().map(|m| m.start);
+            self.close_mention(cx);
+            true
+        } else if self.file_drawer.take().is_some() {
+            true
+        } else if self.drawer.take().is_some() {
+            true
+        } else if self.room_drawer_open {
+            self.room_drawer_open = false;
+            self.room_drawer_confirm_action = None;
+            true
+        } else if self.chat_selection.clear() {
+            true
+        } else if self.confirm.is_some() {
+            self.set_confirm(None);
+            true
+        } else if self.abort_op_confirm {
+            self.abort_op_confirm = false;
+            true
+        } else if self.pending_edit.is_some() {
+            self.cancel_pending_edit(cx);
+            true
+        } else if self.terminal_open {
+            self.terminal_open = false;
+            true
+        } else {
+            false
+        };
+        if dismissed {
+            self.esc_stop_armed = None;
+        }
+        dismissed
+    }
+
+    /// Dismiss the topmost transient UI overlay (or arm double-Esc stop);
+    /// returns true if anything was handled.
+    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dismiss_overlay(cx) {
+            return true;
+        }
+        if let Some(rid) = self.current_room_id().map(str::to_string) {
+            if self.is_room_busy(&rid) && !self.stopping_rooms.contains(&rid) {
+                let armed = self
+                    .esc_stop_armed
+                    .as_ref()
+                    .is_some_and(|(r, at)| r == &rid && at.elapsed() <= Duration::from_millis(1500));
+                if armed {
+                    self.esc_stop_armed = None;
+                    self.stop_room(cx);
+                } else {
+                    self.esc_stop_armed = Some((rid, Instant::now()));
+                    let msg = self.lang.t(
+                        "再按一次 Esc 停止回复（或按 Ctrl+. 立即停止）",
+                        "Press Esc again to stop (or Ctrl+. to stop immediately)",
+                    );
+                    self.notify_user_auto(Tone::Neutral, msg, cx);
+                }
                 return true;
             }
-            return true;
         }
-        if self.collab_popover_open {
-            self.collab_popover_open = false;
-            return true;
-        }
-        if self.member_popover.take().is_some() {
-            return true;
-        }
-        if self.file_drawer.take().is_some() {
-            return true;
-        }
-        if self.drawer.take().is_some() {
-            return true;
-        }
-        if self.room_drawer_open {
-            self.room_drawer_open = false;
-            self.room_drawer_confirm_delete = false;
-            return true;
-        }
-        if self.mention.is_some() {
-            self.close_mention(cx);
-            return true;
-        }
-        if self.chat_selection.clear() {
-            return true;
-        }
-        if self.confirm.is_some() {
-            self.set_confirm(None);
-            return true;
-        }
-        if self.abort_op_confirm {
-            self.abort_op_confirm = false;
-            return true;
-        }
-        if self.pending_edit.is_some() {
-            self.cancel_pending_edit(cx);
-            return true;
-        }
-        if self.terminal_open {
-            self.terminal_open = false;
-            return true;
-        }
+        self.esc_stop_armed = None;
         false
     }
 
@@ -5012,6 +5631,123 @@ impl Workbench {
         }
         let fh = self.composer.focus_handle(cx);
         window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn can_scroll_timeline(&self, window: &Window, cx: &App) -> bool {
+        if self.room.is_none()
+            || self.welcome.is_some()
+            || self.modal.is_some()
+            || self.image_preview.is_some()
+            || self.renaming_room.is_some()
+            || self.room_menu.is_some()
+            || self.menu.is_some()
+            || self.palette_open
+            || self.shortcuts_open
+            || self.member_popover.is_some()
+            || self.collab_popover_open
+            || self.mention.is_some()
+        {
+            return false;
+        }
+        if self.terminal_open && self.terminals.focus_handle(cx).contains_focused(window, cx) {
+            return false;
+        }
+        true
+    }
+
+    fn on_scroll_timeline_up(&mut self, _: &ScrollTimelineUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_scroll_timeline(window, cx) {
+            cx.propagate();
+            return;
+        }
+        if let Some(rv) = self.room.as_ref() {
+            let vp_h = rv.list.viewport_bounds().size.height;
+            let page = (vp_h * 0.85).max(px(240.));
+            // When anchored at bottom sentinel (`item_ix >= item_count`), GPUI's `scroll_by`
+            // starts from `total_height` (viewport bottom) rather than `total_height - vp_h`,
+            // so subtract `vp_h + page` to move up one full page cleanly on the first PageUp.
+            let delta = if rv.list.logical_scroll_top().item_ix >= rv.list.item_count() {
+                -(vp_h + page)
+            } else {
+                -page
+            };
+            rv.list.scroll_by(delta);
+            cx.notify();
+        }
+    }
+
+    fn on_scroll_timeline_down(&mut self, _: &ScrollTimelineDown, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_scroll_timeline(window, cx) {
+            cx.propagate();
+            return;
+        }
+        if let Some(rv) = self.room.as_mut() {
+            let page = (rv.list.viewport_bounds().size.height * 0.85).max(px(240.));
+            rv.list.scroll_by(page);
+            if !rv.is_scrolled_away_from_tail() {
+                rv.unread_below = 0;
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_scroll_timeline_top(&mut self, _: &ScrollTimelineTop, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_scroll_timeline(window, cx) {
+            cx.propagate();
+            return;
+        }
+        if let Some(rv) = self.room.as_ref() {
+            rv.list.pause_following_tail();
+            rv.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    fn on_jump_to_latest(&mut self, _: &JumpToLatest, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_scroll_timeline(window, cx) {
+            cx.propagate();
+            return;
+        }
+        self.jump_to_latest(cx);
+    }
+
+    fn on_workbench_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.room.as_ref().is_some_and(|r| r.room.archived)
+            || self.welcome.is_some()
+            || self.modal.is_some()
+            || self.image_preview.is_some()
+            || self.renaming_room.is_some()
+            || self.room_menu.is_some()
+            || self.member_popover.is_some()
+            || self.collab_popover_open
+            || self.menu.is_some()
+            || self.palette_open
+            || self.shortcuts_open
+            || self.composer.read(cx).is_focused(window)
+        {
+            return;
+        }
+        if self.terminal_open && self.terminals.focus_handle(cx).contains_focused(window, cx) {
+            return;
+        }
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return;
+        }
+        let Some(ch) = ev.keystroke.key_char.as_deref() else {
+            return;
+        };
+        if ch.is_empty() || ch.chars().any(char::is_control) {
+            return;
+        }
+        let fh = self.composer.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.composer.update(cx, |t, cx| t.insert_text(ch, cx));
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -5031,9 +5767,24 @@ impl Workbench {
         }
         if let Some(text) = self.chat_selection.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.show_copy_toast(self.lang.t("已复制选中内容", "Copied selection"), cx);
         } else {
             cx.propagate();
         }
+    }
+}
+
+fn search_placeholder(l: Lang) -> &'static str {
+    l.t("搜索群聊、消息，或输入操作", "Search chats and messages, or type a command")
+}
+
+fn toggle_pinned_id(pinned: &mut Vec<String>, room_id: &str) -> bool {
+    if let Some(pos) = pinned.iter().position(|id| id == room_id) {
+        pinned.remove(pos);
+        false
+    } else {
+        pinned.insert(0, room_id.to_string());
+        true
     }
 }
 
@@ -5568,7 +6319,13 @@ impl Render for Workbench {
 
         self.schedule_notice_auto_dismiss(cx);
 
-        if self.pending_focus && self.modal.is_none() && self.renaming_room.is_none() {
+        if let Some(rv) = self.room.as_mut() {
+            if rv.unread_below > 0 && !rv.is_scrolled_away_from_tail() {
+                rv.unread_below = 0;
+            }
+        }
+
+        if self.pending_focus && self.welcome.is_none() && self.modal.is_none() && self.renaming_room.is_none() {
             self.pending_focus = false;
             let fh = self.composer.focus_handle(cx);
             window.focus(&fh, cx);
@@ -5576,15 +6333,68 @@ impl Render for Workbench {
         let top_notice = (!self.notice_in_timeline())
             .then(|| self.render_notice(px(60.), cx))
             .flatten();
+        let copy_toast = self.render_copy_toast();
         let room_menu = self.render_room_menu_overlay(window, cx);
+        let quota_card = self.render_quota_card(cx);
+        self.track_moves(window);
+        let mut held_back = false;
+        if let Some(rv) = self.room.as_ref() {
+            for m in rv.active_runs.iter().chain(rv.msgs.iter().filter(|m| m.is_flowing())) {
+                held_back |= m.pace(cx.reduce_motion());
+            }
+        }
+        if held_back {
+            window.request_animation_frame();
+        }
+        let hidden = self.prefs.sidebar_collapsed;
+        let gliding = self.moves.gliding();
+        let rail = (!hidden || gliding).then(|| {
+            div()
+                .flex_none()
+                .h_full()
+                .child(self.render_rail(cx))
+                .with_spring(
+                    "rail-slide",
+                    gpui::SpringAnimation::new(motion::glide())
+                        .to(if hidden { 0.0f32 } else { 1. })
+                        .from(if gliding && !hidden { 0. } else { 1. })
+                        .with_epsilon(0.002),
+                    move |el, v| {
+                        let x = px((v - 1.) * rail::RAIL_W);
+                        // On its way out it no longer takes part in the layout.
+                        if hidden { el.absolute().top_0().left(x) } else { el.relative().left(x) }
+                    },
+                )
+                .into_any_element()
+        });
+        let ghost = self.moves.ghost.filter(|_| !cx.reduce_motion()).map(|(seq, at, id, out)| motion::ghost(seq, at, id, out));
         div()
             .key_context("Workbench")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|wb, _: &NewRoom, window, cx| wb.open_new_room(window, cx)))
+            .on_key_down(cx.listener(Self::on_workbench_key_down))
+            .on_action(cx.listener(|wb, _: &NewRoom, _, cx| {
+                // Never throw away a half-filled dialog.
+                if wb.modal.is_none() {
+                    wb.open_home(None, cx);
+                }
+            }))
+            .on_action(cx.listener(|wb, _: &NewRoomForm, window, cx| {
+                if wb.modal.is_none() {
+                    wb.open_new_room(window, cx);
+                }
+            }))
             .on_action(cx.listener(|wb, _: &FocusSearch, window, cx| {
-                wb.chat_selection.clear();
-                let fh = wb.search.focus_handle(cx);
-                window.focus(&fh, cx);
+                if wb.palette_open {
+                    wb.close_palette(cx);
+                } else {
+                    wb.open_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|wb, _: &ToggleSidebar, _, cx| wb.toggle_sidebar(cx)))
+            .on_action(cx.listener(|wb, _: &ToggleLatestChange, _, cx| wb.toggle_latest_change(cx)))
+            .on_action(cx.listener(|wb, _: &ShowShortcuts, _, cx| {
+                wb.clear_transient_popovers();
+                wb.shortcuts_open = !wb.shortcuts_open;
                 cx.notify();
             }))
             .on_action(cx.listener(|wb, _: &ToggleTerminal, window, cx| wb.toggle_terminal(window, cx)))
@@ -5592,19 +6402,32 @@ impl Render for Workbench {
             .on_action(cx.listener(|wb, _: &StopRoom, _, cx| wb.stop_room(cx)))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_copy_chat_selection))
+            .on_action(cx.listener(Self::on_scroll_timeline_up))
+            .on_action(cx.listener(Self::on_scroll_timeline_down))
+            .on_action(cx.listener(Self::on_scroll_timeline_top))
+            .on_action(cx.listener(Self::on_jump_to_latest))
+            .on_mouse_move(cx.listener(Self::drag_sheet))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|wb, _, window, cx| wb.release_sheet(window, cx)))
             .relative()
             .flex()
             .size_full()
-            .bg(c(theme::p().BG))
+            .bg(c(theme::p().SIDEBAR))
             .text_color(c(theme::p().TEXT))
-            .font_family(theme::p().FONT_UI)
+            .map(fonts::face)
             .text_size(px(theme::p().TEXT_MD))
-            .child(self.render_rail(window, cx))
+            .when_some(rail, |d, r| d.child(r))
             .child(self.render_stage(window, cx))
+            .when_some(ghost, |d, g| d.child(g))
             .when_some(room_menu, |d, m| d.child(m))
+            .when_some(quota_card, |d, m| d.child(m))
             .when_some(self.render_modal(window, cx), |d, m| d.child(m))
             .when_some(self.render_image_preview_modal(cx), |d, m| d.child(m))
             .when_some(top_notice, |d, n| d.child(n))
+            .when_some(copy_toast, |d, t| d.child(t))
+            .when_some(self.render_palette(window, cx), |d, p| d.child(p))
+            .when_some(self.render_shortcuts(cx), |d, s| d.child(s))
+            .when_some(self.render_welcome(window, cx), |d, w| d.child(w))
+            .child(titlebar::window_controls(window, gliding && self.modal.is_none() && !self.palette_open))
     }
 }
 
@@ -6895,6 +7718,7 @@ mod tests {
             has_more: false,
             has_newer: false,
             loading_more: false,
+            unread_below: 0,
         };
 
         assert_eq!(rv.msgs.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(), vec![71]);
@@ -7086,5 +7910,105 @@ mod tests {
             sorted.iter().map(|m| m.rec.msg_id).collect::<Vec<_>>(),
             vec![101, 103, 102, 104]
         );
+    }
+
+    #[test]
+    fn an_answer_that_arrives_whole_is_still_written_out() {
+        let rec = |status, seq: Option<i64>, text: &str| {
+            let mut r = test_msg(1, seq, RoomSender::Vendor(Vendor::Claude), status, "2026-12-22T00:00:00Z", "");
+            r.content_md = text.into();
+            r
+        };
+        let running = ChatMsg::new(rec(RoomMessageStatus::Streaming, None, ""));
+        let done = ChatMsg::new(rec(RoomMessageStatus::Done, Some(2), &"答案是把它放进配置。".repeat(30)));
+        // Opening an old room shows everything at once.
+        assert_eq!(done.visible(), done.text());
+        done.write_on_from(&running);
+        assert!(done.is_flowing() && done.visible().is_empty());
+        assert!(done.pace(false));
+        assert!(!done.visible().is_empty() && done.visible().len() < done.text().len());
+        // Copying never waits for the animation.
+        assert_eq!(done.text().chars().count(), 300);
+        done.pace(true);
+        assert!(!done.is_flowing());
+        assert_eq!(done.visible(), done.text());
+
+        // Failed replies show their error right away.
+        let failed = ChatMsg::new(rec(RoomMessageStatus::Error, Some(3), "x"));
+        failed.write_on_from(&running);
+        assert!(!failed.is_flowing());
+    }
+
+    #[test]
+    fn open_marks_wait_until_they_close() {
+        assert_eq!(super::settled_prefix("看完了，**结论"), "看完了，");
+        assert_eq!(super::settled_prefix("看完了，**结论**：重"), "看完了，**结论**：重");
+        assert_eq!(super::settled_prefix("1. `max` 默认 3\n2. `time"), "1. `max` 默认 3\n2. ");
+        // Code keeps every character, and a mark that never closes is not held back for ever.
+        assert_eq!(super::settled_prefix("```ts\nlet a = `x"), "```ts\nlet a = `x");
+        let long = format!("**{}", "字".repeat(40));
+        assert_eq!(super::settled_prefix(&long), long);
+    }
+
+    #[test]
+    fn streamed_text_flows_out_and_never_splits_a_character() {
+        let mut m = ChatMsg::new(test_msg(
+            1,
+            None,
+            RoomSender::Vendor(Vendor::Claude),
+            RoomMessageStatus::Streaming,
+            "2026-12-22T00:00:00Z",
+            "",
+        ));
+        m.live = "你好，世界。".repeat(20);
+        let mut frames = 0;
+        while m.shown.get() < m.live.len() {
+            assert!(m.pace(false));
+            assert!(m.live.is_char_boundary(m.shown.get()));
+            frames += 1;
+            assert!(frames < 2000, "text must finish");
+        }
+        // Newest first, so ages only grow.
+        let ages = m.wet_ages();
+        assert!(!ages.is_empty() && ages.windows(2).all(|w| w[0] <= w[1]));
+        assert!(frames > 1, "it flows instead of jumping");
+        assert_eq!(m.visible(), m.live);
+        // With animations off everything shows at once.
+        m.live.push_str("再来一段");
+        assert!(!m.pace(true));
+        assert_eq!(m.visible(), m.live);
+    }
+
+    #[test]
+    fn is_scrolled_away_from_tail_handles_has_newer_empty_following_and_unmeasured() {
+        use super::is_scrolled_away_from_tail;
+        use gpui::FollowMode;
+
+        let empty = ListState::new(1, ListAlignment::Bottom, px(1600.));
+        assert!(!is_scrolled_away_from_tail(&empty, false));
+        assert!(is_scrolled_away_from_tail(&empty, true));
+
+        let list = ListState::new(20, ListAlignment::Bottom, px(1600.));
+        list.set_follow_mode(FollowMode::Tail);
+        assert!(!is_scrolled_away_from_tail(&list, false));
+        assert!(is_scrolled_away_from_tail(&list, true));
+
+        // Before first paint (`viewport_bounds` height == 0), never falsely claim scrolled away.
+        list.pause_following_tail();
+        assert!(!is_scrolled_away_from_tail(&list, false));
+    }
+
+    #[test]
+    fn toggle_pinned_id_inserts_at_front_and_removes_cleanly() {
+        use super::toggle_pinned_id;
+
+        let mut pinned = Vec::new();
+        assert!(toggle_pinned_id(&mut pinned, "rm_a"));
+        assert!(toggle_pinned_id(&mut pinned, "rm_b"));
+        assert_eq!(pinned, vec!["rm_b", "rm_a"]);
+        assert!(!toggle_pinned_id(&mut pinned, "rm_a"));
+        assert_eq!(pinned, vec!["rm_b"]);
+        assert!(!toggle_pinned_id(&mut pinned, "rm_b"));
+        assert!(pinned.is_empty());
     }
 }

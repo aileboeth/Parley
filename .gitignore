@@ -7,6 +7,10 @@
 # Local temporary cargo mirror override (never commit)
 .cargo/config.toml
 
+# MiSans may ship inside the app, but its licence forbids passing the font on by itself.
+# Builds without this file use Noto Sans SC instead; see tools/pack-fonts.ps1.
+/crates/parley-app/assets/fonts/MiSans.lz
+
 # Local runtime / test scratch
 .parley-test-home/
 *.db-shm

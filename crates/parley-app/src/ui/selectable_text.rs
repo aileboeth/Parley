@@ -20,11 +20,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    fill, point, px, size, AnyElement, AnyTooltip, AnyView, App, Bounds, CursorStyle,
-    DispatchPhase, Element, ElementId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, StyledText, TextLayout, Window,
-    WrapBoundary, WrappedLineLayout,
+    fill, point, px, size, AnyElement, AnyTooltip, AnyView, App, Bounds, ClipboardItem,
+    CursorStyle, DispatchPhase, Element, ElementId, FocusHandle, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, StyledText, TextLayout,
+    Window, WrapBoundary, WrappedLineLayout,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -425,6 +425,7 @@ impl Element for SelectableText {
 pub struct ChatSelectionHost {
     selection: ChatSelectionHandle,
     child: AnyElement,
+    on_right_click_copy: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
 }
 
 impl ChatSelectionHost {
@@ -432,7 +433,16 @@ impl ChatSelectionHost {
         Self {
             selection,
             child: child.into_any_element(),
+            on_right_click_copy: None,
         }
+    }
+
+    pub fn with_on_right_click_copy(
+        mut self,
+        cb: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_right_click_copy = Some(Rc::new(cb));
+        self
     }
 }
 
@@ -548,12 +558,37 @@ impl Element for ChatSelectionHost {
         //    click-outside (never stopping propagation); Bubble initiates drag / Shift-extend /
         //    double-click word / triple-click block.
         let sel_down = self.selection.clone();
+        let on_rc_copy = self.on_right_click_copy.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if event.button != MouseButton::Left {
                 if phase == DispatchPhase::Capture {
                     let cleared_tip = sel_down.0.borrow_mut().clear_tooltip();
                     if cleared_tip {
                         window.refresh();
+                    }
+                } else if phase == DispatchPhase::Bubble && event.button == MouseButton::Right {
+                    let copy_text = {
+                        let st = sel_down.0.borrow();
+                        let selected_msg = st.anchor.map(|p| p.block.msg_id);
+                        let over_selected_msg = selected_msg.is_some_and(|mid| {
+                            st.painted_blocks.iter().any(|b| {
+                                b.key.msg_id == mid
+                                    && b.hitbox.is_hovered(window)
+                                    && b.clip_bounds.contains(&event.position)
+                            })
+                        });
+                        if over_selected_msg {
+                            st.cached_text.clone().filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(text) = copy_text {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        if let Some(cb) = &on_rc_copy {
+                            cb(text, window, cx);
+                        }
+                        cx.stop_propagation();
                     }
                 }
                 return;

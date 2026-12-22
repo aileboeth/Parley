@@ -119,6 +119,31 @@ pub fn cache_ratio(input: i64, cache_read: i64) -> Option<u32> {
 }
 
 /// One-line, length-capped text for list rows (the full text is shown elsewhere).
+/// The argument worth reading in a tool step. Vendors record the raw input (`{"file_path":"a.ts"}`),
+/// possibly cut off mid-way, so this scans instead of parsing the whole object.
+pub fn tool_detail(detail: &str, max_chars: usize) -> String {
+    const KEYS: [&str; 9] =
+        ["file_path", "notebook_path", "path", "command", "pattern", "query", "url", "skill", "description"];
+    let d = detail.trim();
+    if d.starts_with('{') {
+        for key in KEYS {
+            let Some(at) = d.find(&format!("\"{key}\"")) else { continue };
+            let rest = d[at + key.len() + 2..].trim_start();
+            let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else { continue };
+            if !rest.starts_with('"') {
+                continue;
+            }
+            let mut values = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            if let Some(Ok(v)) = values.next() {
+                if !v.trim().is_empty() {
+                    return one_line(&v, max_chars);
+                }
+            }
+        }
+    }
+    one_line(d, max_chars)
+}
+
 pub fn one_line(text: &str, max_chars: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max_chars {
@@ -166,5 +191,15 @@ mod tests {
         assert_eq!(cache_ratio(0, 0), None);
         // Ordinary mid-range percentage rounds normally.
         assert_eq!(cache_ratio(200, 800), Some(80));
+    }
+
+    #[test]
+    fn tool_detail_picks_the_readable_argument() {
+        assert_eq!(tool_detail(r#"{"file_path":"src/a.ts","limit":20}"#, 80), "src/a.ts");
+        assert_eq!(tool_detail(r#"{"description":"List","command":"rg \"x\" src"}"#, 80), "rg \"x\" src");
+        // Cut off after the useful part, or in the middle of it.
+        assert_eq!(tool_detail(r#"{"path": "D:\\a\\b.rs", "content": "fn ma"#, 80), "D:\\a\\b.rs");
+        assert_eq!(tool_detail(r#"{"file_path":"src/lo"#, 80), r#"{"file_path":"src/lo"#);
+        assert_eq!(tool_detail("exit code 1", 80), "exit code 1");
     }
 }
