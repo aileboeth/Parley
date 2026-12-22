@@ -348,7 +348,13 @@ pub fn resolve_user_targets(
             }
         }
     }
-    (targets, parsed.vendors)
+    // Asking for everyone names every member, so the arbiter may not leave anyone out.
+    let mentioned = if parsed.mentions_all {
+        enabled_members.to_vec()
+    } else {
+        parsed.vendors
+    };
+    (targets, mentioned)
 }
 
 /// Detects unambiguously passive citations of a peer (e.g. `@Claude's patch`, `as @Codex noted`,

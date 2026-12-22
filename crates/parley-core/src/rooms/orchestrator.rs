@@ -1008,7 +1008,8 @@ pub(crate) fn is_default_room_title(title: &str, repo_path: &str) -> bool {
 }
 
 fn strip_leading_vendor_mentions(mut s: &str) -> &str {
-    const VENDORS: [&str; 5] = ["antigravity", "claude-code", "claude", "codex", "agy"];
+    const VENDORS: [&str; 7] =
+        ["antigravity", "claude-code", "claude", "codex", "agy", "all", "everyone"];
     loop {
         let trimmed = s.trim_start();
         let after_at = if let Some(rest) = trimmed.strip_prefix('@') {
@@ -1018,11 +1019,14 @@ fn strip_leading_vendor_mentions(mut s: &str) -> &str {
         } else {
             return trimmed;
         };
-        let end = after_at
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .unwrap_or(after_at.len());
+        let everyone = ["所有人", "全员", "大家"].into_iter().find(|k| after_at.starts_with(k));
+        let end = everyone.map(str::len).unwrap_or_else(|| {
+            after_at
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(after_at.len())
+        });
         let word = after_at[..end].to_ascii_lowercase();
-        if VENDORS.contains(&word.as_str()) {
+        if everyone.is_some() || VENDORS.contains(&word.as_str()) {
             let rest = &after_at[end..];
             s = rest.trim_start_matches(|c: char| {
                 c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | ';' | '；' | '、')

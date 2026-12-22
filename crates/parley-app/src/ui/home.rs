@@ -1,12 +1,13 @@
-//! Home screen (Ctrl+N): one sentence says where, who and how; each underlined part is a picker.
+//! Home screen (Ctrl+N): one sentence says where, who and how; each part is a picker and has
+//! its own colour instead of an underline.
 //! The room is created when the first message is sent. The full "new room" form stays one click
-//! away for titles, per-member models and system instructions.
+//! away for titles and system instructions.
 
 use std::path::Path;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, ExternalPaths, Stateful, Window};
 use parley_core::{
-    CreateRoomRequest, RoomCollabMode, RoomDetail, SendRoomMessageRequest, Vendor,
+    CreateRoomRequest, RoomCollabMode, RoomDetail, SendRoomMessageRequest, UpdateRoomMemberRequest, Vendor,
 };
 
 use crate::host::ParleyHost;
@@ -17,6 +18,7 @@ use super::composer::{menu_row, ComposerMenu};
 use super::format;
 use super::motion;
 use super::i18n::Lang;
+use super::prefs::HomeModel;
 use super::settings::SettingsTab;
 use super::theme::{self, c};
 use super::titlebar::{drag_region, BAR_H, CONTROLS_W};
@@ -102,6 +104,26 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Saved model and effort of one member for the next room (both empty = the CLI's default).
+    pub(crate) fn home_model(&self, v: Vendor) -> (String, String) {
+        self.prefs
+            .home_models
+            .get(&v)
+            .map(|m| (m.model.clone(), m.effort.clone()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_home_model(&mut self, v: Vendor, model: String, effort: String, cx: &mut Context<Self>) {
+        let pick = HomeModel { model: model.trim().to_string(), effort: effort.trim().to_string() };
+        if pick == HomeModel::default() {
+            self.prefs.home_models.remove(&v);
+        } else {
+            self.prefs.home_models.insert(v, pick);
+        }
+        self.save_prefs_async(cx);
+        cx.notify();
+    }
+
     pub(crate) fn home_collab_mode(&self, cx: &gpui::App) -> RoomCollabMode {
         self.home_mode.unwrap_or_else(|| {
             if Self::engine(cx).config_snapshot().arbiter.is_enabled() {
@@ -168,13 +190,49 @@ impl Workbench {
             .filter(|f| text.contains(f.as_str()))
             .cloned()
             .collect();
+        let models = self.prefs.home_models.clone();
         self.run_blocking(
             cx,
-            move |eng| eng.create_room(req),
+            move |eng| {
+                let mut detail = eng.create_room(req)?;
+                let mut failed = Vec::new();
+                // Before the first message, so the first replies already use them.
+                for (v, pick) in models {
+                    let saved = eng.update_room_member(
+                        &detail.room.room_id,
+                        v,
+                        UpdateRoomMemberRequest {
+                            enabled: None,
+                            model: Some(pick.model),
+                            effort: Some(pick.effort),
+                        },
+                    );
+                    match saved {
+                        Ok(rec) => {
+                            if let Some(m) = detail.members.iter_mut().find(|m| m.vendor == v) {
+                                *m = rec;
+                            }
+                        }
+                        Err(e) => failed.push(format!("{}: {e}", format::member_name(v))),
+                    }
+                }
+                Ok((detail, failed))
+            },
             move |wb, res, cx| {
                 wb.home_creating = false;
                 match res {
-                    Ok(detail) => wb.start_created_room(detail, text, files, mode, cx),
+                    Ok((detail, failed)) => {
+                        wb.start_created_room(detail, text, files, mode, cx);
+                        if !failed.is_empty() {
+                            wb.notify_user(
+                                Tone::Warn,
+                                match l {
+                                    Lang::Zh => format!("有成员的模型没设上，先用默认模型：{}", failed.join("；")),
+                                    Lang::En => format!("Some models could not be set, using defaults: {}", failed.join("; ")),
+                                },
+                            );
+                        }
+                    }
                     Err(e) => wb.notify_user(Tone::Danger, e),
                 }
             },
@@ -326,17 +384,15 @@ impl Workbench {
         Some(self.pop_place("project-in", card))
     }
 
-    /// One pickable part of the home sentence.
-    fn sentence_word(&self, id: &'static str, open: bool) -> Stateful<Div> {
+    /// One pickable part of the home sentence. Its colour sets it apart; no underline.
+    fn sentence_word(&self, id: &'static str, ink: u32) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_color(c(theme::p().TEXT))
-            .border_b_1()
-            .border_color(c(if open { theme::p().TEXT } else { theme::p().DISABLED }))
-            .hover(|s| s.border_color(c(theme::p().TEXT)))
+            .text_color(c(ink))
+            .hover(|s| s.opacity(0.7))
     }
 
     /// "In <project>, let <members> <do it this way>".
@@ -403,20 +459,20 @@ impl Workbench {
             })
         };
         let where_ = part(
-            self.sentence_word("home-project", menu == Some(ComposerMenu::Project))
+            self.sentence_word("home-project", theme::p().BLUE)
                 .child(div().max_w(px(420.)).truncate().child(project))
                 .when_some(self.home_repo.clone().filter(|_| menu.is_none()), |d, p| d.tooltip(tip(p)))
                 .on_click(cx.listener(|wb, _, _, cx| wb.toggle_menu(ComposerMenu::Project, cx))),
             self.render_project_menu(cx),
         );
         let who = part(
-            self.sentence_word("home-members", menu == Some(ComposerMenu::Members))
+            self.sentence_word("home-members", theme::p().TEXT)
                 .children(who_words)
                 .on_click(cx.listener(|wb, _, _, cx| wb.toggle_members_menu(cx))),
-            self.render_members_menu(cx),
+            self.render_members_menu(cx).or_else(|| self.render_member_popover(cx)),
         );
         let how = part(
-            self.sentence_word("home-mode", self.collab_popover_open)
+            self.sentence_word("home-mode", theme::p().SWATCHES[3])
                 .child(how)
                 .on_click(cx.listener(|wb, _, _, cx| wb.toggle_collab_popover(cx))),
             self.render_collab_mode_popover(cx),

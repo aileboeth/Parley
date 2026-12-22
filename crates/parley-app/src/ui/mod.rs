@@ -894,6 +894,8 @@ pub struct ArbiterLiveNote {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Completion {
+    /// `@所有人` / `@all`.
+    Everyone,
     Member(Vendor),
     File(String),
     Slash {
@@ -1922,9 +1924,8 @@ impl Workbench {
         let saved = self
             .room
             .as_ref()
-            .and_then(|rv| rv.member(vendor))
-            .map(|m| (m.model.clone(), m.effort.clone()))
-            .unwrap_or_default();
+            .map(|rv| rv.member(vendor).map(|m| (m.model.clone(), m.effort.clone())).unwrap_or_default())
+            .unwrap_or_else(|| self.home_model(vendor));
         let cat = self.model_catalog_for(vendor);
         let (ui_model, _) = match cat {
             Some(c) => parley_core::split_saved_model_effort(c, &saved.0, &saved.1),
@@ -1944,9 +1945,8 @@ impl Workbench {
                 let eff = wb
                     .room
                     .as_ref()
-                    .and_then(|rv| rv.member(vendor))
-                    .map(|m| m.effort.clone())
-                    .unwrap_or_default();
+                    .map(|rv| rv.member(vendor).map(|m| m.effort.clone()).unwrap_or_default())
+                    .unwrap_or_else(|| wb.home_model(vendor).1);
                 wb.apply_member_model_effort(vendor, txt, eff, cx);
             }
             InputEvent::Cancel => {
@@ -1958,7 +1958,8 @@ impl Workbench {
         });
         self.member_popover = Some(MemberPopover {
             vendor,
-            model_picker_open: false,
+            // On the home screen the row was clicked to pick a model, so show them right away.
+            model_picker_open: self.room.is_none() && !is_custom,
             show_overflow: false,
             custom_model_mode: is_custom,
             custom_model_input: custom_input,
@@ -1980,7 +1981,10 @@ impl Workbench {
         effort: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(rv) = self.room.as_mut() else { return };
+        let Some(rv) = self.room.as_mut() else {
+            self.set_home_model(vendor, model, effort, cx);
+            return;
+        };
         let prev = rv
             .member(vendor)
             .map(|m| (m.model.clone(), m.effort.clone()))
@@ -3795,12 +3799,7 @@ impl Workbench {
             return;
         };
         let q = query.to_lowercase();
-        let mut items: Vec<Completion> = self
-            .composer_members()
-            .into_iter()
-            .filter(|v| member_aliases(*v).iter().any(|a| a.starts_with(&q)))
-            .map(Completion::Member)
-            .collect();
+        let mut items = member_completions(&self.composer_members(), &q);
         if let Some(repo) = self.composer_repo().filter(|_| !q.is_empty()) {
             match self.repo_files.get(&repo) {
                 Some(Load::Ready(files)) => {
@@ -4008,6 +4007,7 @@ impl Workbench {
             return;
         }
         let insert = match &item {
+            Completion::Everyone => format!("@{} ", self.lang.t("所有人", "all")),
             Completion::Member(v) => format!("@{} ", format::member_name(*v)),
             Completion::File(path) => {
                 if !self.attach_files.contains(path) {
@@ -6154,6 +6154,22 @@ pub(crate) fn mention_token(text: &str, caret: usize) -> Option<(usize, String)>
     prev_ok.then(|| (at, query.to_string()))
 }
 
+/// Who `@q` can mean. Everyone comes first on a bare `@`, and after the members it could be
+/// confused with once something is typed (`@a` is Antigravity before `@all`).
+fn member_completions(members: &[Vendor], q: &str) -> Vec<Completion> {
+    let mut items: Vec<Completion> = members
+        .iter()
+        .copied()
+        .filter(|v| member_aliases(*v).iter().any(|a| a.starts_with(q)))
+        .map(Completion::Member)
+        .collect();
+    let everyone = ["所有人", "全员", "大家", "all", "everyone"].iter().any(|a| a.starts_with(q));
+    if members.len() > 1 && everyone {
+        items.insert(if q.is_empty() { 0 } else { items.len() }, Completion::Everyone);
+    }
+    items
+}
+
 fn member_aliases(v: Vendor) -> &'static [&'static str] {
     match v {
         Vendor::Claude => &["claude"],
@@ -6775,7 +6791,7 @@ mod tests {
     use super::{
         active_run_effective_start_ts, apply_arbiter_decision_event,
         apply_claude_quota_event_to_pauses, apply_usage_result, build_slash_completions, chat,
-        format_completion_notification, mention_token, merge_model_catalog_snapshot,
+        format_completion_notification, member_completions, mention_token, merge_model_catalog_snapshot,
         merge_vendor_catalog_if_fresher, notice_renders_in_timeline, parse_arbiter_decision_note,
         parse_auto_state_payload, parse_slash_target_arg, should_poll_claude_pty_on_tick,
         slash_token, sync_auto_relay_cap_from_engine, sync_quota_pause_from_engine,
@@ -6927,6 +6943,18 @@ mod tests {
             })
             .collect();
         assert_eq!(cmds2, vec!["/deploy", "/web", "/plugin-tool"]);
+    }
+
+    #[test]
+    fn everyone_is_offered_first_but_never_steals_a_typed_name() {
+        use Completion::{Everyone, Member};
+        let two = [Vendor::Claude, Vendor::Agy];
+        assert_eq!(member_completions(&two, ""), vec![Everyone, Member(Vendor::Claude), Member(Vendor::Agy)]);
+        assert_eq!(member_completions(&two, "a"), vec![Member(Vendor::Agy), Everyone]);
+        assert_eq!(member_completions(&two, "所"), vec![Everyone]);
+        assert_eq!(member_completions(&two, "cl"), vec![Member(Vendor::Claude)]);
+        // With one member there is nobody else to add.
+        assert_eq!(member_completions(&[Vendor::Codex], ""), vec![Member(Vendor::Codex)]);
     }
 
     #[test]

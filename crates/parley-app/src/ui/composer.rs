@@ -189,7 +189,7 @@ impl Workbench {
     }
 
     /// Members & models: who is in, which model, how full the context is. In a room a row opens
-    /// that member's model / effort / session card; on the home screen rows only pick members.
+    /// that member's model / effort / session card; on the home screen it sets them for the next room.
     pub(crate) fn render_members_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.menu != Some(ComposerMenu::Members) {
             return None;
@@ -206,7 +206,7 @@ impl Workbench {
                 .child(if self.room.is_some() {
                     l.t("成员与模型 · 点一行改模型、强度或压缩会话", "Members & models · click a row for model, effort, session")
                 } else {
-                    l.t("谁来参加 · 开始后可再改模型", "Who joins · models can be changed once started")
+                    l.t("谁来参加 · 点一行选模型和强度", "Who joins · click a row to pick model and effort")
                 }),
         );
         for v in Vendor::ALL {
@@ -217,10 +217,10 @@ impl Workbench {
             }
             let enabled = member.map(|m| m.enabled).unwrap_or_else(|| home_members.contains(&v));
             let cat = self.model_catalog_for(v);
-            let (model, effort) = match (cat, member) {
-                (Some(cat), Some(m)) => parley_core::split_saved_model_effort(cat, &m.model, &m.effort),
-                (None, Some(m)) => (m.model.trim().to_string(), m.effort.trim().to_string()),
-                _ => (String::new(), String::new()),
+            let saved = member.map(|m| (m.model.clone(), m.effort.clone())).unwrap_or_else(|| self.home_model(v));
+            let (model, effort) = match cat {
+                Some(cat) => parley_core::split_saved_model_effort(cat, &saved.0, &saved.1),
+                None => (saved.0.trim().to_string(), saved.1.trim().to_string()),
             };
             let short = composer_short_model_label(cat, &model, l);
             let effort = if effort.is_empty() { default_effort_hint(cat, &model).unwrap_or_default() } else { effort };
@@ -241,12 +241,8 @@ impl Workbench {
                     .cursor_pointer()
                     .hover(|s| s.bg(c(theme::p().HOVER)))
                     .on_click(cx.listener(move |wb, _, window, cx| {
-                        if wb.room.is_some() {
-                            wb.menu = None;
-                            wb.open_member_card(v, window, cx);
-                        } else {
-                            wb.toggle_home_member(v, cx);
-                        }
+                        wb.menu = None;
+                        wb.open_member_card(v, window, cx);
                     }))
                     .child(brand(v, 18.).when(!enabled, |d| d.opacity(0.4)))
                     .child(
@@ -301,6 +297,7 @@ impl Workbench {
                                 ),
                         )
                     })
+                    .when(!in_room, |d| d.child(icon("chevron-right", 13., theme::p().FAINT)))
                     .child(
                         div()
                             .id(("members-switch", v as usize))
@@ -308,11 +305,7 @@ impl Workbench {
                             .p(px(4.))
                             .on_click(cx.listener(move |wb, _, _, cx| {
                                 cx.stop_propagation();
-                                if wb.room.is_some() {
-                                    wb.toggle_member(v, cx);
-                                } else {
-                                    wb.toggle_home_member(v, cx);
-                                }
+                                wb.toggle_member(v, cx);
                             }))
                             .child(switch(enabled, true)),
                     ),

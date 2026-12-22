@@ -432,13 +432,42 @@ impl Workbench {
     // --- member & collaboration popups ---
 
     /// One member's model, reasoning effort, context and session actions; opens from the composer.
+    /// On the home screen it sets the next room's member, so there is no session part.
     pub(crate) fn render_member_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pop = self.member_popover.as_ref()?;
-        let rv = self.room.as_ref()?;
-        let m = rv.member(pop.vendor)?;
         let l = self.lang;
         let v = pop.vendor;
-        let room_id = rv.room.room_id.clone();
+        let home = self.room.is_none();
+        #[derive(Default)]
+        struct Shown {
+            room_id: String,
+            enabled: bool,
+            model: String,
+            effort: String,
+            native_session_id: String,
+            last_turn_context_tokens: u64,
+            turn_count: u64,
+        }
+        let m = match self.room.as_ref() {
+            Some(rv) => {
+                let m = rv.member(v)?;
+                Shown {
+                    room_id: rv.room.room_id.clone(),
+                    enabled: m.enabled,
+                    model: m.model.clone(),
+                    effort: m.effort.clone(),
+                    native_session_id: m.native_session_id.clone(),
+                    last_turn_context_tokens: m.last_turn_context_tokens,
+                    turn_count: m.turn_count,
+                }
+            }
+            None => {
+                let (model, effort) = self.home_model(v);
+                let enabled = self.home_member_list().contains(&v);
+                Shown { enabled, model, effort, ..Default::default() }
+            }
+        };
+        let room_id = m.room_id.clone();
         let enabled = m.enabled;
         let cat = self.model_catalog_for(v).cloned();
         let (ui_model, ui_effort) = match cat.as_ref() {
@@ -507,6 +536,19 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .when(home, |d| {
+                    d.child(
+                        small_btn("mpop-back", true)
+                            .px(px(4.))
+                            .tooltip(tip(l.t("返回成员列表", "Back to members")))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.member_popover = None;
+                                wb.menu = Some(super::composer::ComposerMenu::Members);
+                                cx.notify();
+                            }))
+                            .child(icon("chevron-left", 14., theme::p().ICON)),
+                    )
+                })
                 .child(brand(v, 18.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format::vendor_name(v)))
                 .child(div().flex_1())
@@ -520,7 +562,12 @@ impl Workbench {
                         .text_size(px(theme::p().TEXT_SM))
                         .text_color(c(theme::p().TEXT_2))
                         .on_click(cx.listener(move |wb, _, _, cx| wb.toggle_member(v, cx)))
-                        .child(if enabled { l.t("已启用", "Active") } else { l.t("已停用", "Muted") })
+                        .child(match (home, enabled) {
+                            (true, true) => l.t("参加", "Joins"),
+                            (true, false) => l.t("不参加", "Stays out"),
+                            (false, true) => l.t("已启用", "Active"),
+                            (false, false) => l.t("已停用", "Muted"),
+                        })
                         .child(switch(enabled, true)),
                 ),
         );
@@ -1633,7 +1680,10 @@ impl Workbench {
 
     pub(crate) fn toggle_member(&mut self, v: Vendor, cx: &mut Context<Self>) {
         let l = self.lang;
-        let Some(rv) = self.room.as_mut() else { return };
+        let Some(rv) = self.room.as_mut() else {
+            self.toggle_home_member(v, cx);
+            return;
+        };
         let enabled = rv.member(v).map(|m| m.enabled).unwrap_or(false);
         if enabled && rv.enabled_members().len() <= 1 {
             self.notify_user(Tone::Warn, l.t("群里至少要留一位成员。", "A room needs at least one member."));
@@ -2175,7 +2225,9 @@ impl Workbench {
 
         // The user's own bubble, right-aligned and dark; time, recipients and actions on hover.
         if rec.sender == RoomSender::User {
-            let to = if rec.mentions.is_empty() {
+            let everyone = rv.enabled_members();
+            let all = everyone.len() > 1 && everyone.iter().all(|v| rec.mentions.contains(v));
+            let to = if rec.mentions.is_empty() || all {
                 l.t("发给全部成员", "to everyone").to_string()
             } else {
                 let names: Vec<&str> = rec.mentions.iter().map(|v| format::member_name(*v)).collect();
@@ -3252,7 +3304,7 @@ impl Workbench {
     pub(crate) fn render_mention_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.lang;
         let m = self.mention.as_ref()?;
-        let has_member = m.items.iter().any(|i| matches!(i, Completion::Member(_)));
+        let has_member = m.items.iter().any(|i| matches!(i, Completion::Everyone | Completion::Member(_)));
         let has_slash = m.items.iter().any(|i| matches!(i, Completion::Slash { .. }));
         let mut card = div()
             .w(px(if has_slash { 480. } else { 360. }))
@@ -3349,6 +3401,10 @@ impl Workbench {
                     window.focus(&fh, cx);
                 }));
             let row = match item {
+                Completion::Everyone => row
+                    .child(div().w(px(20.)).flex().justify_center().child(icon("users", 16., theme::p().ICON)))
+                    .child(div().flex_1().child(l.t("所有人", "Everyone")))
+                    .child(div().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_XS)).text_color(c(theme::p().FAINT)).child("@all")),
                 Completion::Member(v) => row
                     .child(div().w(px(20.)).flex().justify_center().child(brand(*v, 17.)))
                     .child(div().flex_1().child(format::member_name(*v)))

@@ -409,8 +409,15 @@ fn claude_env_stripping_removes_all_12_host_vars_and_electron_case_insensitively
     }
     env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
     env.insert("PATH".to_string(), "C:\\Windows\\System32".to_string());
+    env.insert("disable_autoupdater".to_string(), "0".to_string());
 
     sanitize_claude_env(&mut env);
+    let updater: Vec<_> = env
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("DISABLE_AUTOUPDATER"))
+        .collect();
+    assert_eq!(updater.len(), 1);
+    assert_eq!(updater[0].1, "1", "a Claude started by Parley must never update itself");
 
     for var in CLAUDE_HOST_ENV_VARS {
         assert!(

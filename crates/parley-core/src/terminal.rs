@@ -388,6 +388,8 @@ impl TerminalManager {
         for blocked in crate::runners::claude::CLAUDE_HOST_ENV_VARS {
             cmd.env_remove(blocked);
         }
+        let (key, value) = crate::runners::claude::CLAUDE_NO_SELF_UPDATE;
+        cmd.env(key, value);
         for (k, v) in &req.env {
             cmd.env(k, v);
         }

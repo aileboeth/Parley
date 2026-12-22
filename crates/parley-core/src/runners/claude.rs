@@ -949,14 +949,26 @@ pub fn apply_claude_extra_allowed_cmds_env(
     }
 }
 
+/// Set for everything Parley starts. A running `claude.exe` otherwise updates itself in the
+/// background with `npm install --global`, and Parley may end it half way: on 2026-12-22 that left
+/// a 1 KB placeholder where `claude.exe` had been, so Claude Code no longer started anywhere.
+/// `claude update` typed by the user still works.
+pub const CLAUDE_NO_SELF_UPDATE: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
+
 /// Remove all 12 inherited Claude Code host-session env vars + `ELECTRON_RUN_AS_NODE`
 /// (case-insensitively on Windows), and normalize `CLAUDE_CONFIG_DIR` casing.
+/// Also turns off Claude Code's own updater, see [`CLAUDE_NO_SELF_UPDATE`].
 pub fn sanitize_claude_env(env: &mut HashMap<String, String>) {
     env.retain(|k, _| {
         !CLAUDE_HOST_ENV_VARS
             .iter()
             .any(|blocked| k.eq_ignore_ascii_case(blocked))
+            && !k.eq_ignore_ascii_case(CLAUDE_NO_SELF_UPDATE.0)
     });
+    env.insert(
+        CLAUDE_NO_SELF_UPDATE.0.to_string(),
+        CLAUDE_NO_SELF_UPDATE.1.to_string(),
+    );
 }
 
 /// Append loopback hosts (`127.0.0.1`, `localhost`, `::1`) to `NO_PROXY` without overwriting

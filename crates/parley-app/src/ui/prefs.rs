@@ -1,8 +1,10 @@
 //! Desktop-only UI preferences (language, last room), stored next to the engine data
 //! in `PARLEY_HOME/ui-prefs.json`. Engine settings stay in `config.toml`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use parley_core::Vendor;
 use serde::{Deserialize, Serialize};
 
 use super::fonts::FontKind;
@@ -38,6 +40,17 @@ pub struct UiPrefs {
     /// Animations (they also stay off while Windows has its own animation effects off).
     #[serde(default = "default_true")]
     pub motion: bool,
+    /// Model and effort picked per member on the home screen, for the next new chats.
+    #[serde(default)]
+    pub home_models: BTreeMap<Vendor, HomeModel>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HomeModel {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
 }
 
 fn default_true() -> bool {
@@ -57,6 +70,7 @@ impl Default for UiPrefs {
             sidebar_collapsed: false,
             folded_projects: Vec::new(),
             motion: true,
+            home_models: BTreeMap::new(),
         }
     }
 }
@@ -93,13 +107,17 @@ mod tests {
         assert!(!legacy.sidebar_collapsed);
         assert_eq!(legacy.font, FontKind::MiSans);
         assert!(legacy.folded_projects.is_empty());
+        assert!(legacy.home_models.is_empty());
 
+        let opus = HomeModel { model: "opus".into(), effort: "high".into() };
         let prefs = UiPrefs {
+            home_models: BTreeMap::from([(Vendor::Claude, opus.clone())]),
             pinned_rooms: vec!["room-a".into(), "room-b".into()],
             ..UiPrefs::default()
         };
         let raw = serde_json::to_string(&prefs).unwrap();
         let back: UiPrefs = serde_json::from_str(&raw).unwrap();
         assert_eq!(back.pinned_rooms, vec!["room-a", "room-b"]);
+        assert_eq!(back.home_models.get(&Vendor::Claude), Some(&opus));
     }
 }

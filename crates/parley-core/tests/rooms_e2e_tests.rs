@@ -383,8 +383,12 @@ fn mention_parser_and_target_resolution() {
     assert_eq!(targets2, vec![Vendor::Codex]);
 
     // @所有人 => all enabled members.
-    let (targets3, _) = resolve_user_targets("@所有人 给下结论", &[], &enabled);
+    let (targets3, mentioned3) = resolve_user_targets("@所有人 给下结论", &[], &enabled);
     assert_eq!(targets3, enabled);
+    // Everyone counts as named, so the arbiter has to ask each of them.
+    assert_eq!(mentioned3, enabled);
+    let (_, mentioned4) = resolve_user_targets("@all 说说", &[], &[Vendor::Codex, Vendor::Agy]);
+    assert_eq!(mentioned4, vec![Vendor::Codex, Vendor::Agy]);
 
     // Auto-chat excludes self and ignores @all.
     let handoff = resolve_auto_chat_targets(

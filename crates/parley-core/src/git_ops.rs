@@ -83,6 +83,8 @@ pub fn build_seat_env_with_options(
     set_env_key_canonical(&mut env, "PYTHONUTF8", "1".to_string());
     set_env_key_canonical(&mut env, "PYTHONIOENCODING", "utf-8".to_string());
     set_env_key_canonical(&mut env, "PARLEY_SEAT", vendor.to_string());
+    let (key, value) = crate::runners::claude::CLAUDE_NO_SELF_UPDATE;
+    set_env_key_canonical(&mut env, key, value.to_string());
     set_env_key_canonical(&mut env, "PORT", port.to_string());
     if block_git_push {
         ensure_pre_push_hook(hooks_dir)?;

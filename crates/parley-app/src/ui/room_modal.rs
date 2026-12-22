@@ -559,6 +559,28 @@ impl Workbench {
             }
             form.members = ready_flags;
         }
+        if self.room.is_none() {
+            form.repo = self.home_repo.clone();
+            form.collab_mode = self.home_collab_mode(cx);
+            let picked = self.home_member_list();
+            for v in Vendor::ALL {
+                let ix = member_ix(v);
+                form.members[ix] = picked.contains(&v);
+                let (model, effort) = self.home_model(v);
+                let cat = self.model_catalog_for(v);
+                let (model, effort) = match cat {
+                    Some(cat) => split_saved_model_effort(cat, &model, &effort),
+                    None => (model, effort),
+                };
+                if !model.is_empty() && find_model_option(cat, &model).is_none() {
+                    form.custom_model_mode[ix] = true;
+                    let text = model.clone();
+                    form.custom_model_inputs[ix].update(cx, |t, cx| t.set_text(text, cx));
+                }
+                form.member_models[ix] = model;
+                form.member_efforts[ix] = effort;
+            }
+        }
         if let Some(rv) = self.room.as_ref().filter(|r| r.is_bound()) {
             form.repo = Some(rv.room.repo_path.clone());
             form.git_status = (rv.room.is_git_repo, rv.room.has_git_head);

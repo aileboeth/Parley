@@ -343,7 +343,8 @@ fn next_auto_token(s: &str) -> Option<(usize, usize, AutoToken)> {
     best.map(|(a, b, _, tok)| (a, b, tok))
 }
 
-const MENTIONS: [&str; 5] = ["antigravity", "claude-code", "claude", "codex", "agy"];
+const MENTIONS: [&str; 7] = ["antigravity", "claude-code", "claude", "codex", "agy", "all", "everyone"];
+const MENTIONS_ZH: [&str; 3] = ["所有人", "全员", "大家"];
 
 /// Byte range of the first `@name` mention in `s` (not inside a word, e-mail, or bare domain).
 pub fn find_mention(s: &str) -> Option<(usize, usize)> {
@@ -363,6 +364,9 @@ pub fn find_mention(s: &str) -> Option<(usize, usize)> {
                 || bytes[at - 1] == b'.');
         let word_start = at + at_len;
         if prev_ok && word_start < s.len() {
+            if let Some(kw) = MENTIONS_ZH.iter().find(|k| s[word_start..].starts_with(**k)) {
+                return Some((at, word_start + kw.len()));
+            }
             let word_end = s[word_start..]
                 .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
                 .map(|i| word_start + i)
