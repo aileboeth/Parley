@@ -90,7 +90,10 @@ parley-cli update
 ```
 For Claude Code's isolated Parley seat, click **"在内置终端登录 / Sign in"** in Parley Settings to run `claude /login` in the embedded ConPTY terminal.
 
-### 3. Group Chat Rooms CLI (`parley-cli room`)
+### 3. Project settings (`.parley.toml`, optional)
+Tests to run after each change, read-only paths, programs to wait for, backup limits: see [docs/PARLEY_TOML.md](docs/PARLEY_TOML.md) (Chinese).
+
+### 4. Group Chat Rooms CLI (`parley-cli room`)
 ```powershell
 # Create a topic room (bound to a git repo, or omit --repo for pure discussion)
 parley-cli room create --title "Auth Refactor" --repo C:\path\to\repo --auto-chat
@@ -106,3 +109,9 @@ parley-cli room search "lock"
 parley-cli room fork rm_1234abcd --title "Follow-up"
 parley-cli room clear rm_1234abcd
 ```
+
+---
+
+## License
+
+[MIT](LICENSE). Embedded fonts keep their own licences, see [Fonts](#fonts).

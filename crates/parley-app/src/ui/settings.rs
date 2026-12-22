@@ -887,7 +887,9 @@ impl Workbench {
             _ => return,
         };
 
-        let has_running = !self.active.is_empty() || !self.active_jobs.is_empty();
+        let has_running = !self.active.is_empty()
+            || !self.active_jobs.is_empty()
+            || !Self::engine(cx).running_room_tasks().is_empty();
         if has_running && !already_confirmed && staged.install_kind != InstallKind::Dev {
             if let UpdatePhase::Ready {
                 ref mut confirm_interrupt,
@@ -2341,6 +2343,13 @@ impl Workbench {
                     .text_size(px(theme::p().TEXT_SM))
                     .text_color(c(theme::p().TEXT_2))
                     .child(claude_write_permission_desc(claude_perm, l)),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .text_size(px(theme::p().TEXT_SM))
+                    .text_color(c(theme::p().TEXT_2))
+                    .child(agy_permission_note(l)),
             );
         let claude_row = div()
             .w_full()
@@ -2647,16 +2656,24 @@ impl Workbench {
                     .child(
                         segmented()
                             .child(
-                                segment("idle-180", l.t("180 秒", "180s"), idle_sec == 180)
+                                segment("idle-180", l.t("3 分钟", "3m"), idle_sec == 180)
                                     .on_click(cx.listener(set_idle_timeout(180))),
                             )
                             .child(
-                                segment("idle-300", l.t("300 秒", "300s"), idle_sec == 300)
+                                segment("idle-300", l.t("5 分钟", "5m"), idle_sec == 300)
                                     .on_click(cx.listener(set_idle_timeout(300))),
                             )
                             .child(
-                                segment("idle-600", l.t("600 秒", "600s"), idle_sec == 600)
+                                segment("idle-600", l.t("10 分钟", "10m"), idle_sec == 600)
                                     .on_click(cx.listener(set_idle_timeout(600))),
+                            )
+                            .child(
+                                segment("idle-1800", l.t("30 分钟", "30m"), idle_sec == 1800)
+                                    .on_click(cx.listener(set_idle_timeout(1800))),
+                            )
+                            .child(
+                                segment("idle-3600", l.t("1 小时", "1h"), idle_sec == 3600)
+                                    .on_click(cx.listener(set_idle_timeout(3600))),
                             )
                             .child(
                                 segment("idle-0", l.t("不限", "Off"), idle_sec == 0)
@@ -2719,8 +2736,8 @@ impl Workbench {
                     .text_size(px(theme::p().TEXT_SM))
                     .text_color(c(theme::p().TEXT_2))
                     .child(l.t(
-                        "连续无输出且无进程 CPU/磁盘活动达到空闲超时才中断，正在流式输出或执行构建/测试时不会误杀。",
-                        "Cancels only after silence with no CPU/disk activity exceeds the idle timeout; active streaming, builds, and tests keep running.",
+                        "AI 没有输出、它启动的程序也没在干活，持续这么久才会中断。要等它在后台打开的其他软件（比如仿真、渲染）跑完，在项目的 .parley.toml 里写上 activity_processes = [\"软件名.exe\"]。总上限选「不限」时，Antigravity 单轮最长 24 小时。",
+                        "A turn stops only after this long with no output and no work in the programs it started. To wait for other software it drives (simulation, rendering), add activity_processes = [\"name.exe\"] to the project's .parley.toml. With no total cap, one Antigravity turn can run up to 24 hours.",
                     )),
             );
 
@@ -3141,7 +3158,7 @@ fn kv(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
         .child(grow().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)).text_color(c(theme::p().TEXT_2)).child(value.into()))
 }
 
-const IDLE_TIMEOUT_PRESETS: [u64; 4] = [180, 300, 600, 0];
+const IDLE_TIMEOUT_PRESETS: [u64; 6] = [180, 300, 600, 1800, 3600, 0];
 const MAX_TURN_TIMEOUT_PRESETS: [u64; 3] = [0, 600, 1800];
 const ARBITER_TIMEOUT_PRESETS: [u64; 4] = [15, 30, 45, 60];
 const CLAUDE_AUTO_RELAY_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
@@ -3204,6 +3221,14 @@ fn claude_write_permission_desc(perm: ClaudeWritePermission, l: Lang) -> &'stati
             "Claude runs any shell command without asking while it codes. Use it only in repositories you trust.",
         ),
     }
+}
+
+/// Antigravity has no permission levels to choose from, so say what it may do.
+fn agy_permission_note(l: Lang) -> &'static str {
+    l.t(
+        "Antigravity 没有权限档位可选：动手时可以改文件、运行任何命令，不会逐条询问；只讨论时用它自带的计划模式，不改文件。想护住某些文件夹，在项目的 .parley.toml 里写 readonly_paths。",
+        "Antigravity has no permission levels: when coding it may edit files and run any command without asking; when only discussing it runs in its own plan mode and does not edit. To protect folders, list them under readonly_paths in the project's .parley.toml.",
+    )
 }
 
 fn arbiter_api_key_placeholder(has_api_key: bool, l: Lang) -> &'static str {

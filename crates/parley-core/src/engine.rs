@@ -43,7 +43,8 @@ use crate::models::{
 use crate::rooms::context::prune_spill_dir;
 use crate::rooms::models::{RoomGcReport, RoomGcRequest};
 use crate::rooms::orchestrator::{
-    delete_branches_detaching_slots, FolderAccessLock, FolderLockMode, RoomControl,
+    delete_branches_detaching_slots, is_live_batch_snapshot, repo_test_report, FolderAccessLock,
+    FolderLockMode, RoomControl,
 };
 use crate::runners::agy::{cleanup_agy_leftover_files, resolve_agy_cli_home, AgyRunner};
 use crate::runners::claude::ClaudeRunner;
@@ -393,6 +394,10 @@ pub(crate) struct EngineInner {
     /// Kept in-memory on the engine (mirroring `quota_pauses`) so UI/IPC never block on SQLite
     /// event replay and survive window rebuilds / broadcast lag cleanly.
     pub(crate) auto_relay_cap_pauses: Mutex<HashMap<String, AutoRelayCapPauseState>>,
+    /// Background tasks started by room replies.
+    pub(crate) room_tasks: Mutex<crate::rooms::tasks::RoomTasks>,
+    /// Who holds each exclusive resource, for the queue message.
+    pub(crate) exclusive_holders: Mutex<HashMap<String, String>>,
 }
 
 /// A room whose auto-relay stopped handing turns to Claude at the 90% five-hour quota brake.
@@ -541,6 +546,8 @@ impl ParleyEngine {
                 arbiter,
                 claude_arbiter_transport,
                 resource_locks: Mutex::new(HashMap::new()),
+                room_tasks: Mutex::new(Default::default()),
+                exclusive_holders: Mutex::new(HashMap::new()),
                 direct_repo_rwlocks: Mutex::new(HashMap::new()),
                 room_controls: Mutex::new(HashMap::new()),
                 cancel_flags: Mutex::new(HashMap::new()),
@@ -562,6 +569,7 @@ impl ParleyEngine {
         let _ = self.inner.storage.ensure_room_ux_columns()?;
         let _ = self.inner.storage.mark_interrupted_jobs_on_startup()?;
         let _ = self.inner.storage.recover_interrupted_room_messages()?;
+        self.inner.storage.recover_interrupted_room_tasks()?;
         let cfg = self.config_snapshot();
         if cfg.isolate_claude_home {
             sync_claude_env_block(&cfg.claude_home(), None);
@@ -585,6 +593,7 @@ impl ParleyEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.close_room_tasks();
         {
             let flags = self.inner.cancel_flags.lock().expect("cancel_flags lock");
             for flag in flags.values() {
@@ -2730,6 +2739,7 @@ impl ParleyEngine {
                 image_paths: Vec::new(),
                 add_dirs: Vec::new(),
                 extra_headless_read_dirs: Vec::new(),
+                activity: Default::default(),
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -2894,6 +2904,7 @@ impl ParleyEngine {
                 let t_env = build_seat_env(&cfg.hooks_dir(), vendor.as_str(), prep.port, None)?;
 
                 let cmd_str = repo_cfg.test_cmd.clone();
+                let test_timeout_sec = repo_cfg.test_timeout_sec;
                 let wt = prep.worktree_path.clone();
                 let cf = cancel_flag.clone();
                 let test_res = tokio::task::spawn_blocking(move || {
@@ -2902,7 +2913,7 @@ impl ParleyEngine {
                         cwd: &wt,
                         env: &t_env,
                         stdin_text: None,
-                        timeout_sec: 300.0,
+                        timeout_sec: test_timeout_sec as f64,
                         log_path: None,
                         cancel: Some(cf),
                         on_stdout_line: None,
@@ -2915,15 +2926,9 @@ impl ParleyEngine {
                 .await
                 .map_err(|e| ParleyError::Runner(format!("test join error: {e}")))??;
 
-                test_exit_code = Some(test_res.exit_code);
-                let mut combined = test_res.stdout_lines.join("\n");
-                if !test_res.stderr_text.trim().is_empty() {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(test_res.stderr_text.trim());
-                }
-                test_output = tail_chars(&combined, 12_000);
+                let (code, output) = repo_test_report(&test_res, test_timeout_sec);
+                test_exit_code = Some(code);
+                test_output = output;
                 self.inner.events.emit(
                     "job.test_finished",
                     json!({
@@ -3241,6 +3246,7 @@ impl ParleyEngine {
                 image_paths: Vec::new(),
                 add_dirs: Vec::new(),
                 extra_headless_read_dirs: Vec::new(),
+                activity: Default::default(),
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -3517,6 +3523,7 @@ impl ParleyEngine {
                 image_paths: Vec::new(),
                 add_dirs: Vec::new(),
                 extra_headless_read_dirs: Vec::new(),
+                activity: Default::default(),
                 cancel: Some(cancel_flag.clone()),
                 on_stdout_line: Some(on_line),
             };
@@ -4260,7 +4267,9 @@ fn gc_orphan_direct_snapshots(
             let Some(msg_id) = name.strip_prefix("msg_").and_then(|s| s.parse::<i64>().ok()) else {
                 continue;
             };
-            if referenced.contains(&(room_id.to_string(), msg_id)) {
+            if referenced.contains(&(room_id.to_string(), msg_id))
+                || is_live_batch_snapshot(&snap_path)
+            {
                 continue;
             }
             if !file_older_than(&meta, min_age) {

@@ -154,6 +154,32 @@ pub fn is_protected_config_path(rel_posix: &str) -> bool {
     is_protected_config_file(rel_posix)
 }
 
+/// What an oversized file means for the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeLimit {
+    /// The folder is a Git repository: big files do not belong in history.
+    Block,
+    /// A plain folder: simulation results and exports are often big, and blocking would undo the
+    /// whole turn over one of them.
+    Warn,
+}
+
+/// Whether `rel` falls under one of the user's `readonly_paths` (a file, a folder with or without
+/// a trailing slash, or a glob). Case-insensitive, like the Windows file system.
+pub fn is_readonly_path(rel: &str, readonly_paths: &[String]) -> bool {
+    let rel = rel.replace('\\', "/").to_lowercase();
+    readonly_paths.iter().any(|raw| {
+        let pat = raw.trim().replace('\\', "/").to_lowercase();
+        let pat = pat.trim_start_matches("./").trim_end_matches('/');
+        !pat.is_empty()
+            && (rel == pat
+                || rel
+                    .strip_prefix(pat)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || Glob::new(pat).is_ok_and(|g| g.compile_matcher().is_match(&rel)))
+    })
+}
+
 /// Scan a specific set of modified/added/deleted paths directly on disk (used by direct-edit
 /// room mode without touching the user's git staging area).
 pub fn scan_direct_paths(
@@ -161,9 +187,10 @@ pub fn scan_direct_paths(
     added_or_modified: &[String],
     deleted: &[String],
     repo_cfg: &RepoConfig,
+    size_limit: SizeLimit,
 ) -> (Vec<String>, Vec<String>) {
     let mut hard_blocks = Vec::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
 
     for rel in added_or_modified {
         let norm = rel.replace('\\', "/");
@@ -171,6 +198,14 @@ pub fn scan_direct_paths(
             hard_blocks.push(format!("Sensitive file modified: {norm}"));
         }
     }
+
+    warnings.extend(
+        added_or_modified
+            .iter()
+            .chain(deleted)
+            .filter(|rel| is_readonly_path(rel, &repo_cfg.readonly_paths))
+            .map(|rel| readonly_left_warning(rel)),
+    );
 
     for rel in deleted {
         let norm = rel.replace('\\', "/");
@@ -198,10 +233,16 @@ pub fn scan_direct_paths(
             if meta.is_file() {
                 if meta.len() > max_bytes {
                     let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                    hard_blocks.push(format!(
-                        "File exceeds {:.1} MB limit: {} ({:.2} MB)",
-                        repo_cfg.max_file_size_mb, rel, mb
-                    ));
+                    match size_limit {
+                        SizeLimit::Block => hard_blocks.push(format!(
+                            "File exceeds {:.1} MB limit: {} ({:.2} MB)",
+                            repo_cfg.max_file_size_mb, rel, mb
+                        )),
+                        SizeLimit::Warn => warnings.push(format!(
+                            "{rel} 有 {mb:.1} MB，超过 {:.1} MB，没有检查里面有没有密钥。",
+                            repo_cfg.max_file_size_mb
+                        )),
+                    }
                 } else if meta.len() <= secret_scan_cap {
                     size_ok_for_scan = true;
                 }
@@ -226,6 +267,52 @@ pub fn scan_direct_paths(
     }
 
     (hard_blocks, warnings)
+}
+
+fn readonly_left_warning(rel: &str) -> String {
+    format!("只读路径里的 {} 被改动，没能自动恢复，请自己看一下。", rel.replace('\\', "/"))
+}
+
+pub(crate) fn readonly_undone_warning(undone: &[String], copies: Option<&Path>) -> String {
+    let names: Vec<&str> = undone.iter().take(5).map(String::as_str).collect();
+    let more = if undone.len() > 5 { "…" } else { "" };
+    let kept = copies
+        .map(|d| format!("改过的版本留在 {}。", d.display()))
+        .unwrap_or_default();
+    format!(
+        "这一轮改了 {} 个只读路径里的文件（{}{more}），已经恢复成原样。{kept}",
+        undone.len(),
+        names.join("、")
+    )
+}
+
+/// Put staged changes under `readonly_paths` back to `HEAD` (index and disk), so one stray write
+/// does not cost the rest of the turn. Returns the paths that were put back.
+fn undo_staged_readonly_changes(
+    worktree_path: &Path,
+    staged: &[String],
+    readonly_paths: &[String],
+) -> Vec<String> {
+    let mut undone = Vec::new();
+    for rel in staged {
+        if !is_readonly_path(rel, readonly_paths) {
+            continue;
+        }
+        let ok = |args: &[&str]| {
+            run_git(worktree_path, args, false).is_ok_and(|r| r.exit_code == 0)
+        };
+        let in_head = ok(&["cat-file", "-e", &format!("HEAD:{rel}")]);
+        let restored = if in_head {
+            ok(&["checkout", "-q", "HEAD", "--", rel])
+        } else {
+            ok(&["rm", "-q", "--cached", "--", rel])
+                && std::fs::remove_file(worktree_path.join(rel)).is_ok()
+        };
+        if restored {
+            undone.push(rel.clone());
+        }
+    }
+    undone
 }
 
 /// Strictly executes: `git add -A` -> scan `git diff --cached` -> block+patch+reset OR commit.
@@ -296,6 +383,32 @@ pub fn stage_scan_and_commit(
 
     let mut hard_blocks: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+
+    let undone = undo_staged_readonly_changes(worktree_path, &staged_files, &repo_cfg.readonly_paths);
+    if !undone.is_empty() {
+        for list in [&mut staged_files, &mut deleted_files, &mut added_or_modified] {
+            list.retain(|rel| !undone.contains(rel));
+        }
+        warnings.push(readonly_undone_warning(&undone, None));
+        if staged_files.is_empty() {
+            return Ok(SafetyVerdict {
+                passed: true,
+                has_changes: false,
+                staged_files,
+                deleted_files,
+                hard_blocks,
+                warnings,
+                blocked_patch_path: String::new(),
+                commit_sha: String::new(),
+                worktree_reset_ok: true,
+            });
+        }
+    }
+    for rel in &staged_files {
+        if is_readonly_path(rel, &repo_cfg.readonly_paths) {
+            warnings.push(readonly_left_warning(rel));
+        }
+    }
 
     for rel in &added_or_modified {
         let norm = rel.replace('\\', "/");
@@ -453,5 +566,18 @@ mod tests {
         assert!(is_protected_config_path(".claude/settings.local.json"));
         assert!(is_protected_config_file(".codex\\config.toml"));
         assert!(!is_protected_config_file("src/main.rs"));
+    }
+
+    #[test]
+    fn readonly_paths_match_files_folders_and_globs() {
+        let ro: Vec<String> = ["raw_data/", "./release_v1", "*.zmx", "docs\\final.md", " "]
+            .map(String::from)
+            .to_vec();
+        for hit in ["raw_data/x/y.csv", "Raw_Data\\a.csv", "release_v1/a", "lens.ZMX", "docs/final.md"] {
+            assert!(is_readonly_path(hit, &ro), "{hit}");
+        }
+        for miss in ["raw_data2/x", "src/release_v1.txt", "docs/final.md.bak"] {
+            assert!(!is_readonly_path(miss, &ro), "{miss}");
+        }
     }
 }

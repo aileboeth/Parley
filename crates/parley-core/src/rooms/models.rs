@@ -427,6 +427,12 @@ pub struct RoomAttachment {
     pub test_output: String,
     #[serde(default)]
     pub summary: String,
+    /// Outcome of the user's acceptance rules after this change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<crate::acceptance::AcceptanceReport>,
+    /// `kind == "task"`: the background task this card stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::rooms::tasks::RoomTaskInfo>,
 }
 
 /// User-attached raster image stored under `<PARLEY_HOME>/data/rooms/<room_id>/attachments/`.
@@ -767,6 +773,9 @@ pub struct RoomFilePreview {
     /// Optional 1-based target line parsed from `:line` / `#L<n>` references.
     #[serde(default)]
     pub focus_line: Option<usize>,
+    /// What to show (see `rooms::files`); `content` is empty unless it is text.
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

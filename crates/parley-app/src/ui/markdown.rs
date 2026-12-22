@@ -261,12 +261,77 @@ enum AutoToken {
     File(String),
 }
 
+fn starts_with_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// Inline code that is nothing but a path on a drive: `C:\Users\me\My Files\图 1.jpg:12`.
+fn is_absolute_path(s: &str) -> bool {
+    starts_with_drive(s)
+        && s.len() < 400
+        && !s.contains("..")
+        && !s[2..].contains(['<', '>', '"', '|', '?', '*', '\n', '`'])
+        // A `:12` or `#L3` after the name is a line; any other colon is not a path.
+        && s[2..].split_once(':').is_none_or(|(_, line)| {
+            !line.is_empty() && line.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, ':' | '-'))
+        })
+}
+
+/// Byte range of the first drive path in prose. Spaces end it; so does the text after a known
+/// file extension, because Chinese is written without a space there (`D:\a\图.png里`).
+fn find_absolute_path(s: &str) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(colon) = s[from..].find(':').map(|i| from + i) {
+        from = colon + 1;
+        let Some(start) = colon.checked_sub(1).filter(|i| s.is_char_boundary(*i)) else { continue };
+        let left_ok = s[..start].chars().next_back().is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '/');
+        if !left_ok || !starts_with_drive(&s[start..]) {
+            continue;
+        }
+        let stop = |ch: char| {
+            ch.is_whitespace()
+                || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*' | '`' | '\'' | ':' | ';' | ',')
+                || matches!(ch, '，' | '。' | '；' | '：' | '、' | '（' | '）' | '「' | '」' | '《' | '》' | '“' | '”' | '！' | '？')
+        };
+        let body = &s[start + 2..];
+        let mut end = start + 2 + body.find(stop).unwrap_or(body.len());
+        let mut dot = start;
+        let mut known = false;
+        while let Some(at) = s[dot..end].find('.').map(|i| dot + i + 1) {
+            dot = at;
+            let ext_len = s[at..end].find(|ch: char| !ch.is_ascii_alphanumeric()).unwrap_or(end - at);
+            let after = s[at + ext_len..end].chars().next();
+            let ends_here = after.is_none_or(|ch| !ch.is_ascii() || ch == ')' || ch == ']' || ch == '#');
+            if ends_here && is_known_file_ext(&s[at..at + ext_len]) {
+                end = at + ext_len;
+                known = true;
+                break;
+            }
+        }
+        if known {
+            end += parse_line_anchor_suffix(&s[end..]);
+        } else {
+            end = start + s[start..end].trim_end_matches(['.', ')', ']', '-']).len();
+            // Without a name we know, Chinese after a folder could be anything.
+            if !s[start..end].is_ascii() {
+                continue;
+            }
+        }
+        if end > start + 3 && !s[start..end].contains("..") {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
 fn next_auto_token(s: &str) -> Option<(usize, usize, AutoToken)> {
     let url = find_bare_url(s).map(|(a, b)| (a, b, 0u8, AutoToken::Url(s[a..b].to_string())));
     let mention = find_mention(s).map(|(a, b)| (a, b, 1u8, AutoToken::Mention));
     let file = find_bare_file_ref(s).map(|(a, b)| (a, b, 2u8, AutoToken::File(s[a..b].to_string())));
     let mut best: Option<(usize, usize, u8, AutoToken)> = None;
-    for cand in [url, mention, file].into_iter().flatten() {
+    let absolute = find_absolute_path(s).map(|(a, b)| (a, b, 1u8, AutoToken::File(s[a..b].to_string())));
+    for cand in [url, mention, absolute, file].into_iter().flatten() {
         let replace = match &best {
             None => true,
             Some(cur) => (cand.0, cand.2) < (cur.0, cur.2),
@@ -397,6 +462,8 @@ const KNOWN_FILE_EXTS: &[&str] = &[
     "less", "md", "mdx", "txt", "sql", "graphql", "proto", "gradle", "cmake", "ini", "cfg",
     "conf", "env", "lock", "svg", "vue", "svelte", "astro", "lua", "zig", "nim", "ex", "exs",
     "erl", "hs", "ml", "clj", "r", "dart", "tf", "hcl", "nix", "patch", "diff", "rc", "iss",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "csv", "tsv", "log", "rtf", "epub", "ipynb", "zip", "7z", "rar", "mp4", "mov", "mp3", "wav",
 ];
 
 /// Generic property/config words excluded from bare-token (`!has_sep && !has_line_anchor`)
@@ -617,6 +684,9 @@ pub fn find_bare_file_ref(s: &str) -> Option<(usize, usize)> {
 pub fn find_inline_code_file_ref(code: &str) -> Option<(usize, usize, String)> {
     let trimmed_start = code.len() - code.trim_start().len();
     let trimmed = code.trim();
+    if is_absolute_path(trimmed) {
+        return Some((trimmed_start, trimmed_start + trimmed.len(), trimmed.to_string()));
+    }
     if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
         return None;
     }
@@ -705,6 +775,8 @@ struct Builder {
     italic: u32,
     strike: u32,
     link_stack: Vec<Option<LinkTarget>>,
+    /// Inline length where a picture's alt text starts, and the picture's address.
+    image_alt: Option<(usize, String)>,
 }
 
 impl Builder {
@@ -848,8 +920,17 @@ impl Builder {
             Tag::Link { dest_url, .. } => {
                 self.link_stack.push(classify_link_dest(&dest_url));
             }
+            // Shown as a link that opens the picture.
+            Tag::Image { dest_url, .. } => {
+                self.link_stack.push(classify_link_dest(&dest_url));
+                self.image_alt = Some((self.inline_len(), dest_url.to_string()));
+            }
             _ => {}
         }
+    }
+
+    fn inline_len(&self) -> usize {
+        self.inline.as_ref().map_or(0, |(_, i)| i.text.len())
     }
 
     fn end(&mut self, tag: TagEnd) {
@@ -912,6 +993,16 @@ impl Builder {
             TagEnd::Link => {
                 self.link_stack.pop();
             }
+            TagEnd::Image => {
+                if let Some((before, dest)) = self.image_alt.take() {
+                    if self.inline_len() == before {
+                        let name = dest.rsplit(['/', '\\']).next().unwrap_or(&dest).to_string();
+                        self.pending_text = name;
+                        self.flush_pending_text();
+                    }
+                }
+                self.link_stack.pop();
+            }
             _ => {}
         }
     }
@@ -932,6 +1023,7 @@ pub fn parse(md: &str) -> Vec<Block> {
         italic: 0,
         strike: 0,
         link_stack: Vec::new(),
+        image_alt: None,
     };
     for ev in Parser::new_ext(md, opts) {
         match ev {
@@ -1705,6 +1797,32 @@ mod tests {
                 ("diff_view.rs:12", &LinkTarget::File("diff_view.rs:12".into())),
             ]
         );
+    }
+
+    #[test]
+    fn absolute_paths_and_pictures_are_links() {
+        let file_of = |md: &str| -> Option<(String, String)> {
+            let blocks = parse(md);
+            let Block::Para(i) = &blocks[0] else { panic!("{blocks:?}") };
+            i.links.iter().find_map(|(range, target)| match target {
+                LinkTarget::File(f) => Some((i.text[range.clone()].to_string(), f.clone())),
+                _ => None,
+            })
+        };
+        let same = |s: &str| Some((s.to_string(), s.to_string()));
+        // Inline code may hold spaces and Chinese.
+        assert_eq!(file_of(r"Generated `C:\Users\me\My Files\图 1.jpg` ok"), same(r"C:\Users\me\My Files\图 1.jpg"));
+        assert_eq!(file_of(r"见 `D:\a\b.rs:12`"), same(r"D:\a\b.rs:12"));
+        assert_eq!(file_of(r"在 `D:\work\out`"), same(r"D:\work\out"));
+        // Prose: ends at a space, at Chinese punctuation, or right after the extension.
+        assert_eq!(file_of(r"保存到 D:\图\img09_open.jpg，请看"), same(r"D:\图\img09_open.jpg"));
+        assert_eq!(file_of(r"保存在D:\a\report.final.pdf里了"), same(r"D:\a\report.final.pdf"));
+        assert_eq!(file_of("see C:/x/y.md#L3-L5 now"), same("C:/x/y.md#L3-L5"));
+        assert_eq!(file_of("![预览](out/shot.png)"), Some(("预览".into(), "out/shot.png".into())));
+        assert_eq!(file_of("![](out/shot.png)"), Some(("shot.png".into(), "out/shot.png".into())));
+        for no in ["时间 10:30/天", "https://a.b/c.png", r"`key: C:\x`", r"C:\..\secret.txt"] {
+            assert_eq!(file_of(no), None, "{no}");
+        }
     }
 
     #[test]

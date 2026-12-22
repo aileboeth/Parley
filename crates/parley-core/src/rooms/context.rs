@@ -1760,6 +1760,9 @@ fn format_attachment_tier0(msg: &RoomMessageRecord, command_tail_chars: usize) -
                 summary.push(']');
                 parts.insert(0, summary);
             }
+            if let Some(report) = &att.acceptance {
+                parts.push(format!("[{}]", report.context_line()));
+            }
             if !att.test_output.trim().is_empty() {
                 let trimmed = truncate_tail_chars(att.test_output.trim(), command_tail_chars);
                 let fence = markdown_fence_for(&trimmed);
@@ -1822,8 +1825,13 @@ fn format_attachment_brief(msg: &RoomMessageRecord) -> Option<String> {
                 Some(_) => ", tests failed",
                 None => "",
             };
+            let acceptance = match att.acceptance.as_ref().map(|r| r.passed) {
+                Some(true) => ", acceptance passed",
+                Some(false) => ", acceptance FAILED",
+                None => "",
+            };
             Some(format!(
-                "[Code change: {} file(s), +{} -{}, {status}{commits}{test}]",
+                "[Code change: {} file(s), +{} -{}, {status}{commits}{test}{acceptance}]",
                 att.total_files, att.total_additions, att.total_deletions
             ))
         }

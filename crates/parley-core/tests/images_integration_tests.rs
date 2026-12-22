@@ -173,6 +173,7 @@ fn sample_turn_request(vendor: Vendor, tmp: &Path) -> TurnRequest {
         image_paths: Vec::new(),
         add_dirs: Vec::new(),
         extra_headless_read_dirs: Vec::new(),
+        activity: Default::default(),
         cancel: None,
         on_stdout_line: None,
     }

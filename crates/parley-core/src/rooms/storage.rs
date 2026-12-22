@@ -1776,6 +1776,32 @@ impl Storage {
         Ok(out)
     }
 
+    /// Background tasks end with the app: mark those that were still running when it closed.
+    pub fn recover_interrupted_room_tasks(&self) -> Result<()> {
+        let rows: Vec<(i64, String)> = {
+            let conn = self.conn_lock();
+            let mut stmt = conn.prepare(
+                "SELECT msg_id, attachment_json FROM room_messages \
+                 WHERE sender_type = 'system' AND attachment_json LIKE '%\"kind\":\"task\"%'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (msg_id, json) in rows {
+            let Some(mut att) = parse_attachment_json(&json) else {
+                continue;
+            };
+            let Some(task) = att.task.as_mut().filter(|t| t.is_active()) else {
+                continue;
+            };
+            task.status = "interrupted".to_string();
+            task.waiting_for.clear();
+            task.finished_at = utc_now_iso();
+            self.update_room_message_attachment(msg_id, &att)?;
+        }
+        Ok(())
+    }
+
     pub fn recover_interrupted_room_messages(&self) -> Result<usize> {
         let now = utc_now_iso();
         let (count, slot_paths): (usize, Vec<String>) = {

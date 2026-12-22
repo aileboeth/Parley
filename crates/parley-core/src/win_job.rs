@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -395,17 +395,171 @@ pub(crate) const JOB_ACTIVE_CPU_THRESHOLD_100NS: u64 = 1_000_000;
 /// required to count as active silent work.
 pub(crate) const JOB_ACTIVE_IO_THRESHOLD_BYTES: u64 = 64 * 1024;
 
+/// Work a turn may be waiting for outside its own Job Object. Software started through COM or a
+/// service (e.g. an optics or CAD package driven by a script) is not a child of the CLI, so the
+/// script looks silent while that program computes for an hour.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityWatch {
+    /// Image names (`OpticStudio.exe`; case-insensitive, `.exe` optional) whose CPU use counts.
+    pub process_names: Vec<String>,
+    /// Files whose modification time or size changing counts.
+    pub heartbeat_files: Vec<PathBuf>,
+}
+
+impl ActivityWatch {
+    pub fn is_empty(&self) -> bool {
+        self.process_names.is_empty() && self.heartbeat_files.is_empty()
+    }
+}
+
+/// Samples an [`ActivityWatch`]; `poll` answers "did anything happen since the last poll".
+pub(crate) struct ActivityProbe {
+    names: Vec<String>,
+    files: Vec<PathBuf>,
+    /// `(pid, creation time)` -> cumulative CPU, so a reused pid never looks like progress.
+    cpu: HashMap<(u32, u64), u64>,
+    stamps: Vec<Option<(std::time::SystemTime, u64)>>,
+}
+
+impl ActivityProbe {
+    pub(crate) fn new(watch: &ActivityWatch) -> Option<Self> {
+        if watch.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = watch
+            .process_names
+            .iter()
+            .map(|n| normalize_image_name(n))
+            .filter(|n| !n.is_empty())
+            .collect();
+        let files = watch.heartbeat_files.clone();
+        let cpu = watched_process_cpu(&names);
+        let stamps = files.iter().map(|f| file_stamp(f)).collect();
+        Some(Self {
+            names,
+            files,
+            cpu,
+            stamps,
+        })
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        let mut active = false;
+        if !self.names.is_empty() {
+            let now = watched_process_cpu(&self.names);
+            let used: u64 = now
+                .iter()
+                .map(|(key, cpu)| cpu.saturating_sub(self.cpu.get(key).copied().unwrap_or(0)))
+                .sum();
+            active |= used >= JOB_ACTIVE_CPU_THRESHOLD_100NS;
+            self.cpu = now;
+        }
+        for (file, last) in self.files.iter().zip(self.stamps.iter_mut()) {
+            let now = file_stamp(file);
+            if now.is_some() && now != *last {
+                active = true;
+            }
+            *last = now;
+        }
+        active
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn normalize_image_name(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() || lower.ends_with(".exe") {
+        lower
+    } else {
+        format!("{lower}.exe")
+    }
+}
+
+/// Cumulative CPU (100 ns units) of every running process whose image name is in `names`.
+#[cfg(windows)]
+fn watched_process_cpu(names: &[String]) -> HashMap<(u32, u64), u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let mut out = HashMap::new();
+    if names.is_empty() {
+        return out;
+    }
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let image = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            if names.contains(&image) {
+                let pid = entry.th32ProcessID;
+                if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+                    if GetProcessTimes(proc, &mut created, &mut exited, &mut kernel, &mut user)
+                        .is_ok()
+                    {
+                        out.insert(
+                            (pid, ticks(created)),
+                            ticks(kernel).saturating_add(ticks(user)),
+                        );
+                    }
+                    let _ = CloseHandle(proc);
+                }
+            }
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn watched_process_cpu(_names: &[String]) -> HashMap<(u32, u64), u64> {
+    HashMap::new()
+}
+
 /// Spawn a subprocess inside a Win32 Job Object and stream stdout line-by-line.
 pub fn run_process_in_job(opts: RunProcessOptions<'_>) -> Result<ProcessResult> {
     run_process_in_job_with_idle(opts, None)
 }
 
-/// Spawn a subprocess inside a Win32 Job Object with optional idle (no-output) timeout
-/// detection in addition to the optional wall-clock cap (`opts.timeout_sec <= 0.0` disables
-/// the wall-clock cap so streaming turns can run as long as they keep producing output).
+/// [`run_process_in_job_watched`] without anything extra to watch.
 pub fn run_process_in_job_with_idle(
     opts: RunProcessOptions<'_>,
     idle_timeout_sec: Option<f64>,
+) -> Result<ProcessResult> {
+    run_process_in_job_watched(opts, idle_timeout_sec, &ActivityWatch::default())
+}
+
+/// Spawn a subprocess inside a Win32 Job Object with optional idle (no-output) timeout
+/// detection in addition to the optional wall-clock cap (`opts.timeout_sec <= 0.0` disables
+/// the wall-clock cap so streaming turns can run as long as they keep producing output).
+/// Activity seen by `watch` holds off the idle timeout just like output does.
+pub fn run_process_in_job_watched(
+    opts: RunProcessOptions<'_>,
+    idle_timeout_sec: Option<f64>,
+    watch: &ActivityWatch,
 ) -> Result<ProcessResult> {
     let started = Instant::now();
 
@@ -582,6 +736,7 @@ pub fn run_process_in_job_with_idle(
         .unwrap_or(2_000);
     let mut last_accounting_sample_ms: u64 = 0;
     let mut prev_accounting: Option<(u64, u64)> = job.accounting();
+    let mut probe = idle_timeout_ms.and_then(|_| ActivityProbe::new(watch));
     let mut timed_out = false;
     let mut timed_out_idle = false;
     let mut cancelled = false;
@@ -624,6 +779,9 @@ pub fn run_process_in_job_with_idle(
                         }
                     }
                     prev_accounting = Some((cur_cpu, cur_io));
+                }
+                if probe.as_mut().is_some_and(ActivityProbe::poll) {
+                    last_activity_ms.fetch_max(now_ms, Ordering::Relaxed);
                 }
             }
             let last_ms = last_activity_ms.load(Ordering::Relaxed);
@@ -866,6 +1024,78 @@ mod tests {
         assert!(!res_err.timed_out, "streaming stderr should reset idle timer");
         assert!(!res_err.timed_out_idle);
         assert!(res_err.stderr_text.contains("err3"));
+    }
+
+    fn run_silent(watch: &ActivityWatch, idle: f64) -> ProcessResult {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        run_process_in_job_watched(
+            RunProcessOptions {
+                cmd: ProcessCommand::Shell("ping -n 5 127.0.0.1 >nul".to_string()),
+                cwd: &std::env::temp_dir(),
+                env: &env,
+                stdin_text: None,
+                timeout_sec: 0.0,
+                log_path: None,
+                cancel: None,
+                on_stdout_line: None,
+            },
+            Some(idle),
+            watch,
+        )
+        .unwrap()
+    }
+
+    /// A script waiting for a program outside its Job Object (COM, services) used to be stopped
+    /// as hung while that program was computing.
+    #[cfg(windows)]
+    #[test]
+    fn watched_program_outside_the_job_holds_off_the_idle_timeout() {
+        // A copy under its own name, so nothing else on this machine matches it.
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = std::env::var("SystemRoot").unwrap();
+        let exe = dir.path().join("ParleyFakeSolver.exe");
+        std::fs::copy(format!("{sysroot}\\System32\\cmd.exe"), &exe).unwrap();
+        let mut solver = Command::new(&exe)
+            .args(["/D", "/C", "for /L %i in (0,0,1) do @rem"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let watch = |name: &str| ActivityWatch {
+            process_names: vec![name.to_string()],
+            ..Default::default()
+        };
+        let watched = run_silent(&watch("parleyfakesolver"), 1.5);
+        let other = run_silent(&watch("NoSuchProgram.exe"), 1.5);
+        let _ = solver.kill();
+        let _ = solver.wait();
+        assert!(!watched.timed_out, "busy watched program must keep the turn alive");
+        assert!(other.timed_out_idle, "an absent program must not");
+    }
+
+    #[test]
+    fn heartbeat_file_updates_hold_off_the_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("run.log");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (beat_c, stop_c) = (beat.clone(), stop.clone());
+        let writer = thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_c.load(Ordering::SeqCst) {
+                n += 1;
+                let _ = std::fs::write(&beat_c, "x".repeat(n));
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let res = run_silent(
+            &ActivityWatch {
+                heartbeat_files: vec![beat],
+                ..Default::default()
+            },
+            1.5,
+        );
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert!(!res.timed_out, "a growing heartbeat file must keep the turn alive");
     }
 
     #[test]

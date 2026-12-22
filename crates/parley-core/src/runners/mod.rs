@@ -176,6 +176,9 @@ pub struct TurnRequest {
     /// Extra read directories passed via `--add-dir` ONLY on Claude headless (`-p`) non-FullAccess turns
     /// (omitted from InteractivePty launch config to preserve warm PTY session reuse).
     pub extra_headless_read_dirs: Vec<PathBuf>,
+    /// Programs and files outside the CLI's own process tree whose activity also holds off the
+    /// idle timeout (see [`crate::win_job::ActivityWatch`]).
+    pub activity: crate::win_job::ActivityWatch,
     pub cancel: Option<Arc<AtomicBool>>,
     pub on_stdout_line: Option<Arc<dyn Fn(usize, &str) + Send + Sync>>,
 }

@@ -1656,6 +1656,7 @@ fn claude_and_codex_room_argv_flags() {
             image_paths: Vec::new(),
             add_dirs: Vec::new(),
             extra_headless_read_dirs: Vec::new(),
+            activity: Default::default(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -1695,6 +1696,7 @@ fn claude_and_codex_room_argv_flags() {
             image_paths: Vec::new(),
             add_dirs: Vec::new(),
             extra_headless_read_dirs: Vec::new(),
+            activity: Default::default(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -6557,6 +6559,7 @@ async fn p0_global_timeouts_pure_chat_and_repo_rooms_and_idle_vs_total_error() {
         image_paths: Vec::new(),
         add_dirs: Vec::new(),
         extra_headless_read_dirs: Vec::new(),
+        activity: Default::default(),
         cancel: None,
         on_stdout_line: None,
     };
@@ -17197,5 +17200,596 @@ async fn delete_room_and_delete_message_sweep_historical_sessions_and_subagents(
         "delete_room must recursively delete Claude's Parley room-workspace project dir (including memory/)"
     );
     assert!(!room_data_dir.exists(), "room_data_dir must be removed");
+    h.engine.shutdown().await;
+}
+
+// --- Field feedback on v0.1.12 (2026-12-22): long jobs driven from a folder without Git ---
+
+async fn write_turn(engine: &ParleyEngine, rid: &str, text: &str) -> parley_core::rooms::RoomMessageRecord {
+    let sent = engine
+        .send_room_message(SendRoomMessageRequest {
+            room_id: rid.to_string(),
+            text: text.to_string(),
+            allow_write: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let id = sent.triggered_messages[0].msg_id;
+    let w = engine
+        .wait_for_room(RoomWaitRequest { room_id: rid.to_string(), timeout_sec: 30.0 })
+        .await
+        .unwrap();
+    assert!(w.settled);
+    engine
+        .get_room_detail(rid, 50, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.msg_id == id)
+        .unwrap()
+}
+
+fn trust_toml(engine: &ParleyEngine, dir: &Path, body: &str) {
+    std::fs::write(dir.join(".parley.toml"), body).unwrap();
+    engine.trust_repo_config(&dir.to_string_lossy(), None).unwrap();
+}
+
+/// `test_cmd` never ran in a folder without Git, a run Parley stopped looked like an ordinary
+/// failure, and one result file over 5 MB undid the whole turn.
+#[tokio::test]
+async fn plain_folder_runs_test_cmd_and_keeps_big_result_files() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("optics");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..20 {
+        std::fs::write(dir.join(format!("untouched_{i}.txt")), "same\n").unwrap();
+    }
+    std::fs::write(dir.join("lens.txt"), "v0\n").unwrap();
+    let claude_fn: ScriptFn = Arc::new(|req, idx| {
+        std::fs::write(req.cwd.join("lens.txt"), format!("v{}\n", idx + 1))?;
+        if idx == 0 {
+            std::fs::write(req.cwd.join("result.bin"), vec![7u8; 6 * 1024 * 1024])?;
+        }
+        Ok(ok_turn(Vendor::Claude, "sid_plain_test", "done"))
+    });
+    let h = make_harness(&tmp.path().join("home"), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    trust_toml(&h.engine, &dir, "[parley]\ntest_cmd = 'echo metric too low& exit 3'\n");
+    let room = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "optics".to_string(),
+            repo_path: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let rid = room.room.room_id.clone();
+
+    let m1 = write_turn(&h.engine, &rid, "@Claude optimise").await;
+    let att = m1.attachment.clone().unwrap();
+    assert_eq!(att.kind, "code_change", "{:?}", att.hard_blocks);
+    assert_eq!(att.test_exit_code, Some(3));
+    assert!(att.test_output.contains("metric too low"));
+    assert!(dir.join("result.bin").is_file(), "a big result file must not undo the turn");
+    assert!(att.warnings.iter().any(|w| w.contains("result.bin")), "{:?}", att.warnings);
+
+    // Only the changed file keeps its pre-turn copy.
+    let pre = tmp
+        .path()
+        .join("home/data/rooms")
+        .join(&rid)
+        .join("snapshots")
+        .join(format!("msg_{}", m1.msg_id))
+        .join("pre");
+    let kept: Vec<String> = std::fs::read_dir(&pre)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(kept, vec!["lens.txt".to_string()]);
+    assert!(h.engine.revert_room_message(&rid, m1.msg_id).await.unwrap().reverted);
+    assert_eq!(std::fs::read_to_string(dir.join("lens.txt")).unwrap(), "v0\n");
+
+    // The limit is configurable, and hitting it is reported as a timeout.
+    trust_toml(
+        &h.engine,
+        &dir,
+        "[parley]\ntest_cmd = 'ping -n 60 127.0.0.1 >nul'\ntest_timeout_sec = 10\n",
+    );
+    let att = write_turn(&h.engine, &rid, "@Claude again").await.attachment.unwrap();
+    assert_eq!(att.test_exit_code, Some(124));
+    assert!(att.test_output.contains("test_timeout_sec"), "{}", att.test_output);
+    h.engine.shutdown().await;
+}
+
+/// `readonly_paths` apply without trust, cost the turn nothing else, and keep the other version.
+#[tokio::test]
+async fn readonly_paths_are_put_back_in_every_edit_mode() {
+    for mode in ["plain", "direct", "isolated"] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("work");
+        std::fs::create_dir_all(dir.join("Raw_Data")).unwrap();
+        std::fs::write(dir.join("Raw_Data/a.csv"), "original\n").unwrap();
+        std::fs::write(dir.join("Raw_Data/b.csv"), "keep me\n").unwrap();
+        std::fs::write(dir.join(".parley.toml"), "[parley]\nreadonly_paths = [\"raw_data\"]\n").unwrap();
+        if mode != "plain" {
+            init_repo(&dir);
+        }
+        let claude_fn: ScriptFn = Arc::new(|req, idx| {
+            assert!(req.prompt.contains("raw_data"), "the agent is told about read-only paths");
+            std::fs::write(req.cwd.join("Raw_Data/a.csv"), "tampered\n")?;
+            std::fs::write(req.cwd.join("Raw_Data/new.csv"), "stray\n")?;
+            std::fs::remove_file(req.cwd.join("Raw_Data/b.csv"))?;
+            if idx == 0 {
+                std::fs::write(req.cwd.join("notes.txt"), "useful work\n")?;
+            }
+            Ok(ok_turn(Vendor::Claude, "sid_ro", "done"))
+        });
+        let h = make_harness(&tmp.path().join("home"), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+        let room = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: mode.to_string(),
+                repo_path: dir.to_string_lossy().to_string(),
+                edit_mode: if mode == "isolated" { RoomEditMode::Isolated } else { RoomEditMode::Direct },
+                ..Default::default()
+            })
+            .unwrap();
+        let rid = room.room.room_id.clone();
+        let m1 = write_turn(&h.engine, &rid, "@Claude go").await;
+        let att = m1.attachment.clone().unwrap_or_else(|| panic!("{mode}: no card ({})", m1.error));
+        assert_eq!(att.kind, "code_change", "{mode}: {:?}", att.hard_blocks);
+        assert_eq!(att.changed_files, vec!["notes.txt".to_string()], "{mode}");
+        assert!(att.warnings.iter().any(|w| w.contains("3 个只读路径")), "{mode}: {:?}", att.warnings);
+        let cwd = h.recorded.lock().unwrap()[0].cwd.clone();
+        let check = |label: &str| {
+            assert_eq!(std::fs::read_to_string(cwd.join("Raw_Data/a.csv")).unwrap().trim(), "original", "{mode} {label}");
+            assert_eq!(std::fs::read_to_string(cwd.join("Raw_Data/b.csv")).unwrap().trim(), "keep me", "{mode} {label}");
+            assert!(!cwd.join("Raw_Data/new.csv").exists(), "{mode} {label}");
+        };
+        check("after turn 1");
+        assert!(cwd.join("notes.txt").is_file());
+        if mode != "isolated" {
+            let copy = tmp
+                .path()
+                .join("home/data/rooms")
+                .join(&rid)
+                .join(format!("msg_{}_readonly/Raw_Data/a.csv", m1.msg_id));
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), "tampered\n", "{mode}");
+        }
+
+        // A turn that touched nothing else still says what happened.
+        let att = write_turn(&h.engine, &rid, "@Claude again").await.attachment.unwrap();
+        assert_eq!((att.kind.as_str(), att.reverted), ("readonly_violation", true), "{mode}");
+        check("after turn 2");
+        h.engine.shutdown().await;
+    }
+}
+
+/// Members writing to one folder at the same time had no snapshot at all: no card, no undo, no
+/// tests, no safety scan. The batch now shares one, reported by whoever finishes last.
+#[tokio::test]
+async fn parallel_batch_in_one_folder_gets_one_card_with_tests_and_undo() {
+    for git in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("shared");
+        std::fs::create_dir_all(&dir).unwrap();
+        if git {
+            init_repo(&dir);
+        } else {
+            std::fs::write(dir.join("hello.txt"), "initial line\n").unwrap();
+        }
+        let writer = |vendor: Vendor, file: &'static str, wait: u64| -> ScriptFn {
+            Arc::new(move |req, _| {
+                std::fs::write(req.cwd.join(file), "new\n")?;
+                if vendor == Vendor::Claude {
+                    std::fs::write(req.cwd.join("hello.txt"), "edited\n")?;
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+                Ok(ok_turn(vendor, &format!("sid_{vendor}"), "done"))
+            })
+        };
+        let h = make_harness(
+            &tmp.path().join("home"),
+            |_| {},
+            &[],
+            writer(Vendor::Claude, "claude.txt", 300),
+            noop_fn(),
+            writer(Vendor::Agy, "agy.txt", 1500),
+        );
+        trust_toml(&h.engine, &dir, "[parley]\ntest_cmd = 'echo checked'\n");
+        if git {
+            run_git(&dir, &["add", "-A"], true).unwrap();
+            run_git(&dir, &["commit", "-m", "config"], true).unwrap();
+        }
+        let room = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "parallel".to_string(),
+                repo_path: dir.to_string_lossy().to_string(),
+                edit_mode: RoomEditMode::Direct,
+                members: vec![Vendor::Claude, Vendor::Agy],
+                ..Default::default()
+            })
+            .unwrap();
+        let rid = room.room.room_id.clone();
+        h.engine
+            .send_room_message(SendRoomMessageRequest {
+                room_id: rid.clone(),
+                text: "split it".to_string(),
+                allow_write: true,
+                collab_mode: Some(RoomCollabMode::ParallelDev),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(h
+            .engine
+            .wait_for_room(RoomWaitRequest { room_id: rid.clone(), timeout_sec: 20.0 })
+            .await
+            .unwrap()
+            .settled);
+        let cards: Vec<_> = h
+            .engine
+            .get_room_detail(&rid, 50, None)
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter_map(|m| m.attachment.clone().map(|a| (m, a)))
+            .collect();
+        assert_eq!(cards.len(), 1, "git={git}");
+        let (msg, att) = &cards[0];
+        assert_eq!(msg.sender, RoomSender::Vendor(Vendor::Agy), "git={git}: last one out");
+        let mut files = att.changed_files.clone();
+        files.sort();
+        assert_eq!(files, vec!["agy.txt", "claude.txt", "hello.txt"], "git={git}");
+        assert_eq!(att.test_exit_code, Some(0), "git={git}");
+        assert!(att.warnings.iter().any(|w| w.contains("全部改动")), "{:?}", att.warnings);
+        assert!(h.engine.revert_room_message(&rid, msg.msg_id).await.unwrap().reverted);
+        assert_eq!(std::fs::read_to_string(dir.join("hello.txt")).unwrap().trim(), "initial line");
+        assert!(!dir.join("claude.txt").exists() && !dir.join("agy.txt").exists(), "git={git}");
+        h.engine.shutdown().await;
+    }
+}
+
+/// Thinking and tool arguments were cut to 240 characters when stored, so the chat could never
+/// show the rest.
+#[tokio::test]
+async fn steps_keep_the_whole_thinking_and_command() {
+    let tmp = TempDir::new().unwrap();
+    let thought = format!("START {} END", "先核对数据，再看脚本。".repeat(200));
+    let command = format!("python - <<'E'\n{}\nE", "print('row')\n".repeat(60));
+    let (thought_c, command_c) = (thought.clone(), command.clone());
+    let claude_fn: ScriptFn = Arc::new(move |req, _| {
+        let emit = req.on_stdout_line.clone().unwrap();
+        emit(1, &json!({"type": "stream_event", "event": {"type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": thought_c}}}).to_string());
+        emit(2, &json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": command_c}}]}}).to_string());
+        Ok(ok_turn(Vendor::Claude, "sid_steps", "done"))
+    });
+    let h = make_harness(tmp.path(), |_| {}, &[], claude_fn, noop_fn(), noop_fn());
+    let room = h
+        .engine
+        .create_room(CreateRoomRequest { title: "steps".to_string(), ..Default::default() })
+        .unwrap();
+    let msg = write_turn(&h.engine, &room.room.room_id, "@Claude go").await;
+    let of = |kind: &str| msg.steps.iter().find(|s| s.kind == kind).unwrap().detail.clone();
+    assert_eq!(of("thinking"), thought);
+    let input: serde_json::Value = serde_json::from_str(&of("tool")).unwrap();
+    assert_eq!(input["command"], json!(command));
+    h.engine.shutdown().await;
+}
+
+// --- Background tasks, exclusive resources, acceptance rules (2026-12-22) ---
+
+fn work_room(engine: &ParleyEngine, dir: &Path, edit_mode: RoomEditMode) -> String {
+    engine
+        .create_room(CreateRoomRequest {
+            title: "work".to_string(),
+            repo_path: dir.to_string_lossy().to_string(),
+            edit_mode,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id
+}
+
+fn task_cards(engine: &ParleyEngine, rid: &str) -> Vec<parley_core::rooms::tasks::RoomTaskInfo> {
+    let detail = engine.get_room_detail(rid, 100, None).unwrap();
+    detail.messages.into_iter().filter_map(|m| m.attachment?.task).collect()
+}
+
+/// Poll until `done` holds (the room itself settles before its background tasks end).
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[tokio::test]
+async fn exclusive_resource_lets_one_project_write_at_a_time() {
+    let tmp = TempDir::new().unwrap();
+    let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (now_c, peak_c) = (now.clone(), peak.clone());
+    let agent: ScriptFn = Arc::new(move |req, _| {
+        if !req.readonly {
+            let n = now_c.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_c.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
+            now_c.fetch_sub(1, Ordering::SeqCst);
+        }
+        Ok(ok_turn(req.vendor, &format!("sid_{}", req.vendor), "done"))
+    });
+    let h = make_harness(&tmp.path().join("home"), |_| {}, &[], agent.clone(), agent.clone(), agent);
+    let mut rooms = Vec::new();
+    for name in ["a", "b"] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Applies without trusting the file, whatever the spelling.
+        let spelled = if name == "a" { "Zemax" } else { "zemax " };
+        std::fs::write(
+            dir.join(".parley.toml"),
+            format!("[parley]\nexclusive_resources = [\"{spelled}\"]\n"),
+        )
+        .unwrap();
+        rooms.push(work_room(&h.engine, &dir, RoomEditMode::Direct));
+    }
+    let (first, second) = tokio::join!(
+        write_turn(&h.engine, &rooms[0], "@Claude go"),
+        write_turn(&h.engine, &rooms[1], "@Antigravity go"),
+    );
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "both used the resource at once");
+    for m in [&first, &second] {
+        assert_eq!(m.status, RoomMessageStatus::Done, "{}", m.error);
+    }
+    let queued = [&first, &second]
+        .iter()
+        .filter(|m| m.steps.iter().any(|s| s.label.contains("轮到使用")))
+        .count();
+    assert_eq!(queued, 1, "exactly one of them had to wait, and says so");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_task_outlives_the_turn_and_wakes_its_member() {
+    for edit_mode in [RoomEditMode::Direct, RoomEditMode::Isolated] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&dir);
+        std::fs::write(
+            dir.join(".parley.toml"),
+            "[parley]\nexclusive_resources = [\"solver\"]\n\n[parley.acceptance]\nresult_file = \"results.json\"\nrules = [\"mtf >= 0.4\", \"rms <= 4.5\"]\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "-A"], true).unwrap();
+        run_git(&dir, &["commit", "-m", "config"], true).unwrap();
+        let agy: ScriptFn = Arc::new(|req, idx| {
+            Ok(ok_turn(
+                Vendor::Agy,
+                "sid_task",
+                match idx {
+                    0 => {
+                        std::fs::write(req.cwd.join("solve.txt"), "input\n")?;
+                        "开始算，@Claude 等结果。\n\n```parley-task\n{\"title\":\"公差分析\",\"command\":\"type solve.txt\\nping -n 3 127.0.0.1 >nul\\necho {\\\"mtf\\\":0.42,\\\"rms\\\":5.0}> results.json\\necho finished\"}\n```"
+                    }
+                    _ => "看过结果了。",
+                },
+            ))
+        });
+        let h = make_harness(&tmp.path().join("home"), |_| {}, &[], noop_fn(), noop_fn(), agy);
+        let rid = work_room(&h.engine, &dir, edit_mode);
+        h.engine
+            .update_room(&rid, UpdateRoomRequest { auto_chat_enabled: Some(true), ..Default::default() })
+            .unwrap();
+        let first = write_turn(&h.engine, &rid, "@Antigravity run it").await;
+        assert_eq!(first.status, RoomMessageStatus::Done, "{}", first.error);
+        let card = &task_cards(&h.engine, &rid)[0];
+        assert!(card.is_active(), "the turn ended while the task still runs: {card:?}");
+        assert_eq!(h.engine.running_room_tasks(), vec!["公差分析".to_string()]);
+        assert_eq!(h.recorded.lock().unwrap().len(), 1, "no relay to Claude while waiting");
+
+        until("the member to be woken", || h.recorded.lock().unwrap().len() == 2).await;
+        let card = task_cards(&h.engine, &rid).remove(0);
+        assert_eq!((card.status.as_str(), card.exit_code), ("done", Some(0)), "{card:?}");
+        assert_eq!(card.uses, vec!["solver".to_string()]);
+        let report = card.acceptance.unwrap();
+        assert_eq!((report.passed, report.passed_count(), report.stale), (false, 1, false), "{report:?}");
+        let log = std::fs::read_to_string(&card.log_path).unwrap();
+        assert!(log.contains("input") && log.contains("finished"), "{log}");
+        assert_eq!(card.cwd.contains("\\tasks\\"), edit_mode == RoomEditMode::Isolated, "{}", card.cwd);
+        {
+            let recs = h.recorded.lock().unwrap();
+            let wake = &recs[1];
+            assert!(wake.vendor == Vendor::Agy && !wake.readonly);
+            for part in ["[Background task finished]", "公差分析", "finished", "rms <= 4.5 [NOT MET, got 5]"] {
+                assert!(wake.prompt.contains(part), "missing {part}: {}", wake.prompt);
+            }
+            assert_eq!(wake.prompt.contains("separate checkout"), edit_mode == RoomEditMode::Isolated);
+        }
+        until("the woken turn to end", || {
+            let d = h.engine.get_room_detail(&rid, 50, None).unwrap();
+            d.messages.iter().any(|m| m.content_md.contains("看过结果了"))
+        })
+        .await;
+        h.engine.delete_room(&rid).await.unwrap();
+        assert!(!Path::new(&card.log_path).exists());
+        h.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn background_task_can_be_stopped_refused_and_survives_a_restart_as_interrupted() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = tmp.path().join("home");
+    let block = "```parley-task\n{\"title\":\"long\",\"command\":\"ping -n 120 127.0.0.1\"}\n```";
+    let agent: ScriptFn = Arc::new(move |req, _| Ok(ok_turn(req.vendor, "sid_long", block)));
+    let h = make_harness(&home, |_| {}, &[], agent.clone(), agent.clone(), agent.clone());
+    let rid = work_room(&h.engine, &dir, RoomEditMode::Direct);
+
+    // Read-only: refused, and the room says why.
+    send_and_wait(&h.engine, &rid, "@Claude just look").await;
+    assert!(task_cards(&h.engine, &rid).is_empty());
+    let last = h.engine.get_room_detail(&rid, 50, None).unwrap().messages.pop().unwrap();
+    assert!(last.content_md.contains("没有启动") && last.content_md.contains("只读"), "{}", last.content_md);
+
+    // Stopped by the user: nobody is woken.
+    write_turn(&h.engine, &rid, "@Claude go").await;
+    until("the task to run", || task_cards(&h.engine, &rid)[0].status == "running").await;
+    let card_id = h
+        .engine
+        .get_room_detail(&rid, 50, None)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.attachment.as_ref().is_some_and(|a| a.task.is_some()))
+        .unwrap()
+        .msg_id;
+    assert!(h.engine.stop_room_message(&rid, card_id).await.unwrap());
+    until("the task to stop", || h.engine.running_room_tasks().is_empty()).await;
+    assert_eq!(task_cards(&h.engine, &rid)[0].status, "cancelled");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.recorded.lock().unwrap().len(), 2);
+
+    // Closing the app ends a task; the next start shows it as interrupted, not running.
+    write_turn(&h.engine, &rid, "@Claude again").await;
+    until("the second task to run", || task_cards(&h.engine, &rid)[1].status == "running").await;
+    h.engine.shutdown().await;
+    drop(h);
+    let h = make_harness(&home, |_| {}, &[], agent.clone(), agent.clone(), agent);
+    assert_eq!(task_cards(&h.engine, &rid)[1].status, "interrupted");
+    h.engine.shutdown().await;
+}
+
+/// In an isolated worktree the test artifacts are cleaned right after the run, so the numbers
+/// have to be read before that.
+#[tokio::test]
+async fn acceptance_is_checked_on_the_change_card() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    init_repo(&dir);
+    let agent: ScriptFn = Arc::new(|req, idx| {
+        std::fs::write(req.cwd.join("score.txt"), format!("{{\"mtf\":0.{}}}", 3 + idx * 2))?;
+        Ok(ok_turn(Vendor::Claude, "sid_acc", "done"))
+    });
+    let h = make_harness(&tmp.path().join("home"), |_| {}, &[], agent, noop_fn(), noop_fn());
+    trust_toml(
+        &h.engine,
+        &dir,
+        "[parley]\ntest_cmd = 'copy score.txt results.json >nul'\n\n[parley.acceptance]\nresult_file = \"results.json\"\nrules = [\"mtf >= 0.4\"]\n",
+    );
+    run_git(&dir, &["add", "-A"], true).unwrap();
+    run_git(&dir, &["commit", "-m", "config"], true).unwrap();
+    let rid = work_room(&h.engine, &dir, RoomEditMode::Isolated);
+    let first = write_turn(&h.engine, &rid, "@Claude go").await.attachment.unwrap();
+    let r1 = first.acceptance.unwrap();
+    assert!(!r1.passed && r1.error.is_empty(), "{r1:?}");
+    let second = write_turn(&h.engine, &rid, "@Claude better").await.attachment.unwrap();
+    let r2 = second.acceptance.unwrap();
+    assert!(r2.passed);
+    assert_eq!((r2.items[0].previous, r2.items[0].improved), (Some(0.3), Some(true)));
+    let cwd = h.recorded.lock().unwrap()[0].cwd.clone();
+    assert!(!cwd.join("results.json").exists(), "test artifacts are still cleaned");
+    h.engine.shutdown().await;
+}
+
+/// A subagent has one entry that follows it: name and task from the call, work and answer from
+/// its own transcript, kept after the vendor deletes that.
+#[tokio::test]
+async fn subagents_are_followed_and_their_work_is_kept() {
+    let tmp = TempDir::new().unwrap();
+    let logs = tmp.path().join("brain/c-1/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let log = logs.join("transcript.jsonl");
+    let uri = format!("file:///{}", log.to_string_lossy().replace('\\', "/"));
+    let log_c = log.clone();
+    let agy: ScriptFn = Arc::new(move |req, _| {
+        let emit = req.on_stdout_line.clone().unwrap();
+        let call = |state: &str, sa: serde_json::Value| {
+            json!({"event":"step_update","step_update":{"step_index":3,"state":state,"step_type":"subagent",
+                "tool_name":"invoke_subagent","subagent_info":{"subagents":[sa]}}}).to_string()
+        };
+        emit(1, &call("ACTIVE", json!({"type_name":"research","role":"开放日配图","initial_prompt":"画一张图"})));
+        std::fs::write(&log_c, format!("{}\n", json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE",
+            "thinking":"先构图","tool_calls":[{"name":"generate_image","args":{"Prompt":"open day"}}]})))?;
+        emit(2, &call("DONE", json!({"type_name":"research","role":"开放日配图","initial_prompt":"画一张图",
+            "conversation_id":"c-1","log_uri":uri})));
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_c)?;
+        use std::io::Write;
+        writeln!(f, "{}", json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Generated `C:\\a\\img09.jpg`"}))?;
+        Ok(ok_turn(Vendor::Agy, "sid_sub", "图好了"))
+    });
+    let h = make_harness(&tmp.path().join("home"), |_| {}, &[], noop_fn(), noop_fn(), agy);
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest { title: "sub".to_string(), ..Default::default() })
+        .unwrap()
+        .room
+        .room_id;
+    let msg = write_turn(&h.engine, &rid, "@Antigravity 配图").await;
+    use parley_core::rooms::subagents::{SubagentInfo, SubagentStatus};
+    let subs: Vec<_> = msg.steps.iter().filter(|s| s.kind == "subagent").collect();
+    assert_eq!(subs.len(), 1, "one call, one entry: {:?}", msg.steps);
+    assert_eq!(subs[0].label, "开放日配图");
+    let info = SubagentInfo::of_step(subs[0]).unwrap();
+    assert_eq!((info.status, info.tools, info.agent_type.as_str()), (SubagentStatus::Done, 1, "research"));
+
+    std::fs::remove_file(&log).unwrap();
+    let d = h.engine.read_subagent(&rid, msg.msg_id, subs[0].id).unwrap();
+    assert_eq!((d.prompt.as_str(), d.result.as_str()), ("画一张图", "Generated `C:\\a\\img09.jpg`"));
+    assert_eq!(d.actions.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(), ["thinking", "tool"]);
+    assert!(h.engine.read_subagent(&rid, msg.msg_id, 999).is_err());
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn clicked_files_open_from_anywhere_but_not_credentials() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    init_repo(&dir);
+    // Work on an isolated branch: the file is only in the member's worktree.
+    let agent: ScriptFn = Arc::new(|req, _| {
+        std::fs::write(req.cwd.join("only_on_branch.md"), "# 标题\n")?;
+        Ok(ok_turn(Vendor::Claude, "sid_open", "done"))
+    });
+    let h = make_harness(&tmp.path().join("home"), |_| {}, &[], agent, noop_fn(), noop_fn());
+    let rid = work_room(&h.engine, &dir, RoomEditMode::Isolated);
+    write_turn(&h.engine, &rid, "@Claude go").await;
+    let open = |spec: &str| h.engine.open_room_file(&rid, spec);
+    assert_eq!(open("only_on_branch.md").unwrap().kind, "markdown");
+    let text = open("hello.txt:1").unwrap();
+    assert_eq!((text.kind.as_str(), text.focus_line, text.content.as_str()), ("text", Some(1), "initial line"));
+
+    let outside = tmp.path().join("我的 图片");
+    std::fs::create_dir_all(&outside).unwrap();
+    let file = |name: &str, bytes: &[u8]| {
+        std::fs::write(outside.join(name), bytes).unwrap();
+        outside.join(name).to_string_lossy().to_string()
+    };
+    assert_eq!(open(&file("a.PNG", b"\x89PNG\0")).unwrap().kind, "image");
+    assert_eq!(open(&file("b.pdf", b"%PDF\0\0")).unwrap().kind, "other");
+    assert_eq!(open(&outside.to_string_lossy()).unwrap().kind, "folder");
+    let long = file("long.log", "line\n".repeat(5_000).as_bytes());
+    let p = open(&format!("{long}:4000")).unwrap();
+    assert!(p.truncated && p.start_line < 4_000 && p.end_line >= 4_000, "{}-{}", p.start_line, p.end_line);
+
+    for secret in [".env", "id_rsa", "cert.pem"] {
+        assert!(open(&file(secret, b"x")).is_err(), "{secret}");
+    }
+    assert!(open(r"\\server\share\a.txt").is_err());
+    assert!(open(&format!("{}\\..\\x.txt", outside.display())).is_err());
+    assert!(open("missing.txt").is_err());
+    // What other programs can ask for stays inside the workspace.
+    let jailed = ReadRoomFileRequest { room_id: rid.clone(), rel_path: long, start_line: None, end_line: None };
+    assert!(h.engine.read_room_file(jailed).is_err());
     h.engine.shutdown().await;
 }

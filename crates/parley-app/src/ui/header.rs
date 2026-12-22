@@ -209,7 +209,7 @@ impl Workbench {
                     .on_click(cx.listener(|wb, _, window, cx| wb.toggle_terminal(window, cx))),
             )
             .child(
-                bar_button("room-drawer-toggle", "panel-right", self.room_drawer_open && !panel_open && self.file_drawer.is_none())
+                bar_button("room-drawer-toggle", "panel-right", self.room_drawer_open && !self.side_panel_open())
                     .tooltip(tip(l.t("群信息", "Room info")))
                     .on_click(cx.listener(|wb, _, _, cx| wb.toggle_room_info(cx))),
             )
@@ -218,9 +218,10 @@ impl Workbench {
 
     /// Room info shares the right side with the diff / file panel; opening one closes the other.
     pub(crate) fn toggle_room_info(&mut self, cx: &mut Context<Self>) {
-        let covered = self.drawer.is_some() || self.file_drawer.is_some();
+        let covered = self.side_panel_open();
         self.drawer = None;
         self.file_drawer = None;
+        self.agent_panel = None;
         self.room_drawer_open = covered || !self.room_drawer_open;
         self.room_drawer_confirm_action = None;
         self.clear_transient_popovers();

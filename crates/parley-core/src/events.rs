@@ -9,7 +9,13 @@ use tokio::sync::broadcast;
 
 use crate::error::Result;
 use crate::models::{ParleyEvent, Vendor};
+use crate::rooms::subagents::{claude_agent_call, updates_from_line, SubagentUpdate};
 use crate::storage::{utc_now_iso, Storage};
+
+/// Tool arguments and command output kept per step. The chat list shows one line of it and the
+/// rest on click.
+const MAX_STEP_DETAIL_CHARS: usize = 4_000;
+const MAX_REASONING_CHARS: usize = 20_000;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
@@ -125,7 +131,7 @@ fn summarize_agy_tool_params(
         return collapse_single_line(url, 220);
     }
     serde_json::to_string(params)
-        .map(|raw| collapse_single_line(&raw, 240))
+        .map(|raw| collapse_single_line(&raw, MAX_STEP_DETAIL_CHARS))
         .unwrap_or_default()
 }
 
@@ -173,7 +179,7 @@ fn summarize_agy_subagent_info(su: &serde_json::Map<String, Value>) -> Option<St
     if parts.is_empty() {
         None
     } else {
-        Some(truncate_chars(&parts.join("; "), 240))
+        Some(truncate_chars(&parts.join("; "), MAX_STEP_DETAIL_CHARS))
     }
 }
 
@@ -183,7 +189,7 @@ fn extract_agy_error_message_detail(
 ) -> String {
     let extract_text = |v: &Value| -> Option<String> {
         if let Some(s) = v.as_str() {
-            let c = collapse_single_line(s, 240);
+            let c = collapse_single_line(s, MAX_STEP_DETAIL_CHARS);
             if !c.is_empty() {
                 return Some(c);
             }
@@ -201,7 +207,7 @@ fn extract_agy_error_message_detail(
                 "text",
             ] {
                 if let Some(s) = o.get(k).and_then(Value::as_str) {
-                    let c = collapse_single_line(s, 240);
+                    let c = collapse_single_line(s, MAX_STEP_DETAIL_CHARS);
                     if !c.is_empty() {
                         return Some(c);
                     }
@@ -251,6 +257,12 @@ pub enum RoomStreamChunk {
     },
     /// Early native session id discovery.
     SessionId(String),
+    /// A subagent started, moved on or ended. `fallback` is the step to show when the turn does
+    /// not know that subagent.
+    Subagent {
+        update: SubagentUpdate,
+        fallback: Option<(String, String, String)>,
+    },
 }
 
 /// Parse a vendor JSONL stdout line into normalized real-time chat chunks for room streaming.
@@ -328,6 +340,11 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                         }
                                     }
                                 }
+                                Some("tool_use") if claude_agent_call(b).is_some() => {
+                                    out.extend(claude_agent_call(b).map(|update| {
+                                        RoomStreamChunk::Subagent { update, fallback: None }
+                                    }));
+                                }
                                 Some("tool_use") => {
                                     let name = bo
                                         .get("name")
@@ -335,7 +352,7 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                         .unwrap_or("tool");
                                     let detail = bo
                                         .get("input")
-                                        .map(|v| truncate_chars(&v.to_string(), 240))
+                                        .map(|v| truncate_chars(&v.to_string(), MAX_STEP_DETAIL_CHARS))
                                         .unwrap_or_default();
                                     out.push(RoomStreamChunk::Step {
                                         kind: "tool".to_string(),
@@ -348,7 +365,14 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         }
                     }
                 }
+                Some("user") if !is_sidechain => {
+                    let row = Value::Object(obj.clone());
+                    out.extend(updates_from_line(vendor, &row).into_iter().map(|update| {
+                        RoomStreamChunk::Subagent { update, fallback: None }
+                    }));
+                }
                 Some("parley_subagent_step") => {
+                    let update = updates_from_line(vendor, &Value::Object(obj.clone())).pop();
                     let kind = obj
                         .get("kind")
                         .and_then(Value::as_str)
@@ -364,7 +388,12 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if !label.is_empty() || !detail.is_empty() {
+                    if let Some(update) = update {
+                        out.push(RoomStreamChunk::Subagent {
+                            update,
+                            fallback: Some((kind, label, detail)),
+                        });
+                    } else if !label.is_empty() || !detail.is_empty() {
                         out.push(RoomStreamChunk::Step {
                             kind,
                             label,
@@ -382,6 +411,15 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         out.push(RoomStreamChunk::SessionId(tid.to_string()));
                     }
                 }
+            }
+            Some("item.started" | "item.updated" | "item.completed")
+                if obj.get("item").and_then(|i| i.get("type")).and_then(Value::as_str)
+                    == Some("collab_tool_call") =>
+            {
+                let row = Value::Object(obj.clone());
+                out.extend(updates_from_line(vendor, &row).into_iter().map(|update| {
+                    RoomStreamChunk::Subagent { update, fallback: None }
+                }));
             }
             // Emit steps strictly on `item.completed` (never on BOTH `item.started` and
             // `item.completed`, which duplicated every shell command and reasoning step).
@@ -409,15 +447,15 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                             let exit_code = item.get("exit_code").and_then(Value::as_i64);
                             let detail = match (exit_code, output.is_empty()) {
                                 (Some(code), false) if code != 0 => {
-                                    truncate_chars(&format!("[exit {code}] {output}"), 240)
+                                    truncate_chars(&format!("[exit {code}] {output}"), MAX_STEP_DETAIL_CHARS)
                                 }
                                 (Some(code), true) if code != 0 => format!("[exit {code}]"),
-                                (_, false) => truncate_chars(output, 240),
-                                (_, true) => truncate_chars(cmd, 240),
+                                (_, false) => truncate_chars(output, MAX_STEP_DETAIL_CHARS),
+                                (_, true) => truncate_chars(cmd, MAX_STEP_DETAIL_CHARS),
                             };
                             out.push(RoomStreamChunk::Step {
                                 kind: "command".to_string(),
-                                label: truncate_chars(cmd, 120),
+                                label: truncate_chars(cmd, 2_000),
                                 detail,
                             });
                         }
@@ -426,8 +464,8 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                 if !txt.trim().is_empty() {
                                     out.push(RoomStreamChunk::Step {
                                         kind: "thinking".to_string(),
-                                        label: truncate_chars(txt.trim(), 120),
-                                        detail: truncate_chars(txt.trim(), 240),
+                                        label: "Reasoning".to_string(),
+                                        detail: truncate_chars(txt.trim(), MAX_REASONING_CHARS),
                                     });
                                 }
                             }
@@ -470,7 +508,7 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                             out.push(RoomStreamChunk::Step {
                                 kind: "tool".to_string(),
                                 label: "file_change".to_string(),
-                                detail: truncate_chars(&parts.join(", "), 240),
+                                detail: truncate_chars(&parts.join(", "), MAX_STEP_DETAIL_CHARS),
                             });
                         }
                         "mcp_tool_call" => {
@@ -495,12 +533,12 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                 e.as_str()
                                     .or_else(|| e.get("message").and_then(Value::as_str))
                             }) {
-                                truncate_chars(&format!("[error] {}", err.trim()), 240)
+                                truncate_chars(&format!("[error] {}", err.trim()), MAX_STEP_DETAIL_CHARS)
                             } else if let Some(args) = item.get("arguments") {
                                 if args.is_null() {
                                     String::new()
                                 } else {
-                                    collapse_single_line(&args.to_string(), 240)
+                                    collapse_single_line(&args.to_string(), MAX_STEP_DETAIL_CHARS)
                                 }
                             } else {
                                 String::new()
@@ -516,7 +554,7 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                 .get("query")
                                 .or_else(|| item.get("text"))
                                 .and_then(Value::as_str)
-                                .map(|q| collapse_single_line(q, 240))
+                                .map(|q| collapse_single_line(q, MAX_STEP_DETAIL_CHARS))
                                 .unwrap_or_default();
                             out.push(RoomStreamChunk::Step {
                                 kind: "tool".to_string(),
@@ -544,7 +582,12 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         }
                     }
                     let st = su.get("step_type").and_then(Value::as_str).unwrap_or("");
-                    if st.eq_ignore_ascii_case("agent_response") {
+                    let subagents = updates_from_line(vendor, &Value::Object(obj.clone()));
+                    if !subagents.is_empty() {
+                        out.extend(subagents.into_iter().map(|update| {
+                            RoomStreamChunk::Subagent { update, fallback: None }
+                        }));
+                    } else if st.eq_ignore_ascii_case("agent_response") {
                         if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
                             if !delta.is_empty() {
                                 out.push(RoomStreamChunk::TextDelta(delta.to_string()));
@@ -619,13 +662,13 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                     .filter(|e| !e.is_empty());
                                 match (err_msg, param_summary.is_empty()) {
                                     (Some(msg), false) => {
-                                        truncate_chars(&format!("[error] {msg} ({param_summary})"), 240)
+                                        truncate_chars(&format!("[error] {msg} ({param_summary})"), MAX_STEP_DETAIL_CHARS)
                                     }
                                     (Some(msg), true) => {
-                                        truncate_chars(&format!("[error] {msg}"), 240)
+                                        truncate_chars(&format!("[error] {msg}"), MAX_STEP_DETAIL_CHARS)
                                     }
                                     (None, false) => {
-                                        truncate_chars(&format!("[error] {param_summary}"), 240)
+                                        truncate_chars(&format!("[error] {param_summary}"), MAX_STEP_DETAIL_CHARS)
                                     }
                                     (None, true) => "[error]".to_string(),
                                 }

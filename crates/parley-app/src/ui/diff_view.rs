@@ -393,11 +393,12 @@ impl Workbench {
         let mut body = div()
             .flex()
             .flex_col()
+            // As wide as the longest line, so long lines can be scrolled to.
+            .flex_none()
             .min_w_full()
             .font_family(theme::p().FONT_MONO)
             .text_size(px(theme::p().TEXT_SM))
-            .line_height(px(20.))
-            .child(header);
+            .line_height(px(20.));
 
         if file.is_binary {
             body = body.child(
@@ -472,12 +473,27 @@ impl Workbench {
 
         let diff_pane = div()
             .id("diff-body")
+            .size_full()
+            .flex()
+            .items_start()
+            .overflow_scroll()
+            .when_some(scroll_handle.clone(), |d, h| d.track_scroll(&h))
+            .child(body);
+        let diff_pane = div()
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .overflow_scroll()
-            .when_some(scroll_handle, |d, h| d.track_scroll(&h))
-            .child(body);
+            .flex()
+            .flex_col()
+            .child(header.flex_none().font_family(theme::p().FONT_MONO).text_size(px(theme::p().TEXT_SM)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(diff_pane)
+                    .when_some(scroll_handle, |d, h| d.children(super::scrollbar::scrollbars("diff", &h))),
+            );
 
         div()
             .flex_1()

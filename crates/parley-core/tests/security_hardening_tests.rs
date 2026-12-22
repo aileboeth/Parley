@@ -17,7 +17,7 @@ use parley_core::runners::codex::{
     is_safe_codex_session_id, should_use_codex_shadow_home, CodexRunner,
 };
 use parley_core::runners::TurnRequest;
-use parley_core::safety::{is_sensitive_path, scan_direct_paths, stage_scan_and_commit};
+use parley_core::safety::{is_sensitive_path, scan_direct_paths, stage_scan_and_commit, SizeLimit};
 use parley_core::win_job::ProcessResult;
 use parley_core::ParleyError;
 
@@ -120,6 +120,36 @@ review_extra_allowed_cmds = ["rm -rf /"]
     assert!(warning_after.is_none());
     assert_eq!(loaded_after.test_cmd, "calc.exe");
     assert_eq!(loaded_after.max_deleted_files, 5_000);
+}
+
+/// A file that only raised limits was ignored without a word and offered no way to trust it.
+#[test]
+fn untrusted_limits_are_reported_and_readonly_paths_always_apply() {
+    let tmp = TempDir::new().unwrap();
+    let parley = ParleyConfig::new(tmp.path().join("parley-home"));
+    let dir = tmp.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = "[parley]\nmax_file_size_mb = 100.0\nactivity_processes = [\"OpticStudio.exe\"]\nreadonly_paths = [\"raw/\"]\n";
+    std::fs::write(dir.join(".parley.toml"), body).unwrap();
+
+    let (cfg, warning) = RepoConfig::load_for_run(&parley, &dir);
+    assert_eq!(cfg.max_file_size_mb, 5.0);
+    assert!(cfg.activity_processes.is_empty());
+    assert_eq!(cfg.readonly_paths, vec!["raw/".to_string()]);
+    assert!(warning.unwrap().contains("max_file_size_mb = 100.0"));
+    let status = repo_config_trust(&parley, &dir);
+    assert!(!status.has_commands);
+    assert_eq!(status.gated_settings.len(), 2, "{:?}", status.gated_settings);
+
+    trust_repo_config(&parley, &dir, Some(&status.fingerprint)).unwrap();
+    let (cfg, warning) = RepoConfig::load_for_run(&parley, &dir);
+    assert_eq!((cfg.max_file_size_mb, warning), (100.0, None));
+    let round_trip = RepoConfig::parse_and_validate_bytes(cfg.to_toml_string().as_bytes()).unwrap();
+    assert_eq!(round_trip, cfg);
+
+    // Read-only paths alone need no trust and raise no warning.
+    std::fs::write(dir.join(".parley.toml"), "[parley]\nreadonly_paths = [\"raw/\"]\n").unwrap();
+    assert!(RepoConfig::load_for_run(&parley, &dir).1.is_none());
 }
 
 #[test]
@@ -272,6 +302,7 @@ fn safety_blocks_agent_config_files_deletions_renames_and_large_text_secrets() {
         &[],
         &[".parley.toml".to_string(), ".claude/settings.json".to_string()],
         &repo_cfg,
+        SizeLimit::Block,
     );
     assert_eq!(blocks_del.len(), 2);
 
@@ -284,6 +315,7 @@ fn safety_blocks_agent_config_files_deletions_renames_and_large_text_secrets() {
         &["big_notes.txt".to_string()],
         &[],
         &repo_cfg,
+        SizeLimit::Block,
     );
     assert!(
         blocks_big.iter().any(|b| b.contains("aws_access_key")),
@@ -322,6 +354,7 @@ fn codex_effort_quoting_session_id_validation_and_shadow_home_check() {
         image_paths: Vec::new(),
         add_dirs: Vec::new(),
         extra_headless_read_dirs: Vec::new(),
+        activity: Default::default(),
         cancel: None,
         on_stdout_line: None,
     };

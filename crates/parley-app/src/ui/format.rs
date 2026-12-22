@@ -118,6 +118,40 @@ pub fn cache_ratio(input: i64, cache_read: i64) -> Option<u32> {
     Some(clamped)
 }
 
+/// The JSON string at the start of `rest`, also when the record was cut off inside it.
+fn json_string_prefix(rest: &str) -> Option<String> {
+    if let Some(Ok(v)) = serde_json::Deserializer::from_str(rest).into_iter::<String>().next() {
+        return Some(v);
+    }
+    // At most a `\uXXXX` escape is left incomplete at the cut.
+    let body = rest.trim_end_matches('…');
+    let ends = body.char_indices().map(|(i, _)| i).chain([body.len()]);
+    ends.rev()
+        .take(7)
+        .filter(|end| *end > 0)
+        .find_map(|end| serde_json::from_str::<String>(&format!("{}\"", &body[..end])).ok())
+        .map(|v| format!("{v}…"))
+}
+
+/// Everything recorded about a tool step, laid out for reading: a command with its real line
+/// breaks, other arguments as indented JSON.
+pub fn tool_full(detail: &str) -> String {
+    let d = detail.trim();
+    if let Some(at) = d.starts_with('{').then(|| d.find("\"command\":")).flatten() {
+        if let Some(cmd) = json_string_prefix(d[at + "\"command\":".len()..].trim_start()) {
+            return cmd;
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(d) {
+        Ok(serde_json::Value::Object(args)) => match args.values().next() {
+            // One plain argument needs no braces around it.
+            Some(serde_json::Value::String(only)) if args.len() == 1 => only.clone(),
+            _ => serde_json::to_string_pretty(&args).unwrap_or_else(|_| d.to_string()),
+        },
+        _ => d.to_string(),
+    }
+}
+
 /// One-line, length-capped text for list rows (the full text is shown elsewhere).
 /// The argument worth reading in a tool step. Vendors record the raw input (`{"file_path":"a.ts"}`),
 /// possibly cut off mid-way, so this scans instead of parsing the whole object.
@@ -133,11 +167,8 @@ pub fn tool_detail(detail: &str, max_chars: usize) -> String {
             if !rest.starts_with('"') {
                 continue;
             }
-            let mut values = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-            if let Some(Ok(v)) = values.next() {
-                if !v.trim().is_empty() {
-                    return one_line(&v, max_chars);
-                }
+            if let Some(v) = json_string_prefix(rest).filter(|v| !v.trim().is_empty()) {
+                return one_line(&v, max_chars);
             }
         }
     }
@@ -151,6 +182,15 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
         format!("{cut}…")
     } else {
         flat
+    }
+}
+
+/// "820 B", "12 KB", "3.4 MB".
+pub fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1_048_575 => format!("{} KB", bytes.div_ceil(1024)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
     }
 }
 
@@ -199,7 +239,12 @@ mod tests {
         assert_eq!(tool_detail(r#"{"description":"List","command":"rg \"x\" src"}"#, 80), "rg \"x\" src");
         // Cut off after the useful part, or in the middle of it.
         assert_eq!(tool_detail(r#"{"path": "D:\\a\\b.rs", "content": "fn ma"#, 80), "D:\\a\\b.rs");
-        assert_eq!(tool_detail(r#"{"file_path":"src/lo"#, 80), r#"{"file_path":"src/lo"#);
+        assert_eq!(tool_detail(r#"{"file_path":"src/lo"#, 80), "src/lo…");
+        assert_eq!(tool_detail(r#"{"command":"cd x && echo \"a\" \u4f…"#, 80), "cd x && echo \"a\" …");
+        assert_eq!(tool_full(r#"{"command":"cd x\npython -","timeout":5}"#), "cd x\npython -");
+        assert_eq!(tool_full(r#"{"path":"a"}"#), "a");
+        assert_eq!(tool_full(r#"{"path":"a","limit":5}"#).lines().count(), 4);
+        assert_eq!(tool_full("exit code 1"), "exit code 1");
         assert_eq!(tool_detail("exit code 1", 80), "exit code 1");
     }
 }

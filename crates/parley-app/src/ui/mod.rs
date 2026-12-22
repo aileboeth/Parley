@@ -4,6 +4,7 @@
 //! message; diffs and files open in a panel docked beside the chat, everything else is one
 //! Ctrl+K away.
 
+mod agents;
 pub mod assets;
 mod cards;
 mod chat;
@@ -25,6 +26,8 @@ mod quota;
 mod rail;
 mod room_drawer;
 mod room_modal;
+mod scrollbar;
+mod tasks;
 pub mod selectable_text;
 mod settings;
 mod terminal;
@@ -52,7 +55,7 @@ use gpui::{
 use parley_core::{
     config::ClaudeExecutionMode, AutoRelayCapPauseState, DeleteMessageScope,
     DeleteRoomMessageRequest, DoctorReport, JobFilter, JobRecord, JobStatus, ListSkillsRequest,
-    MergePreview, ModelCatalogSnapshot, ParleyEngine, ParleyEvent, ReadRoomFileRequest, RepoDetail,
+    MergePreview, ModelCatalogSnapshot, ParleyEngine, ParleyEvent, RepoDetail,
     RoomCollabMode, RoomDetail, RoomFilePreview, RoomImageAttachment, RoomMemberRecord, RoomMessageRecord,
     RoomMessageStatus, RoomRecord, RoomSearchHit, RoomSearchRequest, RoomSender, RoomStepRecord,
     RoomWorkspaceHealth, SendRoomMessageRequest, SkillCatalogSnapshot, SkillOrigin, SkillScope,
@@ -357,7 +360,8 @@ impl ChatMsg {
         }
         let raw = self.visible();
         let (clean_md, ext) = if self.rec.sender.as_vendor().is_some() || self.is_arbiter_decision() {
-            choices::extract_choices_from_markdown(raw, self.is_flowing())
+            let raw = tasks::strip_task_requests(raw, self.is_flowing());
+            choices::extract_choices_from_markdown(&raw, self.is_flowing())
         } else {
             (raw.to_string(), None)
         };
@@ -482,9 +486,9 @@ impl Workbench {
     fn track_moves(&mut self, window: &Window) {
         let now = Layout {
             room: self.current_room_id().map(str::to_string),
-            panel: match (&self.drawer, &self.file_drawer) {
-                (Some(d), _) => Some(d.msg_id),
-                (None, Some(_)) => Some(-1),
+            panel: match (&self.drawer, &self.file_drawer, &self.agent_panel) {
+                (Some(d), ..) => Some(d.msg_id),
+                (_, Some(_), _) | (_, _, Some(_)) => Some(-1),
                 _ => None,
             },
             info: self.room_drawer_open,
@@ -949,6 +953,10 @@ pub struct FilePreviewDrawer {
     pub room_id: String,
     pub spec: String,
     pub preview: Load<RoomFilePreview>,
+    /// Markdown file, formatted.
+    pub blocks: Vec<Block>,
+    /// Show a Markdown file as it is written.
+    pub source: bool,
     pub scroll: ScrollHandle,
 }
 
@@ -1099,6 +1107,14 @@ pub struct Workbench {
 
     // message & card state
     pub(crate) expanded_steps: HashSet<i64>,
+    /// Replies whose whole subagent list is shown.
+    pub(crate) whole_agent_lists: HashSet<i64>,
+    /// Subagent in the side panel. A file opened from it lies on top; closing that returns here.
+    pub(crate) agent_panel: Option<agents::AgentPanel>,
+    /// Background-task cards showing their log.
+    pub(crate) open_task_logs: HashSet<i64>,
+    /// Steps (by record id) opened to their full text.
+    pub(crate) open_step_texts: HashSet<i64>,
     pub(crate) expanded_tests: HashSet<i64>,
     pub(crate) expanded_forks: HashSet<i64>,
     pub(crate) expanded_user_msgs: HashSet<i64>,
@@ -1352,6 +1368,10 @@ impl Workbench {
             abort_op_confirm: false,
             health_req_seq: 0,
             expanded_steps: HashSet::new(),
+            open_step_texts: HashSet::new(),
+            open_task_logs: HashSet::new(),
+            whole_agent_lists: HashSet::new(),
+            agent_panel: None,
             expanded_tests: HashSet::new(),
             expanded_forks: HashSet::new(),
             expanded_user_msgs: HashSet::new(),
@@ -1455,6 +1475,7 @@ impl Workbench {
                 let alive = this.update(cx, |wb, cx| {
                     if !wb.active.is_empty()
                         || !wb.active_jobs.is_empty()
+                        || !Self::engine(cx).running_room_tasks().is_empty()
                         || wb.room.as_ref().is_some_and(|rv| !rv.active_runs.is_empty())
                     {
                         cx.notify();
@@ -1696,11 +1717,16 @@ impl Workbench {
         }));
     }
 
+    /// A diff, file or subagent is docked beside the chat.
+    pub(crate) fn side_panel_open(&self) -> bool {
+        self.drawer.is_some() || self.file_drawer.is_some() || self.agent_panel.is_some()
+    }
+
     pub(crate) fn notice_in_timeline(&self) -> bool {
         notice_renders_in_timeline(
             self.room.is_some(),
             self.modal.is_some() || self.image_preview.is_some(),
-            self.panel_full && (self.drawer.is_some() || self.file_drawer.is_some()),
+            self.panel_full && self.side_panel_open(),
         )
     }
 
@@ -2417,6 +2443,7 @@ impl Workbench {
         self.room = None;
         self.drawer = None;
         self.file_drawer = None;
+        self.agent_panel = None;
         self.clear_transient_popovers();
         self.previews.clear();
         self.confirm = None;
@@ -2425,6 +2452,7 @@ impl Workbench {
         self.room_drawer_confirm_action = None;
         self.esc_stop_armed = None;
         self.expanded_steps.clear();
+        self.open_step_texts.clear();
         self.expanded_tests.clear();
         self.expanded_forks.clear();
         self.expanded_user_msgs.clear();
@@ -2489,11 +2517,13 @@ impl Workbench {
             self.copy_timer_task = None;
             self.drawer = None;
             self.file_drawer = None;
+            self.agent_panel = None;
             self.clear_transient_popovers();
             self.previews.clear();
             self.confirm = None;
             self.conflict_revert_files.clear();
             self.expanded_steps.clear();
+            self.open_step_texts.clear();
             self.expanded_tests.clear();
             self.expanded_forks.clear();
             self.expanded_user_msgs.clear();
@@ -2954,6 +2984,9 @@ impl Workbench {
             "room.message.step" => {
                 let (Some(id), true) = (msg_id, here) else { return };
                 let Some(step) = p.get("step").cloned().and_then(|s| serde_json::from_value::<RoomStepRecord>(s).ok()) else { return };
+                if self.agent_panel.as_ref().is_some_and(|a| a.step_id == step.id) {
+                    self.reload_agent_panel(cx);
+                }
                 if let Some(rv) = self.room.as_mut() {
                     if let Some(aix) = rv.active_index_of(id) {
                         let m = &mut rv.active_runs[aix];
@@ -5290,17 +5323,13 @@ impl Workbench {
             room_id: room_id.clone(),
             spec: spec.clone(),
             preview: Load::Loading,
+            blocks: Vec::new(),
+            source: false,
             scroll,
         });
-        let req = ReadRoomFileRequest {
-            room_id,
-            rel_path: spec,
-            start_line: None,
-            end_line: None,
-        };
         self.run_blocking(
             cx,
-            move |eng| eng.read_room_file(req),
+            move |eng| eng.open_room_file(&room_id, &spec),
             move |wb, res, _| {
                 if wb.file_req_seq != seq {
                     return;
@@ -5318,6 +5347,9 @@ impl Workbench {
                                 let target_y = (rel_line.saturating_sub(6) as f32) * 20.0;
                                 fd.scroll.set_offset(point(px(0.), px(-target_y)));
                             }
+                            if preview.kind == parley_core::rooms::files::KIND_MARKDOWN {
+                                fd.blocks = markdown::parse(&preview.content);
+                            }
                             fd.preview = Load::Ready(preview);
                         }
                         Err(e) => fd.preview = Load::Failed(e),
@@ -5326,6 +5358,29 @@ impl Workbench {
             },
         );
         cx.notify();
+    }
+
+    pub(crate) fn open_file_externally(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = std::path::Path::new(path);
+        if crate::desktop::runs_when_opened(path) {
+            self.notify_user(
+                Tone::Warn,
+                self.lang.t(
+                    "打开这种文件会直接运行它。确认没问题的话，请到文件夹里自己打开。",
+                    "Opening this kind of file runs it. If you are sure, open it from its folder.",
+                ),
+            );
+        } else if let Err(e) = crate::desktop::open_file_default(path) {
+            self.notify_user(Tone::Danger, e);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reveal_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Err(e) = crate::desktop::reveal_in_explorer(std::path::Path::new(path)) {
+            self.notify_user(Tone::Danger, e);
+            cx.notify();
+        }
     }
 
     pub(crate) fn open_diff(&mut self, msg_id: i64, cx: &mut Context<Self>) {
@@ -5339,6 +5394,7 @@ impl Workbench {
     fn open_diff_inner(&mut self, msg_id: i64, target_file: Option<String>, cx: &mut Context<Self>) {
         let Some(room_id) = self.current_room_id().map(str::to_string) else { return };
         self.file_drawer = None;
+        self.agent_panel = None;
         self.clear_transient_popovers();
         let same = self.drawer.take().filter(|d| d.msg_id == msg_id);
         let (keep_file, keep_diff, keep_scroll) = match same {
@@ -5563,7 +5619,7 @@ impl Workbench {
             self.mention_dismissed_pos = self.mention.as_ref().map(|m| m.start);
             self.close_mention(cx);
             true
-        } else if self.file_drawer.take().is_some() {
+        } else if self.file_drawer.take().is_some() || self.agent_panel.take().is_some() {
             true
         } else if self.drawer.take().is_some() {
             true

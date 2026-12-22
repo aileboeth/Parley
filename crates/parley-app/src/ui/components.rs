@@ -16,11 +16,16 @@ thread_local! {
     static OWN_SCROLLS: RefCell<HashMap<(&'static str, i64), ScrollHandle>> = RefCell::default();
 }
 
+/// Position of a box made with [`OwnWheel::own_wheel`].
+pub fn own_scroll(name: &'static str, id: i64) -> ScrollHandle {
+    OWN_SCROLLS.with(|m| m.borrow_mut().entry((name, id)).or_default().clone())
+}
+
 /// A scrolling box inside something that scrolls too. GPUI hands the wheel to both; this one keeps
 /// it until it reaches its end, then lets the outer one go on.
 pub trait OwnWheel: StatefulInteractiveElement + Sized {
     fn own_wheel(self, name: &'static str, id: i64) -> Self {
-        let scroll = OWN_SCROLLS.with(|m| m.borrow_mut().entry((name, id)).or_default().clone());
+        let scroll = own_scroll(name, id);
         self.track_scroll(&scroll).on_scroll(move |e, window, cx| {
             // Runs after the box itself has moved.
             let dy = f32::from(e.delta.pixel_delta(window.line_height()).y);

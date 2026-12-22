@@ -17,13 +17,15 @@ use crate::runners::{
     resolve_turn_timeouts, CompactContext, CompactResult, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
 };
 use crate::win_job::{
-    run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
+    run_process_in_job, run_process_in_job_watched, ProcessCommand, ProcessResult,
     RunProcessOptions,
 };
 
 /// Historical inline prompt threshold (kept exported for compatibility; stream-json stdin
 /// eliminates command-line length spills during normal headless runs).
 pub const MAX_INLINE_PROMPT_CHARS: usize = 16_000;
+/// `--print-timeout` when the user set no total cap (24 hours).
+pub const AGY_UNLIMITED_PRINT_TIMEOUT_SEC: u64 = 86_400;
 
 pub fn find_agy_binary() -> Option<String> {
     if let Ok(p) = which::which("agy") {
@@ -553,10 +555,10 @@ impl AgyRunner {
         let timeouts = resolve_turn_timeouts(&cfg, req);
         if timeouts.hard_timeout_sec > 0.0 {
             (timeouts.hard_timeout_sec.ceil() as u64).max(30)
-        } else if cfg.idle_timeout_sec > 0 {
-            cfg.idle_timeout_sec.saturating_mul(10).clamp(3_600, 14_400)
         } else {
-            14_400
+            // "Unlimited" in Settings has to mean it: Parley's own idle timeout stops a hung run.
+            // Not `0` (wait forever), which older `agy` builds may read as "no time at all".
+            AGY_UNLIMITED_PRINT_TIMEOUT_SEC
         }
     }
 
@@ -1204,7 +1206,7 @@ impl VendorRunner for AgyRunner {
                 }
             });
 
-        let proc_res = run_process_in_job_with_idle(
+        let proc_res = run_process_in_job_watched(
             RunProcessOptions {
                 cmd: ProcessCommand::Argv(argv),
                 cwd: &req.cwd,
@@ -1216,6 +1218,7 @@ impl VendorRunner for AgyRunner {
                 on_stdout_line: Some(wrapped_cb),
             },
             timeouts.idle_timeout_sec,
+            &req.activity,
         )?;
 
         let (mut result, observed_conv_id, parsed_child_ids) =

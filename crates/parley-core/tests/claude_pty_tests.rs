@@ -1170,6 +1170,7 @@ fn make_turn_req(cwd: &Path, log_path: PathBuf, session_id: &str, prompt: &str) 
         image_paths: Vec::new(),
         add_dirs: Vec::new(),
         extra_headless_read_dirs: Vec::new(),
+        activity: Default::default(),
         cancel: None,
         on_stdout_line: None,
     }

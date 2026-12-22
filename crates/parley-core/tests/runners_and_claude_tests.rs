@@ -244,6 +244,7 @@ fn agy_and_claude_argv_guards() {
             image_paths: Vec::new(),
             add_dirs: Vec::new(),
             extra_headless_read_dirs: Vec::new(),
+            activity: Default::default(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -387,6 +388,7 @@ fn sample_turn_request(vendor: Vendor, tmp: &Path) -> TurnRequest {
         image_paths: Vec::new(),
         add_dirs: Vec::new(),
         extra_headless_read_dirs: Vec::new(),
+        activity: Default::default(),
         cancel: None,
         on_stdout_line: None,
     }
@@ -1972,14 +1974,14 @@ fn timeout_config_persistence_agy_ceiling_runner_messages_and_p04_models() {
     let agy_runner = AgyRunner::new(cfg_unlimited.clone());
     let argv_unlim = agy_runner.build_stream_argv_for_binary("agy.exe".to_string(), &req0, None);
     let pt_idx = argv_unlim.iter().position(|a| a == "--print-timeout").unwrap();
-    assert_eq!(argv_unlim[pt_idx + 1], "3600s");
+    assert_eq!(argv_unlim[pt_idx + 1], "86400s", "no total cap must not turn into one hour");
 
     let mut cfg_600 = cfg_unlimited.clone();
     cfg_600.idle_timeout_sec = 600;
     let agy_600 = AgyRunner::new(cfg_600);
     let argv_600 = agy_600.build_stream_argv_for_binary("agy.exe".to_string(), &req0, None);
     let pt_idx2 = argv_600.iter().position(|a| a == "--print-timeout").unwrap();
-    assert_eq!(argv_600[pt_idx2 + 1], "6000s");
+    assert_eq!(argv_600[pt_idx2 + 1], "86400s");
 
     // 3. Runners distinguish idle timeout vs total timeout in error message & timed_out_idle.
     let idle_proc = ProcessResult {
@@ -2723,10 +2725,10 @@ fn agy_subagent_step_detail_error_message_and_child_id_discovery() {
     assert!(
         chunks.iter().any(|c| matches!(
             c,
-            RoomStreamChunk::Step { kind, label, detail }
-                if kind == "tool"
-                    && label == "invoke_subagent"
-                    && detail == "auditor (generalPurpose): Audit all P1 runner bugs in parley-core"
+            RoomStreamChunk::Subagent { update, .. }
+                if update.name == "auditor"
+                    && update.agent_type == "generalPurpose"
+                    && update.prompt == "Audit all P1 runner bugs in parley-core"
         )),
         "expected rich subagent detail, got: {chunks:?}"
     );

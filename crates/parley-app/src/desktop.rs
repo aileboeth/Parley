@@ -236,6 +236,54 @@ pub fn read_clipboard_raster_fallback_bytes() -> Option<Vec<u8>> {
     }
 }
 
+/// Whether opening the file would run it, by what Windows itself considers dangerous plus script
+/// types that interpreters register.
+pub fn runs_when_opened(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    const SCRIPTS: &[&str] = &[
+        "exe", "com", "scr", "pif", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+        "hta", "msi", "msp", "mst", "lnk", "url", "reg", "cpl", "jar", "py", "pyw", "pyz", "rb", "pl", "sh",
+        "bash", "chm", "inf", "scf", "appref-ms", "application", "docm", "xlsm", "pptm", "xll", "ahk",
+    ];
+    if SCRIPTS.contains(&ext.as_str()) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = format!(".{ext}").encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            windows::Win32::UI::Shell::AssocIsDangerous(windows::core::PCWSTR(wide.as_ptr())).as_bool()
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Open the file's folder with the file selected (a folder opens itself).
+pub fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    if path.is_dir() {
+        return open_folder_in_explorer(path);
+    }
+    if !path.is_file() {
+        return Err(format!("File does not exist: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer reads its command line itself; a file name cannot contain a quote.
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", strip_verbatim_prefix_for_shell(path)))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    Err("Opening folders is only supported on Windows".to_string())
+}
+
 /// Open a local folder in the native file manager (Windows Explorer).
 pub fn open_folder_in_explorer(path: &std::path::Path) -> Result<(), String> {
     if !path.is_dir() {

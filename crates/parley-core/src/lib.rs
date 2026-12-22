@@ -4,6 +4,7 @@
 //! Win32 Job Object process trees, official Claude/Codex/Antigravity CLI runners,
 //! `agy usage` quota telemetry, structured unified diffs, and ConPTY pseudo-terminals.
 
+pub mod acceptance;
 pub mod arbiter;
 pub mod claude_sync;
 pub mod codex_sync;

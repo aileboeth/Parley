@@ -60,9 +60,11 @@ use crate::rooms::models::{
     SendRoomMessageResult, UpdateRoomMemberRequest, UpdateRoomRequest,
 };
 use crate::rooms::prompt::{
-    blank_markdown_non_prose, build_room_turn_prompt_v2, contains_choice_block,
+    blank_markdown_non_prose, build_room_turn_prompt_v2, contains_choice_block, ends_relay,
     resolve_auto_chat_targets, resolve_user_targets, RoomStateFingerprint, RoomTurnPromptV2Input,
 };
+use crate::rooms::subagents::{subagent_dir, SubagentBoard};
+use crate::rooms::tasks::{remove_task_dir, TaskOrigin};
 use crate::rooms::storage::{
     clear_ro_overlay_marker, recover_marked_ro_overlay_worktree, write_ro_overlay_marker,
     NewRoomMessage, NewRoomRecord, RoomMemberUpdateFields, RoomMessageFinish, RoomUpdateFields,
@@ -70,11 +72,13 @@ use crate::rooms::storage::{
 use crate::runners::claude::cleanup_parley_room_workspace_claude_artifacts;
 use crate::runners::{CompactContext, QuotaObservation, SessionErrorKind, TurnRequest, TurnResult};
 use crate::safety::{
-    is_protected_config_path, is_sensitive_path, scan_direct_paths, scan_secret_line,
-    stage_scan_and_commit, SafetyVerdict,
+    is_protected_config_path, is_readonly_path, is_sensitive_path, readonly_undone_warning,
+    scan_direct_paths, scan_secret_line, stage_scan_and_commit, SafetyVerdict, SizeLimit,
 };
 use crate::storage::utc_now_iso;
-use crate::win_job::{run_process_in_job, ProcessCommand, RunProcessOptions};
+use crate::win_job::{
+    run_process_in_job, ActivityWatch, ProcessCommand, ProcessResult, RunProcessOptions,
+};
 
 /// Claude sessions at least this large are compacted while idle, and rolled over instead of being
 /// resumed once their prompt cache has expired.
@@ -762,7 +766,7 @@ impl RoomControl {
             .is_some_and(|(_, flag, _)| flag.load(Ordering::SeqCst))
     }
 
-    fn get_or_register_cancel(&self, msg_id: i64, vendor: Vendor) -> Arc<AtomicBool> {
+    pub(crate) fn get_or_register_cancel(&self, msg_id: i64, vendor: Vendor) -> Arc<AtomicBool> {
         let mut flags = self.active_cancels.lock().expect("active_cancels lock");
         if let Some((_, existing, _)) = flags.get(&msg_id) {
             return existing.clone();
@@ -783,7 +787,7 @@ impl RoomControl {
             .remove(&msg_id);
     }
 
-    fn push_task(&self, handle: JoinHandle<()>) {
+    pub(crate) fn push_task(&self, handle: JoinHandle<()>) {
         let mut tasks = self.tasks.lock().expect("room tasks lock");
         tasks.retain(|h| !h.is_finished());
         tasks.push(handle);
@@ -889,7 +893,7 @@ fn slice_after_context_clear(
         .collect()
 }
 
-fn is_sensitive_preview_path(rel_posix: &str) -> bool {
+pub(crate) fn is_sensitive_preview_path(rel_posix: &str) -> bool {
     let lower = rel_posix.to_ascii_lowercase();
     for seg in lower.split('/') {
         if matches!(seg, ".git" | ".ssh" | ".aws" | ".gnupg") {
@@ -928,6 +932,21 @@ fn is_sensitive_preview_path(rel_posix: &str) -> bool {
         file_name.rsplit('.').next(),
         Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx") if file_name.contains('.')
     )
+}
+
+/// Follows a turn's subagents; closes their list when the turn ends, however it ends.
+struct SubagentWatch {
+    poll: JoinHandle<()>,
+    board: Arc<Mutex<SubagentBoard>>,
+}
+
+impl Drop for SubagentWatch {
+    fn drop(&mut self) {
+        self.poll.abort();
+        if let Ok(mut board) = self.board.lock() {
+            board.finish();
+        }
+    }
 }
 
 struct DeletingFlagGuard {
@@ -1335,15 +1354,15 @@ fn strip_colon_line_suffix(
     (path, None, None, None)
 }
 
-struct ParsedRoomFileSpec {
-    cleaned_path: String,
-    is_absolute: bool,
-    parsed_start: Option<usize>,
+pub(crate) struct ParsedRoomFileSpec {
+    pub(crate) cleaned_path: String,
+    pub(crate) is_absolute: bool,
+    pub(crate) parsed_start: Option<usize>,
     parsed_end: Option<usize>,
-    focus_line: Option<usize>,
+    pub(crate) focus_line: Option<usize>,
 }
 
-fn parse_room_file_spec(raw: &str) -> Result<ParsedRoomFileSpec> {
+pub(crate) fn parse_room_file_spec(raw: &str) -> Result<ParsedRoomFileSpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(ParleyError::InvalidInput("File path cannot be empty".to_string()));
@@ -1650,6 +1669,7 @@ fn read_jailed_file_blocking(
         size_bytes,
         content,
         focus_line: spec.focus_line,
+        kind: crate::rooms::files::KIND_TEXT.to_string(),
     })
 }
 
@@ -2221,10 +2241,12 @@ fn plain_folder_skip_dir(name: &str) -> bool {
     )
 }
 
+const PLAIN_FOLDER_MAX_FILES: usize = 10_000;
+
 /// Content fingerprint of files inside a plain (non-Git) workspace folder, skipping heavy build
 /// artifact directories and symlinks. Capped so gigantic directories never stall turn start/end.
 fn plain_folder_fingerprint(root: &Path) -> BTreeMap<String, String> {
-    const MAX_FILES: usize = 10_000;
+    const MAX_FILES: usize = PLAIN_FOLDER_MAX_FILES;
     let mut out = BTreeMap::new();
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         if out.len() >= MAX_FILES {
@@ -2272,42 +2294,95 @@ fn plain_folder_fingerprint(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// Snapshot a plain (non-Git) folder before a turn: returns `(baseline_hashes, pre_backups, warnings)`.
-/// Backs up files <= 10 MiB up to a bounded budget (500 files / 50 MiB total) so diffs and
-/// conflict-guarded one-click revert work without requiring Git.
+/// Snapshot a plain (non-Git) folder before a turn: baseline hashes plus copies of the files, so
+/// diffs and the conflict-guarded one-click revert work without Git. Copies stay within the
+/// repository config's `backup_max_file_mb` / `backup_max_total_mb`: read-only paths first (they
+/// are put back automatically), then small files, so a tight budget still covers most files.
 fn snapshot_plain_folder_pre(
     root: &Path,
     snap_dir: &Path,
-) -> Result<(BTreeMap<String, String>, HashMap<String, String>, Vec<String>)> {
-    const MAX_SINGLE_FILE: u64 = 10 * 1024 * 1024;
-    const MAX_BACKUP_FILES: usize = 500;
-    const MAX_BACKUP_TOTAL: u64 = 50 * 1024 * 1024;
+    repo_cfg: &RepoConfig,
+) -> Result<DirectPreTurn> {
+    const MAX_BACKUP_FILES: usize = 5_000;
+    const MIB: u64 = 1024 * 1024;
+    let max_file = repo_cfg.backup_max_file_mb.saturating_mul(MIB);
+    let max_total = repo_cfg.backup_max_total_mb.saturating_mul(MIB);
 
     let fp = plain_folder_fingerprint(root);
+    let mut candidates: Vec<(bool, u64, &String)> = fp
+        .keys()
+        .filter_map(|rel| {
+            let meta = std::fs::metadata(root.join(rel)).ok()?;
+            meta.is_file().then(|| {
+                let editable = !is_readonly_path(rel, &repo_cfg.readonly_paths);
+                (editable, meta.len(), rel)
+            })
+        })
+        .collect();
+    candidates.sort();
+
+    let mut backups = HashMap::new();
+    let mut without_backup: Vec<(String, u64)> = Vec::new();
+    let mut total = 0u64;
+    let pre_dir = snap_dir.join("pre");
+    if !candidates.is_empty() {
+        std::fs::create_dir_all(&pre_dir)?;
+    }
+    for (_, len, rel) in candidates {
+        let fits = len <= max_file
+            && backups.len() < MAX_BACKUP_FILES
+            && total.saturating_add(len) <= max_total;
+        let dst = pre_dir.join(rel);
+        if let Some(parent) = dst.parent().filter(|_| fits) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if fits && std::fs::copy(root.join(rel), &dst).is_ok() {
+            total += len;
+            backups.insert(rel.clone(), dst.to_string_lossy().to_string());
+        } else {
+            without_backup.push((rel.clone(), len));
+        }
+    }
+    without_backup.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(DirectPreTurn {
+        plain_baseline: Some(fp),
+        backups,
+        without_backup,
+        snap_dir: snap_dir.to_path_buf(),
+        ..Default::default()
+    })
+}
+
+/// Snapshot a Git working tree that is edited in place: dirty files, refs, HEAD and branch.
+fn snapshot_direct_repo_pre(
+    rp: &Path,
+    snap_dir: &Path,
+    repo_cfg: &RepoConfig,
+) -> Result<DirectPreTurn> {
+    let max_file = repo_cfg.backup_max_file_mb.saturating_mul(1024 * 1024);
+    let head = resolve_commit(rp, "HEAD");
+    let refs = capture_ref_snapshot(rp);
+    let branch = get_symbolic_branch(rp);
+    let fp = worktree_fingerprint(rp);
+    let tracked = list_git_tracked_set(rp);
     let mut backups = HashMap::new();
     let mut warnings = Vec::new();
-    let mut total_backed_bytes = 0u64;
-    let mut skipped_for_budget = 0usize;
-
     if !fp.is_empty() {
         let pre_dir = snap_dir.join("pre");
         std::fs::create_dir_all(&pre_dir)?;
         for rel in fp.keys() {
-            let src = root.join(rel);
+            let src = rp.join(rel);
             let Ok(meta) = std::fs::metadata(&src) else {
                 continue;
             };
             if !meta.is_file() {
                 continue;
             }
-            let len = meta.len();
-            if len > MAX_SINGLE_FILE {
-                continue;
-            }
-            if backups.len() >= MAX_BACKUP_FILES
-                || total_backed_bytes.saturating_add(len) > MAX_BACKUP_TOTAL
-            {
-                skipped_for_budget += 1;
+            if meta.len() > max_file {
+                warnings.push(format!(
+                    "{rel} 有没提交的改动，又超过 {} MB，没有改前备份，撤回时不会恢复它。",
+                    repo_cfg.backup_max_file_mb
+                ));
                 continue;
             }
             let dst = pre_dir.join(rel);
@@ -2315,19 +2390,298 @@ fn snapshot_plain_folder_pre(
                 let _ = std::fs::create_dir_all(parent);
             }
             if std::fs::copy(&src, &dst).is_ok() {
-                total_backed_bytes = total_backed_bytes.saturating_add(len);
                 backups.insert(rel.clone(), dst.to_string_lossy().to_string());
             }
         }
     }
-    if skipped_for_budget > 0 {
-        warnings.push(format!(
-            "工作目录文件较多，有 {skipped_for_budget} 个文件跳过改前备份（改动仍会列出，但部分大目录文件可能无法一键撤回）。"
-        ));
-    }
-    Ok((fp, backups, warnings))
+    Ok(DirectPreTurn {
+        baseline: Some(fp),
+        tracked,
+        backups,
+        head,
+        branch,
+        refs,
+        warnings,
+        snap_dir: snap_dir.to_path_buf(),
+        ..Default::default()
+    })
 }
 
+/// State of a folder edited in place, taken before the turn (or before a whole parallel batch).
+#[derive(Default)]
+struct DirectPreTurn {
+    /// Every file of a plain folder.
+    plain_baseline: Option<BTreeMap<String, String>>,
+    /// Dirty files of a Git working tree.
+    baseline: Option<BTreeMap<String, String>>,
+    tracked: BTreeSet<String>,
+    backups: HashMap<String, String>,
+    /// Plain folder: files over the backup limits, biggest first.
+    without_backup: Vec<(String, u64)>,
+    head: Option<String>,
+    branch: Option<String>,
+    refs: DirectRefSnapshot,
+    warnings: Vec<String>,
+    snap_dir: PathBuf,
+    /// How many members' turns this snapshot covers (more than one: a parallel batch).
+    members: usize,
+}
+
+struct ParallelEditSession {
+    active: usize,
+    pre: DirectPreTurn,
+}
+
+fn parallel_edit_sessions() -> &'static Mutex<HashMap<String, ParallelEditSession>> {
+    static SESSIONS: std::sync::OnceLock<Mutex<HashMap<String, ParallelEditSession>>> =
+        std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One member's part in a parallel batch that edits the same folder. The first member in takes
+/// the snapshot, the last one out gets it back and accounts for everything the batch changed.
+struct ParallelEditTicket {
+    key: String,
+    left: bool,
+}
+
+impl ParallelEditTicket {
+    /// Join a session that is already running.
+    fn join(key: &str) -> Option<Self> {
+        let mut sessions = parallel_edit_sessions().lock().expect("parallel edit lock");
+        sessions.get_mut(key).map(|s| {
+            s.active += 1;
+            s.pre.members += 1;
+            Self {
+                key: key.to_string(),
+                left: false,
+            }
+        })
+    }
+
+    /// Start a session. Callers serialize `join` + `open` per folder.
+    fn open(key: &str, mut pre: DirectPreTurn) -> Self {
+        pre.members = 1;
+        parallel_edit_sessions()
+            .lock()
+            .expect("parallel edit lock")
+            .insert(key.to_string(), ParallelEditSession { active: 1, pre });
+        Self {
+            key: key.to_string(),
+            left: false,
+        }
+    }
+
+    /// `Some` for the last member out.
+    fn leave(&mut self) -> Option<DirectPreTurn> {
+        if std::mem::replace(&mut self.left, true) {
+            return None;
+        }
+        let mut sessions = parallel_edit_sessions().lock().expect("parallel edit lock");
+        let session = sessions.get_mut(&self.key)?;
+        session.active = session.active.saturating_sub(1);
+        if session.active > 0 {
+            return None;
+        }
+        sessions.remove(&self.key).map(|s| s.pre)
+    }
+}
+
+/// Whether `dir` holds the snapshot of a parallel batch that is still running (not garbage).
+pub(crate) fn is_live_batch_snapshot(dir: &Path) -> bool {
+    parallel_edit_sessions()
+        .lock()
+        .expect("parallel edit lock")
+        .values()
+        .any(|s| s.pre.snap_dir == dir)
+}
+
+/// Move a batch's snapshot under the message that carries its card, so deleting or cleaning up
+/// another member's message cannot take the backups away.
+fn adopt_batch_snapshot(pre: &mut DirectPreTurn, own_dir: &Path) {
+    if pre.snap_dir == own_dir || !pre.snap_dir.is_dir() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(own_dir);
+    if std::fs::rename(&pre.snap_dir, own_dir).is_err() {
+        return;
+    }
+    for path in pre.backups.values_mut() {
+        if let Ok(rest) = Path::new(path.as_str()).strip_prefix(&pre.snap_dir) {
+            *path = own_dir.join(rest).to_string_lossy().to_string();
+        }
+    }
+    pre.snap_dir = own_dir.to_path_buf();
+}
+
+impl Drop for ParallelEditTicket {
+    fn drop(&mut self) {
+        if let Some(pre) = self.leave() {
+            let _ = std::fs::remove_dir_all(&pre.snap_dir);
+        }
+    }
+}
+
+/// A fingerprint stops at [`PLAIN_FOLDER_MAX_FILES`], so in a bigger folder one deleted file lets
+/// an older file slide into view. Without this it would count as created by the turn, and a
+/// revert would delete it.
+fn reconcile_capped_fingerprint(
+    root: &Path,
+    baseline: &BTreeMap<String, String>,
+    after: &mut BTreeMap<String, String>,
+    turn_started: std::time::SystemTime,
+    cap: usize,
+) {
+    if baseline.len() < cap && after.len() < cap {
+        return;
+    }
+    after.retain(|rel, _| {
+        baseline.contains_key(rel)
+            || std::fs::metadata(root.join(rel))
+                .and_then(|m| m.created())
+                .is_ok_and(|t| t >= turn_started)
+    });
+    for rel in baseline.keys() {
+        if !after.contains_key(rel) {
+            if let Some(hash) = disk_file_hash_or_missing(&root.join(rel)) {
+                if hash != "<missing>" {
+                    after.insert(rel.clone(), hash);
+                }
+            }
+        }
+    }
+}
+
+/// Undo what a write turn did under `readonly_paths` in a folder edited in place, and make
+/// `after` look as if it never happened. The changed versions are copied to `copies_dir` first:
+/// the folder is shared with the user, so the edit may have been theirs. Returns the paths put back.
+#[allow(clippy::too_many_arguments)]
+fn undo_direct_readonly_changes(
+    root: &Path,
+    after: &mut BTreeMap<String, String>,
+    baseline: &BTreeMap<String, String>,
+    tracked: &BTreeSet<String>,
+    backups: &HashMap<String, String>,
+    committed: &[String],
+    readonly_paths: &[String],
+    copies_dir: &Path,
+) -> Vec<String> {
+    if readonly_paths.is_empty() {
+        return Vec::new();
+    }
+    let changed: Vec<String> = after
+        .iter()
+        .filter(|(rel, hash)| baseline.get(*rel) != Some(*hash))
+        .map(|(rel, _)| rel)
+        .chain(baseline.keys().filter(|rel| !after.contains_key(*rel)))
+        .filter(|rel| is_readonly_path(rel, readonly_paths) && !committed.contains(rel))
+        .cloned()
+        .collect();
+    let mut undone = Vec::new();
+    for entry in build_direct_revert_entries(root, &changed, baseline, tracked, backups) {
+        let rel = entry.rel.clone();
+        let current = root.join(&rel);
+        if current.is_file() {
+            let copy = copies_dir.join(&rel);
+            let saved = copy
+                .parent()
+                .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
+                && std::fs::copy(&current, &copy).is_ok();
+            if !saved {
+                continue;
+            }
+        }
+        let (restored, deleted, _) = apply_direct_revert_manifest(&DirectRevertManifest {
+            repo_path: root.to_string_lossy().to_string(),
+            entries: vec![entry],
+            ..Default::default()
+        });
+        if restored.is_empty() && deleted.is_empty() {
+            continue;
+        }
+        match baseline.get(&rel) {
+            Some(hash) => after.insert(rel.clone(), hash.clone()),
+            None => after.remove(&rel),
+        };
+        undone.push(rel);
+    }
+    undone
+}
+
+/// Findings that would hold a single member's change. For a whole parallel batch they are only
+/// reported: holding it would undo everybody's work over one member's file.
+fn batch_findings(hard_blocks: &mut Vec<String>) -> Vec<String> {
+    std::mem::take(hard_blocks)
+        .into_iter()
+        .map(|b| format!("安全扫描：{b}（同时开发不自动撤回，请自己看一下）"))
+        .collect()
+}
+
+/// Warning for files a turn changed although there is no copy to restore them from.
+fn no_backup_warning(entries: &[DirectRevertEntry]) -> Option<String> {
+    let lost: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.existed_before && e.pre_backup_path.is_empty() && !e.was_tracked)
+        .map(|e| e.rel.as_str())
+        .collect();
+    if lost.is_empty() {
+        return None;
+    }
+    let names = lost.iter().take(5).copied().collect::<Vec<_>>().join("、");
+    let more = if lost.len() > 5 { "…" } else { "" };
+    Some(format!(
+        "{} 个改过的文件超出了备份上限，撤回时不会恢复：{names}{more}",
+        lost.len()
+    ))
+}
+
+/// Keep only the backups the saved revert manifest points to: the rest were not changed.
+fn prune_unused_backups(manifest_path: &Path, backups: &HashMap<String, String>) {
+    let Some(manifest) = std::fs::read(manifest_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<DirectRevertManifest>(&b).ok())
+    else {
+        return;
+    };
+    let used: HashSet<&str> = manifest
+        .entries
+        .iter()
+        .map(|e| e.pre_backup_path.as_str())
+        .collect();
+    for path in backups.values().filter(|p| !used.contains(p.as_str())) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Exit code shown when Parley stopped `test_cmd` itself (what `timeout` reports elsewhere).
+pub(crate) const TEST_TIMED_OUT_EXIT_CODE: i32 = 124;
+
+/// Exit code and output tail of a finished `test_cmd` run. A run that Parley stopped says so;
+/// it used to look like an ordinary failure.
+pub(crate) fn repo_test_report(res: &ProcessResult, timeout_sec: u64) -> (i32, String) {
+    let mut combined = res.stdout_lines.join("\n");
+    let mut add = |text: &str| {
+        if !text.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(text);
+        }
+    };
+    add(res.stderr_text.trim());
+    let code = if res.timed_out {
+        add(&format!(
+            "[Parley] test_cmd 跑了 {timeout_sec} 秒还没结束，已停止。要更久就在 .parley.toml 里调大 test_timeout_sec。"
+        ));
+        TEST_TIMED_OUT_EXIT_CODE
+    } else {
+        if res.cancelled {
+            add("[Parley] 你停止了这一轮，test_cmd 没有跑完。");
+        }
+        res.exit_code
+    };
+    (code, tail_chars(&combined, 12_000))
+}
 fn dir_fingerprint(root: &Path) -> HashMap<String, Vec<u8>> {
     let mut out = HashMap::new();
     fn walk(base: &Path, dir: &Path, out: &mut HashMap<String, Vec<u8>>) {
@@ -3517,7 +3871,7 @@ fn isolated_card_merge_ref(att: &RoomAttachment) -> Result<String> {
     Ok(att.commit_sha.clone())
 }
 
-fn tail_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn tail_chars(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
     if total <= max_chars {
         return s.to_string();
@@ -3526,6 +3880,9 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     let start = s.char_indices().nth(skip).map(|(i, _)| i).unwrap_or(0);
     format!("…(truncated {skip} chars)…\n{}", &s[start..])
 }
+
+/// A thinking step is stored whole (it can be opened in the chat); only a runaway one loses its start.
+const MAX_THINKING_CHARS: usize = 20_000;
 
 fn thinking_preview(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
@@ -4170,6 +4527,9 @@ impl ParleyEngine {
                 "Message `{msg_id}` does not belong to room `{room_id}`"
             )));
         }
+        if self.stop_room_task(msg_id) {
+            return Ok(true);
+        }
         let ctrl = self.room_control(room_id);
         let cancelled = ctrl.cancel_message_run(msg_id);
         self.notify_state_change();
@@ -4314,6 +4674,7 @@ impl ParleyEngine {
         self.clear_quota_pause(room_id);
         self.clear_auto_relay_cap_pause(room_id);
 
+        self.stop_tasks_for_cleanup(room_id, None).await;
         let reset = self.reset_room_sessions(room_id, None).await?;
         let tasks = ctrl.drain_tasks();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -4578,6 +4939,9 @@ impl ParleyEngine {
             }
         }
 
+        let target_ids: Vec<i64> = targets.iter().map(|m| m.msg_id).collect();
+        self.stop_tasks_for_cleanup(&room_id, Some(&target_ids)).await;
+
         let mut reverted_msg_ids: Vec<i64> = Vec::new();
         if auto_revert_changes {
             let cfg_rev = self.config_snapshot();
@@ -4799,9 +5163,23 @@ impl ParleyEngine {
                         &room_data_dir.join(format!("msg_{id}_{}.jsonl", v.as_str())),
                     );
                 }
-                let snap_dir = room_data_dir.join("snapshots").join(format!("msg_{id}"));
-                if snap_dir.is_dir() && normalize_path(&snap_dir).starts_with(&norm_data_dir) {
-                    let _ = std::fs::remove_dir_all(&snap_dir);
+                let task_dir = room_data_dir.join("tasks").join(format!("msg_{id}"));
+                if task_dir.is_dir() {
+                    let repo = self
+                        .inner
+                        .storage
+                        .get_room(&room_id)?
+                        .map(|r| PathBuf::from(r.repo_path));
+                    remove_task_dir(&task_dir, repo.as_deref());
+                }
+                for snap_dir in [
+                    room_data_dir.join("snapshots").join(format!("msg_{id}")),
+                    room_data_dir.join(format!("msg_{id}_readonly")),
+                    subagent_dir(&room_data_dir, id),
+                ] {
+                    if snap_dir.is_dir() && normalize_path(&snap_dir).starts_with(&norm_data_dir) {
+                        let _ = std::fs::remove_dir_all(&snap_dir);
+                    }
                 }
                 if let Some(att) = &m.attachment {
                     if !att.diff_path.is_empty() {
@@ -5627,6 +6005,52 @@ impl ParleyEngine {
         self.push_room_step(room_id, msg_id, vendor, counter, "info", label, detail)
     }
 
+    /// Run the repository's `test_cmd`, shown as a step while it runs.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_repo_test_cmd(
+        &self,
+        room_id: &str,
+        msg_id: i64,
+        vendor: Vendor,
+        counter: &AtomicU64,
+        cfg: &ParleyConfig,
+        repo_cfg: &RepoConfig,
+        port: u16,
+        cwd: &Path,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(i32, String)> {
+        let env =
+            build_seat_env_with_options(&cfg.hooks_dir(), vendor.as_str(), port, None, false)?;
+        let cmd = repo_cfg.test_cmd.clone();
+        let step = self.push_info_step(room_id, msg_id, vendor, counter, "正在运行测试…", &cmd);
+        let timeout_sec = repo_cfg.test_timeout_sec;
+        let (cmd_c, cwd_c, cancel_c) = (cmd.clone(), cwd.to_path_buf(), cancel.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            run_process_in_job(RunProcessOptions {
+                cmd: ProcessCommand::Shell(cmd_c),
+                cwd: &cwd_c,
+                env: &env,
+                stdin_text: None,
+                timeout_sec: timeout_sec as f64,
+                log_path: None,
+                cancel: Some(cancel_c),
+                on_stdout_line: None,
+            })
+        })
+        .await
+        .map_err(|e| ParleyError::Runner(format!("room test join error: {e}")))??;
+        let (code, output) = repo_test_report(&res, timeout_sec);
+        if let Some(step) = step {
+            let label = match code {
+                0 => format!("测试通过（{:.0} 秒）", res.duration_sec),
+                TEST_TIMED_OUT_EXIT_CODE => format!("测试超时（{timeout_sec} 秒）"),
+                _ => format!("测试没通过（退出码 {code}）"),
+            };
+            self.update_info_step(room_id, msg_id, vendor, step.id, &label, &cmd);
+        }
+        Ok((code, output))
+    }
+
     fn update_info_step(
         &self,
         room_id: &str,
@@ -5835,7 +6259,7 @@ impl ParleyEngine {
                         let start = m.steps.len().saturating_sub(5);
                         m.steps[start..]
                             .iter()
-                            .map(|s| s.label.clone())
+                            .map(|s| truncate_arbiter_excerpt(&s.label, 120))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -8212,7 +8636,7 @@ impl ParleyEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_room_orchestration(
+    pub(crate) async fn run_room_orchestration(
         &self,
         room_id: String,
         ctrl: Arc<RoomControl>,
@@ -8295,7 +8719,7 @@ impl ParleyEngine {
             if m.status != RoomMessageStatus::Done {
                 return false;
             }
-            if contains_choice_block(&m.content_md) {
+            if ends_relay(&m.content_md) {
                 return true;
             }
             if arbiter_managed
@@ -8908,7 +9332,7 @@ impl ParleyEngine {
                                 .collect();
                             if done_msgs.is_empty()
                                 || done_msgs.iter().any(|m| {
-                                    contains_choice_block(&m.content_md)
+                                    ends_relay(&m.content_md)
                                         || looks_like_explicit_blocker(&m.content_md)
                                 })
                             {
@@ -9222,7 +9646,7 @@ impl ParleyEngine {
                             if let Some(seq) = done_msg.display_seq {
                                 batch_max_display_seq = batch_max_display_seq.max(seq);
                             }
-                            if contains_choice_block(&done_msg.content_md)
+                            if ends_relay(&done_msg.content_md)
                                 || looks_like_explicit_blocker(&done_msg.content_md)
                             {
                                 break;
@@ -9624,7 +10048,7 @@ impl ParleyEngine {
                 {
                     break;
                 }
-                if contains_choice_block(&done_msg.content_md) {
+                if ends_relay(&done_msg.content_md) {
                     // Stop auto-chat cleanly once a peer asks the user to pick options.
                     break;
                 }
@@ -9956,6 +10380,45 @@ impl ParleyEngine {
             String::new()
         };
 
+        // Software only one agent may use at a time comes first: a turn may wait for hours here,
+        // and must hold nothing that others need meanwhile.
+        let mut _exclusive_use = None;
+        if mode == RoomTurnMode::Write && !is_default_ws {
+            let names = RepoConfig::load_for_run(&cfg, &repo_path).0.exclusive_resources;
+            if !names.is_empty() {
+                let mut wait_step: Option<RoomStepRecord> = None;
+                let acquired = self
+                    .acquire_exclusive(&names, vendor.display_name(), &cancel_flag, |what| {
+                        let label = format!("排队等待 {what}");
+                        let detail = format!("Waiting for {what}");
+                        match &wait_step {
+                            Some(s) => self
+                                .update_info_step(room_id, msg_id, vendor, s.id, &label, &detail),
+                            None => {
+                                wait_step = self.push_info_step(
+                                    room_id,
+                                    msg_id,
+                                    vendor,
+                                    &step_counter,
+                                    &label,
+                                    &detail,
+                                );
+                            }
+                        }
+                    })
+                    .await;
+                if let Some(s) = &wait_step {
+                    let (label, detail) = if acquired.is_ok() {
+                        (format!("轮到使用 {}", names.join("、")), "Resource acquired")
+                    } else {
+                        ("排队已取消".to_string(), "Cancelled while queued")
+                    };
+                    self.update_info_step(room_id, msg_id, vendor, s.id, &label, detail);
+                }
+                _exclusive_use = Some(acquired?);
+            }
+        }
+
         // Acquire both `restricted_exec_sem` (for Claude/Codex) and the workspace lock
         // (`slot_lock` or `FolderAccessLock`) WITHOUT ever pinning a global Claude/Codex permit
         // idle behind an unconstrained `Agy` workspace lock AND without ever holding a workspace
@@ -10259,22 +10722,51 @@ impl ParleyEngine {
         let mut isolated_dirty_note: Option<String> = None;
 
         let turn_started_at = Instant::now();
+        let turn_started_wall = std::time::SystemTime::now();
+        let folder_snap_dir = room_data_dir.join("snapshots").join(format!("msg_{msg_id}"));
+        // Members of a parallel batch write to one folder at the same time, so nobody's own
+        // before/after says anything. The batch shares one snapshot instead.
+        let mut parallel_ticket: Option<ParallelEditTicket> = None;
+        if shared_parallel_edit {
+            std::fs::create_dir_all(&effective_folder_path)?;
+            let key = repo_slug(&effective_folder_path);
+            let gate = self.resource_lock(&format!("paralleledit:{key}"));
+            let _gate = gate.lock().await;
+            parallel_ticket = ParallelEditTicket::join(&key);
+            if parallel_ticket.is_none() {
+                let dir = effective_folder_path.clone();
+                let snap = folder_snap_dir.clone();
+                let rcfg = repo_cfg.clone();
+                let pre_turn = tokio::task::spawn_blocking(move || {
+                    if is_plain_folder {
+                        snapshot_plain_folder_pre(&dir, &snap, &rcfg)
+                    } else {
+                        snapshot_direct_repo_pre(&dir, &snap, &rcfg)
+                    }
+                })
+                .await
+                .map_err(|e| ParleyError::Git(format!("batch snapshot join error: {e}")))??;
+                parallel_ticket = Some(ParallelEditTicket::open(&key, pre_turn));
+            }
+        }
+        let mut without_backup: Vec<(String, u64)> = Vec::new();
         let target_cwd: PathBuf = if is_plain_folder {
             std::fs::create_dir_all(&effective_folder_path)?;
             if is_default_ws && mode == RoomTurnMode::Readonly {
                 pure_chat_baseline = Some(dir_fingerprint(&effective_folder_path));
             } else if !shared_parallel_edit {
                 let dir_c = effective_folder_path.clone();
-                let snap_dir = room_data_dir.join("snapshots").join(format!("msg_{msg_id}"));
+                let snap_dir = folder_snap_dir.clone();
+                let rcfg = repo_cfg.clone();
                 direct_snap_dir = Some(snap_dir.clone());
-                let (fp, backups, warns) = tokio::task::spawn_blocking(move || {
-                    snapshot_plain_folder_pre(&dir_c, &snap_dir)
+                let pre_turn = tokio::task::spawn_blocking(move || {
+                    snapshot_plain_folder_pre(&dir_c, &snap_dir, &rcfg)
                 })
                 .await
                 .map_err(|e| ParleyError::Git(format!("folder snapshot join error: {e}")))??;
-                plain_folder_baseline = Some(fp);
-                direct_pre_backups = backups;
-                pre_warnings.extend(warns);
+                plain_folder_baseline = pre_turn.plain_baseline;
+                direct_pre_backups = pre_turn.backups;
+                without_backup = pre_turn.without_backup;
             }
             effective_folder_path.clone()
         } else if effective_isolated_git {
@@ -10396,60 +10888,53 @@ impl ParleyEngine {
         } else {
             // Direct mode: cwd is always the bound repository path.
             let rp = repo_path.clone();
-            let snap_dir = room_data_dir.join("snapshots").join(format!("msg_{msg_id}"));
+            let snap_dir = folder_snap_dir.clone();
+            let rcfg = repo_cfg.clone();
             direct_snap_dir = Some(snap_dir.clone());
             // Pre-turn backups are taken for BOTH write and read-only turns so an unexpected
             // read-only mutation can be reverted precisely without touching the user's own edits.
-            let (base_fp, tracked, backups, (pre_head, pre_refs), pre_branch, warns) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let pre_head = resolve_commit(&rp, "HEAD");
-                    let pre_refs = capture_ref_snapshot(&rp);
-                    let pre_branch = get_symbolic_branch(&rp);
-                    let fp = worktree_fingerprint(&rp);
-                    let mut backups = HashMap::new();
-                    let mut warns = Vec::new();
-                    let tracked = list_git_tracked_set(&rp);
-                    if !fp.is_empty() {
-                        let pre_dir = snap_dir.join("pre");
-                        std::fs::create_dir_all(&pre_dir)?;
-                        for rel in fp.keys() {
-                            let src = rp.join(rel);
-                            if let Ok(meta) = std::fs::metadata(&src) {
-                                if meta.is_file() {
-                                    if meta.len() <= 10 * 1024 * 1024 {
-                                        let dst = pre_dir.join(rel);
-                                        if let Some(parent) = dst.parent() {
-                                            let _ = std::fs::create_dir_all(parent);
-                                        }
-                                        if std::fs::copy(&src, &dst).is_ok() {
-                                            backups.insert(
-                                                rel.clone(),
-                                                dst.to_string_lossy().to_string(),
-                                            );
-                                        }
-                                    } else {
-                                        warns.push(format!(
-                                            "Pre-existing dirty file {rel} exceeded 10 MB; skipped pre-turn backup"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok((fp, tracked, backups, (pre_head, pre_refs), pre_branch, warns))
-                })
-                .await
-                .map_err(|e| ParleyError::Git(format!("direct snapshot join error: {e}")))??;
+            let pre_turn =
+                tokio::task::spawn_blocking(move || snapshot_direct_repo_pre(&rp, &snap_dir, &rcfg))
+                    .await
+                    .map_err(|e| ParleyError::Git(format!("direct snapshot join error: {e}")))??;
 
-            direct_baseline = Some(base_fp);
-            direct_pre_tracked = tracked;
-            direct_pre_backups = backups;
-            direct_pre_head = pre_head;
-            direct_pre_refs = pre_refs;
-            direct_pre_branch = pre_branch;
-            pre_warnings.extend(warns);
+            direct_baseline = pre_turn.baseline;
+            direct_pre_tracked = pre_turn.tracked;
+            direct_pre_backups = pre_turn.backups;
+            direct_pre_head = pre_turn.head;
+            direct_pre_refs = pre_turn.refs;
+            direct_pre_branch = pre_turn.branch;
+            pre_warnings.extend(pre_turn.warnings);
             repo_path.clone()
         };
+
+        if mode == RoomTurnMode::Write && !without_backup.is_empty() {
+            let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let total: u64 = without_backup.iter().map(|(_, len)| len).sum();
+            let mut detail: Vec<String> = without_backup
+                .iter()
+                .take(20)
+                .map(|(rel, len)| format!("{rel}（{:.1} MB）", mib(*len)))
+                .collect();
+            if without_backup.len() > 20 {
+                detail.push(format!("……还有 {} 个", without_backup.len() - 20));
+            }
+            detail.push(
+                "上限在 .parley.toml 里调：backup_max_file_mb、backup_max_total_mb。".to_string(),
+            );
+            self.push_info_step(
+                room_id,
+                msg_id,
+                vendor,
+                &step_counter,
+                &format!(
+                    "{} 个文件没有改前备份（共 {:.1} MB），改到它们的话无法一键撤回",
+                    without_backup.len(),
+                    mib(total)
+                ),
+                &detail.join("\n"),
+            );
+        }
 
         let mut isolated_ro_cleaned = false;
         let mut keep_direct_snap = false;
@@ -10673,6 +11158,33 @@ impl ParleyEngine {
             let active_thinking_cb = active_thinking.clone();
             let agy_cp_tracker_cb = agy_cp_tracker.clone();
             let agy_checkpoints_cb = agy_checkpoints.clone();
+            let subagents = Arc::new(Mutex::new(SubagentBoard::new(
+                self.inner.storage.clone(),
+                self.inner.events.clone(),
+                room_id,
+                msg_id,
+                vendor,
+                step_counter.clone(),
+                &room_data_dir,
+            )));
+            let subagents_cb = subagents.clone();
+            // Subagents write to their own transcripts while the member itself may be silent.
+            let _subagent_watch = SubagentWatch { board: subagents.clone(), poll: tokio::spawn({
+                let board = subagents.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(1_500)).await;
+                        let board = board.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let mut board = board.lock().expect("subagent board");
+                            if !board.is_empty() {
+                                board.poll();
+                            }
+                        })
+                        .await;
+                    }
+                }
+            }) };
 
             let on_line: Arc<dyn Fn(usize, &str) + Send + Sync> =
                 Arc::new(move |_line_no, raw_line| {
@@ -10694,7 +11206,7 @@ impl ParleyEngine {
                          events: &crate::events::EventBus| {
                             let mut guard = slot.lock().expect("active_thinking lock");
                             if let Some(mut active) = guard.take() {
-                                let preview = thinking_preview(&active.text, 240);
+                                let preview = thinking_preview(&active.text, MAX_THINKING_CHARS);
                                 if preview != active.step.detail {
                                     let _ = storage.update_room_step_detail(active.step.id, &preview);
                                     active.step.detail = preview;
@@ -10734,8 +11246,8 @@ impl ParleyEngine {
                                         }
                                     }
                                     active.text.push_str(&delta);
-                                    if active.text.len() > 8192 {
-                                        let keep_from = active.text.len() - 4096;
+                                    if active.text.len() > 128 * 1024 {
+                                        let keep_from = active.text.len() - 96 * 1024;
                                         let cut = active
                                             .text
                                             .char_indices()
@@ -10748,7 +11260,7 @@ impl ParleyEngine {
                                         || active.last_db_flush.elapsed()
                                             >= Duration::from_millis(400)
                                     {
-                                        let preview = thinking_preview(&active.text, 240);
+                                        let preview = thinking_preview(&active.text, MAX_THINKING_CHARS);
                                         if preview != active.step.detail {
                                             let _ = storage_cb
                                                 .update_room_step_detail(active.step.id, &preview);
@@ -10769,7 +11281,7 @@ impl ParleyEngine {
                                 } else if !delta.trim().is_empty() {
                                     let step_no =
                                         (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
-                                    let preview = thinking_preview(&delta, 240);
+                                    let preview = thinking_preview(&delta, MAX_THINKING_CHARS);
                                     if let Ok(step) = storage_cb.append_room_step(
                                         msg_id,
                                         step_no,
@@ -10861,6 +11373,27 @@ impl ParleyEngine {
                                 }
                             }
                             RoomStreamChunk::SessionId(_) => {}
+                            RoomStreamChunk::Subagent { update, fallback } => {
+                                let known = subagents_cb.lock().expect("subagent board").apply(update);
+                                let Some((kind, label, detail)) = fallback.filter(|_| !known) else {
+                                    continue;
+                                };
+                                let no = (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                                if let Ok(step) = storage_cb
+                                    .append_room_step(msg_id, no, &kind, &label, &detail)
+                                {
+                                    events_cb.emit_ephemeral(
+                                        "room.message.step",
+                                        json!({
+                                            "room_id": rid_cb,
+                                            "msg_id": msg_id,
+                                            "vendor": vendor.as_str(),
+                                            "step": step,
+                                        }),
+                                        &rid_cb,
+                                    );
+                                }
+                            }
                         }
                     }
                 });
@@ -10873,6 +11406,21 @@ impl ParleyEngine {
                 timeout_sec,
                 mode == RoomTurnMode::Write,
             );
+            let activity_watch = ActivityWatch {
+                process_names: repo_cfg.activity_processes.clone(),
+                heartbeat_files: repo_cfg
+                    .heartbeat_files
+                    .iter()
+                    .map(|f| target_cwd.join(f))
+                    .collect(),
+            };
+            let mut workspace_notes: Vec<String> = isolated_dirty_note.iter().cloned().collect();
+            if mode == RoomTurnMode::Write && !repo_cfg.readonly_paths.is_empty() {
+                workspace_notes.push(format!(
+                    "[Workspace note: the user marked these paths read-only: {}. Do not change them; Parley puts them back after the turn.]",
+                    repo_cfg.readonly_paths.join(", ")
+                ));
+            }
             let extra_allowed_cmds = if mode == RoomTurnMode::Write {
                 build_write_extra_allowed_cmds(&repo_cfg)
             } else {
@@ -11212,9 +11760,10 @@ impl ParleyEngine {
                     },
                     vendor,
                     cwd: target_cwd.clone(),
-                    prompt: match &isolated_dirty_note {
-                        Some(note) => format!("{}\n\n{note}", built.user_prompt),
-                        None => built.user_prompt,
+                    prompt: if workspace_notes.is_empty() {
+                        built.user_prompt
+                    } else {
+                        format!("{}\n\n{}", built.user_prompt, workspace_notes.join("\n\n"))
                     },
                     log_path: log_path.clone(),
                     port,
@@ -11245,6 +11794,7 @@ impl ParleyEngine {
                         dirs
                     },
                     extra_headless_read_dirs: active_skill_extra_read_dirs.clone(),
+                    activity: activity_watch.clone(),
                     cancel: Some(cancel_flag.clone()),
                     on_stdout_line: Some(on_line.clone()),
                 };
@@ -11264,7 +11814,7 @@ impl ParleyEngine {
                 // Always flush any trailing coalesced thinking step, even when the runner errors.
                 if let Some(mut active) = active_thinking.lock().expect("active_thinking lock").take()
                 {
-                    let preview = thinking_preview(&active.text, 240);
+                    let preview = thinking_preview(&active.text, MAX_THINKING_CHARS);
                     if preview != active.step.detail {
                         let _ = self
                             .inner
@@ -11392,6 +11942,14 @@ impl ParleyEngine {
                 }
                 break (res, built.next_state_fingerprint, effective_system_prompt);
             };
+            {
+                let board = subagents.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    board.lock().expect("subagent board").finish();
+                })
+                .await;
+            }
+
             // Release shared Claude/Codex permit immediately after the runner loop finishes,
             // before post-turn git diff/commit/safety/revert operations run.
             let _ = restricted_permit.take();
@@ -11401,6 +11959,37 @@ impl ParleyEngine {
 
             // Post-turn workspace hygiene, safety scanning, tests, and card attachment building.
             let mut attachment: Option<RoomAttachment> = None;
+
+            // The last member of a parallel batch accounts for the whole batch.
+            let mut covers_batch = false;
+            if !effective_isolated_git {
+                let running = self.tasks_in_folder(&target_cwd);
+                if !running.is_empty() {
+                    pre_warnings.push(format!(
+                        "后台任务「{}」也在这个文件夹里跑，下面的改动可能有它写的。",
+                        running.join("」「")
+                    ));
+                }
+            }
+            let batch_pre = parallel_ticket.as_mut().and_then(ParallelEditTicket::leave);
+            if let Some(mut pre_turn) = batch_pre {
+                adopt_batch_snapshot(&mut pre_turn, &folder_snap_dir);
+                covers_batch = pre_turn.members > 1;
+                direct_snap_dir = Some(pre_turn.snap_dir);
+                plain_folder_baseline = pre_turn.plain_baseline;
+                direct_baseline = pre_turn.baseline;
+                direct_pre_tracked = pre_turn.tracked;
+                direct_pre_backups = pre_turn.backups;
+                direct_pre_head = pre_turn.head;
+                direct_pre_refs = pre_turn.refs;
+                direct_pre_branch = pre_turn.branch;
+                pre_warnings.extend(pre_turn.warnings);
+                if covers_batch {
+                    pre_warnings.push(
+                        "同时开发：这张卡片包含这一批成员的全部改动，撤回会一起撤。".to_string(),
+                    );
+                }
+            }
 
             if is_default_ws && mode == RoomTurnMode::Readonly {
                 if let Some(before_files) = pure_chat_baseline {
@@ -11442,10 +12031,45 @@ impl ParleyEngine {
                         None
                     };
                     let dir_c = target_cwd.clone();
-                    let after = tokio::task::spawn_blocking(move || plain_folder_fingerprint(&dir_c))
-                        .await
-                        .unwrap_or_default();
-
+                    let ro_paths = if mode == RoomTurnMode::Write {
+                        repo_cfg.readonly_paths.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let baseline_c = baseline.clone();
+                    let backups_c = direct_pre_backups.clone();
+                    let copies_dir = room_data_dir.join(format!("msg_{msg_id}_readonly"));
+                    let copies_c = copies_dir.clone();
+                    let batch_edit = shared_parallel_edit;
+                    let (after, undone) = tokio::task::spawn_blocking(move || {
+                        let mut after = plain_folder_fingerprint(&dir_c);
+                        // A batch snapshot is older than this member's own start.
+                        if !batch_edit {
+                            reconcile_capped_fingerprint(
+                                &dir_c,
+                                &baseline_c,
+                                &mut after,
+                                turn_started_wall,
+                                PLAIN_FOLDER_MAX_FILES,
+                            );
+                        }
+                        let undone = undo_direct_readonly_changes(
+                            &dir_c,
+                            &mut after,
+                            &baseline_c,
+                            &BTreeSet::new(),
+                            &backups_c,
+                            &[],
+                            &ro_paths,
+                            &copies_c,
+                        );
+                        (after, undone)
+                    })
+                    .await
+                    .map_err(|e| ParleyError::Git(format!("folder check join error: {e}")))?;
+                    if !undone.is_empty() {
+                        pre_warnings.push(readonly_undone_warning(&undone, Some(&copies_dir)));
+                    }
                     let mut wt_added_or_modified = Vec::new();
                     let mut wt_deleted = Vec::new();
                     for (rel, hash) in &after {
@@ -11557,12 +12181,16 @@ impl ParleyEngine {
                             });
                         }
                     } else if !wt_touched.is_empty() {
-                        let (hard_blocks, mut scan_warnings) = scan_direct_paths(
+                        let (mut hard_blocks, mut scan_warnings) = scan_direct_paths(
                             &target_cwd,
                             &wt_added_or_modified,
                             &wt_deleted,
                             &repo_cfg,
+                            SizeLimit::Warn,
                         );
+                        if covers_batch {
+                            scan_warnings.extend(batch_findings(&mut hard_blocks));
+                        }
                         scan_warnings.extend(pre_warnings);
 
                         let entries = build_direct_revert_entries(
@@ -11572,6 +12200,7 @@ impl ParleyEngine {
                             &empty_tracked,
                             &direct_pre_backups,
                         );
+                        scan_warnings.extend(no_backup_warning(&entries));
                         let manifest = DirectRevertManifest {
                             repo_path: target_cwd_str.clone(),
                             msg_id,
@@ -11643,6 +12272,35 @@ impl ParleyEngine {
                             } else {
                                 wt_touched.len()
                             };
+                            let mut test_exit_code = None;
+                            let mut test_output = String::new();
+                            if !repo_cfg.test_cmd.trim().is_empty() && !interrupted {
+                                let (code, output) = self
+                                    .run_repo_test_cmd(
+                                        room_id,
+                                        msg_id,
+                                        vendor,
+                                        &step_counter,
+                                        &cfg,
+                                        &repo_cfg,
+                                        port,
+                                        &target_cwd,
+                                        &cancel_flag,
+                                    )
+                                    .await?;
+                                test_exit_code = Some(code);
+                                test_output = output;
+                            }
+                            let acceptance = if interrupted {
+                                None
+                            } else {
+                                self.check_acceptance(
+                                    room_id,
+                                    &repo_cfg.acceptance,
+                                    &target_cwd,
+                                    turn_started_wall,
+                                )
+                            };
                             attachment = Some(RoomAttachment {
                                 kind: "code_change".to_string(),
                                 edit_mode: RoomEditMode::Direct,
@@ -11654,9 +12312,22 @@ impl ParleyEngine {
                                 total_deletions: parsed.total_deletions,
                                 changed_files: wt_touched,
                                 warnings: scan_warnings,
+                                test_exit_code,
+                                test_output,
+                                acceptance,
                                 ..Default::default()
                             });
                         }
+                    } else if !undone.is_empty() {
+                        attachment = Some(RoomAttachment {
+                            kind: "readonly_violation".to_string(),
+                            edit_mode: RoomEditMode::Direct,
+                            repo_path: target_cwd_str.clone(),
+                            changed_files: undone,
+                            reverted: true,
+                            warnings: pre_warnings,
+                            ..Default::default()
+                        });
                     }
                 }
             } else if effective_isolated_git && mode == RoomTurnMode::Readonly {
@@ -11887,43 +12558,40 @@ impl ParleyEngine {
                     let mut test_exit_code = None;
                     let mut test_output = String::new();
                     if !repo_cfg.test_cmd.trim().is_empty() && !interrupted {
-                        let env = build_seat_env_with_options(
-                            &cfg.hooks_dir(),
-                            vendor.as_str(),
-                            port,
-                            None,
-                            false,
-                        )?;
-                        let cmd_str = repo_cfg.test_cmd.clone();
-                        let wt_test = target_cwd.clone();
-                        let cancel_c = cancel_flag.clone();
-                        let test_res = tokio::task::spawn_blocking(move || {
-                            let res = run_process_in_job(RunProcessOptions {
-                                cmd: ProcessCommand::Shell(cmd_str),
-                                cwd: &wt_test,
-                                env: &env,
-                                stdin_text: None,
-                                timeout_sec: 300.0,
-                                log_path: None,
-                                cancel: Some(cancel_c),
-                                on_stdout_line: None,
-                            });
-                            // Always clean any test artifacts so the slot stays clean for the next turn.
-                            let _ = run_git(&wt_test, &["reset", "--hard", "--quiet"], false);
-                            let _ = run_git(&wt_test, &["clean", "-fdq"], false);
-                            res
+                        let (code, output) = self
+                            .run_repo_test_cmd(
+                                room_id,
+                                msg_id,
+                                vendor,
+                                &step_counter,
+                                &cfg,
+                                &repo_cfg,
+                                port,
+                                &target_cwd,
+                                &cancel_flag,
+                            )
+                            .await?;
+                        test_exit_code = Some(code);
+                        test_output = output;
+                    }
+                    let acceptance = if interrupted {
+                        None
+                    } else {
+                        self.check_acceptance(
+                            room_id,
+                            &repo_cfg.acceptance,
+                            &target_cwd,
+                            turn_started_wall,
+                        )
+                    };
+                    if test_exit_code.is_some() {
+                        // Test artifacts must not reach the next turn.
+                        let wt = target_cwd.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = run_git(&wt, &["reset", "--hard", "--quiet"], false);
+                            let _ = run_git(&wt, &["clean", "-fdq"], false);
                         })
-                        .await
-                        .map_err(|e| ParleyError::Runner(format!("room test join error: {e}")))??;
-                        test_exit_code = Some(test_res.exit_code);
-                        let mut combined = test_res.stdout_lines.join("\n");
-                        if !test_res.stderr_text.trim().is_empty() {
-                            if !combined.is_empty() {
-                                combined.push('\n');
-                            }
-                            combined.push_str(test_res.stderr_text.trim());
-                        }
-                        test_output = tail_chars(&combined, 12_000);
+                        .await;
                     }
 
                     let base = if room.base_branch.is_empty() {
@@ -11969,6 +12637,17 @@ impl ParleyEngine {
                             .collect(),
                         test_exit_code,
                         test_output,
+                        acceptance,
+                        ..Default::default()
+                    });
+                } else if !verdict.warnings.is_empty() {
+                    // Nothing left to commit once the read-only paths were put back.
+                    attachment = Some(RoomAttachment {
+                        kind: "readonly_violation".to_string(),
+                        edit_mode: RoomEditMode::Isolated,
+                        repo_path: room.repo_path.clone(),
+                        reverted: true,
+                        warnings: verdict.warnings,
                         ..Default::default()
                     });
                 }
@@ -11996,10 +12675,11 @@ impl ParleyEngine {
                     // Re-read the live setting at turn end so toggling "report only" while a turn
                     // is running takes effect immediately for that turn.
                     let report_only =
-                        is_direct_write && !self.config_snapshot().direct_auto_undo_commits;
+                        is_direct_write
+                            && (covers_batch || !self.config_snapshot().direct_auto_undo_commits);
                     let repo_cfg_scan = repo_cfg.clone();
                     let DirectPostTurnGit {
-                        after,
+                        mut after,
                         committed_files,
                         scan_committed_files,
                         commit_diff,
@@ -12706,6 +13386,26 @@ impl ParleyEngine {
                     .await
                     .map_err(|e| ParleyError::Git(format!("direct post-turn scan join error: {e}")))?;
 
+                    let undone_readonly = if is_direct_write {
+                        let copies_dir = room_data_dir.join(format!("msg_{msg_id}_readonly"));
+                        let undone = undo_direct_readonly_changes(
+                            &repo_path,
+                            &mut after,
+                            &baseline,
+                            post_head_tracked.as_ref().unwrap_or(&direct_pre_tracked),
+                            &direct_pre_backups,
+                            &committed_files,
+                            &repo_cfg.readonly_paths,
+                            &copies_dir,
+                        );
+                        if !undone.is_empty() {
+                            pre_warnings.push(readonly_undone_warning(&undone, Some(&copies_dir)));
+                        }
+                        undone
+                    } else {
+                        Vec::new()
+                    };
+
                     let committed_set: BTreeSet<&str> =
                         committed_files.iter().map(String::as_str).collect();
                     let mut wt_added_or_modified = Vec::new();
@@ -13021,6 +13721,7 @@ impl ParleyEngine {
                             &scan_added_or_modified,
                             &scan_deleted,
                             &repo_cfg,
+                            SizeLimit::Block,
                         );
                         let had_commit_scan_blocks = !commit_scan_blocks.is_empty();
                         for cb in commit_scan_blocks {
@@ -13030,6 +13731,9 @@ impl ParleyEngine {
                         }
                         if let Some(hb) = direct_head_hard_block {
                             hard_blocks.insert(0, hb);
+                        }
+                        if covers_batch {
+                            scan_warnings.extend(batch_findings(&mut hard_blocks));
                         }
                         if let Some(hw) = direct_head_warning {
                             scan_warnings.push(hw);
@@ -13266,43 +13970,32 @@ impl ParleyEngine {
                                 && !repo_cfg.test_cmd.trim().is_empty()
                                 && !interrupted
                             {
-                                let env =
-                                    build_seat_env_with_options(
-                                        &cfg.hooks_dir(),
-                                        vendor.as_str(),
-                                        port,
-                                        None,
-                                        false,
-                                    )?;
-                                let cmd_str = repo_cfg.test_cmd.clone();
-                                let rp_test = repo_path.clone();
-                                let cancel_c = cancel_flag.clone();
-                                let test_res = tokio::task::spawn_blocking(move || {
-                                    run_process_in_job(RunProcessOptions {
-                                        cmd: ProcessCommand::Shell(cmd_str),
-                                        cwd: &rp_test,
-                                        env: &env,
-                                        stdin_text: None,
-                                        timeout_sec: 300.0,
-                                        log_path: None,
-                                        cancel: Some(cancel_c),
-                                        on_stdout_line: None,
-                                    })
-                                })
-                                .await
-                                .map_err(|e| {
-                                    ParleyError::Runner(format!("direct test join error: {e}"))
-                                })??;
-                                test_exit_code = Some(test_res.exit_code);
-                                let mut combined = test_res.stdout_lines.join("\n");
-                                if !test_res.stderr_text.trim().is_empty() {
-                                    if !combined.is_empty() {
-                                        combined.push('\n');
-                                    }
-                                    combined.push_str(test_res.stderr_text.trim());
-                                }
-                                test_output = tail_chars(&combined, 12_000);
+                                let (code, output) = self
+                            .run_repo_test_cmd(
+                                room_id,
+                                msg_id,
+                                vendor,
+                                &step_counter,
+                                &cfg,
+                                &repo_cfg,
+                                port,
+                                &repo_path,
+                                &cancel_flag,
+                            )
+                            .await?;
+                                test_exit_code = Some(code);
+                                test_output = output;
                             }
+                            let acceptance = if interrupted {
+                                None
+                            } else {
+                                self.check_acceptance(
+                                    room_id,
+                                    &repo_cfg.acceptance,
+                                    &repo_path,
+                                    turn_started_wall,
+                                )
+                            };
 
                             let diff_stat = if parsed.total_files == 0 && all_touched.is_empty() {
                                 String::new()
@@ -13330,6 +14023,7 @@ impl ParleyEngine {
                                 warnings: scan_warnings,
                                 test_exit_code,
                                 test_output,
+                                acceptance,
                                 direct_commit_range: kept_commits
                                     .as_ref()
                                     .map(|k| {
@@ -13343,6 +14037,16 @@ impl ParleyEngine {
                                 ..Default::default()
                             });
                         }
+                    } else if !undone_readonly.is_empty() {
+                        attachment = Some(RoomAttachment {
+                            kind: "readonly_violation".to_string(),
+                            edit_mode: RoomEditMode::Direct,
+                            repo_path: room.repo_path.clone(),
+                            changed_files: undone_readonly,
+                            reverted: true,
+                            warnings: pre_warnings,
+                            ..Default::default()
+                        });
                     }
                 }
             }
@@ -13663,6 +14367,18 @@ impl ParleyEngine {
                 json!({ "room_id": room_id, "message": finished }),
                 room_id,
             );
+            if finished.status == RoomMessageStatus::Done && ends_relay(&finished.content_md) {
+                let origin = TaskOrigin {
+                    room_id,
+                    vendor,
+                    mode,
+                    cwd: &target_cwd,
+                    isolated_repo: effective_isolated_git.then_some(repo_path.as_path()),
+                    repo_cfg: &repo_cfg,
+                    port,
+                };
+                self.start_reply_tasks(origin, &finished.content_md).await;
+            }
 
             Ok(finished)
         }
@@ -13680,7 +14396,12 @@ impl ParleyEngine {
             .await;
         }
         if let Some(snap_dir) = &direct_snap_dir {
-            if !keep_direct_snap {
+            if keep_direct_snap {
+                prune_unused_backups(
+                    &room_data_dir.join(format!("msg_{msg_id}_revert.json")),
+                    &direct_pre_backups,
+                );
+            } else {
                 let _ = std::fs::remove_dir_all(snap_dir);
             }
         }
@@ -15234,6 +15955,30 @@ fn discover_sessions_from_room_log_files(files: &[(Vendor, PathBuf)]) -> Vec<(Ve
 #[cfg(test)]
 mod direct_commit_helper_tests {
     use super::*;
+
+    /// In a folder over the fingerprint cap, deleting a file lets an older one slide into view.
+    /// It counted as created by the turn, and reverting the turn deleted it.
+    #[test]
+    fn capped_fingerprint_does_not_mistake_old_files_for_new_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "old"] {
+            std::fs::write(tmp.path().join(name), name).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let started = std::time::SystemTime::now();
+        let hash = |n: &str| disk_file_hash_or_missing(&tmp.path().join(n)).unwrap();
+        let baseline: BTreeMap<String, String> =
+            ["a", "b", "c"].iter().map(|n| (n.to_string(), hash(n))).collect();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::remove_file(tmp.path().join("a")).unwrap();
+        std::fs::write(tmp.path().join("new"), "new").unwrap();
+        // `c` fell out of the capped walk, `old` and `new` came in.
+        let mut after: BTreeMap<String, String> =
+            ["b", "old", "new"].iter().map(|n| (n.to_string(), hash(n))).collect();
+        reconcile_capped_fingerprint(tmp.path(), &baseline, &mut after, started, 3);
+        let names: Vec<&str> = after.keys().map(String::as_str).collect();
+        assert_eq!(names, vec!["b", "c", "new"], "only `a` is gone, only `new` is new");
+    }
 
     #[test]
     fn unquote_git_c_string_handles_escapes_and_octal_utf8() {

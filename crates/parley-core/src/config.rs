@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+use crate::acceptance::AcceptanceConfig;
 use crate::claude_sync::atomic_write_file;
 use crate::error::{ParleyError, Result};
 use crate::models::{ClaudeWritePermission, RoutingRule, SettingsSnapshot, Vendor};
@@ -225,6 +226,24 @@ pub struct RepoConfig {
     pub readonly_timeout_sec: u64,
     pub codex_cold_reset_minutes: f64,
     pub codex_cold_reset_tokens: i64,
+    /// How long `test_cmd` may run.
+    pub test_timeout_sec: u64,
+    /// Files and folders (or globs) agents must leave alone; Parley undoes changes to them.
+    /// Applies from an untrusted file too, like `exclusive_resources` and `acceptance`: they
+    /// only ever add caution.
+    pub readonly_paths: Vec<String>,
+    /// Programs outside the agent's process tree whose CPU use counts as "still working"
+    /// (e.g. `OpticStudio.exe` started through COM).
+    pub activity_processes: Vec<String>,
+    /// Files (relative to the workspace) whose updates count as "still working".
+    pub heartbeat_files: Vec<String>,
+    /// Pre-turn backup limits for folders without Git.
+    pub backup_max_file_mb: u64,
+    pub backup_max_total_mb: u64,
+    /// Software only one agent may use at a time on this machine (e.g. `zemax`): write turns
+    /// and background tasks of projects that name it queue up for it.
+    pub exclusive_resources: Vec<String>,
+    pub acceptance: AcceptanceConfig,
 }
 
 impl Default for RepoConfig {
@@ -242,6 +261,14 @@ impl Default for RepoConfig {
             readonly_timeout_sec: 240,
             codex_cold_reset_minutes: 10.0,
             codex_cold_reset_tokens: 40_000,
+            test_timeout_sec: 300,
+            readonly_paths: Vec::new(),
+            activity_processes: Vec::new(),
+            heartbeat_files: Vec::new(),
+            backup_max_file_mb: 50,
+            backup_max_total_mb: 200,
+            exclusive_resources: Vec::new(),
+            acceptance: AcceptanceConfig::default(),
         }
     }
 }
@@ -314,6 +341,25 @@ impl RepoConfig {
         self.readonly_timeout_sec = self.readonly_timeout_sec.clamp(30, 3600);
         self.codex_cold_reset_minutes = self.codex_cold_reset_minutes.clamp(1.0, 120.0);
         self.codex_cold_reset_tokens = self.codex_cold_reset_tokens.clamp(1000, 500_000);
+        self.test_timeout_sec = self.test_timeout_sec.clamp(10, 14_400);
+        self.backup_max_file_mb = self.backup_max_file_mb.clamp(1, 4_096);
+        self.backup_max_total_mb = self.backup_max_total_mb.clamp(1, 20_480);
+        for list in [
+            &mut self.readonly_paths,
+            &mut self.activity_processes,
+            &mut self.heartbeat_files,
+            &mut self.exclusive_resources,
+            &mut self.acceptance.rules,
+        ] {
+            // Shown to the agents and in Settings: one line each, no more than a screenful.
+            *list = std::mem::take(list)
+                .into_iter()
+                .map(|s| s.replace(['\r', '\n'], " ").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(50)
+                .collect();
+        }
+        self.acceptance.result_file = self.acceptance.result_file.trim().replace('\\', "/");
         self
     }
 
@@ -369,7 +415,27 @@ impl RepoConfig {
                 self.codex_cold_reset_minutes
             ),
             format!("codex_cold_reset_tokens = {}", self.codex_cold_reset_tokens),
+            format!("test_timeout_sec = {}", self.test_timeout_sec),
+            format!("readonly_paths = {}", toml_str_list(&self.readonly_paths)),
+            format!(
+                "activity_processes = {}",
+                toml_str_list(&self.activity_processes)
+            ),
+            format!("heartbeat_files = {}", toml_str_list(&self.heartbeat_files)),
+            format!("backup_max_file_mb = {}", self.backup_max_file_mb),
+            format!("backup_max_total_mb = {}", self.backup_max_total_mb),
+            format!(
+                "exclusive_resources = {}",
+                toml_str_list(&self.exclusive_resources)
+            ),
         ];
+
+        if !self.acceptance.is_empty() {
+            lines.push(String::new());
+            lines.push("[parley.acceptance]".to_string());
+            lines.push(format!("result_file = {}", toml_str(&self.acceptance.result_file)));
+            lines.push(format!("rules = {}", toml_str_list(&self.acceptance.rules)));
+        }
 
         if !self.install_cmds.is_empty() {
             lines.push(String::new());
@@ -453,6 +519,66 @@ impl RepoConfig {
             || !self.review_extra_allowed_cmds.is_empty()
     }
 
+    /// Settings besides commands that an untrusted file does not get to change, as `key = value`
+    /// lines for the user to look at. Without this they were dropped without a word.
+    pub fn gated_settings(&self) -> Vec<String> {
+        let d = Self::default();
+        let mut out = Vec::new();
+        let mut add = |differs: bool, line: String| {
+            if differs {
+                out.push(line);
+            }
+        };
+        add(
+            self.bootstrap_files != d.bootstrap_files,
+            format!("bootstrap_files = {}", toml_str_list(&self.bootstrap_files)),
+        );
+        add(
+            self.lockfiles != d.lockfiles,
+            format!("lockfiles = {}", toml_str_list(&self.lockfiles)),
+        );
+        add(
+            self.max_deleted_files != d.max_deleted_files,
+            format!("max_deleted_files = {}", self.max_deleted_files),
+        );
+        add(
+            self.max_file_size_mb != d.max_file_size_mb,
+            format!("max_file_size_mb = {:.1}", self.max_file_size_mb),
+        );
+        add(
+            self.turn_timeout_sec != d.turn_timeout_sec,
+            format!("turn_timeout_sec = {}", self.turn_timeout_sec),
+        );
+        add(
+            self.readonly_timeout_sec != d.readonly_timeout_sec,
+            format!("readonly_timeout_sec = {}", self.readonly_timeout_sec),
+        );
+        add(
+            self.test_timeout_sec != d.test_timeout_sec,
+            format!("test_timeout_sec = {}", self.test_timeout_sec),
+        );
+        add(
+            self.activity_processes != d.activity_processes,
+            format!(
+                "activity_processes = {}",
+                toml_str_list(&self.activity_processes)
+            ),
+        );
+        add(
+            self.heartbeat_files != d.heartbeat_files,
+            format!("heartbeat_files = {}", toml_str_list(&self.heartbeat_files)),
+        );
+        add(
+            self.backup_max_file_mb != d.backup_max_file_mb,
+            format!("backup_max_file_mb = {}", self.backup_max_file_mb),
+        );
+        add(
+            self.backup_max_total_mb != d.backup_max_total_mb,
+            format!("backup_max_total_mb = {}", self.backup_max_total_mb),
+        );
+        out
+    }
+
     /// Strip all commands and reset sensitive safety/worktree knobs (`bootstrap_files`,
     /// `lockfiles`, `max_deleted_files`, `max_file_size_mb`) to safe defaults for untrusted repos.
     pub fn without_commands(mut self) -> Self {
@@ -464,6 +590,11 @@ impl RepoConfig {
         self.lockfiles = Vec::new();
         self.max_deleted_files = defaults.max_deleted_files;
         self.max_file_size_mb = defaults.max_file_size_mb;
+        self.test_timeout_sec = defaults.test_timeout_sec;
+        self.activity_processes = Vec::new();
+        self.heartbeat_files = Vec::new();
+        self.backup_max_file_mb = defaults.backup_max_file_mb;
+        self.backup_max_total_mb = defaults.backup_max_total_mb;
         self
     }
 
@@ -525,6 +656,7 @@ impl RepoConfig {
         }
 
         let had_commands = cfg.has_commands();
+        let gated = cfg.gated_settings();
         let safe = cfg.without_commands();
         if had_commands {
             (
@@ -533,6 +665,14 @@ impl RepoConfig {
                     "仓库的 .parley.toml 要求 Parley 运行命令（test_cmd / install_cmds / 额外放行的命令），这份配置你还没信任过（或信任后被改过），所以这次没有用它们。到群设置里看过内容再点「信任」。"
                         .to_string(),
                 ),
+            )
+        } else if !gated.is_empty() {
+            (
+                safe,
+                Some(format!(
+                    "仓库的 .parley.toml 里有还没信任的设置，这次用的是默认值：{}。到群设置里看过内容再点「信任」。",
+                    gated.join("；")
+                )),
             )
         } else {
             (safe, None)
@@ -550,6 +690,9 @@ pub struct RepoConfigTrust {
     pub fingerprint: String,
     /// The file asks for commands (see [`RepoConfig::has_commands`]).
     pub has_commands: bool,
+    /// Other settings that only apply once trusted (see [`RepoConfig::gated_settings`]).
+    #[serde(default)]
+    pub gated_settings: Vec<String>,
     /// The user trusted this exact content.
     pub trusted: bool,
     pub test_cmd: String,
@@ -638,6 +781,11 @@ fn build_trust_snapshot(
         repo_path: repo_path.to_string_lossy().to_string(),
         exists: true,
         has_commands: parse_error.is_none() && cfg.has_commands(),
+        gated_settings: if parse_error.is_none() {
+            cfg.gated_settings()
+        } else {
+            Vec::new()
+        },
         trusted: parse_error.is_none() && trusted,
         fingerprint,
         test_cmd: if parse_error.is_none() {

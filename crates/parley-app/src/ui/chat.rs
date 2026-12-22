@@ -14,7 +14,10 @@ use parley_core::{
     SlotRecoveryResult, UpdateRoomRequest, Vendor, VendorModelCatalog, VendorModelOption,
 };
 
-use super::components::OwnWheel;
+use parley_core::rooms::files::{KIND_FOLDER, KIND_IMAGE, KIND_MARKDOWN, KIND_OTHER};
+use parley_core::rooms::subagents::{SubagentInfo, SUBAGENT_STEP};
+
+use super::components::{button, BtnKind, OwnWheel};
 use super::components::{
     brand, callout, glyph, icon, icon_button, live_dot, segment, switch, tip,
     Tone,
@@ -202,7 +205,7 @@ impl Workbench {
         self.panel_full = false;
         if self.room.is_some() {
             let avail = self.stage_width(window);
-            let panel_open = self.drawer.is_some() || self.file_drawer.is_some();
+            let panel_open = self.side_panel_open();
             // Too narrow for chat and code side by side: the panel takes the whole body.
             self.panel_full = panel_open && avail < 860.;
             let panel_w = self.panel_w.unwrap_or(avail * 0.5).clamp(400., (avail - 420.).max(400.));
@@ -245,8 +248,10 @@ impl Workbench {
                     .unwrap_or(Source::Right);
                 let panel = if self.drawer.is_some() {
                     self.render_diff_panel(cx)
-                } else {
+                } else if self.file_drawer.is_some() {
                     self.render_file_panel(cx)
+                } else {
+                    self.render_agent_panel(cx)
                 };
                 let panel = Morph::new(("panel", self.moves.panel_seq), source, panel).docked(self.moves.panel_at.clone());
                 if self.panel_full {
@@ -2014,7 +2019,11 @@ impl Workbench {
         // cards for `fork_summary`.
         if rec.sender == RoomSender::System {
             if let Some(att) = rec.attachment.as_ref() {
+                if let Some(task) = &att.task {
+                    return self.render_task_card(id, task, cx);
+                }
                 if att.kind == "context_clear"
+                    || att.kind == parley_core::rooms::tasks::NOTICE_CARD
                     || att.kind == "context_compact"
                     || att.kind == "change_discarded"
                 {
@@ -2603,13 +2612,13 @@ impl Workbench {
                     cx.notify();
                 })));
                 if open && !rec.steps.is_empty() {
-                    body = body.child(step_list(&rec.steps, l));
+                    body = body.child(self.step_list(id, &rec.steps, cx));
                 }
             } else if !rec.steps.is_empty() {
                 let open = self.expanded_steps.contains(&id);
                 if open {
                     has_body = true;
-                    body = body.child(step_list(&rec.steps, l));
+                    body = body.child(self.step_list(id, &rec.steps, cx));
                     if rec.steps.len() > 10 {
                         body = body.child(
                             div()
@@ -2638,6 +2647,11 @@ impl Workbench {
                     }
                 }
             }
+        }
+
+        if let Some(list) = vendor.and_then(|_| self.render_agent_list(m, cx)) {
+            has_body = true;
+            body = body.child(list);
         }
 
         let text = m.text();
@@ -2734,6 +2748,7 @@ impl Workbench {
         // Plain talk gets a bubble that hugs the text; cards, code and tables need a set width.
         let wide = rec.attachment.is_some()
             || (vendor.is_some() && !rec.steps.is_empty() && self.expanded_steps.contains(&id))
+            || super::agents::has_agents(&rec.steps)
             || choice_extract.is_some()
             || blocks.iter().any(|b| matches!(b, markdown::Block::Code { .. } | markdown::Block::Table { .. }));
         let bubble = body
@@ -2795,6 +2810,196 @@ impl Workbench {
         }
     }
 
+    /// What a member did, one line per step. A step opens to its full text on click.
+    pub(crate) fn step_list(&self, msg_id: i64, steps: &[RoomStepRecord], cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.lang;
+        // Subagents have a list of their own.
+        let steps: Vec<&RoomStepRecord> = steps.iter().filter(|s| s.kind != SUBAGENT_STEP).collect();
+        let mut col = div()
+            .flex_shrink_0()
+            .mt(px(2.))
+            .mb(px(6.))
+            .ml(px(5.))
+            .border_l_1()
+            .border_color(c(theme::p().BORDER))
+            .flex()
+            .flex_col()
+            .text_size(px(theme::p().TEXT_SM));
+        let thoughts: Vec<i64> = steps
+            .iter()
+            .filter(|s| s.kind == "thinking" && !s.detail.trim().is_empty())
+            .map(|s| s.id)
+            .collect();
+        if thoughts.len() > 1 {
+            let all_open = thoughts.iter().all(|id| self.open_step_texts.contains(id));
+            col = col.child(
+                div()
+                    .id("open-all-thinking")
+                    .flex_shrink_0()
+                    .self_start()
+                    .px(px(12.))
+                    .py(px(3.))
+                    .cursor_pointer()
+                    .text_color(c(theme::p().BLUE_INK))
+                    .hover(|s| s.text_color(c(theme::p().TEXT)))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        for id in &thoughts {
+                            if all_open {
+                                wb.open_step_texts.remove(id);
+                            } else {
+                                wb.open_step_texts.insert(*id);
+                            }
+                        }
+                        wb.remeasure_msg(msg_id);
+                        cx.notify();
+                    }))
+                    .child(if all_open {
+                        l.t("收起全部思考", "Collapse all thinking")
+                    } else {
+                        l.t("展开全部思考", "Expand all thinking")
+                    }),
+            );
+        }
+        let skip = steps.len().saturating_sub(80);
+        if skip > 0 {
+            col = col.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(12.))
+                    .py(px(3.))
+                    .text_color(c(theme::p().FAINT))
+                    .child(match l {
+                        Lang::Zh => format!("前面还有 {skip} 步"),
+                        Lang::En => format!("{skip} earlier steps"),
+                    }),
+            );
+        }
+        for (row_ix, s) in steps.iter().skip(skip).enumerate() {
+            let (label, detail_opt) = match s.kind.as_str() {
+                "thinking" if s.label.eq_ignore_ascii_case("thinking") || s.label.eq_ignore_ascii_case("reasoning") => (
+                    l.t("思考", "Thinking").to_string(),
+                    (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
+                ),
+                "info" => {
+                    let (lbl, det) = format_info_step_labels(s, l);
+                    (
+                        format::one_line(&lbl, 80),
+                        det.map(|d| format::one_line(&d, 160)).filter(|d| !d.is_empty()),
+                    )
+                }
+                "command" => (format::one_line(&s.label, 80), None),
+                "skill" => (
+                    format_skill_step_label(&s.label, l),
+                    (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
+                ),
+                _ => (
+                    format::one_line(&s.label, 80),
+                    (!s.detail.trim().is_empty()).then(|| format::tool_detail(&s.detail, 160)),
+                ),
+            };
+            let full = step_full_text(s);
+            // Rows are cut at the bubble's edge, so anything longer than a phrase can be opened.
+            let openable = full.lines().count() > 1 || full.chars().count() > 30;
+            let open = openable && self.open_step_texts.contains(&s.id);
+            let step_id = s.id;
+            let mono = matches!(s.kind.as_str(), "command" | "tool");
+            let is_tool_err = is_tool_error_detail(Some(s), detail_opt.as_deref());
+            let icon_color = if s.kind == "skill" {
+                theme::p().BLUE_INK
+            } else {
+                theme::p().ICON
+            };
+            col = col.child(
+                div()
+                    .id(("step-row", row_ix))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(3.))
+                    .min_w(px(0.))
+                    .when(openable, |d| {
+                        d.cursor_pointer()
+                            .rounded(px(theme::p().R_CONTROL))
+                            .hover(|s| s.bg(c(theme::p().HOVER)))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if !wb.open_step_texts.remove(&step_id) {
+                                    wb.open_step_texts.insert(step_id);
+                                }
+                                wb.remeasure_msg(msg_id);
+                                cx.notify();
+                            }))
+                    })
+                    .child(icon(step_icon(&s.kind), 13., icon_color))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_color(c(theme::p().TEXT_2))
+                            .when(mono && s.kind == "command", |d| d.font_family(theme::p().FONT_MONO))
+                            .child(label),
+                    )
+                    .when_some(detail_opt.filter(|_| !open), |d, det| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_color(c(if is_tool_err {
+                                    theme::p().RED_TEXT
+                                } else {
+                                    theme::p().FAINT
+                                }))
+                                .when(mono, |d| d.font_family(theme::p().FONT_MONO))
+                                .child(det),
+                        )
+                    })
+                    .when(openable, |d| {
+                        d.child(div().flex_none().ml_auto().child(icon(
+                            if open { "chevron-down" } else { "chevron-right" },
+                            11.,
+                            theme::p().FAINT,
+                        )))
+                    }),
+            );
+            if open {
+                let text = SharedString::from(full);
+                let thinking = s.kind == "thinking";
+                col = col.child(
+                    div()
+                        .id(("step-full", s.id as usize))
+                        .flex_shrink_0()
+                        .ml(px(33.))
+                        .mr(px(12.))
+                        .mb(px(6.))
+                        .min_w(px(0.))
+                        .line_height(px(20.))
+                        .text_color(c(theme::p().TEXT_2))
+                        // Thinking reads like prose; long commands and output scroll in place.
+                        .when(!thinking, |d| {
+                            d.max_h(px(280.))
+                                .overflow_y_scroll()
+                                .own_wheel("step-full", s.id)
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(theme::p().R_CONTROL))
+                                .bg(c(theme::p().SUBTLE))
+                        })
+                        .when(mono, |d| d.font_family(theme::p().FONT_MONO))
+                        .child(SelectableText::new(
+                            BlockKey { msg_id, block_ix: 2_000_000 + s.step_no.max(0) as usize },
+                            StyledText::new(text.clone()),
+                            text,
+                            self.chat_selection.clone(),
+                        )),
+                );
+            }
+        }
+        col
+    }
+
     /// Right end of a reply's head: how long it took and its steps (click to unfold); time and
     /// token use in the tooltip.
     fn reply_facts(&self, rec: &parley_core::RoomMessageRecord, vendor: Option<Vendor>, cx: &mut Context<Self>) -> AnyElement {
@@ -2804,7 +3009,11 @@ impl Workbench {
         if rec.duration_sec > 0. {
             facts.push(format::took(rec.duration_sec, l));
         }
-        let steps = if vendor.is_some() { rec.steps.len() } else { 0 };
+        let steps = if vendor.is_some() {
+            rec.steps.iter().filter(|s| s.kind != SUBAGENT_STEP).count()
+        } else {
+            0
+        };
         if steps > 0 {
             facts.push(match l {
                 Lang::Zh => format!("{steps} 步"),
@@ -3651,11 +3860,78 @@ impl Workbench {
                     .child(callout(Tone::Danger, div().text_size(px(theme::p().TEXT_SM)).child(e.clone())))
                     .into_any_element(),
             ),
+            Load::Ready(p) if p.kind == KIND_IMAGE => {
+                let fallback = l.t("这张图片打不开", "This image cannot be shown").to_string();
+                let name = format::repo_name(&p.abs_path);
+                (
+                    name.clone(),
+                    Some(p.abs_path.clone()),
+                    Some(format::file_size(p.size_bytes)),
+                    None,
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .p(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(c(theme::p().SUBTLE))
+                        .child(
+                            img(std::path::PathBuf::from(&p.abs_path))
+                                .image_cache(&self.image_cache)
+                                .max_w_full()
+                                .max_h_full()
+                                .object_fit(ObjectFit::ScaleDown)
+                                .with_fallback(move || missing_image_fallback(&name, &fallback)),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Load::Ready(p) if p.kind == KIND_FOLDER || p.kind == KIND_OTHER => {
+                let folder = p.kind == KIND_FOLDER;
+                let name = format::repo_name(&p.abs_path);
+                (
+                    name.clone(),
+                    Some(p.abs_path.clone()),
+                    None,
+                    None,
+                    self.render_plain_file(name, folder, p.size_bytes, p.abs_path.clone(), cx),
+                )
+            }
+            Load::Ready(p) if p.kind == KIND_MARKDOWN && !fd.source && p.focus_line.is_none() => (
+                short_title(p),
+                Some(p.abs_path.clone()),
+                None,
+                Some(p.content.clone()),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(
+                        div().id("file-preview-md").track_scroll(&scroll).size_full().overflow_y_scroll().child(
+                            div()
+                                .max_w(px(820.))
+                                .px(px(22.))
+                                .py(px(18.))
+                                .line_height(px(24.))
+                                .child(markdown::render_markdown_with_callbacks(
+                                    &fd.blocks,
+                                    l,
+                                    self.markdown_callbacks(cx).with_selection(self.chat_selection.clone(), -1),
+                                )),
+                        ),
+                    )
+                    .children(super::scrollbar::scrollbars("file-preview", &scroll))
+                    .into_any_element(),
+            ),
             Load::Ready(p) => {
                 let focus = p.focus_line;
                 let mut code_col = div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .min_w_full()
                     .py(px(8.))
                     .font_family(theme::p().FONT_MONO)
@@ -3704,26 +3980,45 @@ impl Workbench {
                             .child(l.t("文件较长，已截取附近片段。", "Long file; showing excerpt around target lines.")),
                     );
                 }
-                let range_str = format!("L{}–{} / {}", p.start_line, p.end_line, p.total_lines);
+                let range_str = if p.truncated {
+                    format!("L{}–{} / {}", p.start_line, p.end_line, p.total_lines)
+                } else {
+                    match l {
+                        Lang::Zh => format!("{} 行", p.total_lines),
+                        Lang::En => format!("{} lines", p.total_lines),
+                    }
+                };
                 (
-                    p.rel_path.clone(),
+                    short_title(p),
                     Some(p.abs_path.clone()),
                     Some(range_str),
                     Some(p.content.clone()),
                     div()
-                        .id("file-preview-body")
-                        .track_scroll(&scroll)
+                        .relative()
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
-                        .overflow_scroll()
-                        .child(code_col)
+                        .child(
+                            div()
+                                .id("file-preview-body")
+                                .track_scroll(&scroll)
+                                .size_full()
+                                .flex()
+                                .items_start()
+                                .overflow_scroll()
+                                .child(code_col),
+                        )
+                        .children(super::scrollbar::scrollbars("file-preview", &scroll))
                         .into_any_element(),
                 )
             }
         };
 
         let path_for_copy = abs_path.clone().unwrap_or_else(|| title_path.clone());
+        let on_disk = abs_path.clone();
+        let markdown_file = matches!(&fd.preview, Load::Ready(p) if p.kind == KIND_MARKDOWN);
+        let source = fd.source;
+        let from_agent = self.agent_panel.is_some();
         let mut head = div()
             .h(px(44.))
             .flex_none()
@@ -3734,6 +4029,17 @@ impl Workbench {
             .pr(px(10.))
             .border_b_1()
             .border_color(c(theme::p().BORDER))
+            .when(from_agent, |d| {
+                // Opened from a subagent: closing the file leads back to it.
+                d.child(
+                    icon_button("fp-back", "chevron-left", false)
+                        .tooltip(tip(l.t("回到子代理", "Back to the subagent")))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.file_drawer = None;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(icon("file", 16., theme::p().ICON))
             .child(
                 div()
@@ -3791,9 +4097,38 @@ impl Workbench {
             );
         }
 
+        if markdown_file {
+            head = head.child(
+                act_btn(
+                    "fp-source",
+                    if source { "eye" } else { "list" },
+                    theme::p().ICON,
+                    if source { l.t("看排版", "Show formatted") } else { l.t("看源码", "Show source") },
+                )
+                .on_click(cx.listener(|wb, _, _, cx| {
+                    if let Some(fd) = wb.file_drawer.as_mut() {
+                        fd.source = !fd.source;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        if let Some(path) = on_disk {
+            let folder = path.clone();
+            head = head
+                .child(
+                    act_btn("fp-reveal", "folder", theme::p().ICON, l.t("在文件夹中显示", "Show in folder"))
+                        .on_click(cx.listener(move |wb, _, _, cx| wb.reveal_file(&folder, cx))),
+                )
+                .child(
+                    act_btn("fp-external", "external", theme::p().ICON, l.t("用默认程序打开", "Open in its program"))
+                        .on_click(cx.listener(move |wb, _, _, cx| wb.open_file_externally(&path, cx))),
+                );
+        }
         head = head.child(
             icon_button("fp-close", "x", false).on_click(cx.listener(|wb, _, _, cx| {
                 wb.file_drawer = None;
+                wb.agent_panel = None;
                 cx.notify();
             })),
         );
@@ -3801,6 +4136,57 @@ impl Workbench {
         panel_shell("file-preview-drawer")
             .child(head)
             .child(div().flex_1().min_h(px(0.)).flex().child(body_el))
+            .into_any_element()
+    }
+
+    /// A folder, or a file with nothing to show here: what it is and where to open it.
+    fn render_plain_file(
+        &self,
+        name: String,
+        folder: bool,
+        size: u64,
+        path: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = self.lang;
+        let p = theme::p();
+        let (open_path, reveal_path) = (path.clone(), path);
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .p(px(24.))
+            .child(icon(if folder { "folder" } else { "file" }, 38., p.FAINT))
+            .child(div().mt(px(6.)).max_w(px(420.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(div().text_size(px(p.TEXT_SM)).text_color(c(p.MUTED)).child(if folder {
+                l.t("文件夹", "Folder").to_string()
+            } else {
+                format!("{} · {}", format::file_size(size), l.t("这里看不了，用它自己的程序打开", "open it in its own program"))
+            }))
+            .child(
+                div()
+                    .mt(px(10.))
+                    .flex()
+                    .gap(px(8.))
+                    .when(!folder, |d| {
+                        d.child(
+                            button("plain-open", l.t("用默认程序打开", "Open in its program"), BtnKind::Primary)
+                                .on_click(cx.listener(move |wb, _, _, cx| wb.open_file_externally(&open_path, cx))),
+                        )
+                    })
+                    .child(
+                        button(
+                            "plain-reveal",
+                            if folder { l.t("打开文件夹", "Open folder") } else { l.t("在文件夹中显示", "Show in folder") },
+                            if folder { BtnKind::Primary } else { BtnKind::Secondary },
+                        )
+                        .on_click(cx.listener(move |wb, _, _, cx| wb.reveal_file(&reveal_path, cx))),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -4268,118 +4654,25 @@ fn format_steps_summary(steps: &[RoomStepRecord], l: Lang) -> String {
     }
 }
 
-fn step_list(steps: &[RoomStepRecord], l: Lang) -> impl IntoElement {
-    let mut col = div()
-        .flex_shrink_0()
-        .mt(px(2.))
-        .mb(px(6.))
-        .ml(px(5.))
-        .border_l_1()
-        .border_color(c(theme::p().BORDER))
-        .flex()
-        .flex_col()
-        .text_size(px(theme::p().TEXT_SM));
-    let skip = steps.len().saturating_sub(80);
-    if skip > 0 {
-        col = col.child(
-            div()
-                .flex_shrink_0()
-                .px(px(12.))
-                .py(px(3.))
-                .text_color(c(theme::p().FAINT))
-                .child(match l {
-                    Lang::Zh => format!("前面还有 {skip} 步"),
-                    Lang::En => format!("{skip} earlier steps"),
-                }),
-        );
+/// A file in the project by its place there, any other by its name (the tooltip has it all).
+fn short_title(p: &parley_core::RoomFilePreview) -> String {
+    if std::path::Path::new(&p.rel_path).is_absolute() {
+        format::repo_name(&p.abs_path)
+    } else {
+        p.rel_path.clone()
     }
-    for (row_ix, s) in steps.iter().skip(skip).enumerate() {
-        let (label, detail_opt) = match s.kind.as_str() {
-            "thinking" if s.label.eq_ignore_ascii_case("thinking") || s.label.eq_ignore_ascii_case("reasoning") => (
-                l.t("思考", "Thinking").to_string(),
-                (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
-            ),
-            "info" => {
-                let (lbl, det) = format_info_step_labels(s, l);
-                (
-                    format::one_line(&lbl, 80),
-                    det.map(|d| format::one_line(&d, 160)).filter(|d| !d.is_empty()),
-                )
-            }
-            "command" => (format::one_line(&s.label, 80), None),
-            "skill" => (
-                format_skill_step_label(&s.label, l),
-                (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
-            ),
-            _ => (
-                format::one_line(&s.label, 80),
-                (!s.detail.trim().is_empty()).then(|| format::tool_detail(&s.detail, 160)),
-            ),
-        };
-        let full_tip = {
-            let raw_lbl = s.label.trim();
-            let raw_det = s.detail.trim();
-            let joined = match (raw_lbl.is_empty(), raw_det.is_empty()) {
-                (false, false) => format!("{raw_lbl}\n{raw_det}"),
-                (false, true) => raw_lbl.to_string(),
-                (true, false) => raw_det.to_string(),
-                (true, true) => String::new(),
-            };
-            let trimmed = joined.trim();
-            (!trimmed.is_empty()).then(|| {
-                if trimmed.chars().count() > 600 {
-                    format!("{}…", trimmed.chars().take(600).collect::<String>())
-                } else {
-                    trimmed.to_string()
-                }
-            })
-        };
-        let mono = matches!(s.kind.as_str(), "command" | "tool");
-        let is_tool_err = is_tool_error_detail(Some(s), detail_opt.as_deref());
-        let icon_color = if s.kind == "skill" {
-            theme::p().BLUE_INK
-        } else {
-            theme::p().ICON
-        };
-        col = col.child(
-            div()
-                .id(("step-row", row_ix))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(3.))
-                .min_w(px(0.))
-                .when_some(full_tip, |d, t| d.tooltip(tip(t)))
-                .child(icon(step_icon(&s.kind), 13., icon_color))
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(260.))
-                        .truncate()
-                        .text_color(c(theme::p().TEXT_2))
-                        .when(mono && s.kind == "command", |d| d.font_family(theme::p().FONT_MONO))
-                        .child(label),
-                )
-                .when_some(detail_opt, |d, det| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(c(if is_tool_err {
-                                theme::p().RED_TEXT
-                            } else {
-                                theme::p().FAINT
-                            }))
-                            .when(mono, |d| d.font_family(theme::p().FONT_MONO))
-                            .child(det),
-                    )
-                }),
-        );
+}
+
+/// All that was recorded about a step, for its opened row.
+fn step_full_text(s: &RoomStepRecord) -> String {
+    let (label, detail) = (s.label.trim(), s.detail.trim());
+    match s.kind.as_str() {
+        "thinking" if !detail.is_empty() => detail.to_string(),
+        "tool" => format::tool_full(detail),
+        "command" if !detail.is_empty() && detail != label => format!("{label}\n\n{detail}"),
+        "command" => label.to_string(),
+        _ => detail.to_string(),
     }
-    col
 }
 
 pub(crate) fn slot_busy_key(room_id: &str, vendor: Vendor) -> String {
@@ -4747,7 +5040,8 @@ fn format_activity_pill_content(
             "thinking" => (
                 "running",
                 l.t("思考中", "Thinking").to_string(),
-                Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty()),
+                // The newest line: the step keeps growing while the member thinks.
+                Some(format::one_line(s.detail.trim().lines().last().unwrap_or_default(), 80)).filter(|d| !d.is_empty()),
                 false,
                 None,
             ),
@@ -4758,6 +5052,12 @@ fn format_activity_pill_content(
                 false,
                 (!s.label.trim().is_empty()).then(|| s.label.trim().to_string()),
             ),
+            SUBAGENT_STEP => {
+                let latest = SubagentInfo::of_step(s).map(|i| i.latest).filter(|t| !t.is_empty());
+                let name = format::one_line(&s.label, 60);
+                let detail = latest.map_or(name.clone(), |t| format!("{name} · {t}"));
+                ("running", l.t("子代理", "Subagent").to_string(), Some(detail), false, None)
+            }
             "tool" => {
                 let lbl = format::one_line(&s.label, 60);
                 let det = Some(format::tool_detail(&s.detail, 80)).filter(|d| !d.is_empty());

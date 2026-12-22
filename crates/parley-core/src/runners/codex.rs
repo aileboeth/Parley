@@ -23,7 +23,7 @@ use crate::runners::{
     resolve_turn_timeouts, SessionErrorKind, TurnRequest, TurnResult, VendorRunner,
 };
 use crate::win_job::{
-    run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
+    run_process_in_job, run_process_in_job_watched, ProcessCommand, ProcessResult,
     RunProcessOptions,
 };
 
@@ -771,7 +771,7 @@ impl VendorRunner for CodexRunner {
         }
 
         let timeouts = resolve_turn_timeouts(&cfg, req);
-        let proc_res = run_process_in_job_with_idle(
+        let proc_res = run_process_in_job_watched(
             RunProcessOptions {
                 cmd: ProcessCommand::Argv(argv),
                 cwd: &req.cwd,
@@ -783,6 +783,7 @@ impl VendorRunner for CodexRunner {
                 on_stdout_line: req.on_stdout_line.clone(),
             },
             timeouts.idle_timeout_sec,
+            &req.activity,
         )?;
 
         let mut res = Self::parse_jsonl(&proc_res, &req.session_id, Some(&last_msg_file));

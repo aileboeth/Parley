@@ -37,7 +37,8 @@ use crate::usage::{
     remove_claude_quota_cache_session_cost,
 };
 use crate::win_job::{
-    run_process_in_job, run_process_in_job_with_idle, ProcessCommand, ProcessResult,
+    run_process_in_job, run_process_in_job_watched, run_process_in_job_with_idle, ProcessCommand,
+    ProcessResult,
     RunProcessOptions,
 };
 
@@ -3067,7 +3068,7 @@ impl VendorRunner for ClaudeRunner {
         );
 
         let timeouts = resolve_turn_timeouts(&cfg, req);
-        let proc_res = run_process_in_job_with_idle(
+        let proc_res = run_process_in_job_watched(
             RunProcessOptions {
                 cmd: ProcessCommand::Argv(argv),
                 cwd: &req.cwd,
@@ -3079,6 +3080,7 @@ impl VendorRunner for ClaudeRunner {
                 on_stdout_line: req.on_stdout_line.clone(),
             },
             timeouts.idle_timeout_sec,
+            &req.activity,
         )?;
 
         let mut res = Self::parse_stream_json(&proc_res, &assigned_sid);
@@ -3172,6 +3174,7 @@ impl VendorRunner for ClaudeRunner {
             image_paths: Vec::new(),
             add_dirs: ctx.add_dirs.clone(),
             extra_headless_read_dirs: Vec::new(),
+            activity: Default::default(),
             cancel: None,
             on_stdout_line: None,
         };
@@ -4281,6 +4284,7 @@ mod tests {
             image_paths: Vec::new(),
             add_dirs: Vec::new(),
             extra_headless_read_dirs: Vec::new(),
+            activity: Default::default(),
             cancel: None,
             on_stdout_line: None,
         };

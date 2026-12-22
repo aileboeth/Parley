@@ -726,6 +726,7 @@ async fn ambient_project_skills_catalog_across_claude_codex_agy_without_project_
         image_paths: Vec::new(),
         add_dirs: Vec::new(),
         extra_headless_read_dirs: Vec::new(),
+        activity: Default::default(),
         cancel: None,
         on_stdout_line: None,
     };

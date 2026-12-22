@@ -49,7 +49,7 @@ use crate::usage::{
     claude_quota_cache_path_for_mode, quota_observation_from_claude_cache_for_mode,
     CLAUDE_QUOTA_RESET_JITTER_SECS,
 };
-use crate::win_job::{JOB_ACTIVE_CPU_THRESHOLD_100NS, JOB_ACTIVE_IO_THRESHOLD_BYTES};
+use crate::win_job::{ActivityProbe, JOB_ACTIVE_CPU_THRESHOLD_100NS, JOB_ACTIVE_IO_THRESHOLD_BYTES};
 
 /// Default ConPTY dimensions for interactive Claude Code sessions.
 pub const DEFAULT_PTY_COLS: u16 = 120;
@@ -3609,17 +3609,21 @@ fn emit_subagent_progress_step<F>(
     kind: &str,
     label: &str,
     detail: &str,
+    about: Value,
     emit: &mut F,
 ) where
     F: FnMut(&str, bool, bool),
 {
-    let ev = json!({
+    let mut ev = json!({
         "type": "parley_subagent_step",
         "session_id": effective_sid,
         "kind": kind,
         "label": label,
         "detail": detail,
     });
+    if let (Some(ev), Value::Object(about)) = (ev.as_object_mut(), about) {
+        ev.extend(about);
+    }
     if let Ok(line) = serde_json::to_string(&ev) {
         emit(&line, true, true);
     }
@@ -3678,7 +3682,12 @@ fn emit_task_notification_step<F>(
         }
     };
     let truncated: String = detail.chars().take(220).collect();
-    emit_subagent_progress_step(effective_sid, "info", label, &truncated, emit);
+    // A subagent's task id is its agent id.
+    let about = match task_id.filter(|_| !is_bg_command) {
+        Some(id) => json!({ "agent_id": id, "status": status.unwrap_or("completed") }),
+        None => Value::Null,
+    };
+    emit_subagent_progress_step(effective_sid, "info", label, &truncated, about, emit);
 }
 
 fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -3803,6 +3812,7 @@ struct SubagentFileState {
     last_seen_len: u64,
     description: String,
     agent_type: String,
+    tool_use_id: String,
     meta_loaded: bool,
     meta_finished: bool,
     seen_tool_ids: HashSet<String>,
@@ -3930,6 +3940,9 @@ impl SubagentJsonlTracker {
         {
             state.agent_type = atype.to_string();
         }
+        if let Some(id) = obj.get("toolUseId").and_then(Value::as_str) {
+            state.tool_use_id = id.to_string();
+        }
         if obj.get("finished").and_then(Value::as_bool) == Some(true) {
             state.meta_finished = true;
         }
@@ -3942,6 +3955,18 @@ impl SubagentJsonlTracker {
         } else {
             "Subagent".to_string()
         }
+    }
+
+    /// What the subagent list needs to know (see `rooms::subagents`).
+    fn about(state: &SubagentFileState, path: &Path) -> Value {
+        json!({
+            "agent_id": state.agent_id,
+            "tool_use_id": state.tool_use_id,
+            "description": state.description,
+            "agent_type": state.agent_type,
+            "status": if state.meta_finished { "completed" } else { "" },
+            "log_path": path.to_string_lossy(),
+        })
     }
 
     fn format_step_detail(state: &SubagentFileState, include_done: bool) -> String {
@@ -4086,7 +4111,7 @@ impl SubagentJsonlTracker {
         if growth > 0 && !state.emitted_started {
             let label = Self::format_step_label(state);
             let detail = Self::format_step_detail(state, state.meta_finished);
-            emit_subagent_progress_step(session_id, "tool", &label, &detail, emit);
+            emit_subagent_progress_step(session_id, "tool", &label, &detail, Self::about(state, path), emit);
             state.emitted_started = true;
             state.last_emitted_tool_count = state.tool_count;
             if state.meta_finished {
@@ -4099,7 +4124,7 @@ impl SubagentJsonlTracker {
         {
             let label = Self::format_step_label(state);
             let detail = Self::format_step_detail(state, state.meta_finished);
-            emit_subagent_progress_step(session_id, "tool", &label, &detail, emit);
+            emit_subagent_progress_step(session_id, "tool", &label, &detail, Self::about(state, path), emit);
             state.last_emitted_tool_count = state.tool_count;
             if state.meta_finished {
                 state.emitted_finished = true;
@@ -4108,7 +4133,7 @@ impl SubagentJsonlTracker {
         {
             let label = Self::format_step_label(state);
             let detail = Self::format_step_detail(state, true);
-            emit_subagent_progress_step(session_id, "info", &label, &detail, emit);
+            emit_subagent_progress_step(session_id, "info", &label, &detail, Self::about(state, path), emit);
             state.emitted_finished = true;
         }
 
@@ -5508,6 +5533,7 @@ impl ClaudePtyPool {
             let mut last_dialog_check = Instant::now();
             let mut last_accounting_sample = Instant::now();
             let mut prev_job_accounting = session.job_accounting();
+            let mut activity_probe = idle_limit.and_then(|_| ActivityProbe::new(&req.activity));
             let accounting_sample_interval = idle_limit
                 .map(|d| (d / 3).clamp(Duration::from_millis(250), Duration::from_secs(2)))
                 .unwrap_or(Duration::from_secs(2));
@@ -5564,6 +5590,9 @@ impl ClaudePtyPool {
                             }
                         }
                         prev_job_accounting = Some((cur_cpu, cur_io));
+                    }
+                    if activity_probe.as_mut().is_some_and(ActivityProbe::poll) {
+                        last_activity = Instant::now();
                     }
                 }
 
@@ -6401,6 +6430,7 @@ impl ClaudePtyPool {
                         image_paths: Vec::new(),
                         add_dirs: ctx.add_dirs.clone(),
                         extra_headless_read_dirs: Vec::new(),
+                        activity: Default::default(),
                         cancel: ctx.cancel.clone(),
                         on_stdout_line: None,
                     };
@@ -8082,6 +8112,7 @@ impl crate::arbiter::ClaudeArbiterTransport for ClaudePtyArbiterTransport {
                 image_paths: Vec::new(),
                 add_dirs: Vec::new(),
                 extra_headless_read_dirs: Vec::new(),
+                activity: Default::default(),
                 cancel: Some(cancel),
                 on_stdout_line: None,
             };
@@ -8707,10 +8738,11 @@ mod tests {
         assert!(
             step_chunks.iter().any(|c| matches!(
                 c,
-                RoomStreamChunk::Step { label, detail, .. }
-                    if label.contains("Explore")
-                        && detail.contains("Audit runner subagent accounting")
-                        && detail.contains("1 tool")
+                RoomStreamChunk::Subagent { update, .. }
+                    if update.agent_type == "Explore"
+                        && update.name == "Audit runner subagent accounting"
+                        && update.call_id == "toolu_agent_2"
+                        && update.log_path.ends_with("agent-new2.jsonl")
             )),
             "expected live subagent progress step with agentType/description/tool count, got: {step_chunks:?}"
         );

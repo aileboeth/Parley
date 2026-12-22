@@ -37,7 +37,7 @@ impl Workbench {
                 if att.edit_mode == RoomEditMode::Direct && !att.reverted {
                     l.t("只读讨论期间工作区有文件变了（没有自动撤回）", "Files changed during a read-only turn (not reverted)").into()
                 } else {
-                    l.t("只读讨论里有文件被改动", "Files changed during a read-only turn").into()
+                    l.t("不该改的文件被改动，已经恢复", "Files that must not change were changed, and put back").into()
                 },
             ),
             _ if direct_branch_only => (
@@ -100,10 +100,22 @@ impl Workbench {
                     .child(glyph(if code == 0 { "ok" } else { "failed" }, 14.))
                     .child(if code == 0 { l.t("测试通过", "Tests passed").to_string() } else {
                         match l {
+                            Lang::Zh if code == 124 => "测试超时".to_string(),
+                            Lang::En if code == 124 => "Tests timed out".to_string(),
                             Lang::Zh => format!("测试失败 · 退出码 {code}"),
                             Lang::En => format!("Tests failed · exit {code}"),
                         }
                     }),
+            );
+        }
+
+        if let Some(r) = &att.acceptance {
+            let (text, met) = super::tasks::acceptance_label(r, l);
+            head = head.child(div().w(px(1.)).h(px(14.)).bg(c(theme::p().BORDER))).child(
+                div()
+                    .flex_none()
+                    .text_color(c(if met { theme::p().GREEN_INK } else { theme::p().RED_INK }))
+                    .child(text),
             );
         }
 
@@ -125,6 +137,10 @@ impl Workbench {
             }))
             .bg(c(theme::p().CARD_BG))
             .child(head);
+
+        if let Some(r) = &att.acceptance {
+            card = card.child(div().px(px(12.)).py(px(6.)).child(super::tasks::acceptance_rows(r, l)));
+        }
 
         // Files (click any file to jump directly to it inside the Diff drawer).
         if !compact && !att.changed_files.is_empty() {

@@ -4,6 +4,9 @@ pub mod context;
 pub mod images;
 pub mod models;
 pub mod orchestrator;
+pub mod files;
+pub mod subagents;
+pub mod tasks;
 pub mod prompt;
 pub mod storage;
 

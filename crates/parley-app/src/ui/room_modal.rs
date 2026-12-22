@@ -2062,7 +2062,7 @@ impl Workbench {
                         RepoConfigDisplay::LocalOverride { .. } => l.t("仓库配置", "Repository config"),
                         RepoConfigDisplay::RepoCommands
                         | RepoConfigDisplay::RepoParseError
-                        | RepoConfigDisplay::Hidden => l.t("仓库里的命令（.parley.toml）", "Repository commands (.parley.toml)"),
+                        | RepoConfigDisplay::Hidden => l.t("项目配置（.parley.toml）", "Project config (.parley.toml)"),
                     };
                     let mut block = div()
                         .flex()
@@ -2152,6 +2152,9 @@ impl Workbench {
                                     t.review_extra_allowed_cmds.join(", ")
                                 )));
                             }
+                            for line in &t.gated_settings {
+                                lines = lines.child(div().whitespace_nowrap().child(line.clone()));
+                            }
                             let fingerprint = t.fingerprint.clone();
                             let status = if t.trusted {
                                 div()
@@ -2169,9 +2172,9 @@ impl Workbench {
                                 let trust_btn = if trust_busy {
                                     button_disabled("trust-repo-cmds", l.t("正在信任…", "Trusting…")).into_any_element()
                                 } else if clear_busy {
-                                    button_disabled("trust-repo-cmds", l.t("信任这些命令", "Trust these commands")).into_any_element()
+                                    button_disabled("trust-repo-cmds", l.t("信任这份配置", "Trust this config")).into_any_element()
                                 } else {
-                                    button_icon("trust-repo-cmds", "shield", l.t("信任这些命令", "Trust these commands"), BtnKind::Secondary)
+                                    button_icon("trust-repo-cmds", "shield", l.t("信任这份配置", "Trust this config"), BtnKind::Secondary)
                                         .on_click(cx.listener(move |wb, _, _, cx| wb.trust_repo_commands(repo_for_trust.clone(), fingerprint.clone(), cx)))
                                         .into_any_element()
                                 };
@@ -2189,8 +2192,8 @@ impl Workbench {
                                             .text_size(px(theme::p().TEXT_SM))
                                             .text_color(c(theme::p().AMBER_INK))
                                             .child(l.t(
-                                                "还没信任：Parley 不会运行这些命令（它们在 AI 沙箱之外执行）。确认内容没问题再信任。",
-                                                "Not trusted: Parley will not run these (they run outside the agents' sandboxes). Trust them once you have checked them.",
+                                                "还没信任：这些命令和设置都不会生效（命令在 AI 沙箱之外执行）。确认内容没问题再信任。",
+                                                "Not trusted: none of this applies yet (commands run outside the agents' sandboxes). Trust it once you have checked it.",
                                             )),
                                     )
                                     .child(trust_btn)
@@ -2665,7 +2668,7 @@ fn repo_config_display(t: &parley_core::config::RepoConfigTrust) -> RepoConfigDi
         RepoConfigDisplay::LocalOverride {
             repo_toml_overridden: t.exists,
         }
-    } else if t.has_commands {
+    } else if t.has_commands || !t.gated_settings.is_empty() {
         RepoConfigDisplay::RepoCommands
     } else if t.parse_error.is_some() {
         RepoConfigDisplay::RepoParseError
@@ -2810,6 +2813,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(repo_config_display(&cmds), RepoConfigDisplay::RepoCommands);
+
+        // A file that only raises a limit needs the same trust button.
+        let limits = RepoConfigTrust {
+            exists: true,
+            gated_settings: vec!["max_file_size_mb = 100.0".into()],
+            ..Default::default()
+        };
+        assert_eq!(repo_config_display(&limits), RepoConfigDisplay::RepoCommands);
 
         let parse_err = RepoConfigTrust {
             exists: true,

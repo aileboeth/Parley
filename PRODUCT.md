@@ -14,7 +14,7 @@ One user: the owner, a developer who runs several AI coding agents (Claude Code,
 
 ## Product Purpose
 
-A minimal, calm multi-AI group chat coding workbench for **Claude Code**, **Codex CLI**, and **Antigravity (`agy`)** on Windows 11. The user and all three official agents converse naturally in one unified timeline with real brand avatars—`@` mentioning specific agents, letting everyone chime in when no one is mentioned, optionally enabling bounded auto-discussion (default 3 rounds, read-only, interruptible at any time)—while code edits, safety scans, test runs, diffs, and merge previews stay neatly tucked inside lightweight chat cards rather than sprawling task/worktree panels.
+A minimal, calm multi-AI group chat coding workbench for **Claude Code**, **Codex CLI**, and **Antigravity (`agy`)** on Windows 11. The user and all three official agents converse naturally in one unified timeline with real brand avatars—`@` mentioning specific agents, letting everyone chime in when no one is mentioned, with auto-relay between agents that @mention each other (interruptible at any time)—while code edits, safety scans, test runs, diffs, and merge previews stay neatly tucked inside lightweight chat cards rather than sprawling task/worktree panels.
 
 ## Positioning
 
@@ -24,7 +24,7 @@ Every agent stays inside its own official client, keeping its subscription and p
 
 - Large window, long sessions, at a desk in daylight and at night.
 - Rooms are created freely by topic: optionally bound to a local git repository (isolated branch + diff/merge card by default, with a per-room switch to direct working-tree edits) or unbound for pure discussion/brainstorming.
-- Writing code is opt-in per message (default read-only discussion; toggling "allow code edits" grants a one-shot write turn and automatically falls back to read-only unless locked sticky). Auto-chat rounds are strictly read-only.
+- Turns may edit files unless the collaboration mode is "Discuss" (read-only) or the user asks for read-only in the message. An auto-relay round keeps the mode of the turn it follows. When the arbiter is on (off by default) it may also move a read-only discussion on to a write round, unless the user asked for read-only.
 - Replies may run from seconds to minutes; tray icon (minimize-to-tray on by default) and an optional global hotkey bring the window back.
 - `parley.exe` talks to the desktop app over a Windows Named Pipe; rooms and jobs appear live.
 - Per-vendor worktree slots and room workspaces live under `PARLEY_HOME` (default `D:\agent\parley`).
