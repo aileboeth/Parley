@@ -443,6 +443,15 @@ impl Element for Grow {
 struct FoldClock {
     spring: SpringState,
     at: Instant,
+    /// Shown open without a fold of its own so far (`fold_hand_over`).
+    handed_over: bool,
+}
+
+impl FoldClock {
+    /// Handed over, but the fold that was to close it never came on screen.
+    fn is_stale(&self) -> bool {
+        self.handed_over && self.at.elapsed() > Duration::from_millis(1_500)
+    }
 }
 
 thread_local! {
@@ -473,6 +482,18 @@ pub fn clear_folds() {
     FOLDS.with(|m| m.borrow_mut().clear());
 }
 
+/// Call while something is on screen in full that a closed [`Fold`] will replace, so that the fold
+/// starts out open and closes instead of making it vanish.
+pub fn fold_hand_over(key: u64) {
+    let spring = SpringState { position: 1., velocity: 0. };
+    FOLDS.with(|m| m.borrow_mut().insert(key, FoldClock { spring, at: Instant::now(), handed_over: true }));
+}
+
+/// Whether this fold is closing after [`fold_hand_over`], not after a click.
+pub fn fold_handed_over(key: u64) -> bool {
+    FOLDS.with(|m| m.borrow().get(&key).is_some_and(|c| c.handed_over))
+}
+
 /// Whether a [`Fold`] needs its child built on this frame (either open or still gliding closed).
 pub fn fold_active(key: u64, open: bool) -> bool {
     if open {
@@ -481,7 +502,7 @@ pub fn fold_active(key: u64, open: bool) -> bool {
     FOLDS.with(|m| {
         m.borrow()
             .get(&key)
-            .is_some_and(|c| c.spring.position > 0.002 || c.spring.velocity.abs() > 0.01)
+            .is_some_and(|c| !c.is_stale() && (c.spring.position > 0.002 || c.spring.velocity.abs() > 0.01))
     })
 }
 
@@ -549,6 +570,7 @@ impl Element for Fold {
                         FoldClock {
                             spring: SpringState { position: 1., velocity: 0. },
                             at: now,
+                            handed_over: false,
                         },
                     );
                 } else {
@@ -556,7 +578,8 @@ impl Element for Fold {
                 }
                 return (target, false);
             }
-            if !self.open && !map.contains_key(&self.key) {
+            if !self.open && map.get(&self.key).is_none_or(FoldClock::is_stale) {
+                map.remove(&self.key);
                 return (0.0, false);
             }
             let entry = map.entry(self.key).or_insert_with(|| FoldClock {
@@ -565,7 +588,9 @@ impl Element for Fold {
                     velocity: 0.0,
                 },
                 at: now,
+                handed_over: false,
             });
+            entry.handed_over &= !self.open;
             let dt = now.duration_since(entry.at).as_secs_f32().min(0.034);
             entry.at = now;
             // First frame after toggle has dt≈0; nudge by one nominal 60Hz frame so motion starts immediately.
@@ -1292,6 +1317,12 @@ mod tests {
         clear_folds();
         assert!(!fold_active(k1, false));
         assert!(fold_active(k1, true));
+        // What was on screen in full closes on a spring, unless it left the screen meanwhile.
+        fold_hand_over(k1);
+        assert!(fold_active(k1, false) && fold_handed_over(k1));
+        FOLDS.with(|m| m.borrow_mut().get_mut(&k1).unwrap().at -= Duration::from_secs(2));
+        assert!(!fold_active(k1, false));
+        clear_folds();
     }
 
     #[test]

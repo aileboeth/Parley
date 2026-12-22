@@ -3,6 +3,8 @@
 //! ones on the left beside their mark. Also message actions, member and collaboration popups, @ and / completion, the docked
 //! diff / file panel and the terminal. The header, composer and home screen have their own files.
 
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
 use gpui::{
     div, img, list, prelude::*, px, relative, AnyElement, ClipboardItem, Context, Div,
     AnimationExt, DragMoveEvent, SpringAnimation, SpringPlayback, ElementId, ExternalPaths,
@@ -2668,6 +2670,7 @@ impl Workbench {
 
         if vendor.is_some() {
             let visible_step_count = rec.steps.iter().filter(|s| s.kind != SUBAGENT_STEP).count();
+            let proc_key = motion::fold_key("proc", id, 0);
             if active {
                 if visible_step_count == 0 {
                     // Nothing has happened yet (queued or initial thinking before first tool/narration).
@@ -2681,6 +2684,8 @@ impl Workbench {
                             .into_any_element(),
                     );
                 } else {
+                    // It folds away when the reply is done.
+                    motion::fold_hand_over(proc_key);
                     process_above = Some(self.render_process_stream(
                         m,
                         vendor,
@@ -2694,7 +2699,6 @@ impl Workbench {
             } else if visible_step_count > 0 {
                 // Completed messages collapse the process stream by default; spring open/closed on click.
                 let open = self.expanded_steps.contains(&id);
-                let proc_key = motion::fold_key("proc", id, 0);
                 let proc_child = motion::fold_active(proc_key, open).then(|| {
                     self.render_process_stream(
                         m,
@@ -2902,7 +2906,8 @@ impl Workbench {
             .max_w(px(max_w))
             .pl(px(4.))
             .pr(px(4.))
-            .pt(px(2.))
+            // The first line is level with the avatar, like the first line in a bubble.
+            .pt(px(8.))
             .pb(px(8.))
             .flex()
             .flex_col()
@@ -2911,7 +2916,7 @@ impl Workbench {
         for (seg_ix, seg) in segments.into_iter().enumerate() {
             match seg {
                 ProcessSegment::Narration(s) => {
-                    let blocks = markdown::parse(&s.detail);
+                    let blocks = narration_blocks(s);
                     let hhmm = format::hhmm(&s.ts);
                     let full_ts = format::when(&s.ts);
                     let narr_cb = page_md_callbacks
@@ -3082,14 +3087,16 @@ impl Workbench {
                             let d = match s.kind.as_str() {
                                 "command" => format::one_line(&s.label, 96),
                                 "info" => {
-                                    let (lbl, det) = format_info_step_labels(s, l);
-                                    det.unwrap_or(lbl)
+                                    format_info_step_labels(s, l).1.unwrap_or_default()
                                 }
                                 _ => format::tool_detail(&s.detail, 96),
                             };
-                            (!d.trim().is_empty()).then_some(d)
+                            // Open, the row below says it in full.
+                            (!is_open && !d.trim().is_empty()).then_some(d)
                         });
+                        let runs = active_step.is_none_or(|s| !matches!(s.kind.as_str(), "info" | "error"));
                         let running_text = match l {
+                            _ if !runs => active_name,
                             Lang::Zh => format!("正在运行 {active_name}"),
                             Lang::En => format!("Running {active_name}"),
                         };
@@ -3101,7 +3108,7 @@ impl Workbench {
                             .items_center()
                             .gap(px(7.))
                             .px(px(6.))
-                            .ml(px(-6.))
+                            .mx(px(-6.))
                             .py(px(3.))
                             .min_w(px(0.))
                             .rounded(px(theme::p().R_CONTROL))
@@ -3144,7 +3151,7 @@ impl Workbench {
                             .items_center()
                             .gap(px(6.))
                             .px(px(6.))
-                            .ml(px(-6.))
+                            .mx(px(-6.))
                             .py(px(3.))
                             .min_w(px(0.))
                             .rounded(px(theme::p().R_CONTROL))
@@ -3168,6 +3175,9 @@ impl Workbench {
                                     .text_color(c(theme::p().TEXT_2))
                                     .child(count_label),
                             )
+                            .when_some(failed_label(&steps, l), |d, failed| {
+                                d.child(div().flex_none().text_color(c(theme::p().RED_TEXT)).child(failed))
+                            })
                             .when(!tools_summary.is_empty(), |d| {
                                 d.child(div().flex_none().text_color(c(theme::p().FAINT)).child("·"))
                                     .child(
@@ -3184,15 +3194,16 @@ impl Workbench {
                                 d.child(
                                     div()
                                         .flex_none()
+                                        .ml_auto()
                                         .text_color(c(theme::p().FAINT))
-                                        .child(format!("· {dur}")),
+                                        .child(dur),
                                 )
                             })
                     };
 
                     let grp_max_w = (max_w - 8.).max(1.);
                     let grp_child = motion::fold_active(grp_fold_key, is_open).then(|| {
-                        self.step_rows_list(msg_id, &steps, is_live_group, grp_max_w, cx)
+                        self.step_rows_list(key, &steps, is_live_group, grp_max_w, cx)
                             .into_any_element()
                     });
                     let group_wrap = div().flex().flex_col().child(summary_row).child(
@@ -3214,7 +3225,7 @@ impl Workbench {
             }
         }
 
-        if !active {
+        if !active && !motion::fold_handed_over(motion::fold_key("proc", msg_id, 0)) {
             col = col.child(
                 div()
                     .id(("process-collapse-bottom", msg_id as usize))
@@ -3249,13 +3260,14 @@ impl Workbench {
     /// expanded tool group in the interleaved process stream).
     fn step_rows_list(
         &self,
-        msg_id: i64,
+        group: (i64, usize),
         steps: &[&RoomStepRecord],
         auto_open_last: bool,
         max_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let l = self.lang;
+        let msg_id = group.0;
         let mut col = div()
             .flex_shrink_0()
             .mt(px(2.))
@@ -3267,14 +3279,25 @@ impl Workbench {
             .flex_col()
             .text_size(px(theme::p().TEXT_SM));
 
-        let skip = steps.len().saturating_sub(80);
+        // A running group shows its last steps only, so a long one does not push the chat away.
+        let short = auto_open_last && !self.open_tool_groups.contains(&group);
+        let skip = steps.len().saturating_sub(if short { LIVE_STEPS } else { 80 });
         if skip > 0 {
             col = col.child(
                 div()
+                    .id("earlier-steps")
                     .flex_shrink_0()
                     .px(px(12.))
                     .py(px(3.))
                     .text_color(c(theme::p().FAINT))
+                    .when(short, |d| {
+                        d.cursor_pointer()
+                            .hover(|st| st.text_color(c(theme::p().TEXT)))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.open_tool_groups.insert(group);
+                                cx.notify();
+                            }))
+                    })
                     .child(match l {
                         Lang::Zh => format!("前面还有 {skip} 步"),
                         Lang::En => format!("{skip} earlier steps"),
@@ -5290,6 +5313,39 @@ fn format_steps_summary(steps: &[RoomStepRecord], l: Lang) -> String {
     }
 }
 
+/// Steps a running tool group shows before "N earlier steps" is clicked.
+const LIVE_STEPS: usize = 4;
+
+/// Parsed text of a narration step. Its text never changes, and a running reply is drawn many times
+/// a second.
+fn narration_blocks(s: &RoomStepRecord) -> Rc<Vec<markdown::Block>> {
+    thread_local! {
+        static PARSED: RefCell<HashMap<(i64, usize), Rc<Vec<markdown::Block>>>> = RefCell::default();
+    }
+    PARSED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache
+            .entry((s.id, s.detail.len()))
+            .or_insert_with(|| Rc::new(markdown::parse(&s.detail)))
+            .clone()
+    })
+}
+
+/// How many steps of a folded group failed; the reason is in the step itself.
+fn failed_label(steps: &[&RoomStepRecord], l: Lang) -> Option<String> {
+    let failed = steps
+        .iter()
+        .filter(|s| s.kind == "error" || is_tool_error_detail(Some(s), Some(&s.detail)))
+        .count();
+    (failed > 0).then(|| match l {
+        Lang::Zh => format!("{failed} 步失败"),
+        Lang::En => format!("{failed} failed"),
+    })
+}
+
 /// Segment inside the above-bubble interleaved process stream.
 #[derive(Debug, Clone)]
 enum ProcessSegment<'a> {
@@ -7008,6 +7064,10 @@ mod tests {
         );
         let tip_zh = format_steps_summary(&steps, Lang::Zh);
         assert!(tip_zh.contains("2 段过程"));
+
+        let broken = mk(9, "tool", "run_command", "[error] exit 1 (python a.py)", "2026-12-22T06:17:00Z");
+        assert_eq!(failed_label(&[&steps[0], &steps[1]], Lang::Zh), None);
+        assert_eq!(failed_label(&[&steps[0], &broken], Lang::Zh).as_deref(), Some("1 步失败"));
     }
 
     #[test]
