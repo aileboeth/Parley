@@ -307,7 +307,7 @@ impl Workbench {
                                             }),
                                     )
                                 })
-                                .child(
+                                .child(div().relative().child(
                                     div()
                                         .id("test-output")
                                         .max_h(px(320.))
@@ -320,8 +320,11 @@ impl Workbench {
                                         .line_height(px(18.))
                                         .text_color(c(theme::p().TEXT_2))
                                         .whitespace_nowrap()
-                                        .child(div().flex_shrink_0().child(selectable_out)),
-                                ),
+                                        // Not stretched to the box, or its height would not scroll.
+                                        .flex()
+                                        .items_start()
+                                        .child(div().flex_none().child(selectable_out)),
+                                ).children(super::scrollbar::scrollbars_for("test-output", id, &super::components::own_scroll("test-output", id)))),
                         )
                     }),
             );

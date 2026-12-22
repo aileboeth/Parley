@@ -976,7 +976,9 @@ pub fn build_room_turn_prompt_v2(input: &RoomTurnPromptV2Input<'_>) -> RoomTurnP
         sections.push(if note.starts_with(crate::rooms::tasks::TASK_WAKE_PREFIX) {
             note.to_string()
         } else {
-            format!("[Arbiter focus: {note}]")
+            format!(
+                "[Arbiter focus: {note}]\n(Written by another model from this room's messages. If it misstates anyone's view, the messages count.)"
+            )
         });
     }
 

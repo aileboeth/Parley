@@ -321,7 +321,7 @@ impl Workbench {
             } else {
                 text
             });
-            card = card.child(
+            card = card.child(div().relative().child(
                 div()
                     .id("task-log-body")
                     .max_h(px(300.))
@@ -341,7 +341,7 @@ impl Workbench {
                         shown,
                         self.chat_selection.clone(),
                     )),
-            );
+            ).children(super::scrollbar::scrollbars_for("task-log", id, &scroll)));
         }
         div().id(("msg", id as usize)).flex().pl(px(54.)).py(px(8.)).child(card).into_any_element()
     }

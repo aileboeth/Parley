@@ -18,7 +18,8 @@ use gpui::{
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::components::{icon, tip};
+use super::components::{icon, own_scroll, tip};
+use super::scrollbar::scrollbars_for;
 use super::i18n::Lang;
 use super::motion;
 use super::selectable_text::{BlockKey, ChatSelectionHandle, SelectableText};
@@ -1133,6 +1134,30 @@ thread_local! {
     };
 }
 
+/// Scroll position key of a block. Without its text, so it stays put while a reply streams in.
+fn scroll_key(msg_id: Option<i64>, block_id: usize) -> i64 {
+    let mut h = DefaultHasher::new();
+    (msg_id, block_id).hash(&mut h);
+    h.finish() as i64
+}
+
+/// Prose in a `text` block wraps, so a long sentence is read without scrolling sideways. Code keeps
+/// its lines, and so do drawings and aligned columns, which wrapping would tear apart.
+fn wraps_in_block(lang: &str, text: &str) -> bool {
+    let prose = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "" | "text" | "txt" | "plain" | "plaintext" | "md" | "markdown"
+    );
+    prose
+        && !text.lines().any(|line| {
+            line.contains(|ch| ('\u{2500}'..='\u{257F}').contains(&ch))
+                || line.contains("+--")
+                || line.trim_start().starts_with('|')
+                || line.trim().contains("   ")
+                || line.contains('\t')
+        })
+}
+
 fn code_block_hash(msg_id: Option<i64>, lang: &str, text: &str, counter: usize) -> u64 {
     let mut h = DefaultHasher::new();
     msg_id.hash(&mut h);
@@ -1305,6 +1330,198 @@ fn block_chars(b: &Block) -> usize {
     }
 }
 
+/// How many code blocks follow each other from `ix` on, with nothing in between.
+fn code_run(blocks: &[Block], ix: usize) -> usize {
+    blocks[ix..].iter().take_while(|b| matches!(b, Block::Code { .. })).count()
+}
+
+/// Copies `text`; shows a check for a moment. `hash` tells the buttons apart.
+fn copy_code_btn(id: (&'static str, usize), hash: u64, text: String, label: bool, l: Lang) -> gpui::Stateful<gpui::Div> {
+    let copied = CODE_COPY_FLASH.with(|s| s.borrow().active_hash == Some(hash));
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(22.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .when(copied, |d| d.text_color(c(theme::p().GREEN_INK)))
+        .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(if copied { theme::p().GREEN_INK } else { theme::p().TEXT })))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            let seq = CODE_COPY_FLASH.with(|s| {
+                let mut st = s.borrow_mut();
+                st.seq = st.seq.wrapping_add(1);
+                st.active_hash = Some(hash);
+                st.seq
+            });
+            cx.refresh_windows();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                let _ = cx.update(|cx| {
+                    let cleared = CODE_COPY_FLASH.with(|s| {
+                        let mut st = s.borrow_mut();
+                        let ours = st.seq == seq;
+                        if ours {
+                            st.active_hash = None;
+                        }
+                        ours
+                    });
+                    if cleared {
+                        cx.refresh_windows();
+                    }
+                });
+            })
+            .detach();
+        })
+        .child(icon(
+            if copied { "check" } else { "copy" },
+            12.,
+            if copied { theme::p().GREEN_INK } else { theme::p().ICON },
+        ))
+        .when(label, |d| d.child(if copied { l.t("已复制", "Copied") } else { l.t("复制", "Copy") }))
+}
+
+/// One card for code blocks that follow each other: one head, a hairline between the parts. With
+/// several parts the head copies all of them, and each part has its own button on hover.
+fn render_code_card(parts: &[(&String, &String, MarkdownCallbacks)], l: Lang, counter: &mut usize) -> AnyElement {
+    let several = parts.len() > 1;
+    let on_page = parts[0].2.ground == Ground::Page;
+    let ground = if on_page { theme::p().SUBTLE } else { theme::p().CARD_BG };
+    let mut langs: Vec<&str> = Vec::new();
+    for (lang, ..) in parts {
+        let name = if lang.is_empty() { "code" } else { lang.as_str() };
+        if !langs.contains(&name) {
+            langs.push(name);
+        }
+    }
+    let line_count: usize = parts.iter().map(|(_, text, _)| text.lines().count()).sum();
+    let line_badge: Option<SharedString> = (line_count >= 5).then(|| match l {
+        Lang::Zh => format!("· {line_count} 行").into(),
+        Lang::En => format!("· {line_count} lines").into(),
+    });
+    let all = parts.iter().map(|(_, text, _)| text.trim_end()).collect::<Vec<_>>().join("\n\n");
+    let copy_text = if several { all } else { parts[0].1.clone() };
+    let first_id = *counter + 1;
+    let hash = code_block_hash(parts[0].2.msg_id, if several { "all" } else { parts[0].0.as_str() }, &copy_text, first_id);
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(theme::p().R_CARD))
+        .border_1()
+        .border_color(c(theme::p().BORDER))
+        .bg(c(ground))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .pl(px(12.))
+                .pr(px(4.))
+                .border_b_1()
+                .border_color(c(theme::p().BORDER_SOFT))
+                .text_size(px(theme::p().TEXT_XS))
+                .text_color(c(theme::p().FAINT))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().font_family(theme::p().FONT_MONO).child(langs.join(" · ")))
+                        .when_some(line_badge, |d, b| d.child(div().text_color(c(theme::p().DISABLED)).child(b))),
+                )
+                .child(copy_code_btn(("md-copy", first_id), hash, copy_text, true, l)),
+        );
+    for (ix, (lang, text, callbacks)) in parts.iter().enumerate() {
+        *counter += 1;
+        let block_id = *counter;
+        let mut part = div().relative().child(render_code_body(lang, text, callbacks, block_id));
+        if several {
+            let group: SharedString = format!("md-part-{:?}-{block_id}", callbacks.msg_id).into();
+            let hash = code_block_hash(callbacks.msg_id, lang, text, block_id);
+            let copied = CODE_COPY_FLASH.with(|s| s.borrow().active_hash == Some(hash));
+            part = part.group(group.clone()).child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(4.))
+                    .rounded(px(4.))
+                    .bg(c(ground))
+                    .when(!copied, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                    .child(copy_code_btn(("md-copy-part", block_id), hash, (*text).clone(), false, l)),
+            );
+        }
+        if ix > 0 {
+            card = card.child(div().h(px(1.)).mx(px(14.)).bg(c(theme::p().BORDER_SOFT)));
+        }
+        card = card.child(part);
+    }
+    card.into_any_element()
+}
+
+/// The code itself, with its own bar when a line does not fit.
+fn render_code_body(lang: &str, text: &str, callbacks: &MarkdownCallbacks, block_id: usize) -> gpui::Div {
+    let code_el: AnyElement = if let (Some(selection), Some(msg_id)) = (&callbacks.selection, callbacks.msg_id) {
+        let key = BlockKey { msg_id, block_ix: block_id };
+        let plain = SharedString::from(text.to_string());
+        let mut styled = StyledText::new(plain.clone());
+        if let Some(wet) = &callbacks.wet {
+            let ink = Hsla::from(c(theme::p().TEXT));
+            styled = styled.with_highlights(wet.colours(&plain, |_| ink));
+        }
+        SelectableText::new(key, styled, plain, selection.clone())
+            .with_separator_before("\n\n")
+            .into_any_element()
+    } else {
+        SharedString::from(text.to_string()).into_any_element()
+    };
+    let wraps = wraps_in_block(lang, text);
+    let scroll_id = scroll_key(callbacks.msg_id, block_id);
+    let scroll = own_scroll("md-code", scroll_id);
+    div()
+        .relative()
+        .child(
+            div()
+                .id(("md-code", block_id))
+                .when(!wraps, |d| {
+                    d.overflow_x_scroll()
+                        // A plain wheel belongs to the chat; Shift + wheel moves this sideways.
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&scroll)
+                        .whitespace_nowrap()
+                        .flex()
+                })
+                .px(px(14.))
+                .py(px(10.))
+                // Keeps the bar off the last line.
+                .when(!wraps && scroll.max_offset().x > px(0.5), |d| d.pb(px(18.)))
+                .font_family(theme::p().FONT_MONO)
+                .text_size(px(12.5))
+                .line_height(px(20.))
+                .text_color(c(theme::p().TEXT))
+                // At its full width, or there is nothing to scroll.
+                .child(div().when(!wraps, |d| d.flex_none()).child(code_el)),
+        )
+        .when(!wraps, |d| d.children(scrollbars_for("md-code", scroll_id, &scroll)))
+}
+
+/// Space on top of the usual gap: boxes stand clear of the text and even more of each other.
+fn extra_gap(prev: &Block, next: &Block) -> f32 {
+    let boxed = |b: &Block| matches!(b, Block::Code { .. } | Block::Table { .. });
+    match (boxed(prev), boxed(next)) {
+        (true, true) => 14.,
+        (false, false) => 0.,
+        _ => 6.,
+    }
+}
+
 fn render_blocks(
     blocks: &[Block],
     l: Lang,
@@ -1315,13 +1532,36 @@ fn render_blocks(
 ) -> gpui::Div {
     let mut col = div().flex().flex_col().flex_shrink_0().gap(px(8.)).min_w(px(0.));
     let mut rest = if callbacks.wet.is_some() { blocks.iter().map(block_chars).sum::<usize>() } else { 0 };
-    for b in blocks {
-        if callbacks.wet.is_some() {
+    let mut prev: Option<&Block> = None;
+    let mut ix = 0;
+    while ix < blocks.len() {
+        let b = &blocks[ix];
+        let run = code_run(blocks, ix).max(1);
+        let el = if run > 1 {
+            let parts: Vec<_> = blocks[ix..ix + run]
+                .iter()
+                .filter_map(|b| {
+                    let Block::Code { lang, text } = b else { return None };
+                    let own = if callbacks.wet.is_some() {
+                        rest -= block_chars(b);
+                        callbacks.before(rest)
+                    } else {
+                        callbacks.clone()
+                    };
+                    Some((lang, text, own))
+                })
+                .collect();
+            render_code_card(&parts, l, counter)
+        } else if callbacks.wet.is_some() {
             rest -= block_chars(b);
-            col = col.child(render_block(b, l, &callbacks.before(rest), counter, depth, in_list));
+            render_block(b, l, &callbacks.before(rest), counter, depth, in_list)
         } else {
-            col = col.child(render_block(b, l, callbacks, counter, depth, in_list));
-        }
+            render_block(b, l, callbacks, counter, depth, in_list)
+        };
+        ix += run;
+        let extra = prev.map_or(0., |p| extra_gap(p, b));
+        col = if extra > 0. { col.child(div().min_w(px(0.)).pt(px(extra)).child(el)) } else { col.child(el) };
+        prev = Some(b);
     }
     col
 }
@@ -1403,137 +1643,7 @@ fn render_block(
             .text_color(c(callbacks.ground.quiet()))
             .child(render_blocks(inner, l, callbacks, counter, depth, false))
             .into_any_element(),
-        Block::Code { lang, text } => {
-            *counter += 1;
-            let block_id = *counter;
-            let copy_text = text.clone();
-            let hash = code_block_hash(callbacks.msg_id, lang, text, block_id);
-            let copied = CODE_COPY_FLASH.with(|s| s.borrow().active_hash == Some(hash));
-            let code_el: AnyElement = if let (Some(selection), Some(msg_id)) =
-                (&callbacks.selection, callbacks.msg_id)
-            {
-                let key = BlockKey { msg_id, block_ix: block_id };
-                let plain = SharedString::from(text.clone());
-                let mut styled = StyledText::new(plain.clone());
-                if let Some(wet) = &callbacks.wet {
-                    let ink = Hsla::from(c(theme::p().TEXT));
-                    styled = styled.with_highlights(wet.colours(&plain, |_| ink));
-                }
-                SelectableText::new(key, styled, plain, selection.clone())
-                    .with_separator_before("\n\n")
-                    .into_any_element()
-            } else {
-                SharedString::from(text.clone()).into_any_element()
-            };
-            let line_count = if text.is_empty() { 0 } else { text.lines().count() };
-            let lang_label: SharedString = if lang.is_empty() {
-                "code".into()
-            } else {
-                lang.clone().into()
-            };
-            let line_badge: Option<SharedString> = (line_count >= 5).then(|| match l {
-                Lang::Zh => format!("· {line_count} 行").into(),
-                Lang::En => format!("· {line_count} lines").into(),
-            });
-            div()
-                .flex()
-                .flex_col()
-                .rounded(px(theme::p().R_CARD))
-                .border_1()
-                .border_color(c(theme::p().BORDER))
-                .bg(c(if callbacks.ground == Ground::Page { theme::p().SUBTLE } else { theme::p().CARD_BG }))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(28.))
-                        .pl(px(12.))
-                        .pr(px(4.))
-                        .border_b_1()
-                        .border_color(c(theme::p().BORDER_SOFT))
-                        .text_size(px(theme::p().TEXT_XS))
-                        .text_color(c(theme::p().FAINT))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(div().font_family(theme::p().FONT_MONO).child(lang_label))
-                                .when_some(line_badge, |d, b| d.child(div().text_color(c(theme::p().DISABLED)).child(b))),
-                        )
-                        .child(
-                            div()
-                                .id(("md-copy", block_id))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .h(px(22.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .when(copied, |d| d.text_color(c(theme::p().GREEN_INK)))
-                                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(if copied { theme::p().GREEN_INK } else { theme::p().TEXT })))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                                    let seq = CODE_COPY_FLASH.with(|s| {
-                                        let mut st = s.borrow_mut();
-                                        st.seq = st.seq.wrapping_add(1);
-                                        st.active_hash = Some(hash);
-                                        st.seq
-                                    });
-                                    cx.refresh_windows();
-                                    cx.spawn(async move |cx| {
-                                        cx.background_executor().timer(Duration::from_millis(1500)).await;
-                                        let _ = cx.update(|cx| {
-                                            let cleared = CODE_COPY_FLASH.with(|s| {
-                                                let mut st = s.borrow_mut();
-                                                if st.seq == seq {
-                                                    st.active_hash = None;
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            });
-                                            if cleared {
-                                                cx.refresh_windows();
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                })
-                                .child(icon(
-                                    if copied { "check" } else { "copy" },
-                                    12.,
-                                    if copied { theme::p().GREEN_INK } else { theme::p().ICON },
-                                ))
-                                .child(if copied {
-                                    l.t("已复制", "Copied")
-                                } else {
-                                    l.t("复制", "Copy")
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(("md-code", block_id))
-                        .overflow_x_scroll()
-                        // A plain wheel belongs to the chat; Shift + wheel moves this sideways.
-                        .restrict_scroll_to_axis()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .font_family(theme::p().FONT_MONO)
-                        .text_size(px(12.5))
-                        .line_height(px(20.))
-                        .text_color(c(theme::p().TEXT))
-                        .whitespace_nowrap()
-                        .child(code_el),
-                )
-                .into_any_element()
-        }
+        Block::Code { lang, text } => render_code_card(&[(lang, text, callbacks.clone())], l, counter),
         Block::Rule => div().h(px(1.)).my(px(4.)).bg(c(callbacks.ground.line())).into_any_element(),
         Block::Table { head, rows } => {
             *counter += 1;
@@ -1596,18 +1706,29 @@ fn render_block(
                 }
                 table = table.child(row);
             }
-            div()
+            let scroll_id = scroll_key(callbacks.msg_id, table_id);
+            let scroll = own_scroll("md-table", scroll_id);
+            let table = div()
                 .id(("md-table", table_id))
                 .w_full()
                 .min_w(px(0.))
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
+                .track_scroll(&scroll)
+                // Keeps the bar off the last row.
+                .when(scroll.max_offset().x > px(0.5), |d| d.pb(px(12.)))
                 .rounded(px(theme::p().R_CARD))
                 .border_1()
                 .border_color(c(theme::p().BORDER))
                 .bg(c(theme::p().CARD_BG))
                 .text_color(c(theme::p().TEXT))
+                .child(table);
+            div()
+                .relative()
+                .w_full()
+                .min_w(px(0.))
                 .child(table)
+                .children(scrollbars_for("md-table", scroll_id, &scroll))
                 .into_any_element()
         }
     }
@@ -1879,6 +2000,25 @@ mod tests {
             .map(|(r, _)| &i.text[r.clone()])
             .collect();
         assert_eq!(styled_links, vec!["有效"]);
+    }
+
+    #[test]
+    fn code_blocks_in_a_row_share_a_card_and_boxes_stand_clear() {
+        let blocks = parse("正文\n\n```text\na\n```\n\n```rust\nb\n```\n\n| a |\n|---|\n| b |\n\n结尾\n\n```\nc\n```");
+        assert_eq!((0..blocks.len()).map(|ix| code_run(&blocks, ix)).collect::<Vec<_>>(), vec![0, 2, 1, 0, 0, 1]);
+        let gaps: Vec<f32> = blocks.windows(2).map(|w| extra_gap(&w[0], &w[1])).collect();
+        assert_eq!(gaps, vec![6., 14., 14., 6., 6.]);
+    }
+
+    #[test]
+    fn prose_blocks_wrap_but_code_and_drawings_keep_their_lines() {
+        assert!(wraps_in_block("text", "经历：上课坐靠窗后排，同组或顺路回公寓时话多几句；旧笔记本按日期收着摘抄"));
+        assert!(wraps_in_block("", "一行是一条消息\n\n只显示纯文本"));
+        assert!(!wraps_in_block("rust", "let x = 1;"));
+        assert!(!wraps_in_block("text", "你发消息\n ├─ 纯聊天\n └─ 纯决策"));
+        assert!(!wraps_in_block("text", "+----+----+\n| a  | b  |"));
+        assert!(!wraps_in_block("", "name      size\nfoo.rs    12"));
+        assert_ne!(scroll_key(Some(1), 2), scroll_key(Some(2), 2));
     }
 
     #[test]

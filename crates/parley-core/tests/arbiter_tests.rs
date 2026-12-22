@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use parley_core::arbiter::{
     arbiter_cwd_path, arbiter_secret_path, build_agy_arbiter_argv, build_codex_arbiter_argv,
-    build_curl_arbiter_argv, build_entry_prompt, build_handoff_prompt, build_stop_loss_prompt,
+    build_curl_arbiter_argv, build_entry_prompt, build_handoff_prompt, build_handoff_prompt_within, build_stop_loss_prompt,
+    HANDOFF_PROMPT_BYTES, HANDOFF_PROMPT_BYTES_CLAUDE_CLI,
     clear_arbiter_api_key, dpapi_protect, dpapi_unprotect, extract_json_object,
     has_arbiter_api_key, load_arbiter_api_key, parse_entry_decision, parse_handoff_decision,
     parse_stop_loss_decision, save_arbiter_api_key, scrub_arbiter_text, test_arbiter_connection,
@@ -2199,6 +2200,48 @@ fn live_bugs_48_2_and_48_8_prompts_preserve_head_tail_nuanced_rework_and_same_la
         2,
         "expected both batch messages to preserve tail markers (not re-chopped to 260 chars)"
     );
+}
+
+/// A 1534-character reply once lost the heading "先不按类别拆工具" to a 400 + 600 character excerpt; the
+/// arbiter saw only its reasoning and told the member it wanted the opposite.
+#[test]
+fn handoff_prompt_shows_whole_replies_and_says_where_text_is_missing() {
+    let reply = |msg_id: i64, sender: &str, text: String| RecentMessageSummary {
+        msg_id,
+        sender: sender.to_string(),
+        mode: RoomTurnMode::Readonly,
+        status: RoomMessageStatus::Done,
+        content_excerpt: text,
+        mentions: vec![],
+        has_choice_block: false,
+        changed_files: vec![],
+    };
+    let view = "3. **先不按类别拆工具**：决策选错类别，工具代理就没工具可用。";
+    let claude = format!("{}{view}\n{}", "前面的说明文字。\n".repeat(100), "后面的实现细节。\n".repeat(70));
+    let agy = format!("开头主张\n{}结尾提问 @Claude", "很长的方案正文。\n".repeat(2_000));
+    let snap = HandoffSnapshot {
+        room_id: "rm_v".to_string(),
+        has_repo: false,
+        collab_mode: RoomCollabMode::Auto,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: false,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        current_round: 1,
+        max_rounds: 0,
+        user_message_excerpt: "你们讨论一下要怎么改架构".to_string(),
+        batch_messages: vec![reply(121, "claude", claude.clone()), reply(122, "agy", agy)],
+        recent_messages: vec![reply(119, "user", "更早的消息".into()), reply(121, "claude", "重复的摘录".into())],
+        blocked_vendors: vec![],
+    };
+    for limit in [HANDOFF_PROMPT_BYTES, HANDOFF_PROMPT_BYTES_CLAUDE_CLI] {
+        let (sys, usr) = build_handoff_prompt_within(&snap, limit);
+        assert!(usr.len() <= limit, "{} > {limit}", usr.len());
+        assert!(usr.contains(claude.trim()), "the shorter reply has to be there in full");
+        assert!(usr.contains("开头主张") && usr.contains("结尾提问 @Claude"));
+        assert!(usr.contains("characters left out"), "the cut in the long reply has to be marked");
+        assert!(usr.contains("更早的消息") && !usr.contains("重复的摘录"));
+        assert!(sys.contains("never guess text marked"));
+    }
 }
 
 // ---------------------------------------------------------------------------

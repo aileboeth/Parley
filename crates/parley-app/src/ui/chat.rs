@@ -2785,8 +2785,9 @@ impl Workbench {
             )));
         }
         if rec.attachment.is_some() {
+            let gap = if has_body { 10. } else { 0. };
             has_body = true;
-            body = body.child(self.render_card(m, rv, cx));
+            body = body.child(div().min_w(px(0.)).pt(px(gap)).child(self.render_card(m, rv, cx)));
         }
         if vendor.is_some() {
             after = after.child(if active {
@@ -3019,13 +3020,9 @@ impl Workbench {
             if open {
                 let text = SharedString::from(full);
                 let thinking = s.kind == "thinking";
-                col = col.child(
+                col = col.child(div().relative().flex_shrink_0().ml(px(33.)).mr(px(12.)).mb(px(6.)).min_w(px(0.)).child(
                     div()
                         .id(("step-full", s.id as usize))
-                        .flex_shrink_0()
-                        .ml(px(33.))
-                        .mr(px(12.))
-                        .mb(px(6.))
                         .min_w(px(0.))
                         .line_height(px(20.))
                         .text_color(c(theme::p().TEXT_2))
@@ -3046,7 +3043,10 @@ impl Workbench {
                             text,
                             self.chat_selection.clone(),
                         )),
-                );
+                ).when(!thinking, |d| {
+                    let scroll = super::components::own_scroll("step-full", s.id);
+                    d.children(super::scrollbar::scrollbars_for("step-full", s.id, &scroll))
+                }));
             }
         }
         col

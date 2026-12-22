@@ -61,10 +61,14 @@ const MAX_ENTRY_USER_HEAD_CHARS: usize = 500;
 const MAX_ENTRY_USER_TAIL_CHARS: usize = 400;
 const MAX_STOP_LOSS_TRIGGER_HEAD_CHARS: usize = 520;
 const MAX_STOP_LOSS_TRIGGER_TAIL_CHARS: usize = 730;
-const MAX_HANDOFF_BATCH_HEAD_CHARS: usize = 420;
-const MAX_HANDOFF_BATCH_TAIL_CHARS: usize = 630;
-const MAX_RECENT_MSG_HEAD_CHARS: usize = 200;
-const MAX_RECENT_MSG_TAIL_CHARS: usize = 250;
+/// Size of a handoff prompt (bytes). Members' replies go in whole when they fit: with only the start
+/// and end shown, the arbiter once guessed a view it had not seen and passed on its opposite.
+pub const HANDOFF_PROMPT_BYTES: usize = 48_000;
+/// The same for a Claude arbiter: its prompt is pasted into a terminal that takes 16 KB at most.
+pub const HANDOFF_PROMPT_BYTES_CLAUDE_CLI: usize = 15_800;
+// A little above what the rooms engine cuts to, so an excerpt is not cut twice.
+const MAX_RECENT_MSG_HEAD_CHARS: usize = 240;
+const MAX_RECENT_MSG_TAIL_CHARS: usize = 300;
 
 /// Stable empty working directory shared by serialized local CLI arbiter calls
 /// (`<parley_home>/data/arbiter-cwd`). Reusing a single empty directory prevents
@@ -750,6 +754,50 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Stands where text was cut, so the reader knows there was more.
+pub(crate) fn left_out_marker(chars: usize) -> String {
+    format!("\n[… {chars} characters left out …]\n")
+}
+
+/// Keep the start (40%) and end of `s` within `max_bytes`, cut at line ends where one is near.
+fn clip_middle(s: &str, max_bytes: usize) -> String {
+    let s = s.trim();
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let keep = max_bytes.saturating_sub(64);
+    let mut head = keep * 2 / 5;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    if let Some(nl) = s[..head].rfind('\n').filter(|nl| *nl >= head / 4 * 3) {
+        head = nl;
+    }
+    let mut tail = s.len() - (keep - keep * 2 / 5);
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    if let Some(nl) = s[tail..].find('\n').filter(|nl| *nl <= (s.len() - tail) / 4) {
+        tail += nl + 1;
+    }
+    let gone = s[head..tail].chars().count();
+    format!("{}{}{}", s[..head].trim_end(), left_out_marker(gone), s[tail..].trim_start())
+}
+
+/// Split `budget` between texts of these sizes: short ones get all they need, long ones share the rest.
+fn share_budget(sizes: &[usize], budget: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&ix| sizes[ix]);
+    let mut out = vec![0; sizes.len()];
+    let mut left = budget;
+    for (done, &ix) in order.iter().enumerate() {
+        let fair = left / (sizes.len() - done);
+        out[ix] = sizes[ix].min(fair);
+        left -= out[ix];
+    }
+    out
+}
+
 fn truncate_head_tail_chars(s: &str, head_chars: usize, tail_chars: usize) -> String {
     let total = s.chars().count();
     let limit = head_chars.saturating_add(tail_chars);
@@ -758,7 +806,7 @@ fn truncate_head_tail_chars(s: &str, head_chars: usize, tail_chars: usize) -> St
     }
     let head: String = s.chars().take(head_chars).collect();
     let tail: String = s.chars().skip(total.saturating_sub(tail_chars)).collect();
-    format!("{head}\n…\n{tail}")
+    format!("{head}{}{tail}", left_out_marker(total - limit))
 }
 
 fn contains_cjk(text: &str) -> bool {
@@ -2803,6 +2851,7 @@ RULES:
   - \"sequential_dev\": ordered relay coding when edits depend on each other or share files. For non-final legs, instruct them in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E suites to the final leg.
   - \"single\": one vendor handles a focused request (set allow_write=true when the user asks for code/file edits, false for read-only questions).
   - \"ask_user\": pause with no targets and emit 1-2 short choice questions in `choices` (2-4 options, same language as user_message). Use ONLY for real forks: e.g. right after blind parallel \"discuss\" when the user mixed choices across multiple vendors (who have not seen each other's proposals yet) or skipped key questions, so it is unclear whether to run a read-only convergence \"discuss\" round first vs start coding; or major scope ambiguity. Never use for clear direct requests or right after the user answered the arbiter's own card (`【裁判】`/`【Arbiter】`).
+- VIEWS: earlier messages below are excerpts; `characters left out` marks a gap. In `focus_notes` and `reason` never say who holds which view unless their visible words say so, and keep negations.
 - Workspace: `has_repo=false` uses the room's default workspace (external paths named by the user are allowed) and does NOT forbid writes. Worktrees apply only when `has_repo=true && is_git_repo=true && edit_mode=isolated`; otherwise use `parallel_dev` only with non-overlapping file ownership in `focus_notes`, else prefer `sequential_dev` (or `discuss` first when `auto_chat_enabled=true` and scope is open).
 - Inflight turns (`inflight_actions`): \"cancel_and_restart\" (superseded/redirected), \"keep_and_queue\" (still valuable), \"keep_and_skip\" (already covered/unneeded).
 - When `Explicit @mentions/targets` is not \"none\", you MUST preserve that exact enabled set in `targets` (never drop/substitute or \"keep_and_skip\"); for `sequential_dev`, you may reorder by dependency.
@@ -2890,6 +2939,11 @@ JSON schema:
 
 /// Build `(system_prompt, user_prompt)` for a post-batch handoff & anti-rework decision.
 pub fn build_handoff_prompt(snapshot: &HandoffSnapshot) -> (String, String) {
+    build_handoff_prompt_within(snapshot, HANDOFF_PROMPT_BYTES)
+}
+
+/// [`build_handoff_prompt`] with the user prompt kept within `max_bytes`.
+pub fn build_handoff_prompt_within(snapshot: &HandoffSnapshot, max_bytes: usize) -> (String, String) {
     let system = "\
 You are Parley's post-batch handoff & anti-rework arbiter.
 RULES:
@@ -2903,6 +2957,7 @@ RULES:
   - \"start_sequential_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into ordered write-mode relay across `next_vendors` when edits share files or depend on each other, once aligned with zero open user questions / `HAS_CHOICE_BLOCK` and `user_requested_readonly=false`. Instruct non-final legs in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E verification to the final leg.
 - Workspace & read-only guardrails: `has_repo=false` uses the room's default workspace (and external paths named by the user) and does NOT forbid write upgrades. When `user_requested_readonly=true` (or the user explicitly asked only to discuss/analyze/plan without edits), NEVER emit `start_parallel_dev`, `start_sequential_dev`, or `allow_write=true`. When `current_mode=write`, NEVER emit `start_parallel_dev` or `start_sequential_dev` (use `handoff` for single-vendor follow-up, `done`, or `ask_user`).
 - ANTI-REWORK: Distinguish hollow mutual echoes from genuine unresolved disagreements. If siblings merely exchanged thank-yous, acknowledgments, or one sibling already answered/resolved what another asked, return `done` (do NOT bounce work back and forth without genuinely new, concrete work remaining). However, if siblings mutually @mentioned each other with conflicting contracts, filenames, interfaces, or open technical questions that have NOT yet been aligned, hand off ONE turn (`handoff`) to reconcile the contract before closing or coding.
+- VIEWS: say who holds which view only from that member's own words, keeping negations (\"not\", \"先不\"); never guess text marked `characters left out`.
 - Never pick a vendor in `blocked_vendors` or outside `enabled_vendors`. Pick vendors and `next_vendors` order purely by task fit and dependency order (never fixed vendor order).
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
 
@@ -2914,6 +2969,30 @@ JSON schema:
     } else {
         format!("round {}/{}", snapshot.current_round, snapshot.max_rounds)
     };
+
+    let request = clip_middle(&snapshot.user_message_excerpt, max_bytes / 5);
+    let batch = &snapshot.batch_messages[snapshot.batch_messages.len().saturating_sub(6)..];
+    let sizes: Vec<usize> = batch.iter().map(|m| m.content_excerpt.trim().len()).collect();
+    let batch: Vec<RecentMessageSummary> = batch
+        .iter()
+        .zip(share_budget(&sizes, max_bytes / 5 * 3))
+        .map(|(m, room)| RecentMessageSummary {
+            content_excerpt: clip_middle(&m.content_excerpt, room),
+            ..m.clone()
+        })
+        .collect();
+    let batch_lines = format_recent_msg_lines(&batch, 6, usize::MAX, 0);
+    // The batch is above in full; do not spend room on its excerpts again.
+    let earlier: Vec<RecentMessageSummary> = snapshot
+        .recent_messages
+        .iter()
+        .filter(|m| !batch.iter().any(|b| b.msg_id == m.msg_id))
+        .cloned()
+        .collect();
+    let earlier_lines = clip_middle(
+        &format_recent_msg_lines(&earlier, 6, MAX_RECENT_MSG_HEAD_CHARS, MAX_RECENT_MSG_TAIL_CHARS),
+        max_bytes.saturating_sub(request.len() + batch_lines.len() + 600),
+    );
 
     let user = format!(
         "Room mode: {} (current_mode={}, has_repo={}, user_requested_readonly={}, {})\n\
@@ -2929,19 +3008,9 @@ JSON schema:
         round_label,
         vendor_list_str(&snapshot.enabled_vendors),
         vendor_list_str(&snapshot.blocked_vendors),
-        truncate_head_tail_chars(snapshot.user_message_excerpt.trim(), 250, 250),
-        format_recent_msg_lines(
-            &snapshot.batch_messages,
-            6,
-            MAX_HANDOFF_BATCH_HEAD_CHARS,
-            MAX_HANDOFF_BATCH_TAIL_CHARS,
-        ),
-        format_recent_msg_lines(
-            &snapshot.recent_messages,
-            6,
-            MAX_RECENT_MSG_HEAD_CHARS,
-            MAX_RECENT_MSG_TAIL_CHARS,
-        ),
+        request,
+        batch_lines,
+        earlier_lines,
     );
 
     (system, user)
@@ -4544,7 +4613,11 @@ impl ArbiterService {
             };
         }
 
-        let (sys, usr) = build_handoff_prompt(snapshot);
+        let claude_cli = arb_cfg.mode == ArbiterMode::Cli && arb_cfg.cli.vendor == Vendor::Claude;
+        let (sys, usr) = build_handoff_prompt_within(
+            snapshot,
+            if claude_cli { HANDOFF_PROMPT_BYTES_CLAUDE_CLI } else { HANDOFF_PROMPT_BYTES },
+        );
         match self
             .execute_raw(&parley_cfg, &arb_cfg, None, sys, usr)
             .await

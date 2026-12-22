@@ -2150,8 +2150,6 @@ impl Workbench {
                                 .id("repo-trust-cmds")
                                 .w_full()
                                 .min_w(px(0.))
-                                .overflow_x_scroll()
-                                .restrict_scroll_to_axis()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.))
@@ -2163,19 +2161,19 @@ impl Workbench {
                                 .text_size(px(theme::p().TEXT_SM))
                                 .text_color(c(theme::p().TEXT_2));
                             if !t.test_cmd.is_empty() {
-                                lines = lines.child(div().whitespace_nowrap().child(format!("test_cmd = {}", t.test_cmd)));
+                                lines = lines.child(div().child(format!("test_cmd = {}", t.test_cmd)));
                             }
                             for (lock, cmd) in &t.install_cmds {
-                                lines = lines.child(div().whitespace_nowrap().child(format!("install [{lock}] = {cmd}")));
+                                lines = lines.child(div().child(format!("install [{lock}] = {cmd}")));
                             }
                             if !t.review_extra_allowed_cmds.is_empty() {
-                                lines = lines.child(div().whitespace_nowrap().child(format!(
+                                lines = lines.child(div().child(format!(
                                     "review_extra_allowed_cmds = {}",
                                     t.review_extra_allowed_cmds.join(", ")
                                 )));
                             }
                             for line in &t.gated_settings {
-                                lines = lines.child(div().whitespace_nowrap().child(line.clone()));
+                                lines = lines.child(div().child(line.clone()));
                             }
                             let fingerprint = t.fingerprint.clone();
                             let status = if t.trusted {

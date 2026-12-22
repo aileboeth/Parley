@@ -15,6 +15,8 @@ use super::theme;
 /// Width of the strip that takes the mouse; the thumb inside is thinner.
 const STRIP: f32 = 14.;
 const THUMB: f32 = 7.;
+/// Inside a message, until the mouse is on it.
+const THUMB_SLIM: f32 = 4.;
 const MIN_THUMB: f32 = 32.;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -23,7 +25,7 @@ enum Axis {
     Horizontal,
 }
 
-type Key = (&'static str, bool);
+type Key = (&'static str, i64, bool);
 
 thread_local! {
     /// The thumb being dragged and where on it the mouse took hold.
@@ -48,11 +50,16 @@ fn scrolled_for(view: f32, max: f32, len: f32, at: f32) -> f32 {
 
 /// Vertical and horizontal bar; each shows only when there is something to scroll.
 pub fn scrollbars(name: &'static str, handle: &ScrollHandle) -> [gpui::AnyElement; 2] {
+    scrollbars_for(name, 0, handle)
+}
+
+/// [`scrollbars`] for one of several boxes with the same name.
+pub fn scrollbars_for(name: &'static str, id: i64, handle: &ScrollHandle) -> [gpui::AnyElement; 2] {
     let bar = |axis: Axis| {
         let handle = handle.clone();
         let el = canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| paint((name, axis == Axis::Vertical), axis, bounds, &handle, window),
+            move |bounds, _, window, _| paint((name, id, axis == Axis::Vertical), axis, bounds, &handle, window),
         )
         .absolute();
         match axis {
@@ -85,14 +92,15 @@ fn paint(key: Key, axis: Axis, strip: Bounds<Pixels>, handle: &ScrollHandle, win
 
     let dragging = DRAG.get().is_some_and(|(k, _)| k == key);
     let hovered = dragging || HOVERED.get() == Some(key);
-    let side = (STRIP - THUMB) / 2.;
+    let width = if key.1 != 0 && !hovered { THUMB_SLIM } else { THUMB };
+    let side = (STRIP - width) / 2.;
     let thumb_box = if vertical {
-        Bounds::new(strip.origin + point(px(side), px(at)), size(px(THUMB), px(len)))
+        Bounds::new(strip.origin + point(px(side), px(at)), size(px(width), px(len)))
     } else {
-        Bounds::new(strip.origin + point(px(at), px(side)), size(px(len), px(THUMB)))
+        Bounds::new(strip.origin + point(px(at), px(side)), size(px(len), px(width)))
     };
     let ink = theme::shade(if dragging { 0.5 } else if hovered { 0.38 } else { 0.22 });
-    window.paint_quad(fill(thumb_box, ink).corner_radii(Corners::all(px(THUMB / 2.))));
+    window.paint_quad(fill(thumb_box, ink).corner_radii(Corners::all(px(width / 2.))));
 
     let scroll_to = {
         let handle = handle.clone();

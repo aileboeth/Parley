@@ -1741,7 +1741,12 @@ fn truncate_arbiter_excerpt_head_tail(
         .chars()
         .skip(total.saturating_sub(tail_chars))
         .collect();
-    format!("{}\n…\n{}", head.trim_end(), tail.trim_start())
+    format!(
+        "{}{}{}",
+        head.trim_end(),
+        crate::arbiter::left_out_marker(total - budget),
+        tail.trim_start()
+    )
 }
 
 fn truncate_arbiter_excerpt(s: &str, max_chars: usize) -> String {
@@ -6626,7 +6631,7 @@ impl ParleyEngine {
         //    and pre-register cancel handles before `tokio::spawn` so instant Stop never races.
         let user_excerpt_src =
             message_text_with_image_markers(&user_msg.content_md, &user_msg.images);
-        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 240, 180);
+        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 1_200, 800);
         let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         let mut triggered_messages = Vec::new();
         for vendor in &targets {
@@ -7264,7 +7269,7 @@ impl ParleyEngine {
 
         let user_excerpt_src =
             message_text_with_image_markers(&user_msg.content_md, &user_msg.images);
-        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 240, 180);
+        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 1_200, 800);
         let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         // Transfer the `active_orchestrations` count to `run_room_orchestration`.
         orch_guard.armed = false;
@@ -7457,7 +7462,7 @@ impl ParleyEngine {
         let initial_pairs = vec![(vendor, placeholder.msg_id)];
         let user_excerpt_src =
             message_text_with_image_markers(&user_msg.content_md, &user_msg.images);
-        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 240, 180);
+        let user_excerpt = truncate_arbiter_excerpt_head_tail(&user_excerpt_src, 1_200, 800);
         let user_requested_readonly = crate::arbiter::user_request_forbids_write(&user_msg.content_md);
         let retry_arbiter_managed =
             room.collab_mode == RoomCollabMode::Auto && self.inner.arbiter.is_enabled();
@@ -8814,8 +8819,9 @@ impl ParleyEngine {
                         blocked_vendors.push(Vendor::Claude);
                     }
 
+                    // Whole replies; the arbiter fits them into what its backend can take.
                     let batch_summaries =
-                        self.build_recent_message_summaries(&last_batch, &enabled, 400, 600);
+                        self.build_recent_message_summaries(&last_batch, &enabled, usize::MAX, 0);
                     let raw_recent = slice_after_context_clear(
                         self.inner
                             .storage
