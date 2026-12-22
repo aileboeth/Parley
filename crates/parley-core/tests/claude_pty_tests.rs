@@ -4252,12 +4252,12 @@ fn pty_mid_turn_tool_use_narration_excluded_and_cost_telemetry_populated() {
         .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
         .collect();
     assert!(
-        chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Now writing"))),
-        "mid-turn narration must stream as ThinkingDelta: {chunks:?}"
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::Narration(t) if t.contains("Now writing"))),
+        "mid-turn narration must stream as Narration: {chunks:?}"
     );
     assert!(
-        chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Compiling:"))),
-        "mixed text+tool_use narration must stream as ThinkingDelta: {chunks:?}"
+        chunks.iter().any(|c| matches!(c, RoomStreamChunk::Narration(t) if t.contains("Compiling:"))),
+        "mixed text+tool_use narration must stream as Narration: {chunks:?}"
     );
     assert!(
         chunks.iter().any(|c| matches!(c, RoomStreamChunk::Step { kind, label, .. } if kind == "tool" && label == "Edit")),
@@ -4352,8 +4352,8 @@ fn pty_mid_turn_tool_use_narration_excluded_and_cost_telemetry_populated() {
         .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
         .collect();
     assert!(
-        chunks4.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Null-stop narration"))),
-        "buffered stop_reason:null narration must flush as ThinkingDelta: {chunks4:?}"
+        chunks4.iter().any(|c| matches!(c, RoomStreamChunk::Narration(t) if t.contains("Null-stop narration"))),
+        "buffered stop_reason:null narration must flush as Narration: {chunks4:?}"
     );
     assert!(
         !chunks4.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("Null-stop narration"))),

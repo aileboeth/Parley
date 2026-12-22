@@ -3,10 +3,12 @@
 //! ones on the left beside their mark. Also message actions, member and collaboration popups, @ and / completion, the docked
 //! diff / file panel and the terminal. The header, composer and home screen have their own files.
 
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
 use gpui::{
     div, img, list, prelude::*, px, relative, AnyElement, ClipboardItem, Context, Div,
-    AnimationExt, DragMoveEvent, SpringAnimation, SpringPlayback, ElementId, ExternalPaths, Focusable, FontWeight, MouseButton,
-    ObjectFit, SharedString, Stateful, StyledText, Window,
+    AnimationExt, DragMoveEvent, SpringAnimation, SpringPlayback, ElementId, ExternalPaths,
+    Focusable, FontWeight, MouseButton, ObjectFit, SharedString, Stateful, StyledText, Window,
 };
 use parley_core::{
     BrokenSlotInfo, DeleteMessageScope, PausedGitOp, RoomCollabMode, RoomImageAttachment,
@@ -31,7 +33,7 @@ use super::room_modal::{
     model_button_label, resolve_member_model_effort, sanitize_effort_for_model,
     supported_efforts_for_model,
 };
-use super::selectable_text::{BlockKey, ChatSelectionHost, SelectableText};
+use super::selectable_text::{step_blocks, BlockKey, ChatSelectionHost, SelectableText, REPLY_BLOCKS};
 use super::settings::{default_login_cmd, SettingsTab};
 use super::terminal;
 use super::theme::{self, c};
@@ -147,6 +149,7 @@ pub(crate) fn tag(icon_name: Option<&'static str>, text: impl Into<SharedString>
 fn step_icon(kind: &str) -> &'static str {
     match kind {
         "thinking" => "brain",
+        "narration" => "message",
         "tool" => "wrench",
         "command" => "term",
         "skill" => "package",
@@ -2640,7 +2643,8 @@ impl Workbench {
         let ground = markdown::Ground::Bubble;
         // Inner lines that must not wrap (the step in progress) are cut at this width, not the bubble.
         let bubble_max = ((self.chat_w - self.page_pad() * 2.).min(COL) - AVATAR - 12.).min(BUBBLE_W);
-        let mut md_callbacks = md_callbacks.on(ground);
+        let page_md_callbacks = md_callbacks.clone().on(markdown::Ground::Page);
+        let mut md_callbacks = md_callbacks.on(ground).with_block_offset(REPLY_BLOCKS);
         if m.is_flowing() {
             md_callbacks.wet = vendor.map(|v| motion::Wet {
                 ages: std::rc::Rc::new(m.wet_ages()),
@@ -2649,55 +2653,74 @@ impl Workbench {
                 ground: theme::p().BUBBLE,
             });
         }
-        // `body` goes into the bubble, `after` under it.
+        // Interleaved process stream (`process_above`) sits directly on the page background above the rounded bubble;
+        // `body` holds ONLY the final conclusion (plus choice cards & attachments); `after` under it.
+        let mut process_above: Option<AnyElement> = None;
         let mut body = div().flex().flex_col();
         let mut after = div().w_full().min_w(px(0.)).max_w(px(BUBBLE_W)).flex().flex_col();
-        let mut has_body = vendor.is_some() && active;
+        let mut has_body = false;
+
+        let text = m.text();
+        let choice_extract = m.choices();
+        let blocks = m.blocks();
+        let duplicate_error = rec.status == RoomMessageStatus::Error
+            && !rec.error.trim().is_empty()
+            && text.trim() == rec.error.trim();
+        let has_final_text = !text.trim().is_empty() && !duplicate_error;
 
         if vendor.is_some() {
+            let visible_step_count = rec.steps.iter().filter(|s| s.kind != SUBAGENT_STEP).count();
+            let proc_key = motion::fold_key("proc", id, 0);
             if active {
-                let open = self.expanded_steps.contains(&id);
-                body = body.child(activity_pill(m, open, vendor, l).max_w(px(bubble_max - 34.)).on_click(cx.listener(move |wb, _, _, cx| {
-                    if !wb.expanded_steps.remove(&id) {
-                        wb.expanded_steps.insert(id);
-                    }
-                    cx.notify();
-                })));
-                if open && !rec.steps.is_empty() {
-                    body = body.child(self.step_list(id, &rec.steps, cx));
+                if visible_step_count == 0 {
+                    // Nothing has happened yet (queued or initial thinking before first tool/narration).
+                    process_above = Some(
+                        div()
+                            .w_full()
+                            .max_w(px(bubble_max))
+                            .pl(px(4.))
+                            .pb(px(4.))
+                            .child(activity_pill(m, false, vendor, l).max_w(px(bubble_max - 8.)))
+                            .into_any_element(),
+                    );
+                } else {
+                    // It folds away when the reply is done.
+                    motion::fold_hand_over(proc_key);
+                    process_above = Some(self.render_process_stream(
+                        m,
+                        vendor,
+                        true,
+                        !has_final_text,
+                        bubble_max,
+                        &page_md_callbacks,
+                        cx,
+                    ));
                 }
-            } else if !rec.steps.is_empty() {
+            } else if visible_step_count > 0 {
+                // Completed messages collapse the process stream by default; spring open/closed on click.
                 let open = self.expanded_steps.contains(&id);
-                if open {
-                    has_body = true;
-                    body = body.child(self.step_list(id, &rec.steps, cx));
-                    if rec.steps.len() > 10 {
-                        body = body.child(
-                            div()
-                                .id("steps-collapse-bottom")
-                                .mb(px(4.))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .h(px(22.))
-                                .px(px(6.))
-                                .ml(px(-6.))
-                                .self_start()
-                                .rounded(px(theme::p().R_CONTROL))
-                                .text_size(px(theme::p().TEXT_XS))
-                                .text_color(c(theme::p().FAINT))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(theme::p().HOVER)).text_color(c(theme::p().TEXT_2)))
-                                .on_click(cx.listener(move |wb, _, _, cx| {
-                                    wb.expanded_steps.remove(&id);
-                                    wb.remeasure_msg(id);
-                                    cx.notify();
-                                }))
-                                .child(icon("chevron-right", 11., theme::p().FAINT))
-                                .child(l.t("收起过程", "Collapse steps")),
-                        );
-                    }
-                }
+                let proc_child = motion::fold_active(proc_key, open).then(|| {
+                    self.render_process_stream(
+                        m,
+                        vendor,
+                        false,
+                        false,
+                        bubble_max,
+                        &page_md_callbacks,
+                        cx,
+                    )
+                });
+                process_above = Some(
+                    motion::fold(
+                        proc_key,
+                        ("proc-fold", id as usize),
+                        open,
+                        false,
+                        bubble_max,
+                        proc_child,
+                    )
+                    .into_any_element(),
+                );
             }
         }
 
@@ -2706,13 +2729,7 @@ impl Workbench {
             body = body.child(list);
         }
 
-        let text = m.text();
-        let choice_extract = m.choices();
-        let blocks = m.blocks();
-        let duplicate_error = rec.status == RoomMessageStatus::Error
-            && !rec.error.trim().is_empty()
-            && text.trim() == rec.error.trim();
-        if !text.trim().is_empty() && !duplicate_error {
+        if has_final_text {
             has_body = true;
             let (face, size, lh) = if vendor.is_some() { super::fonts::ai_body() } else { (super::fonts::ui(), 14., 23.) };
             if !blocks.is_empty() {
@@ -2758,7 +2775,7 @@ impl Workbench {
                             .child(SelectableText::new(
                                 BlockKey {
                                     msg_id: id,
-                                    block_ix: 1_000_000,
+                                    block_ix: REPLY_BLOCKS + 1_000_000,
                                 },
                                 StyledText::new(err_text.clone()),
                                 err_text.into(),
@@ -2800,7 +2817,6 @@ impl Workbench {
 
         // Plain talk gets a bubble that hugs the text; cards, code and tables need a set width.
         let wide = rec.attachment.is_some()
-            || (vendor.is_some() && !rec.steps.is_empty() && self.expanded_steps.contains(&id))
             || super::agents::has_agents(&rec.steps)
             || choice_extract.is_some()
             || blocks.iter().any(|b| matches!(b, markdown::Block::Code { .. } | markdown::Block::Table { .. }));
@@ -2852,6 +2868,7 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .child(who.children(note))
+                    .when_some(process_above, |d, proc_el| d.child(proc_el))
                     .when(has_body, |d| d.child(div().w_full().min_w(px(0.)).flex().items_start().child(bubble)))
                     .child(after),
             );
@@ -2863,7 +2880,582 @@ impl Workbench {
         }
     }
 
-    /// What a member did, one line per step. A step opens to its full text on click.
+    /// Interleaved process stream rendered directly on the page background above the
+    /// final conclusion bubble: timestamped mid-turn narrations, collapsible internal thinking
+    /// rows, and deterministic collapsible tool groups.
+    fn render_process_stream(
+        &self,
+        m: &ChatMsg,
+        vendor: Option<Vendor>,
+        active: bool,
+        allow_live_group: bool,
+        max_w: f32,
+        page_md_callbacks: &markdown::MarkdownCallbacks,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = self.lang;
+        let rec = &m.rec;
+        let msg_id = rec.msg_id;
+        let segments = group_process_steps(&rec.steps, &rec.created_at);
+        let seg_total = segments.len();
+        let (body_face, _, _) = super::fonts::ai_body();
+
+        let mut col = div()
+            .id(("process-stream", msg_id as usize))
+            .w_full()
+            .max_w(px(max_w))
+            .pl(px(4.))
+            .pr(px(4.))
+            // The first line is level with the avatar, like the first line in a bubble.
+            .pt(px(8.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(8.));
+
+        for (seg_ix, seg) in segments.into_iter().enumerate() {
+            match seg {
+                ProcessSegment::Narration(s) => {
+                    let blocks = narration_blocks(s);
+                    let hhmm = format::hhmm(&s.ts);
+                    let full_ts = format::when(&s.ts);
+                    let narr_cb = page_md_callbacks
+                        .clone()
+                        .with_block_offset(step_blocks(s.step_no));
+                    let text_col = div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .font_family(body_face)
+                        .text_size(px(13.5))
+                        .line_height(px(22.))
+                        .text_color(c(theme::p().TEXT_2))
+                        .child(markdown::render_markdown_with_callbacks(&blocks, l, narr_cb));
+                    let row = div()
+                        .id(("narration-row", s.id as usize))
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(text_col)
+                        .when(!hhmm.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id(("narration-ts", s.id as usize))
+                                    .flex_none()
+                                    .pt(px(2.))
+                                    .text_size(px(theme::p().TEXT_XS))
+                                    .text_color(c(theme::p().FAINT))
+                                    .when(!full_ts.is_empty(), |t| t.tooltip(tip(full_ts)))
+                                    .child(hhmm),
+                            )
+                        });
+                    if active {
+                        col = col.child(motion::enter(row, ("narr-in", s.id as usize), 0, 8.));
+                    } else {
+                        col = col.child(row);
+                    }
+                }
+                ProcessSegment::Thinking(s) => {
+                    let step_id = s.id;
+                    let is_live_thinking = active && allow_live_group && seg_ix + 1 == seg_total;
+                    let preview = format::one_line(&s.detail, 120);
+                    let full = step_full_text(s);
+                    let openable = !full.trim().is_empty();
+                    let open = openable && self.open_step_texts.contains(&step_id);
+                    let label = l.t("内部思考", "Internal thinking");
+                    let head = div()
+                        .id(("thinking-row", step_id as usize))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .ml(px(-6.))
+                        .py(px(3.))
+                        .min_w(px(0.))
+                        .rounded(px(theme::p().R_CONTROL))
+                        .text_size(px(theme::p().TEXT_XS))
+                        .text_color(c(theme::p().MUTED))
+                        .when(openable, |d| {
+                            d.cursor_pointer()
+                                .hover(|st| st.text_color(c(theme::p().TEXT)))
+                                .child(motion::face(theme::p().R_CONTROL))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    if !wb.open_step_texts.remove(&step_id) {
+                                        wb.open_step_texts.insert(step_id);
+                                    }
+                                    wb.remeasure_msg(msg_id);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(motion::chevron(("think-chev", step_id as usize), open, 11., theme::p().FAINT))
+                        .child(icon("brain", 12., theme::p().ICON))
+                        .child(if is_live_thinking {
+                            let light = vendor.map(motion::vendor_light).unwrap_or(theme::p().BLUE);
+                            motion::shimmer("think-shimmer", label.into(), theme::p().MUTED, light)
+                                .into_any_element()
+                        } else {
+                            div().flex_none().child(label).into_any_element()
+                        })
+                        .when(!preview.is_empty() && !open, |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(c(theme::p().FAINT))
+                                    .child(format!("· {preview}")),
+                            )
+                        });
+                    let mut wrap = div().flex().flex_col().child(head);
+                    if openable {
+                        let think_key = motion::fold_key("think", step_id, 0);
+                        let think_child = motion::fold_active(think_key, open).then(|| {
+                            let full_ss = SharedString::from(full);
+                            div()
+                                .id(("thinking-full", step_id as usize))
+                                .ml(px(10.))
+                                .pl(px(12.))
+                                .mt(px(3.))
+                                .mb(px(4.))
+                                .border_l_1()
+                                .border_color(c(theme::p().BORDER))
+                                .text_size(px(theme::p().TEXT_SM))
+                                .line_height(px(20.))
+                                .text_color(c(theme::p().MUTED))
+                                .child(SelectableText::new(
+                                    BlockKey {
+                                        msg_id,
+                                        block_ix: step_blocks(s.step_no),
+                                    },
+                                    StyledText::new(full_ss.clone()),
+                                    full_ss,
+                                    self.chat_selection.clone(),
+                                ))
+                                .into_any_element()
+                        });
+                        wrap = wrap.child(motion::fold(
+                            think_key,
+                            ("think-fold", step_id as usize),
+                            open,
+                            false,
+                            (max_w - 8.).max(1.),
+                            think_child,
+                        ));
+                    }
+                    if active {
+                        col = col.child(motion::enter(wrap, ("think-in", step_id as usize), 0, 8.));
+                    } else {
+                        col = col.child(wrap);
+                    }
+                }
+                ProcessSegment::ToolGroup {
+                    group_ix,
+                    steps,
+                    duration_sec,
+                } => {
+                    let is_live_group = active && allow_live_group && seg_ix + 1 == seg_total;
+                    let last_is_waiting = is_live_group
+                        && steps.last().is_some_and(|s| is_waiting_queue_step(s));
+                    if last_is_waiting {
+                        col = col.child(activity_pill(m, false, vendor, l).max_w(px(max_w - 8.)));
+                        continue;
+                    }
+                    let key = (msg_id, group_ix);
+                    let grp_fold_key = motion::fold_key("group", msg_id, group_ix);
+                    let is_open = if is_live_group {
+                        !self.folded_live.contains(&grp_fold_key)
+                    } else {
+                        self.open_tool_groups.contains(&key)
+                    };
+                    let (count_label, tools_summary) = summarize_tool_group(&steps, l);
+                    let dur_label = duration_sec
+                        .filter(|&d| d >= 1.0)
+                        .map(|d| match l {
+                            Lang::Zh => format!("耗时 {}", format::took(d, l)),
+                            Lang::En => format::took(d, l),
+                        });
+                    let all_info = steps.iter().all(|s| s.kind == "info");
+
+                    let summary_row = if is_live_group {
+                        let active_step = steps.last().copied();
+                        let active_name = active_step
+                            .map(|s| short_tool_name(s, l))
+                            .unwrap_or_else(|| l.t("工具", "tool").to_string());
+                        let active_detail = active_step.and_then(|s| {
+                            let d = match s.kind.as_str() {
+                                "command" => format::one_line(&s.label, 96),
+                                "info" => {
+                                    format_info_step_labels(s, l).1.unwrap_or_default()
+                                }
+                                _ => format::tool_detail(&s.detail, 96),
+                            };
+                            // Open, the row below says it in full.
+                            (!is_open && !d.trim().is_empty()).then_some(d)
+                        });
+                        let runs = active_step.is_none_or(|s| !matches!(s.kind.as_str(), "info" | "error"));
+                        let running_text = match l {
+                            _ if !runs => active_name,
+                            Lang::Zh => format!("正在运行 {active_name}"),
+                            Lang::En => format!("Running {active_name}"),
+                        };
+                        let light = vendor.map(motion::vendor_light).unwrap_or(theme::p().BLUE);
+                        div()
+                            .id(("tool-group-head", group_ix))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .px(px(6.))
+                            .mx(px(-6.))
+                            .py(px(3.))
+                            .min_w(px(0.))
+                            .rounded(px(theme::p().R_CONTROL))
+                            .cursor_pointer()
+                            .child(motion::face(theme::p().R_CONTROL))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if !wb.folded_live.remove(&grp_fold_key) {
+                                    wb.folded_live.insert(grp_fold_key);
+                                }
+                                cx.notify();
+                            }))
+                            .child(motion::chevron(("tool-grp-chev", group_ix), is_open, 11., theme::p().FAINT))
+                            .child(live_dot())
+                            .child(
+                                div().flex_none().text_size(px(12.5)).child(motion::shimmer(
+                                    ("tool-live-shimmer", group_ix),
+                                    running_text.into(),
+                                    theme::p().MUTED,
+                                    light,
+                                )),
+                            )
+                            .when_some(active_detail, |d, det| {
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .font_family(theme::p().FONT_MONO)
+                                        .text_size(px(theme::p().TEXT_XS))
+                                        .text_color(c(theme::p().MUTED))
+                                        .child(det),
+                                )
+                            })
+                    } else {
+                        let glyph_icon = if all_info { "list" } else { "wrench" };
+                        div()
+                            .id(("tool-group-head", group_ix))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .mx(px(-6.))
+                            .py(px(3.))
+                            .min_w(px(0.))
+                            .rounded(px(theme::p().R_CONTROL))
+                            .cursor_pointer()
+                            .text_size(px(theme::p().TEXT_XS))
+                            .text_color(c(theme::p().MUTED))
+                            .hover(|s| s.text_color(c(theme::p().TEXT)))
+                            .child(motion::face(theme::p().R_CONTROL))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if !wb.open_tool_groups.remove(&key) {
+                                    wb.open_tool_groups.insert(key);
+                                }
+                                wb.remeasure_msg(msg_id);
+                                cx.notify();
+                            }))
+                            .child(motion::chevron(("tool-grp-chev", group_ix), is_open, 11., theme::p().FAINT))
+                            .child(icon(glyph_icon, 12., theme::p().ICON))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(c(theme::p().TEXT_2))
+                                    .child(count_label),
+                            )
+                            .when_some(failed_label(&steps, l), |d, failed| {
+                                d.child(div().flex_none().text_color(c(theme::p().RED_TEXT)).child(failed))
+                            })
+                            .when(!tools_summary.is_empty(), |d| {
+                                d.child(div().flex_none().text_color(c(theme::p().FAINT)).child("·"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .when(!all_info, |el| el.font_family(theme::p().FONT_MONO))
+                                            .text_color(c(theme::p().FAINT))
+                                            .child(tools_summary),
+                                    )
+                            })
+                            .when_some(dur_label, |d, dur| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .ml_auto()
+                                        .text_color(c(theme::p().FAINT))
+                                        .child(dur),
+                                )
+                            })
+                    };
+
+                    let grp_max_w = (max_w - 8.).max(1.);
+                    let grp_child = motion::fold_active(grp_fold_key, is_open).then(|| {
+                        self.step_rows_list(key, &steps, is_live_group, grp_max_w, cx)
+                            .into_any_element()
+                    });
+                    let group_wrap = div().flex().flex_col().child(summary_row).child(
+                        motion::fold(
+                            grp_fold_key,
+                            ("tool-grp-fold", group_ix),
+                            is_open,
+                            is_live_group,
+                            grp_max_w,
+                            grp_child,
+                        ),
+                    );
+                    if active {
+                        col = col.child(motion::enter(group_wrap, ("grp-in", group_ix), 0, 8.));
+                    } else {
+                        col = col.child(group_wrap);
+                    }
+                }
+            }
+        }
+
+        if !active && !motion::fold_handed_over(motion::fold_key("proc", msg_id, 0)) {
+            col = col.child(
+                div()
+                    .id(("process-collapse-bottom", msg_id as usize))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .ml(px(-6.))
+                    .self_start()
+                    .rounded(px(theme::p().R_CONTROL))
+                    .text_size(px(theme::p().TEXT_XS))
+                    .text_color(c(theme::p().FAINT))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(theme::p().TEXT_2)))
+                    .child(motion::face(theme::p().R_CONTROL))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.expanded_steps.remove(&msg_id);
+                        wb.remeasure_msg(msg_id);
+                        cx.notify();
+                    }))
+                    .child(icon("arrow-up", 11., theme::p().FAINT))
+                    .child(l.t("收起过程", "Collapse process")),
+            );
+        }
+
+        col.into_any_element()
+    }
+
+    /// Render a contiguous slice of non-narration step rows under a left rail (used inside an
+    /// expanded tool group in the interleaved process stream).
+    fn step_rows_list(
+        &self,
+        group: (i64, usize),
+        steps: &[&RoomStepRecord],
+        auto_open_last: bool,
+        max_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let l = self.lang;
+        let msg_id = group.0;
+        let mut col = div()
+            .flex_shrink_0()
+            .mt(px(2.))
+            .mb(px(4.))
+            .ml(px(5.))
+            .border_l_1()
+            .border_color(c(theme::p().BORDER))
+            .flex()
+            .flex_col()
+            .text_size(px(theme::p().TEXT_SM));
+
+        // A running group shows its last steps only, so a long one does not push the chat away.
+        let short = auto_open_last && !self.open_tool_groups.contains(&group);
+        let skip = steps.len().saturating_sub(if short { LIVE_STEPS } else { 80 });
+        if skip > 0 {
+            col = col.child(
+                div()
+                    .id("earlier-steps")
+                    .flex_shrink_0()
+                    .px(px(12.))
+                    .py(px(3.))
+                    .text_color(c(theme::p().FAINT))
+                    .when(short, |d| {
+                        d.cursor_pointer()
+                            .hover(|st| st.text_color(c(theme::p().TEXT)))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.open_tool_groups.insert(group);
+                                cx.notify();
+                            }))
+                    })
+                    .child(match l {
+                        Lang::Zh => format!("前面还有 {skip} 步"),
+                        Lang::En => format!("{skip} earlier steps"),
+                    }),
+            );
+        }
+        let shown_len = steps.len().saturating_sub(skip);
+        for (row_ix, s) in steps.iter().skip(skip).enumerate() {
+            let (label, detail_opt) = match s.kind.as_str() {
+                "info" => {
+                    let (lbl, det) = format_info_step_labels(s, l);
+                    (
+                        format::one_line(&lbl, 80),
+                        det.map(|d| format::one_line(&d, 160)).filter(|d| !d.is_empty()),
+                    )
+                }
+                "command" => (format::one_line(&s.label, 80), None),
+                "skill" => (
+                    format_skill_step_label(&s.label, l),
+                    (!s.detail.trim().is_empty()).then(|| format::one_line(&s.detail, 160)),
+                ),
+                _ => (
+                    format::one_line(&s.label, 80),
+                    (!s.detail.trim().is_empty()).then(|| format::tool_detail(&s.detail, 160)),
+                ),
+            };
+            let full = step_full_text(s);
+            let openable = full.lines().count() > 1 || full.chars().count() > 30;
+            let is_last_live = auto_open_last && row_ix + 1 == shown_len;
+            let step_id = s.id;
+            let step_fold_key = motion::fold_key("step", step_id, 0);
+            let open = openable
+                && if is_last_live {
+                    !self.folded_live.contains(&step_fold_key)
+                } else {
+                    self.open_step_texts.contains(&step_id)
+                };
+            let mono = matches!(s.kind.as_str(), "command" | "tool");
+            let is_tool_err = is_tool_error_detail(Some(s), detail_opt.as_deref());
+            let icon_color = if s.kind == "skill" {
+                theme::p().BLUE_INK
+            } else {
+                theme::p().ICON
+            };
+            col = col.child(
+                div()
+                    .id(("step-row", step_id as usize))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(3.))
+                    .min_w(px(0.))
+                    .when(openable, |d| {
+                        d.cursor_pointer()
+                            .rounded(px(theme::p().R_CONTROL))
+                            .hover(|st| st.bg(c(theme::p().HOVER)))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if is_last_live {
+                                    if !wb.folded_live.remove(&step_fold_key) {
+                                        wb.folded_live.insert(step_fold_key);
+                                    }
+                                } else if !wb.open_step_texts.remove(&step_id) {
+                                    wb.open_step_texts.insert(step_id);
+                                }
+                                wb.remeasure_msg(msg_id);
+                                cx.notify();
+                            }))
+                    })
+                    .child(icon(step_icon(&s.kind), 13., icon_color))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_color(c(theme::p().TEXT_2))
+                            .when(mono && s.kind == "command", |d| {
+                                d.font_family(theme::p().FONT_MONO)
+                            })
+                            .child(label),
+                    )
+                    .when_some(detail_opt.filter(|_| !open), |d, det| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_color(c(if is_tool_err {
+                                    theme::p().RED_TEXT
+                                } else {
+                                    theme::p().FAINT
+                                }))
+                                .when(mono, |d| d.font_family(theme::p().FONT_MONO))
+                                .child(det),
+                        )
+                    })
+                    .when(openable, |d| {
+                        d.child(div().flex_none().ml_auto().child(motion::chevron(
+                            ("step-row-chev", step_id as usize),
+                            open,
+                            11.,
+                            theme::p().FAINT,
+                        )))
+                    }),
+            );
+            if openable {
+                let step_child = motion::fold_active(step_fold_key, open).then(|| {
+                    let text = SharedString::from(full);
+                    let scroll = super::components::own_scroll("step-full", step_id);
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .ml(px(33.))
+                        .mr(px(12.))
+                        .mb(px(6.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .id(("step-full", step_id as usize))
+                                .min_w(px(0.))
+                                .line_height(px(20.))
+                                .text_color(c(theme::p().TEXT_2))
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .own_wheel("step-full", step_id)
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(theme::p().R_CONTROL))
+                                .bg(c(theme::p().SUBTLE))
+                                .when(mono, |d| d.font_family(theme::p().FONT_MONO))
+                                .child(SelectableText::new(
+                                    BlockKey {
+                                        msg_id,
+                                        block_ix: step_blocks(s.step_no),
+                                    },
+                                    StyledText::new(text.clone()),
+                                    text,
+                                    self.chat_selection.clone(),
+                                )),
+                        )
+                        .children(super::scrollbar::scrollbars_for("step-full", step_id, &scroll))
+                        .into_any_element()
+                });
+                col = col.child(motion::fold(
+                    step_fold_key,
+                    ("step-full-fold", step_id as usize),
+                    open,
+                    is_last_live,
+                    (max_w - 6.).max(1.),
+                    step_child,
+                ));
+            }
+        }
+        col
+    }
+
+    /// What a subagent did, one line per step. A step opens to its full text on click.
     pub(crate) fn step_list(&self, msg_id: i64, steps: &[RoomStepRecord], cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.lang;
         // Subagents have a list of their own.
@@ -3066,12 +3658,8 @@ impl Workbench {
         } else {
             0
         };
-        if steps > 0 {
-            facts.push(match l {
-                Lang::Zh => format!("{steps} 步"),
-                Lang::En if steps == 1 => "1 step".to_string(),
-                Lang::En => format!("{steps} steps"),
-            });
+        if let Some(step_fact) = (vendor.is_some()).then(|| format_reply_facts_step_part(&rec.steps, l)).flatten() {
+            facts.push(step_fact);
         }
         let when = format::when(display_message_timestamp(rec));
         if facts.is_empty() {
@@ -3092,6 +3680,7 @@ impl Workbench {
         let open = self.expanded_steps.contains(&id);
         div()
             .id("reply-facts")
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -3100,8 +3689,13 @@ impl Workbench {
             .text_color(c(theme::p().FAINT))
             .tooltip(tip(hint.join("\n")))
             .when(steps > 0, |d| {
-                d.cursor_pointer()
+                d.px(px(6.))
+                    .py(px(2.))
+                    .ml(px(-6.))
+                    .rounded(px(theme::p().R_CONTROL))
+                    .cursor_pointer()
                     .hover(|s| s.text_color(c(theme::p().TEXT)))
+                    .child(motion::face(theme::p().R_CONTROL))
                     .on_click(cx.listener(move |wb, _, _, cx| {
                         if !wb.expanded_steps.remove(&id) {
                             wb.expanded_steps.insert(id);
@@ -3112,7 +3706,7 @@ impl Workbench {
             })
             .child(facts.join(" · "))
             .when(steps > 0, |d| {
-                d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 11., theme::p().FAINT))
+                d.child(motion::chevron(("reply-facts-chev", id as usize), open, 11., theme::p().FAINT))
             })
             .into_any_element()
     }
@@ -4657,13 +5251,15 @@ fn user_msg_needs_collapse(text: &str) -> (bool, usize) {
 }
 
 fn format_steps_summary(steps: &[RoomStepRecord], l: Lang) -> String {
-    let total = steps.len();
+    let total = steps.iter().filter(|s| s.kind != SUBAGENT_STEP).count();
+    let mut narrations = 0usize;
     let mut thinking = 0usize;
     let mut tools = 0usize;
     let mut cmds = 0usize;
     let mut skills = 0usize;
     for s in steps {
         match s.kind.as_str() {
+            "narration" => narrations += 1,
             "thinking" => thinking += 1,
             "tool" => tools += 1,
             "command" => cmds += 1,
@@ -4672,6 +5268,13 @@ fn format_steps_summary(steps: &[RoomStepRecord], l: Lang) -> String {
         }
     }
     let mut breakdown: Vec<String> = Vec::new();
+    if narrations > 0 {
+        breakdown.push(match l {
+            Lang::Zh => format!("{narrations} 段过程"),
+            Lang::En if narrations == 1 => "1 update".to_string(),
+            Lang::En => format!("{narrations} updates"),
+        });
+    }
     if thinking > 0 {
         breakdown.push(l.t("思考", "thinking").to_string());
     }
@@ -4710,6 +5313,227 @@ fn format_steps_summary(steps: &[RoomStepRecord], l: Lang) -> String {
     }
 }
 
+/// Steps a running tool group shows before "N earlier steps" is clicked.
+const LIVE_STEPS: usize = 4;
+
+/// Parsed text of a narration step. Its text never changes, and a running reply is drawn many times
+/// a second.
+fn narration_blocks(s: &RoomStepRecord) -> Rc<Vec<markdown::Block>> {
+    thread_local! {
+        static PARSED: RefCell<HashMap<(i64, usize), Rc<Vec<markdown::Block>>>> = RefCell::default();
+    }
+    PARSED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache
+            .entry((s.id, s.detail.len()))
+            .or_insert_with(|| Rc::new(markdown::parse(&s.detail)))
+            .clone()
+    })
+}
+
+/// How many steps of a folded group failed; the reason is in the step itself.
+fn failed_label(steps: &[&RoomStepRecord], l: Lang) -> Option<String> {
+    let failed = steps
+        .iter()
+        .filter(|s| s.kind == "error" || is_tool_error_detail(Some(s), Some(&s.detail)))
+        .count();
+    (failed > 0).then(|| match l {
+        Lang::Zh => format!("{failed} 步失败"),
+        Lang::En => format!("{failed} failed"),
+    })
+}
+
+/// Segment inside the above-bubble interleaved process stream.
+#[derive(Debug, Clone)]
+enum ProcessSegment<'a> {
+    Narration(&'a RoomStepRecord),
+    Thinking(&'a RoomStepRecord),
+    ToolGroup {
+        group_ix: usize,
+        steps: Vec<&'a RoomStepRecord>,
+        duration_sec: Option<f64>,
+    },
+}
+
+/// Group non-subagent steps chronologically into interleaved narrations, internal thinking blocks,
+/// and contiguous tool/command groups with wall-clock phase durations.
+fn group_process_steps<'a>(
+    steps: &'a [RoomStepRecord],
+    msg_created_at: &str,
+) -> Vec<ProcessSegment<'a>> {
+    let mut out: Vec<ProcessSegment<'a>> = Vec::new();
+    let mut pending: Vec<&'a RoomStepRecord> = Vec::new();
+    let mut group_ix: usize = 0;
+    let mut anchor_ts = format::parse_ts(msg_created_at);
+
+    let flush_group = |pending: &mut Vec<&'a RoomStepRecord>,
+                       end_ts: Option<chrono::DateTime<chrono::Utc>>,
+                       anchor: Option<chrono::DateTime<chrono::Utc>>,
+                       group_ix: &mut usize,
+                       out: &mut Vec<ProcessSegment<'a>>| {
+        if pending.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(pending);
+        let fallback_start = batch.first().and_then(|s| format::parse_ts(&s.ts));
+        let fallback_end = batch.last().and_then(|s| format::parse_ts(&s.ts));
+        let start = anchor.or(fallback_start);
+        let finish = end_ts.or(fallback_end);
+        let duration_sec = match (start, finish) {
+            (Some(a), Some(b)) => {
+                let secs = (b - a).num_milliseconds() as f64 / 1000.0;
+                (secs >= 1.0).then_some(secs)
+            }
+            _ => None,
+        };
+        out.push(ProcessSegment::ToolGroup {
+            group_ix: *group_ix,
+            steps: batch,
+            duration_sec,
+        });
+        *group_ix += 1;
+    };
+
+    for s in steps {
+        if s.kind == SUBAGENT_STEP {
+            continue;
+        }
+        let step_ts = format::parse_ts(&s.ts);
+        match s.kind.as_str() {
+            "narration" => {
+                flush_group(&mut pending, step_ts, anchor_ts, &mut group_ix, &mut out);
+                out.push(ProcessSegment::Narration(s));
+                if step_ts.is_some() {
+                    anchor_ts = step_ts;
+                }
+            }
+            "thinking" => {
+                flush_group(&mut pending, step_ts, anchor_ts, &mut group_ix, &mut out);
+                out.push(ProcessSegment::Thinking(s));
+                if step_ts.is_some() {
+                    anchor_ts = step_ts;
+                }
+            }
+            _ => {
+                pending.push(s);
+            }
+        }
+    }
+    flush_group(&mut pending, None, anchor_ts, &mut group_ix, &mut out);
+    out
+}
+
+/// Concise human-readable tool label for a single step inside a tool group summary.
+fn short_tool_name(s: &RoomStepRecord, l: Lang) -> String {
+    match s.kind.as_str() {
+        "command" => l.t("命令", "Shell").to_string(),
+        "skill" => format_skill_step_label(&s.label, l),
+        "info" => format_info_step_labels(s, l).0,
+        _ => {
+            let raw = s.label.trim();
+            // Shorten verbose MCP names like `mcp_agy-fast_fast_quick_outline` -> `quick_outline`.
+            if let Some(rest) = raw.strip_prefix("mcp_") {
+                if let Some((_, after_server)) = rest.split_once('_') {
+                    let clean = after_server
+                        .strip_prefix("fast_")
+                        .unwrap_or(after_server);
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+            if raw.is_empty() {
+                l.t("工具", "tool").to_string()
+            } else {
+                format::one_line(raw, 36)
+            }
+        }
+    }
+}
+
+/// Deterministic summary for a collapsed tool group: `("5 步工具", "quick_outline, read_file ×2, ...")`.
+fn summarize_tool_group(steps: &[&RoomStepRecord], l: Lang) -> (String, String) {
+    let n = steps.len();
+    let all_info = steps.iter().all(|s| s.kind == "info");
+    if all_info && n == 1 {
+        let (lbl, det) = format_info_step_labels(steps[0], l);
+        return (lbl, det.unwrap_or_default());
+    }
+    let count_label = if all_info {
+        match l {
+            Lang::Zh => format!("{n} 条记录"),
+            Lang::En if n == 1 => "1 note".to_string(),
+            Lang::En => format!("{n} notes"),
+        }
+    } else {
+        match l {
+            Lang::Zh => format!("{n} 步工具"),
+            Lang::En if n == 1 => "1 tool".to_string(),
+            Lang::En => format!("{n} tools"),
+        }
+    };
+    let mut ordered: Vec<(String, usize)> = Vec::new();
+    for s in steps {
+        let name = short_tool_name(s, l);
+        if let Some(entry) = ordered.iter_mut().find(|(k, _)| *k == name) {
+            entry.1 += 1;
+        } else {
+            ordered.push((name, 1));
+        }
+    }
+    const MAX_SHOWN: usize = 5;
+    let mut parts: Vec<String> = ordered
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|(name, cnt)| {
+            if *cnt > 1 {
+                format!("{name} ×{cnt}")
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    if ordered.len() > MAX_SHOWN {
+        parts.push("…".to_string());
+    }
+    (count_label, parts.join(", "))
+}
+
+/// Header toggle summary in `reply_facts` (`4 段过程 · 15 步` when narration steps exist; `8 步` otherwise).
+fn format_reply_facts_step_part(steps: &[RoomStepRecord], l: Lang) -> Option<String> {
+    let visible: Vec<&RoomStepRecord> = steps.iter().filter(|s| s.kind != SUBAGENT_STEP).collect();
+    if visible.is_empty() {
+        return None;
+    }
+    let narrations = visible.iter().filter(|s| s.kind == "narration").count();
+    let other_steps = visible.len() - narrations;
+    if narrations > 0 && other_steps > 0 {
+        Some(match l {
+            Lang::Zh => format!("{narrations} 段过程 · {other_steps} 步"),
+            Lang::En => {
+                let u = if narrations == 1 { "1 update".to_string() } else { format!("{narrations} updates") };
+                let st = if other_steps == 1 { "1 step".to_string() } else { format!("{other_steps} steps") };
+                format!("{u} · {st}")
+            }
+        })
+    } else if narrations > 0 {
+        Some(match l {
+            Lang::Zh => format!("{narrations} 段过程"),
+            Lang::En if narrations == 1 => "1 update".to_string(),
+            Lang::En => format!("{narrations} updates"),
+        })
+    } else {
+        Some(match l {
+            Lang::Zh => format!("{other_steps} 步"),
+            Lang::En if other_steps == 1 => "1 step".to_string(),
+            Lang::En => format!("{other_steps} steps"),
+        })
+    }
+}
+
 /// A file in the project by its place there, any other by its name (the tooltip has it all).
 fn short_title(p: &parley_core::RoomFilePreview) -> String {
     if std::path::Path::new(&p.rel_path).is_absolute() {
@@ -4723,7 +5547,7 @@ fn short_title(p: &parley_core::RoomFilePreview) -> String {
 fn step_full_text(s: &RoomStepRecord) -> String {
     let (label, detail) = (s.label.trim(), s.detail.trim());
     match s.kind.as_str() {
-        "thinking" if !detail.is_empty() => detail.to_string(),
+        "thinking" | "narration" if !detail.is_empty() => detail.to_string(),
         "tool" => format::tool_full(detail),
         "command" if !detail.is_empty() && detail != label => format!("{label}\n\n{detail}"),
         "command" => label.to_string(),
@@ -5100,6 +5924,13 @@ fn format_activity_pill_content(
                 Some(format::one_line(s.detail.trim().lines().last().unwrap_or_default(), 80)).filter(|d| !d.is_empty()),
                 false,
                 None,
+            ),
+            "narration" => (
+                "running",
+                l.t("进展", "Update").to_string(),
+                Some(format::one_line(&s.detail, 80)).filter(|d| !d.is_empty()),
+                false,
+                (!s.detail.trim().is_empty()).then(|| s.detail.trim().to_string()),
             ),
             "command" => (
                 "running",
@@ -6182,6 +7013,61 @@ mod tests {
         assert!(en.contains("thinking"));
         assert!(en.contains("2 tools"));
         assert!(en.contains("1 cmd"));
+    }
+
+    #[test]
+    fn process_grouping_and_summaries() {
+        let mk = |id: i64, kind: &str, label: &str, detail: &str, ts: &str| RoomStepRecord {
+            id,
+            msg_id: 45,
+            step_no: id,
+            kind: kind.into(),
+            label: label.into(),
+            detail: detail.into(),
+            ts: ts.into(),
+        };
+        let steps = vec![
+            mk(1, "tool", "mcp_agy-fast_fast_quick_outline", "a.py", "2026-12-22T06:11:00Z"),
+            mk(2, "tool", "read_file", "a.py", "2026-12-22T06:11:05Z"),
+            mk(3, "tool", "read_file", "b.py", "2026-12-22T06:11:10Z"),
+            mk(4, "tool", "run_command", "python step0.py", "2026-12-22T06:14:00Z"),
+            mk(5, "narration", "Narration", "正在运行步骤 0。", "2026-12-22T06:14:05Z"),
+            mk(6, "thinking", "Thinking", "internal thought", "2026-12-22T06:14:10Z"),
+            mk(7, "command", "cargo test", "", "2026-12-22T06:16:00Z"),
+            mk(8, "narration", "Narration", "已完成测试。", "2026-12-22T06:16:05Z"),
+        ];
+        let segs = group_process_steps(&steps, "2026-12-22T06:10:30Z");
+        assert_eq!(segs.len(), 5);
+        match &segs[0] {
+            ProcessSegment::ToolGroup { group_ix, steps: g, duration_sec } => {
+                assert_eq!(*group_ix, 0);
+                assert_eq!(g.len(), 4);
+                assert!(duration_sec.unwrap_or(0.0) >= 210.0);
+                let (cnt, summary) = summarize_tool_group(g, Lang::Zh);
+                assert_eq!(cnt, "4 步工具");
+                assert_eq!(summary, "quick_outline, read_file ×2, run_command");
+            }
+            other => panic!("expected first segment ToolGroup, got {other:?}"),
+        }
+        assert!(matches!(segs[1], ProcessSegment::Narration(s) if s.detail == "正在运行步骤 0。"));
+        assert!(matches!(segs[2], ProcessSegment::Thinking(s) if s.detail == "internal thought"));
+        assert!(matches!(segs[3], ProcessSegment::ToolGroup { group_ix: 1, .. }));
+        assert!(matches!(segs[4], ProcessSegment::Narration(s) if s.detail == "已完成测试。"));
+
+        assert_eq!(
+            format_reply_facts_step_part(&steps, Lang::Zh).as_deref(),
+            Some("2 段过程 · 6 步")
+        );
+        assert_eq!(
+            format_reply_facts_step_part(&steps, Lang::En).as_deref(),
+            Some("2 updates · 6 steps")
+        );
+        let tip_zh = format_steps_summary(&steps, Lang::Zh);
+        assert!(tip_zh.contains("2 段过程"));
+
+        let broken = mk(9, "tool", "run_command", "[error] exit 1 (python a.py)", "2026-12-22T06:17:00Z");
+        assert_eq!(failed_label(&[&steps[0], &steps[1]], Lang::Zh), None);
+        assert_eq!(failed_label(&[&steps[0], &broken], Lang::Zh).as_deref(), Some("1 步失败"));
     }
 
     #[test]

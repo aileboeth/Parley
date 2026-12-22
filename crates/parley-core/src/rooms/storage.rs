@@ -1072,6 +1072,12 @@ impl Storage {
         })
     }
 
+    pub fn delete_room_step(&self, step_id: i64) -> Result<()> {
+        let conn = self.conn_lock();
+        conn.execute("DELETE FROM room_message_steps WHERE id = ?1", params![step_id])?;
+        Ok(())
+    }
+
     pub fn update_room_step_detail(&self, step_id: i64, detail: &str) -> Result<()> {
         let ts = utc_now_iso();
         let conn = self.conn_lock();

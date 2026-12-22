@@ -395,6 +395,14 @@ impl ChatMsg {
         self.version += 1;
     }
 
+    /// Clear transient streamed text when mid-turn prose is promoted to a persisted narration step.
+    pub(crate) fn reset_live(&mut self) {
+        self.live.clear();
+        self.shown.set(0);
+        self.trail.borrow_mut().clear();
+        self.touch();
+    }
+
     pub fn vendor(&self) -> Option<Vendor> {
         self.rec.sender.as_vendor()
     }
@@ -1117,6 +1125,11 @@ pub struct Workbench {
     pub(crate) open_task_logs: HashSet<i64>,
     /// Steps (by record id) opened to their full text.
     pub(crate) open_step_texts: HashSet<i64>,
+    /// Collapsed/expanded tool groups `(msg_id, group_ix)` inside a message's process stream.
+    pub(crate) open_tool_groups: HashSet<(i64, usize)>,
+    /// Running tool groups and steps the user folded away (by `motion::fold_key`). They are open
+    /// while they run and closed after, so folding one early must not count as opening it later.
+    pub(crate) folded_live: HashSet<u64>,
     pub(crate) expanded_tests: HashSet<i64>,
     pub(crate) expanded_forks: HashSet<i64>,
     pub(crate) expanded_user_msgs: HashSet<i64>,
@@ -1371,6 +1384,8 @@ impl Workbench {
             health_req_seq: 0,
             expanded_steps: HashSet::new(),
             open_step_texts: HashSet::new(),
+            open_tool_groups: HashSet::new(),
+            folded_live: HashSet::new(),
             open_task_logs: HashSet::new(),
             whole_agent_lists: HashSet::new(),
             agent_panel: None,
@@ -2457,6 +2472,9 @@ impl Workbench {
         self.esc_stop_armed = None;
         self.expanded_steps.clear();
         self.open_step_texts.clear();
+        self.open_tool_groups.clear();
+        self.folded_live.clear();
+        motion::clear_folds();
         self.expanded_tests.clear();
         self.expanded_forks.clear();
         self.expanded_user_msgs.clear();
@@ -2924,7 +2942,28 @@ impl Workbench {
         match kind {
             "room.message.delta" => {
                 let Some(id) = msg_id else { return };
+                let reset = p.get("reset").and_then(Value::as_bool).unwrap_or(false);
                 let delta = p.get("text_delta").and_then(Value::as_str).unwrap_or("");
+                if reset {
+                    self.live_buffers.remove(&id);
+                    self.pending_deltas.remove(&id);
+                    if here {
+                        if let Some(rv) = self.room.as_mut() {
+                            if let Some(aix) = rv.active_index_of(id) {
+                                rv.active_runs[aix].reset_live();
+                            } else if let Some(ix) = rv.index_of(id) {
+                                rv.msgs[ix].reset_live();
+                                rv.remeasure(ix);
+                            }
+                        }
+                    }
+                    if delta.is_empty() {
+                        if here {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                }
                 if delta.is_empty() {
                     return;
                 }
@@ -3200,6 +3239,7 @@ impl Workbench {
                     self.streaming_started_at.remove(id);
                     self.previews.remove(id);
                     self.expanded_steps.remove(id);
+                    self.open_tool_groups.retain(|(m, _)| m != id);
                     self.expanded_tests.remove(id);
                     self.expanded_forks.remove(id);
                     self.expanded_user_msgs.remove(id);
@@ -5309,6 +5349,7 @@ impl Workbench {
             })),
             selection: None,
             msg_id: None,
+            block_ix_offset: 0,
         }
     }
 

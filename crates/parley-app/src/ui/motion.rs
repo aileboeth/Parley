@@ -32,6 +32,12 @@ pub fn snappy() -> SpringConfig {
     SpringConfig::new(420., 33., 1.)
 }
 
+/// Crisp, near-critically-damped spring for open/close disclosures (folds & accordions):
+/// fast response (~240ms) without awkward height overshoot past content.
+pub fn disclosure() -> SpringConfig {
+    SpringConfig::new(380., 36., 1.)
+}
+
 /// Calmer: whole columns gliding to a new place.
 pub fn glide() -> SpringConfig {
     SpringConfig::new(260., 30., 1.)
@@ -430,6 +436,276 @@ impl Element for Grow {
         window.paint_quad(gpui::fill(bounds, c(self.ground)).corner_radii(radii));
         window.with_content_mask(Some(ContentMask { bounds }), |window| self.child.paint(window, cx));
     }
+}
+
+// --- spring-driven open/close disclosures ---
+
+struct FoldClock {
+    spring: SpringState,
+    at: Instant,
+    /// Shown open without a fold of its own so far (`fold_hand_over`).
+    handed_over: bool,
+}
+
+impl FoldClock {
+    /// Handed over, but the fold that was to close it never came on screen.
+    fn is_stale(&self) -> bool {
+        self.handed_over && self.at.elapsed() > Duration::from_millis(1_500)
+    }
+}
+
+thread_local! {
+    /// Active/open spring states for [`Fold`] disclosures, keyed by [`fold_key`].
+    static FOLDS: RefCell<HashMap<u64, FoldClock>> = RefCell::new(HashMap::new());
+}
+
+/// Stable FNV-1a key identifying a disclosure across frames without allocating.
+pub fn fold_key(tag: &'static str, a: i64, b: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for byte in tag.as_bytes() {
+        h ^= *byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for byte in a.to_le_bytes() {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for byte in (b as u64).to_le_bytes() {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Drop cached fold springs when leaving or reloading a room.
+pub fn clear_folds() {
+    FOLDS.with(|m| m.borrow_mut().clear());
+}
+
+/// Call while something is on screen in full that a closed [`Fold`] will replace, so that the fold
+/// starts out open and closes instead of making it vanish.
+pub fn fold_hand_over(key: u64) {
+    let spring = SpringState { position: 1., velocity: 0. };
+    FOLDS.with(|m| m.borrow_mut().insert(key, FoldClock { spring, at: Instant::now(), handed_over: true }));
+}
+
+/// Whether this fold is closing after [`fold_hand_over`], not after a click.
+pub fn fold_handed_over(key: u64) -> bool {
+    FOLDS.with(|m| m.borrow().get(&key).is_some_and(|c| c.handed_over))
+}
+
+/// Whether a [`Fold`] needs its child built on this frame (either open or still gliding closed).
+pub fn fold_active(key: u64, open: bool) -> bool {
+    if open {
+        return true;
+    }
+    FOLDS.with(|m| {
+        m.borrow()
+            .get(&key)
+            .is_some_and(|c| !c.is_stale() && (c.spring.position > 0.002 || c.spring.velocity.abs() > 0.01))
+    })
+}
+
+/// A disclosure container that opens and closes smoothly on a spring: while transitioning, the
+/// child is laid out at `max_w` (so text never re-wraps mid-flight), clipped with `ContentMask`
+/// to the springing height, slid gently from its trigger (`-6px ↔ 0`), and faded cleanly.
+/// Interruptible mid-flight; respects `cx.reduce_motion()`.
+pub struct Fold {
+    key: u64,
+    id: ElementId,
+    open: bool,
+    start_open: bool,
+    max_w: f32,
+    child: Option<AnyElement>,
+}
+
+pub fn fold(
+    key: u64,
+    id: impl Into<ElementId>,
+    open: bool,
+    start_open: bool,
+    max_w: f32,
+    child: Option<AnyElement>,
+) -> Fold {
+    Fold {
+        key,
+        id: id.into(),
+        open,
+        start_open,
+        max_w: max_w.max(1.),
+        child,
+    }
+}
+
+impl Element for Fold {
+    type RequestLayoutState = Option<(AnyElement, f32, bool)>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let target = if self.open { 1.0f32 } else { 0.0 };
+        let still = cx.reduce_motion();
+        let now = Instant::now();
+        let cfg = disclosure();
+
+        let (v, animating) = FOLDS.with(|map| {
+            let mut map = map.borrow_mut();
+            if still {
+                if self.open {
+                    map.insert(
+                        self.key,
+                        FoldClock {
+                            spring: SpringState { position: 1., velocity: 0. },
+                            at: now,
+                            handed_over: false,
+                        },
+                    );
+                } else {
+                    map.remove(&self.key);
+                }
+                return (target, false);
+            }
+            if !self.open && map.get(&self.key).is_none_or(FoldClock::is_stale) {
+                map.remove(&self.key);
+                return (0.0, false);
+            }
+            let entry = map.entry(self.key).or_insert_with(|| FoldClock {
+                spring: SpringState {
+                    position: if self.start_open { 1.0 } else { 0.0 },
+                    velocity: 0.0,
+                },
+                at: now,
+                handed_over: false,
+            });
+            entry.handed_over &= !self.open;
+            let dt = now.duration_since(entry.at).as_secs_f32().min(0.034);
+            entry.at = now;
+            // First frame after toggle has dt≈0; nudge by one nominal 60Hz frame so motion starts immediately.
+            let step_dt = if dt < 0.0005 && (entry.spring.position - target).abs() > 0.002 {
+                1.0 / 60.0
+            } else {
+                dt
+            };
+            entry.spring = cfg.step(entry.spring, target, step_dt);
+            if cfg.is_settled(entry.spring, target, 0.002) {
+                entry.spring = SpringState { position: target, velocity: 0.0 };
+                if !self.open {
+                    map.remove(&self.key);
+                }
+                (target, false)
+            } else {
+                (entry.spring.position, true)
+            }
+        });
+
+        if animating {
+            window.request_animation_frame();
+        }
+
+        let Some(child) = self.child.take() else {
+            let mut style = Style::default();
+            style.size = size(px(0.).into(), px(0.).into());
+            return (window.request_layout(style, [], cx), None);
+        };
+
+        if !animating && !self.open {
+            let mut style = Style::default();
+            style.size = size(px(0.).into(), px(0.).into());
+            return (window.request_layout(style, [], cx), None);
+        }
+
+        if !animating && self.open {
+            let mut child = child;
+            let layout_id = child.request_layout(window, cx);
+            return (layout_id, Some((child, 1.0, false)));
+        }
+
+        let clamped = v.clamp(0., 1.);
+        let alpha = ((clamped - 0.08) / 0.72).clamp(0., 1.);
+        let mut wrapped = div()
+            .w_full()
+            .opacity(alpha)
+            .child(child)
+            .into_any_element();
+        let room = size(AvailableSpace::Definite(px(self.max_w)), AvailableSpace::MaxContent);
+        let full = wrapped.layout_as_root(room, window, cx);
+        let vis_h = ((full.height / px(1.)) * clamped).max(0.);
+        let mut style = Style::default();
+        style.size = size(full.width.into(), px(vis_h).into());
+        style.flex_shrink = 0.;
+        (window.request_layout(style, [], cx), Some((wrapped, clamped, true)))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((child, v, animating)) = state.as_mut() else { return };
+        if *animating {
+            let dy = -(1. - *v) * 6.;
+            child.prepaint_at(bounds.origin + point(px(0.), px(dy)), window, cx);
+        } else {
+            child.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((child, _, animating)) = state.as_mut() else { return };
+        if *animating {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                child.paint(window, cx);
+            });
+        } else {
+            child.paint(window, cx);
+        }
+    }
+}
+
+/// Disclosure chevron rotating smoothly on `snappy()` between right (`0°`, closed) and down (`90°`, open).
+pub fn chevron(id: impl Into<ElementId>, open: bool, size_px: f32, color: u32) -> impl IntoElement {
+    svg()
+        .path("icons/chevron-right.svg")
+        .size(px(size_px))
+        .flex_none()
+        .text_color(c(color))
+        .with_spring(
+            id,
+            SpringAnimation::new(snappy())
+                .to(if open { 1.0f32 } else { 0.0 })
+                .with_epsilon(0.005),
+            |el, v| {
+                el.with_transformation(Transformation::rotate(gpui::radians(
+                    v * std::f32::consts::FRAC_PI_2,
+                )))
+            },
+        )
 }
 
 // --- the chosen one of a row ---
@@ -1032,6 +1308,21 @@ mod tests {
     fn entrance_spring_reaches_its_place() {
         assert_eq!(spring_at(snappy(), 0.), 0.);
         assert!((spring_at(snappy(), 0.6) - 1.).abs() < 0.002);
+        assert!((spring_at(disclosure(), 0.45) - 1.).abs() < 0.005);
+        let k1 = fold_key("proc", 45, 0);
+        let k2 = fold_key("group", 45, 0);
+        let k3 = fold_key("group", 45, 1);
+        assert_ne!(k1, k2);
+        assert_ne!(k2, k3);
+        clear_folds();
+        assert!(!fold_active(k1, false));
+        assert!(fold_active(k1, true));
+        // What was on screen in full closes on a spring, unless it left the screen meanwhile.
+        fold_hand_over(k1);
+        assert!(fold_active(k1, false) && fold_handed_over(k1));
+        FOLDS.with(|m| m.borrow_mut().get_mut(&k1).unwrap().at -= Duration::from_secs(2));
+        assert!(!fold_active(k1, false));
+        clear_folds();
     }
 
     #[test]

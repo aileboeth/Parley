@@ -2806,13 +2806,32 @@ impl JsonlTurnAccumulator {
         }
     }
 
-    fn flush_pending_row<F>(row: PendingNullTextRow, as_thinking: bool, emit: &mut F)
+    fn emit_narration_chunk<F>(effective_sid: &str, text: &str, emit: &mut F)
     where
         F: FnMut(&str, bool, bool),
     {
-        if as_thinking {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let ev = json!({
+            "type": "parley_narration",
+            "session_id": effective_sid,
+            "text": trimmed,
+        });
+        if let Ok(line) = serde_json::to_string(&ev) {
+            // Forward to streaming pipeline only; the raw assistant JSONL line is logged once verbatim.
+            emit(&line, false, true);
+        }
+    }
+
+    fn flush_pending_row<F>(row: PendingNullTextRow, as_narration: bool, emit: &mut F)
+    where
+        F: FnMut(&str, bool, bool),
+    {
+        if as_narration {
             for t in &row.texts {
-                Self::emit_thinking_chunk(&row.effective_sid, t, emit);
+                Self::emit_narration_chunk(&row.effective_sid, t, emit);
             }
             emit(&row.raw_json_line, true, false);
         } else {
@@ -2926,6 +2945,7 @@ impl JsonlTurnAccumulator {
                 }
 
                 let mut thinking_chunks: Vec<String> = Vec::new();
+                let mut narration_chunks: Vec<String> = Vec::new();
                 let mut non_tool_text_chunks: Vec<String> = Vec::new();
                 let mut has_ui_blocks = false;
                 let mut has_text_blocks = false;
@@ -2998,10 +3018,11 @@ impl JsonlTurnAccumulator {
                                                     is_tool_use_iteration: is_tool_use_step,
                                                 });
                                                 if is_tool_use_step {
-                                                    // Route mid-turn `tool_use` narration into
-                                                    // collapsible thinking/progress steps instead
-                                                    // of prepending it to the live reply bubble.
-                                                    thinking_chunks.push(t.to_string());
+                                                    // Route mid-turn `tool_use` assistant prose
+                                                    // into explicit narration steps (separate from
+                                                    // internal `thinking` blocks and the final
+                                                    // conclusion bubble).
+                                                    narration_chunks.push(t.to_string());
                                                 } else {
                                                     non_tool_text_chunks.push(t.to_string());
                                                     has_ui_blocks = true;
@@ -3126,13 +3147,17 @@ impl JsonlTurnAccumulator {
                     return;
                 }
 
-                if has_ui_blocks || !thinking_chunks.is_empty() || saw_usage {
+                if has_ui_blocks
+                    || !thinking_chunks.is_empty()
+                    || !narration_chunks.is_empty()
+                    || saw_usage
+                {
                     self.saw_turn_activity = true;
                 }
 
                 // Resolve buffered `stop_reason: null` text rows before emitting this row:
                 // - Any different `msg_id` has completed without a `tool_use` -> flush as text.
-                // - Same `msg_id` with `is_tool_use_step` -> retroactively flush as thinking.
+                // - Same `msg_id` with `is_tool_use_step` -> retroactively flush as narration.
                 // - Same `msg_id` with an explicit non-tool `stop_reason` -> flush as text.
                 self.flush_pending_except(
                     (!current_msg_id.is_empty()).then_some(current_msg_id.as_str()),
@@ -3148,6 +3173,9 @@ impl JsonlTurnAccumulator {
 
                 for t in &thinking_chunks {
                     Self::emit_thinking_chunk(&effective_sid, t, &mut emit);
+                }
+                for t in &narration_chunks {
+                    Self::emit_narration_chunk(&effective_sid, t, &mut emit);
                 }
 
                 let should_buffer_null_text = !is_tool_use_step
@@ -3198,7 +3226,9 @@ impl JsonlTurnAccumulator {
                         // text: write to log ONCE and forward to stdout ONCE.
                         emit(&line, true, true);
                     }
-                } else if is_tool_use_step && !thinking_chunks.is_empty() {
+                } else if is_tool_use_step
+                    && (!thinking_chunks.is_empty() || !narration_chunks.is_empty())
+                {
                     if let Some(m) = val.as_object_mut() {
                         m.entry("session_id".to_string())
                             .or_insert_with(|| Value::String(effective_sid));
@@ -8290,8 +8320,8 @@ mod tests {
         );
         assert_eq!(
             logged.iter().filter(|l| l.contains("Inspecting module before editing.")).count(),
-            2, // 1 raw assistant line + 1 synthesized thinking_delta stream_event
-            "buffered narration logs raw line once + thinking_delta event: {logged:?}"
+            1, // 1 raw assistant line (parley_narration forwards to UI without duplicating the log)
+            "buffered narration logs raw line once: {logged:?}"
         );
 
         let chunks: Vec<RoomStreamChunk> = forwarded
@@ -8299,8 +8329,16 @@ mod tests {
             .flat_map(|l| parse_room_stream_line(Vendor::Claude, l))
             .collect();
         assert!(
-            chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Inspecting module before editing."))),
-            "null stop_reason narration before tool_use must flush as ThinkingDelta: {chunks:?}"
+            chunks.iter().any(|c| matches!(c, RoomStreamChunk::Narration(t) if t.contains("Inspecting module before editing."))),
+            "null stop_reason narration before tool_use must flush as Narration: {chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|c| matches!(c, RoomStreamChunk::Narration(t) if t.contains("Running cargo test:"))),
+            "mixed text+tool_use narration must flush as Narration: {chunks:?}"
+        );
+        assert!(
+            !chunks.iter().any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(t) if t.contains("Inspecting module before editing.") || t.contains("Running cargo test:"))),
+            "mid-turn assistant text must not be mislabeled as ThinkingDelta: {chunks:?}"
         );
         assert!(
             !chunks.iter().any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t.contains("Inspecting module before editing.") || t.contains("Running cargo test:"))),

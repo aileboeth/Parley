@@ -26,9 +26,34 @@ fn is_agy_terminal_step_state(state: &str) -> bool {
     matches!(low.as_str(), "" | "done" | "completed" | "error" | "failed")
 }
 
+fn is_agy_active_step_state(state: &str) -> bool {
+    let low = state.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "active" | "running" | "in_progress")
+}
+
 fn is_agy_error_step_state(state: &str) -> bool {
     let low = state.trim().to_ascii_lowercase();
     matches!(low.as_str(), "error" | "failed")
+}
+
+/// Extract a stable correlation key for a vendor JSONL step update so an in-flight
+/// `RoomStreamChunk::StepProgress` row is updated in place when its terminal `Step` arrives.
+pub fn room_stream_step_key(vendor: Vendor, raw_line: &str) -> Option<String> {
+    if vendor != Vendor::Agy {
+        return None;
+    }
+    let s = raw_line.trim();
+    if !s.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(s).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("event").and_then(Value::as_str) != Some("step_update") {
+        return None;
+    }
+    let su = obj.get("step_update").and_then(Value::as_object)?;
+    let idx = su.get("step_index").and_then(Value::as_i64)?;
+    Some(format!("agy:{idx}"))
 }
 
 fn collapse_single_line(s: &str, max_chars: usize) -> String {
@@ -247,10 +272,21 @@ pub enum RoomStreamChunk {
     TextDelta(String),
     /// Incremental thinking/reasoning delta (coalesced into one active thinking step per block).
     ThinkingDelta(String),
+    /// Mid-turn narration prose spoken between tool calls (persisted as a timestamped `narration`
+    /// step, distinct from internal `ThinkingDelta` and the final reply bubble).
+    Narration(String),
     /// Completed assistant text block (fallback when the vendor does not emit token deltas).
     AssistantBlockText(String),
-    /// Tool call, shell command, or thinking step for the collapsible activity pill.
+    /// Tool call, shell command, or thinking step for the process stream.
     Step {
+        kind: String,
+        label: String,
+        detail: String,
+    },
+    /// In-flight tool/command step that started (`ACTIVE`) and will be updated in place when its
+    /// terminal `Step` arrives.
+    StepProgress {
+        key: String,
         kind: String,
         label: String,
         detail: String,
@@ -371,6 +407,14 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         RoomStreamChunk::Subagent { update, fallback: None }
                     }));
                 }
+                Some("parley_narration") => {
+                    if let Some(txt) = obj.get("text").and_then(Value::as_str) {
+                        let trimmed = txt.trim();
+                        if !trimmed.is_empty() {
+                            out.push(RoomStreamChunk::Narration(trimmed.to_string()));
+                        }
+                    }
+                }
                 Some("parley_subagent_step") => {
                     let update = updates_from_line(vendor, &Value::Object(obj.clone())).pop();
                     let kind = obj
@@ -430,7 +474,22 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         "agent_message" | "message" => {
                             if let Some(txt) = item.get("text").and_then(Value::as_str) {
                                 if !txt.is_empty() {
-                                    out.push(RoomStreamChunk::AssistantBlockText(txt.to_string()));
+                                    let is_commentary = item
+                                        .get("phase")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("commentary"));
+                                    if is_commentary {
+                                        let trimmed = txt.trim();
+                                        if !trimmed.is_empty() {
+                                            out.push(RoomStreamChunk::Narration(
+                                                trimmed.to_string(),
+                                            ));
+                                        }
+                                    } else {
+                                        out.push(RoomStreamChunk::AssistantBlockText(
+                                            txt.to_string(),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -620,7 +679,9 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                         }
                     } else if !st.is_empty() {
                         let state = su.get("state").and_then(Value::as_str).unwrap_or("");
-                        if is_agy_terminal_step_state(state) {
+                        let is_terminal = is_agy_terminal_step_state(state);
+                        let is_active = !is_terminal && is_agy_active_step_state(state);
+                        if is_terminal || is_active {
                             let tool_info = su.get("tool_info").and_then(Value::as_object);
                             let label = su
                                 .get("tool_name")
@@ -649,41 +710,54 @@ pub fn parse_room_stream_line(vendor: Vendor, raw_line: &str) -> Vec<RoomStreamC
                                     .map(|p| summarize_agy_tool_params(&label, p))
                                     .unwrap_or_default()
                             };
-                            let detail = if is_agy_error_step_state(state) {
-                                let err_msg = tool_info
-                                    .and_then(|ti| ti.get("error"))
-                                    .and_then(|e| {
-                                        e.as_str().or_else(|| {
-                                            e.get("message").and_then(Value::as_str)
-                                        })
-                                    })
-                                    .or_else(|| su.get("error").and_then(Value::as_str))
-                                    .map(str::trim)
-                                    .filter(|e| !e.is_empty());
-                                match (err_msg, param_summary.is_empty()) {
-                                    (Some(msg), false) => {
-                                        truncate_chars(&format!("[error] {msg} ({param_summary})"), MAX_STEP_DETAIL_CHARS)
-                                    }
-                                    (Some(msg), true) => {
-                                        truncate_chars(&format!("[error] {msg}"), MAX_STEP_DETAIL_CHARS)
-                                    }
-                                    (None, false) => {
-                                        truncate_chars(&format!("[error] {param_summary}"), MAX_STEP_DETAIL_CHARS)
-                                    }
-                                    (None, true) => "[error]".to_string(),
-                                }
+                            let step_kind = if st.to_ascii_lowercase().contains("think") {
+                                "thinking".to_string()
                             } else {
-                                param_summary
+                                "tool".to_string()
                             };
-                            out.push(RoomStreamChunk::Step {
-                                kind: if st.to_ascii_lowercase().contains("think") {
-                                    "thinking".to_string()
+                            if is_terminal {
+                                let detail = if is_agy_error_step_state(state) {
+                                    let err_msg = tool_info
+                                        .and_then(|ti| ti.get("error"))
+                                        .and_then(|e| {
+                                            e.as_str().or_else(|| {
+                                                e.get("message").and_then(Value::as_str)
+                                            })
+                                        })
+                                        .or_else(|| su.get("error").and_then(Value::as_str))
+                                        .map(str::trim)
+                                        .filter(|e| !e.is_empty());
+                                    match (err_msg, param_summary.is_empty()) {
+                                        (Some(msg), false) => truncate_chars(
+                                            &format!("[error] {msg} ({param_summary})"),
+                                            MAX_STEP_DETAIL_CHARS,
+                                        ),
+                                        (Some(msg), true) => truncate_chars(
+                                            &format!("[error] {msg}"),
+                                            MAX_STEP_DETAIL_CHARS,
+                                        ),
+                                        (None, false) => truncate_chars(
+                                            &format!("[error] {param_summary}"),
+                                            MAX_STEP_DETAIL_CHARS,
+                                        ),
+                                        (None, true) => "[error]".to_string(),
+                                    }
                                 } else {
-                                    "tool".to_string()
-                                },
-                                label,
-                                detail,
-                            });
+                                    param_summary
+                                };
+                                out.push(RoomStreamChunk::Step {
+                                    kind: step_kind,
+                                    label,
+                                    detail,
+                                });
+                            } else if let Some(idx) = su.get("step_index").and_then(Value::as_i64) {
+                                out.push(RoomStreamChunk::StepProgress {
+                                    key: format!("agy:{idx}"),
+                                    kind: step_kind,
+                                    label,
+                                    detail: param_summary,
+                                });
+                            }
                         }
                     }
                 }

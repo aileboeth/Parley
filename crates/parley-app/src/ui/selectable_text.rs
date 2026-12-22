@@ -48,6 +48,15 @@ pub struct BlockKey {
     pub block_ix: usize,
 }
 
+/// `block_ix` where the text of a reply starts. The steps above it have the keys below, so that a
+/// selection dragged from the steps into the reply runs in the order it is read.
+pub const REPLY_BLOCKS: usize = 1_000_000_000;
+
+/// First `block_ix` of a step in the process above a reply.
+pub fn step_blocks(step_no: i64) -> usize {
+    (step_no.max(0) as usize * 10_000).min(REPLY_BLOCKS - 10_000)
+}
+
 /// A UTF-8 byte position within a specific selectable block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TextPoint {
@@ -1426,6 +1435,24 @@ fn paint_selection_rects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_from_the_steps_into_the_reply_reads_top_down() {
+        let key = |block_ix| BlockKey { msg_id: 7, block_ix };
+        let blocks = [
+            (key(step_blocks(1) + 1), "first note", "\n\n"),
+            (key(step_blocks(2)), "a thought", "\n\n"),
+            (key(step_blocks(3) + 1), "second note", "\n\n"),
+            (key(REPLY_BLOCKS + 1), "the answer", "\n\n"),
+        ];
+        let from = TextPoint { block: blocks[0].0, byte_offset: 6 };
+        let to = TextPoint { block: blocks[3].0, byte_offset: 3 };
+        assert_eq!(
+            assemble_selected_text(from, to, &blocks).as_deref(),
+            Some("note\n\na thought\n\nsecond note\n\nthe")
+        );
+        assert!(step_blocks(i64::MAX / 100_000) < REPLY_BLOCKS);
+    }
 
     fn pt(msg_id: i64, block_ix: usize, byte_offset: usize) -> TextPoint {
         TextPoint { block: BlockKey { msg_id, block_ix }, byte_offset }

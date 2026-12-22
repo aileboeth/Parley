@@ -3169,3 +3169,147 @@ fn codex_cleanup_session_sweeps_leftover_rollout_jsonl_when_cli_absent() {
     assert!(!target_rollout.exists(), "target rollout must be deleted");
     assert!(other_rollout.exists(), "unrelated rollout must stay untouched");
 }
+
+#[test]
+fn three_vendor_narration_and_agy_multiphase_clean_final_text() {
+    use parley_core::events::{parse_room_stream_line, room_stream_step_key, RoomStreamChunk};
+
+    // 1. Agy `ACTIVE` tool emits `StepProgress` with stable key matching its terminal `DONE` line.
+    let agy_active = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":66,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"python step0.py"}}}}"#;
+    let agy_done = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":66,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":106.8,"tool_info":{"name":"run_command","parameters":{"CommandLine":"python step0.py"},"output":"ok"}}}"#;
+    let active_chunks = parse_room_stream_line(Vendor::Agy, agy_active);
+    assert!(active_chunks.iter().any(|c| matches!(
+        c,
+        RoomStreamChunk::StepProgress { key, kind, label, detail }
+            if key == "agy:66" && kind == "tool" && label == "run_command" && detail == "python step0.py"
+    )));
+    assert_eq!(room_stream_step_key(Vendor::Agy, agy_active).as_deref(), Some("agy:66"));
+    assert_eq!(room_stream_step_key(Vendor::Agy, agy_done).as_deref(), Some("agy:66"));
+
+    // 2. Agy multi-phase turn: `result.response` concatenates mid-turn updates onto final answer,
+    //    so `parse_stream_json_with_observed` must return ONLY the final post-tool phase.
+    let stdout_lines = vec![
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":61,"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":62,"state":"DONE","step_type":"agent_response","text_delta":"正在运行步骤 0，等待完成。\n"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":66,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":66,"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":67,"state":"DONE","step_type":"agent_response","text_delta":"步骤 0 通过，正在运行 R5。\n"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":73,"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":95,"state":"ACTIVE","step_type":"agent_response","text_delta":"核心结论："}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":95,"state":"ACTIVE","step_type":"agent_response","text_delta":"R5 验收通过。"}}"#.to_string(),
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":95,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}"#.to_string(),
+        r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"正在运行步骤 0，等待完成。\n步骤 0 通过，正在运行 R5。\n核心结论：R5 验收通过。\n"}}"#.to_string(),
+    ];
+    let proc_res = ProcessResult {
+        exit_code: 0,
+        stdout_lines,
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled: false,
+        duration_sec: 120.0,
+    };
+    let (res, _) = AgyRunner::parse_stream_json_with_observed(&proc_res, "");
+    assert_eq!(res.raw_text, "核心结论：R5 验收通过。");
+
+    // 3. Codex `phase: "commentary"` emits explicit `Narration`, while final answer stays `AssistantBlockText`.
+    let codex_commentary = r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","phase":"commentary","text":"Checking test logs first."}}"#;
+    let codex_final = r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","phase":"final_answer","text":"All checks passed."}}"#;
+    assert!(parse_room_stream_line(Vendor::Codex, codex_commentary)
+        .iter()
+        .any(|c| matches!(c, RoomStreamChunk::Narration(t) if t == "Checking test logs first.")));
+    assert!(parse_room_stream_line(Vendor::Codex, codex_final)
+        .iter()
+        .any(|c| matches!(c, RoomStreamChunk::AssistantBlockText(t) if t == "All checks passed.")));
+
+    // 4. Claude `parley_narration` emits `Narration` without colliding with `ThinkingDelta`.
+    let claude_narr = r#"{"type":"parley_narration","session_id":"s1","text":"先核对热态脚本。"}"#;
+    let claude_chunks = parse_room_stream_line(Vendor::Claude, claude_narr);
+    assert!(claude_chunks
+        .iter()
+        .any(|c| matches!(c, RoomStreamChunk::Narration(t) if t == "先核对热态脚本。")));
+    assert!(!claude_chunks
+        .iter()
+        .any(|c| matches!(c, RoomStreamChunk::ThinkingDelta(_))));
+}
+
+fn agy_reply(cancelled: bool, rows: &[(i64, &str, &str, &str)], response: Option<&str>) -> String {
+    let mut stdout_lines: Vec<String> = rows
+        .iter()
+        .map(|(index, state, step_type, text)| {
+            let mut step = serde_json::json!({
+                "conversation_id": "c1", "step_index": index, "state": state, "step_type": step_type,
+            });
+            if *step_type == "agent_response" {
+                step["text_delta"] = serde_json::json!(text);
+            } else {
+                step["tool_name"] = serde_json::json!(text);
+            }
+            serde_json::json!({"event": "step_update", "step_update": step}).to_string()
+        })
+        .collect();
+    if let Some(response) = response {
+        stdout_lines.push(
+            serde_json::json!({"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": response}})
+                .to_string(),
+        );
+    }
+    let proc_res = ProcessResult {
+        exit_code: 0,
+        stdout_lines,
+        stderr_text: String::new(),
+        timed_out: false,
+        timed_out_idle: false,
+        cancelled,
+        duration_sec: 1.0,
+    };
+    AgyRunner::parse_stream_json_with_observed(&proc_res, "").0.raw_text
+}
+
+#[test]
+fn agy_tool_row_inside_one_answer_does_not_cut_it() {
+    let rows = [
+        (4, "ACTIVE", "tool", "run_command"),
+        (5, "ACTIVE", "agent_response", "前半段，"),
+        (4, "DONE", "tool", "run_command"),
+        (5, "ACTIVE", "agent_response", "后半段。"),
+    ];
+    assert_eq!(agy_reply(false, &rows, Some("前半段，后半段。")), "前半段，后半段。");
+}
+
+#[test]
+fn agy_task_or_choice_block_before_a_tool_call_is_kept() {
+    let task = "交给后台：\n```parley-task\n{\"title\":\"t\",\"command\":\"python a.py\"}\n```\n";
+    let rows = [
+        (1, "DONE", "agent_response", task),
+        (2, "DONE", "tool", "update_steps"),
+        (3, "DONE", "agent_response", "等结果。"),
+    ];
+    let whole = format!("{task}等结果。");
+    let reply = agy_reply(false, &rows, Some(&whole));
+    assert!(parley_core::rooms::tasks::contains_task_block(&reply), "{reply}");
+}
+
+#[test]
+fn agy_answer_followed_by_a_tool_call_is_still_the_answer() {
+    let rows = [
+        (1, "DONE", "agent_response", "先看代码。\n"),
+        (2, "DONE", "tool", "read_file"),
+        (3, "DONE", "agent_response", "结论：没问题。\n"),
+        (4, "DONE", "tool", "update_steps"),
+    ];
+    assert_eq!(agy_reply(false, &rows, Some("先看代码。\n结论：没问题。\n")), "结论：没问题。");
+    // Stopped while the last tool was running: what it said last must not vanish.
+    assert_eq!(agy_reply(true, &rows, None), "结论：没问题。");
+    assert_eq!(agy_reply(true, &rows[..2], None), "先看代码。");
+}
+
+#[test]
+fn agy_result_that_is_not_the_streamed_text_wins() {
+    let rows = [
+        (1, "DONE", "agent_response", "先看代码。\n"),
+        (2, "DONE", "tool", "read_file"),
+        (3, "DONE", "agent_response", "整理结果。\n"),
+    ];
+    assert_eq!(agy_reply(false, &rows, Some("{\"approved\":true}")), "{\"approved\":true}");
+}

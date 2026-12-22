@@ -10,7 +10,7 @@ use super::chat::{small_btn, small_solid};
 use super::components::{glyph, icon, tip, Tone};
 use super::i18n::Lang;
 use super::motion;
-use super::selectable_text::{BlockKey, SelectableText};
+use super::selectable_text::{BlockKey, SelectableText, REPLY_BLOCKS};
 use super::theme::{self, c};
 use super::{ChatMsg, Load, RoomView, Workbench};
 
@@ -275,7 +275,7 @@ impl Workbench {
                         let start = tail.len().saturating_sub(60);
                         let shown = SharedString::from(tail[start..].join("\n"));
                         let selectable_out = SelectableText::new(
-                            BlockKey { msg_id: id, block_ix: 1_500_000 },
+                            BlockKey { msg_id: id, block_ix: REPLY_BLOCKS + 1_500_000 },
                             StyledText::new(shown.clone()),
                             shown,
                             self.chat_selection.clone(),
