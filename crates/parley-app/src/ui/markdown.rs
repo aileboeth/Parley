@@ -84,12 +84,20 @@ pub struct MarkdownCallbacks {
     pub on_open_file: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     pub selection: Option<ChatSelectionHandle>,
     pub msg_id: Option<i64>,
+    /// Starting `BlockKey::block_ix` so multiple markdown regions in one message (e.g. above-bubble
+    /// narration prose + final reply bubble) never collide in `ChatSelectionHandle`.
+    pub block_ix_offset: usize,
 }
 
 impl MarkdownCallbacks {
     pub fn with_selection(mut self, selection: ChatSelectionHandle, msg_id: i64) -> Self {
         self.selection = Some(selection);
         self.msg_id = Some(msg_id);
+        self
+    }
+
+    pub fn with_block_offset(mut self, offset: usize) -> Self {
+        self.block_ix_offset = offset;
         self
     }
 
@@ -1314,7 +1322,7 @@ pub fn render_markdown_with_callbacks(
     l: Lang,
     callbacks: MarkdownCallbacks,
 ) -> AnyElement {
-    let mut counter = 0usize;
+    let mut counter = callbacks.block_ix_offset;
     render_blocks(blocks, l, &callbacks, &mut counter, 0, false).into_any_element()
 }
 

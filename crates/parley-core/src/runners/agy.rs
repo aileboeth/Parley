@@ -710,6 +710,9 @@ impl AgyRunner {
         let mut child_conv_seen: HashSet<String> = HashSet::new();
         let mut response_text = String::new();
         let mut deltas: Vec<String> = Vec::new();
+        let mut response_phases: Vec<String> = Vec::new();
+        let mut current_phase = String::new();
+        let mut saw_work_since_response = false;
         let mut per_step_usage: HashMap<String, (i64, i64, i64)> = HashMap::new();
         let mut anon_step_usage_seq: usize = 0;
         let mut fallback_result_usage: Option<(i64, i64, i64, u64)> = None;
@@ -748,12 +751,25 @@ impl AgyRunner {
                                 child_conv_ids.push(child_cid);
                             }
                         }
-                        if su.get("step_type").and_then(Value::as_str) == Some("agent_response") {
+                        let st = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+                        if st.eq_ignore_ascii_case("agent_response") {
                             if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
                                 if !delta.is_empty() {
+                                    if saw_work_since_response && !current_phase.trim().is_empty() {
+                                        response_phases.push(std::mem::take(&mut current_phase));
+                                        saw_work_since_response = false;
+                                    }
+                                    current_phase.push_str(delta);
                                     deltas.push(delta.to_string());
                                 }
                             }
+                        } else if !st.is_empty()
+                            && !st.eq_ignore_ascii_case("user_input")
+                            && !st.eq_ignore_ascii_case("system_message")
+                            && !st.eq_ignore_ascii_case("checkpoint")
+                            && !current_phase.trim().is_empty()
+                        {
+                            saw_work_since_response = true;
                         }
                         // Each `step_update.usage` holds that single model call's actual per-step
                         // tokens (`input_tokens` uncached + `cache_read_tokens` + `output_tokens`),
@@ -874,7 +890,24 @@ impl AgyRunner {
                 (0, 0, 0, last_step_context_tokens, None)
             };
 
-        let raw_text = if !response_text.is_empty() {
+        if !current_phase.trim().is_empty() {
+            response_phases.push(current_phase);
+        }
+
+        let raw_text = if response_phases.len() >= 2 && !saw_work_since_response {
+            // Multi-phase Antigravity turns emit mid-turn progress updates as separate
+            // `agent_response` steps before tool calls, and `result.response` concatenates all of
+            // them onto the final answer. Keep only the clean post-tool conclusion here; earlier
+            // updates were already persisted as timestamped `narration` steps.
+            response_phases
+                .last()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else if proc_res.cancelled && saw_work_since_response && response_text.is_empty() {
+            // Cancelled while running a tool after an earlier progress update (already promoted to
+            // a narration step); avoid duplicating it into the cancelled reply bubble.
+            String::new()
+        } else if !response_text.is_empty() {
             response_text.trim().to_string()
         } else {
             deltas.concat().trim().to_string()

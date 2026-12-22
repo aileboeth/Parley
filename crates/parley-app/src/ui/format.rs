@@ -39,6 +39,13 @@ pub fn when(iso: &str) -> String {
     }
 }
 
+/// Clean local `HH:MM` clock label for mid-turn narration rows (no elapsed offset).
+pub fn hhmm(iso: &str) -> String {
+    parse_ts(iso)
+        .map(|d| d.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
 /// Short relative label for the room list: "11:32", "昨天", "周二", "12-03".
 pub fn when_short(iso: &str, l: Lang) -> String {
     let Some(d) = parse_ts(iso).map(|d| d.with_timezone(&Local)) else {

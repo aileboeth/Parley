@@ -36,7 +36,9 @@ pub use config::{
 };
 pub use engine::{ParleyEngine, ENGINE_VERSION};
 pub use error::{ParleyError, Result};
-pub use events::{parse_live_log_line, parse_room_stream_line, EventBus, RoomStreamChunk};
+pub use events::{
+    parse_live_log_line, parse_room_stream_line, room_stream_step_key, EventBus, RoomStreamChunk,
+};
 pub use model_catalog::*;
 pub use models::*;
 pub use rooms::*;

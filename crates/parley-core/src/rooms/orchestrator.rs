@@ -29,7 +29,7 @@ use crate::engine::{
     resolve_effective_req_timeout_sec, ParleyEngine,
 };
 use crate::error::{ParleyError, Result};
-use crate::events::{parse_room_stream_line, RoomStreamChunk};
+use crate::events::{parse_room_stream_line, room_stream_step_key, RoomStreamChunk};
 use crate::git_ops::{
     abort_paused_git_op, branch_ahead_count_checked, branch_exists, build_seat_env_with_options,
     delete_branch_if_exists, detach_worktree_from_branch, detect_paused_git_op,
@@ -3892,6 +3892,84 @@ pub(crate) fn tail_chars(s: &str, max_chars: usize) -> String {
 
 /// A thinking step is stored whole (it can be opened in the chat); only a runaway one loses its start.
 const MAX_THINKING_CHARS: usize = 20_000;
+const MAX_NARRATION_CHARS: usize = 20_000;
+
+fn narration_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let end = trimmed
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(trimmed.len());
+    format!("{}…", &trimmed[..end])
+}
+
+/// True when a finished member message produced real, non-reverted repository changes.
+fn message_made_code_progress(m: &RoomMessageRecord) -> bool {
+    m.status == RoomMessageStatus::Done
+        && m.attachment.as_ref().is_some_and(|att| {
+            att.kind == "code_change"
+                && !att.reverted
+                && (att.total_files > 0
+                    || !att.changed_files.is_empty()
+                    || !att.commit_sha.is_empty())
+        })
+}
+
+fn batch_made_code_progress(batch: &[RoomMessageRecord]) -> bool {
+    batch.iter().any(message_made_code_progress)
+}
+
+fn batch_ran_tools(batch: &[RoomMessageRecord]) -> bool {
+    batch.iter().any(|m| {
+        m.steps.iter().any(|s| {
+            matches!(
+                s.kind.as_str(),
+                "tool" | "command" | "skill" | crate::rooms::subagents::SUBAGENT_STEP
+            )
+        })
+    })
+}
+
+/// Guard unlimited (`auto_chat_max_rounds == 0`) relays against fruitless loops:
+/// - 3 consecutive self-handoffs (`A-A-A`) without code progress;
+/// - Pure talk-only alternating ping-pong (`A-B-A-B-A`, 4 prior handoffs, zero tools & zero code);
+/// - Sustained read-only tool alternating loop (8 prior handoffs = 4 full exchanges with zero code).
+/// Callers clear `history` whenever a batch commits real non-reverted code changes, so legitimate
+/// multi-stage 2-AI dev workflows (`Reviewer <-> Executor`) never get falsely interrupted.
+fn should_trigger_ping_pong_guard(
+    history: &[(Vendor, bool)],
+    next_vendor: Vendor,
+    current_batch_ran_tools: bool,
+) -> bool {
+    let n = history.len();
+    let is_self_loop =
+        n >= 2 && history[n - 1].0 == next_vendor && history[n - 2].0 == next_vendor;
+    if is_self_loop {
+        return true;
+    }
+    let is_alternating = |window: usize| -> bool {
+        n >= window
+            && next_vendor != history[n - 1].0
+            && (0..window).all(|k| {
+                let expected = if k % 2 == 0 {
+                    next_vendor
+                } else {
+                    history[n - 1].0
+                };
+                history[n - window + k].0 == expected
+            })
+    };
+    let is_pure_chat_ping_pong = is_alternating(4)
+        && !current_batch_ran_tools
+        && history[n - 4..].iter().all(|&(_, ran_tools)| !ran_tools);
+    let is_readonly_tool_ping_pong = is_alternating(8);
+    is_pure_chat_ping_pong || is_readonly_tool_ping_pong
+}
 
 fn thinking_preview(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
@@ -6268,7 +6346,14 @@ impl ParleyEngine {
                         let start = m.steps.len().saturating_sub(5);
                         m.steps[start..]
                             .iter()
-                            .map(|s| truncate_arbiter_excerpt(&s.label, 120))
+                            .map(|s| {
+                                let src = if s.kind == "narration" && !s.detail.trim().is_empty() {
+                                    s.detail.as_str()
+                                } else {
+                                    s.label.as_str()
+                                };
+                                truncate_arbiter_excerpt(src, 120)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -8763,8 +8848,8 @@ impl ParleyEngine {
             // Hard guardrails (90% Claude 5h quota brake + `claude_auto_relay_max_rounds` cap +
             // `room.auto_chat_max_rounds` + user choice pause + `user_requested_readonly` +
             // stop fence + ping-pong / soft cap when `max_rounds == 0`) remain strictly enforced.
-            const ARBITER_UNLIMITED_SOFT_CAP: u8 = 12;
-            let mut handoff_history: Vec<Vendor> = Vec::new();
+            const ARBITER_UNLIMITED_SOFT_CAP: u8 = 24;
+            let mut handoff_history: Vec<(Vendor, bool)> = Vec::new();
             let mut last_batch: Vec<RoomMessageRecord> = completed_initial
                 .into_iter()
                 .filter(|m| {
@@ -9395,48 +9480,45 @@ impl ParleyEngine {
                                 }
                             }
 
-                            // Reset loop detection on a `Readonly -> Write` upgrade so prior
-                            // Discuss reconciliation handoffs never block post-upgrade dev handoffs.
-                            if upgraded_to_write {
+                            // Reset loop detection on a `Readonly -> Write` upgrade or whenever
+                            // the just-completed batch produced real non-reverted code changes.
+                            let last_batch_ran_tools = batch_ran_tools(&last_batch);
+                            if upgraded_to_write || batch_made_code_progress(&last_batch) {
                                 handoff_history.clear();
                             }
 
-                            // When `auto_chat_max_rounds == 0` (unlimited), guard against
-                            // alternating-pair ping-pong (`A-B-A-B-A`) or 3x consecutive self-loop (`A-A-A`).
-                            if room.auto_chat_max_rounds == 0 {
-                                let n = handoff_history.len();
-                                let is_self_loop = n >= 2
-                                    && handoff_history[n - 1] == next_vendor
-                                    && handoff_history[n - 2] == next_vendor;
-                                let is_ping_pong = n >= 4
-                                    && next_vendor != handoff_history[n - 1]
-                                    && handoff_history[n - 4] == next_vendor
-                                    && handoff_history[n - 3] == handoff_history[n - 1]
-                                    && handoff_history[n - 2] == next_vendor;
-                                if is_self_loop || is_ping_pong {
-                                    let summary = "裁判收尾：检测到循环接力，已自动停止".to_string();
-                                    self.emit_arbiter_decision(
-                                        &room_id,
-                                        json!({
-                                            "room_id": room_id,
-                                            "phase": "handoff",
-                                            "active": false,
-                                            "summary": summary,
-                                            "reason": "ping_pong_guard",
-                                            "used_fallback": meta.used_fallback,
-                                            "backend_label": meta.backend_label,
-                                            "latency_ms": meta.latency_ms,
-                                            "decision": "done",
-                                            "next_vendor": serde_json::Value::Null,
-                                            "next_vendors": [],
-                                            "allow_write": false,
-                                            "focus_note": "",
-                                            "round": round,
-                                        }),
-                                        Some(("handoff", summary)),
-                                    );
-                                    break;
-                                }
+                            // When `auto_chat_max_rounds == 0` (unlimited), guard against fruitless
+                            // ping-pong or self-loops without cutting off productive multi-stage
+                            // 2-AI engineering chains.
+                            if room.auto_chat_max_rounds == 0
+                                && should_trigger_ping_pong_guard(
+                                    &handoff_history,
+                                    next_vendor,
+                                    last_batch_ran_tools,
+                                )
+                            {
+                                let summary = "裁判收尾：检测到循环接力，已自动停止".to_string();
+                                self.emit_arbiter_decision(
+                                    &room_id,
+                                    json!({
+                                        "room_id": room_id,
+                                        "phase": "handoff",
+                                        "active": false,
+                                        "summary": summary,
+                                        "reason": "ping_pong_guard",
+                                        "used_fallback": meta.used_fallback,
+                                        "backend_label": meta.backend_label,
+                                        "latency_ms": meta.latency_ms,
+                                        "decision": "done",
+                                        "next_vendor": serde_json::Value::Null,
+                                        "next_vendors": [],
+                                        "allow_write": false,
+                                        "focus_note": "",
+                                        "round": round,
+                                    }),
+                                    Some(("handoff", summary)),
+                                );
+                                break;
                             }
 
                             let reply_to_id = last_batch
@@ -9541,7 +9623,7 @@ impl ParleyEngine {
                                 break;
                             }
 
-                            handoff_history.push(next_vendor);
+                            handoff_history.push((next_vendor, last_batch_ran_tools));
                             round = next_round;
                             if next_vendor == Vendor::Claude {
                                 braked = None;
@@ -9760,7 +9842,7 @@ impl ParleyEngine {
             }
         } else {
             // Deterministic auto-chat handoff loop (Arbiter is Off or manual collab_mode).
-            const DETERMINISTIC_UNLIMITED_SOFT_CAP: u8 = 12;
+            const DETERMINISTIC_UNLIMITED_SOFT_CAP: u8 = 24;
             let mut det_handoff_history: Vec<Vendor> = Vec::new();
             let mut queue: VecDeque<(Vendor, i64, i64)> = VecDeque::new();
             if let Ok(members) = self.inner.storage.list_room_members(&room_id) {
@@ -10061,6 +10143,9 @@ impl ParleyEngine {
                 if ends_relay(&done_msg.content_md) {
                     // Stop auto-chat cleanly once a peer asks the user to pick options.
                     break;
+                }
+                if message_made_code_progress(&done_msg) {
+                    det_handoff_history.clear();
                 }
                 let next_ceiling = done_msg
                     .display_seq
@@ -11154,6 +11239,8 @@ impl ParleyEngine {
             ctrl.attach_turn_stream_buf(msg_id, streamed_buf.clone());
             let active_thinking: Arc<Mutex<Option<ActiveThinkingStep>>> =
                 Arc::new(Mutex::new(None));
+            let in_flight_steps: Arc<Mutex<HashMap<String, RoomStepRecord>>> =
+                Arc::new(Mutex::new(HashMap::new()));
             let agy_cp_tracker: Arc<Mutex<crate::runners::agy::AgyCheckpointTracker>> =
                 Arc::new(Mutex::new(Default::default()));
             let agy_checkpoints: Arc<Mutex<Vec<crate::runners::agy::AgyCheckpointCompaction>>> =
@@ -11166,6 +11253,7 @@ impl ParleyEngine {
             let streamed_buf_cb = streamed_buf.clone();
             let step_counter_cb = step_counter.clone();
             let active_thinking_cb = active_thinking.clone();
+            let in_flight_steps_cb = in_flight_steps.clone();
             let agy_cp_tracker_cb = agy_cp_tracker.clone();
             let agy_checkpoints_cb = agy_checkpoints.clone();
             let subagents = Arc::new(Mutex::new(SubagentBoard::new(
@@ -11234,10 +11322,56 @@ impl ParleyEngine {
                             }
                         };
 
+                    let promote_streamed_to_narration = || {
+                        let draft = {
+                            let mut buf = streamed_buf_cb.lock().expect("streamed_buf lock");
+                            if buf.trim().is_empty() {
+                                return;
+                            }
+                            std::mem::take(&mut *buf)
+                        };
+                        let narration = narration_preview(&draft, MAX_NARRATION_CHARS);
+                        if !narration.is_empty() {
+                            let step_no =
+                                (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                            if let Ok(step) = storage_cb.append_room_step(
+                                msg_id,
+                                step_no,
+                                "narration",
+                                "Narration",
+                                &narration,
+                            ) {
+                                events_cb.emit_ephemeral(
+                                    "room.message.step",
+                                    json!({
+                                        "room_id": rid_cb,
+                                        "msg_id": msg_id,
+                                        "vendor": vendor.as_str(),
+                                        "step": step,
+                                    }),
+                                    &rid_cb,
+                                );
+                            }
+                        }
+                        events_cb.emit_ephemeral(
+                            "room.message.delta",
+                            json!({
+                                "room_id": rid_cb,
+                                "msg_id": msg_id,
+                                "vendor": vendor.as_str(),
+                                "text_delta": "",
+                                "reset": true,
+                            }),
+                            &rid_cb,
+                        );
+                    };
+
+                    let step_progress_key = room_stream_step_key(vendor, raw_line);
                     let chunks = parse_room_stream_line(vendor, raw_line);
                     for chunk in chunks {
                         match chunk {
                             RoomStreamChunk::ThinkingDelta(delta) => {
+                                promote_streamed_to_narration();
                                 let mut guard =
                                     active_thinking_cb.lock().expect("active_thinking lock");
                                 if let Some(active) = guard.as_mut() {
@@ -11317,6 +11451,56 @@ impl ParleyEngine {
                                     }
                                 }
                             }
+                            RoomStreamChunk::Narration(text) => {
+                                flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
+                                let narration = narration_preview(&text, MAX_NARRATION_CHARS);
+                                if !narration.is_empty() {
+                                    // Avoid duplicating if the same text was already buffered via deltas.
+                                    let cleared_dup = {
+                                        let mut buf =
+                                            streamed_buf_cb.lock().expect("streamed_buf lock");
+                                        if buf.trim() == narration {
+                                            buf.clear();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if cleared_dup {
+                                        events_cb.emit_ephemeral(
+                                            "room.message.delta",
+                                            json!({
+                                                "room_id": rid_cb,
+                                                "msg_id": msg_id,
+                                                "vendor": vendor.as_str(),
+                                                "text_delta": "",
+                                                "reset": true,
+                                            }),
+                                            &rid_cb,
+                                        );
+                                    }
+                                    let step_no =
+                                        (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                                    if let Ok(step) = storage_cb.append_room_step(
+                                        msg_id,
+                                        step_no,
+                                        "narration",
+                                        "Narration",
+                                        &narration,
+                                    ) {
+                                        events_cb.emit_ephemeral(
+                                            "room.message.step",
+                                            json!({
+                                                "room_id": rid_cb,
+                                                "msg_id": msg_id,
+                                                "vendor": vendor.as_str(),
+                                                "step": step,
+                                            }),
+                                            &rid_cb,
+                                        );
+                                    }
+                                }
+                            }
                             RoomStreamChunk::TextDelta(delta) => {
                                 flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
                                 saw_delta_cb.store(true, Ordering::SeqCst);
@@ -11359,17 +11543,70 @@ impl ParleyEngine {
                                     );
                                 }
                             }
+                            RoomStreamChunk::StepProgress {
+                                key,
+                                kind,
+                                label,
+                                detail,
+                            } => {
+                                flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
+                                promote_streamed_to_narration();
+                                let mut map =
+                                    in_flight_steps_cb.lock().expect("in_flight_steps lock");
+                                let step_opt = if let Some(existing) = map.get(&key) {
+                                    storage_cb
+                                        .update_room_step(existing.id, &label, &detail)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    let step_no =
+                                        (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                                    storage_cb
+                                        .append_room_step(msg_id, step_no, &kind, &label, &detail)
+                                        .ok()
+                                };
+                                if let Some(step) = step_opt {
+                                    map.insert(key, step.clone());
+                                    events_cb.emit_ephemeral(
+                                        "room.message.step",
+                                        json!({
+                                            "room_id": rid_cb,
+                                            "msg_id": msg_id,
+                                            "vendor": vendor.as_str(),
+                                            "step": step,
+                                        }),
+                                        &rid_cb,
+                                    );
+                                }
+                            }
                             RoomStreamChunk::Step {
                                 kind,
                                 label,
                                 detail,
                             } => {
                                 flush_active_thinking(&active_thinking_cb, &storage_cb, &events_cb);
-                                let step_no =
-                                    (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
-                                if let Ok(step) = storage_cb
-                                    .append_room_step(msg_id, step_no, &kind, &label, &detail)
-                                {
+                                if kind != "info" {
+                                    promote_streamed_to_narration();
+                                }
+                                let existing = step_progress_key.as_ref().and_then(|k| {
+                                    in_flight_steps_cb
+                                        .lock()
+                                        .expect("in_flight_steps lock")
+                                        .remove(k)
+                                });
+                                let step_opt = if let Some(prev) = existing {
+                                    storage_cb
+                                        .update_room_step(prev.id, &label, &detail)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    let step_no =
+                                        (step_counter_cb.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                                    storage_cb
+                                        .append_room_step(msg_id, step_no, &kind, &label, &detail)
+                                        .ok()
+                                };
+                                if let Some(step) = step_opt {
                                     events_cb.emit_ephemeral(
                                         "room.message.step",
                                         json!({
@@ -11384,6 +11621,7 @@ impl ParleyEngine {
                             }
                             RoomStreamChunk::SessionId(_) => {}
                             RoomStreamChunk::Subagent { update, fallback } => {
+                                promote_streamed_to_narration();
                                 let known = subagents_cb.lock().expect("subagent board").apply(update);
                                 let Some((kind, label, detail)) = fallback.filter(|_| !known) else {
                                     continue;
@@ -11901,6 +12139,7 @@ impl ParleyEngine {
                             retried = true;
                             saw_delta.store(false, Ordering::SeqCst);
                             streamed_buf.lock().expect("streamed_buf lock").clear();
+                            in_flight_steps.lock().expect("in_flight_steps lock").clear();
                             *agy_cp_tracker.lock().expect("agy_cp_tracker lock") =
                                 Default::default();
                             agy_checkpoints.lock().expect("agy_checkpoints lock").clear();
@@ -11934,6 +12173,7 @@ impl ParleyEngine {
                             retried = true;
                             saw_delta.store(false, Ordering::SeqCst);
                             streamed_buf.lock().expect("streamed_buf lock").clear();
+                            in_flight_steps.lock().expect("in_flight_steps lock").clear();
                             *agy_cp_tracker.lock().expect("agy_cp_tracker lock") =
                                 Default::default();
                             agy_checkpoints.lock().expect("agy_checkpoints lock").clear();
@@ -16293,5 +16533,75 @@ mod direct_commit_helper_tests {
         let env_err = read_jailed_file_blocking("rm_1", &room_ws, &env_uri, None, None, true)
             .expect_err("sensitive external file must be blocked");
         assert!(env_err.to_string().contains("sensitive path"));
+    }
+
+    #[test]
+    fn ping_pong_guard_respects_code_progress_and_tool_work() {
+        // 1. Pure talk-only alternating loop (A-B-A-B-A) trips immediately at 4 handoffs.
+        let talk_only = vec![
+            (Vendor::Agy, false),
+            (Vendor::Claude, false),
+            (Vendor::Agy, false),
+            (Vendor::Claude, false),
+        ];
+        assert!(should_trigger_ping_pong_guard(&talk_only, Vendor::Agy, false));
+
+        // 2. Read-only tool-running iterations do NOT trip prematurely at 4 handoffs,
+        //    but still trip safely after 8 consecutive zero-commit handoffs (4 full exchanges).
+        let with_tools_4 = vec![
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+        ];
+        assert!(!should_trigger_ping_pong_guard(&with_tools_4, Vendor::Claude, true));
+
+        let with_tools_8 = vec![
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+        ];
+        assert!(should_trigger_ping_pong_guard(&with_tools_8, Vendor::Claude, true));
+
+        // 3. Self-loop (A-A-A) trips when no code progress reset the history.
+        let self_loop = vec![(Vendor::Claude, true), (Vendor::Claude, true)];
+        assert!(should_trigger_ping_pong_guard(&self_loop, Vendor::Claude, true));
+
+        // 4. `message_made_code_progress` recognizes real non-reverted `code_change` only.
+        let mk_msg = |reverted: bool, files: usize| RoomMessageRecord {
+            msg_id: 49,
+            display_seq: Some(49),
+            room_id: "rm_1".into(),
+            sender: RoomSender::Vendor(Vendor::Agy),
+            status: RoomMessageStatus::Done,
+            mode: RoomTurnMode::Write,
+            content_md: String::new(),
+            mentions: vec![],
+            reply_to_msg_id: None,
+            auto_round: 4,
+            attachment: Some(crate::rooms::models::RoomAttachment {
+                kind: "code_change".into(),
+                total_files: files,
+                reverted,
+                ..Default::default()
+            }),
+            images: vec![],
+            duration_sec: 10.0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            error: String::new(),
+            created_at: String::new(),
+            finished_at: String::new(),
+            steps: vec![],
+        };
+        assert!(message_made_code_progress(&mk_msg(false, 13)));
+        assert!(!message_made_code_progress(&mk_msg(true, 13)));
+        assert!(!message_made_code_progress(&mk_msg(false, 0)));
     }
 }
