@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/aileboeth/Parley"
@@ -60,3 +60,12 @@ gpui_platform = "0.3.0"
 global-hotkey = "0.7"
 rfd = "0.15"
 tempfile = "3"
+
+# Cargo keeps every old build: small debug info and no incremental copies hold target\ below 5 GB
+# (see tools\trim-target.ps1). Panics still show file and line.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false

@@ -27,6 +27,9 @@ if (-not (Test-Path (Join-Path $RepoRoot 'crates\parley-app\assets\fonts\MiSans.
     throw "MiSans.lz is missing. Get MiSans from https://hyperos.mi.com/font/ and run tools\pack-fonts.ps1."
 }
 
+# Old build output is never deleted by Cargo itself; keep it below 5 GB, before and after.
+& (Join-Path $PSScriptRoot 'trim-target.ps1')
+
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
@@ -101,6 +104,8 @@ foreach ($file in @($SetupExe, $PortableExe)) {
     $shaLines += "$hash  $name"
 }
 [System.IO.File]::WriteAllText($ShaPath, ($shaLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+& (Join-Path $PSScriptRoot 'trim-target.ps1')
 
 Write-Host "[parley] Release artifacts ready in ${OutDir}:"
 Get-Item $SetupExe, $PortableExe, $ShaPath |
