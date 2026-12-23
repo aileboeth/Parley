@@ -784,6 +784,7 @@ fn claude_trust_file_resolution_atomic_write_and_managed_settings_extras() {
         ClaudeManagedSettingsExtras {
             status_line_command: Some("node \"statusline.js\""),
             stop_hook_command: Some("node \"stop.js\""),
+            permission_request_hook_command: Some("node \"permission.js\""),
             skip_dangerous_mode_permission_prompt: true,
         },
     )
@@ -804,6 +805,10 @@ fn claude_trust_file_resolution_atomic_write_and_managed_settings_extras() {
         parsed_full["hooks"]["Stop"][0]["hooks"][0]["command"],
         "node \"stop.js\""
     );
+    assert_eq!(
+        parsed_full["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
+        "node \"permission.js\""
+    );
     assert_eq!(parsed_full["disableAllHooks"], false);
     assert_eq!(parsed_full["skipDangerousModePermissionPrompt"], true);
     assert_eq!(parsed_full["statusLine"]["type"], "command");
@@ -823,6 +828,7 @@ fn claude_trust_file_resolution_atomic_write_and_managed_settings_extras() {
         ClaudeManagedSettingsExtras {
             status_line_command: Some("node \"statusline.js\""),
             stop_hook_command: Some("node \"stop.js\""),
+            permission_request_hook_command: Some("node \"permission.js\""),
             skip_dangerous_mode_permission_prompt: false,
         },
     )

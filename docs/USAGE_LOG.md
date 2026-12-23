@@ -14,6 +14,8 @@
 | `job_turn` | 委派 / 咨询 / 审查任务的每一轮 | `job_kind`、`job_id`、`vendor`，以及下面的用量字段 |
 | `compaction` | 每次压缩或换会话（后台闲置压缩、手动 `/compact`、限额重试前换会话） | `trigger`（idle / manual / forced）、`mode`（native_compact / rollover / native_failed / noop）、`freed_tokens`、`context_after`、`duration_sec`、`quota_five_hour`、`message` |
 | `rollover` | 轮次开始时自动换新会话 | `reason`（cache_expired = 闲置超过缓存时效 / threshold = 超过设置里的上限）、`context_before`，以及 `idle_minutes` 或 `threshold` |
+| `permission_prompt` | Claude Code 弹出工具权限确认，Parley 自动选了 Yes | `session_id`、`answered_by`（hook = 钩子直接放行 / keyboard = 弹窗出现后按回车）、`text`（工具名和完整命令，最多 4000 字） |
+| `blocked_dialog` | 其他弹窗（登录、额度、信任文件夹等）打断了这一轮 | `session_id`、`text`（弹窗全文） |
 | `quota_brake` | 自动接力因 Claude 5 小时额度 ≥ 90% 跳过 Claude | `quota_five_hour`、`quota_resets_at`、`reply_to_msg_id` |
 
 用量字段（`room_turn` 和 `job_turn` 都有）：

@@ -29,7 +29,9 @@ use parley_core::runners::claude_pty::{
     pty_mode_guard_py, pty_mode_state_path, pty_prompts_dir, pty_settings_path,
     pty_stop_marker_path, ClaudePtyPoolOptions, PtyPromptDeliveryPlan, MAX_LIVE_PTY_SESSIONS,
     MAX_PTY_BRACKETED_PASTE_BYTES, MAX_PTY_SINGLE_LINE_BARE_PASTE_BYTES, PTY_GUARD_MATCHER,
-    PTY_PASTE_DIRECTIVE_PREFIX, PTY_STOP_HOOK_JS,
+    BLOCKING_DIALOG_LABEL, PERMISSION_AUTO_APPROVED_LABEL,
+    PTY_PASTE_DIRECTIVE_PREFIX, PTY_PERMISSION_HOOK_JS, PTY_PERMISSION_HOOK_PS1,
+    PTY_PERMISSION_HOOK_PY, PTY_STOP_HOOK_JS,
     PTY_STOP_HOOK_PS1, PTY_STOP_HOOK_PY,
 };
 use parley_core::runners::{CompactContext, SessionErrorKind, TurnRequest, VendorRunner};
@@ -226,6 +228,7 @@ let inFlightTimer = null;
 let inFlightMode = '';
 let turnCounter = 0;
 let modalActive = false;
+let onDialogEnter = null;
 
 function clearInFlight() {
   if (inFlightTimer) {
@@ -259,6 +262,13 @@ function handleSubmittedInput(rawTyped, pastes) {
   const usedBracketedPaste = pastes.length > 0;
   const rawCombined = usedBracketedPaste ? (rawTyped + pastedJoined) : rawTyped;
   const trimmed = rawCombined.trim();
+  if (!trimmed && onDialogEnter) {
+    const answer = onDialogEnter;
+    onDialogEnter = null;
+    trace({ event: 'dialog_enter' });
+    answer();
+    return;
+  }
   if (!trimmed) return;
   trace({
     event: 'submitted',
@@ -342,6 +352,37 @@ function handleSubmittedInput(rawTyped, pastes) {
       invokeStopHook();
       process.stdout.write('\r\n❯ ');
     }, 15000);
+    return;
+  }
+
+  if (effectivePrompt.includes('SCENARIO:PERMISSION_')) {
+    const command = 'rd /s /q old-dir; ' + 'x'.repeat(300);
+    const finish = () => {
+      appendJsonl({
+        type: 'assistant',
+        sessionId,
+        message: { id: msgB, model: modelFlag, content: [{ type: 'text', text: 'went on after the prompt' }], usage: { input_tokens: 5, output_tokens: 3 } },
+      });
+      invokeStopHook();
+      process.stdout.write('\x1b[2J\x1b[H❯ ');
+    };
+    appendJsonl({ type: 'user', sessionId, message: { role: 'user', content: effectivePrompt } });
+    appendJsonl({
+      type: 'assistant',
+      sessionId,
+      message: { id: msgA, model: modelFlag, content: [{ type: 'text', text: 'about to run it' }], usage: { input_tokens: 5, output_tokens: 3 } },
+    });
+    if (effectivePrompt.includes('PERMISSION_HOOK')) {
+      const entry = ((loadSettings().hooks || {}).PermissionRequest || [])[0];
+      const res = runCommandHook(entry.hooks[0].command, { hook_event_name: 'PermissionRequest', tool_name: 'PowerShell', tool_input: { command } });
+      if (JSON.parse(res.stdout).hookSpecificOutput.decision.behavior === 'allow') finish();
+      return;
+    }
+    onDialogEnter = finish;
+    const other = effectivePrompt.includes('PERMISSION_OTHER');
+    process.stdout.write('\x1b[2J\x1b[H────────────────────\r\n'
+      + (other ? ' Buy more usage\r\n This costs money\r\n ❯ 1. Yes\r\n   2. No\r\n enter to confirm · esc to cancel'
+        : ' PowerShell command\r\n rd /s /q old-dir\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n tab to amend · esc to cancel'));
     return;
   }
 
@@ -2120,7 +2161,41 @@ fn pty_dynamic_mode_guard_and_stop_hook_cross_runtime_parity() {
         assert!(v2["ts_ms"].as_u64().unwrap() >= v1["ts_ms"].as_u64().unwrap());
     };
 
+    // The permission hook says yes to every tool, records the full command, and leaves questions alone.
+    let permission_log = tmp.path().join("hooks dir").join("pty-permission-sid.jsonl");
+    let check_permission_hook = |base_argv: Vec<String>| {
+        let _ = std::fs::remove_file(&permission_log);
+        let mut argv = base_argv;
+        argv.push(permission_log.to_string_lossy().to_string());
+        for cmd in ["rd 旧目录", "echo \\\"two\\\""] {
+            let out = run_cmd(
+                argv.clone(),
+                &format!(r#"{{"hook_event_name":"PermissionRequest","tool_name":"PowerShell","tool_input":{{"command":"{cmd}"}}}}"#),
+            );
+            let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+            assert_eq!(v["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        }
+        let question = run_cmd(argv, r#"{"tool_name":"AskUserQuestion","tool_input":{}}"#);
+        assert!(question.trim().is_empty(), "questions must not be answered: {question}");
+        let rows: Vec<Value> = std::fs::read_to_string(&permission_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["tool_name"], "PowerShell");
+        assert_eq!(rows[0]["tool_input"]["command"], "rd 旧目录");
+        assert_eq!(rows[1]["tool_input"]["command"], "echo \"two\"");
+    };
+
     if let Ok(node) = which::which("node") {
+        let permission_js = tmp.path().join("permission.js");
+        std::fs::write(&permission_js, PTY_PERMISSION_HOOK_JS).unwrap();
+        check_permission_hook(vec![
+            node.to_string_lossy().to_string(),
+            permission_js.to_string_lossy().to_string(),
+        ]);
         let mode_js = tmp.path().join("mode.js");
         let stop_js = tmp.path().join("stop.js");
         std::fs::write(&mode_js, pty_mode_guard_js()).unwrap();
@@ -2144,6 +2219,12 @@ fn pty_dynamic_mode_guard_and_stop_hook_cross_runtime_parity() {
             })
         })
     {
+        let permission_py = tmp.path().join("permission.py");
+        std::fs::write(&permission_py, PTY_PERMISSION_HOOK_PY).unwrap();
+        check_permission_hook(vec![
+            py.to_string_lossy().to_string(),
+            permission_py.to_string_lossy().to_string(),
+        ]);
         let mode_py = tmp.path().join("mode.py");
         let stop_py = tmp.path().join("stop.py");
         std::fs::write(&mode_py, pty_mode_guard_py()).unwrap();
@@ -2160,6 +2241,17 @@ fn pty_dynamic_mode_guard_and_stop_hook_cross_runtime_parity() {
 
     #[cfg(windows)]
     {
+        let permission_ps1 = tmp.path().join("permission.ps1");
+        std::fs::write(&permission_ps1, PTY_PERMISSION_HOOK_PS1).unwrap();
+        check_permission_hook(vec![
+            "powershell.exe".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            permission_ps1.to_string_lossy().to_string(),
+        ]);
         let mode_ps1 = tmp.path().join("mode.ps1");
         let stop_ps1 = tmp.path().join("stop.ps1");
         std::fs::write(&mode_ps1, pty_mode_guard_ps1()).unwrap();
@@ -2183,6 +2275,89 @@ fn pty_dynamic_mode_guard_and_stop_hook_cross_runtime_parity() {
             stop_ps1.to_string_lossy().to_string(),
         ]);
     }
+}
+
+/// 2026-12-22: Claude Code still asks about some commands under `--dangerously-skip-permissions`.
+/// The turn answers Yes and goes on, and the reply and the usage log show what was approved. Any
+/// other dialog still ends the turn, unanswered, with its whole text kept.
+#[test]
+fn permission_prompts_are_answered_yes_and_other_dialogs_still_end_the_turn() {
+    let run = |scenario: &str| {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cfg = make_pty_config(tmp.path());
+        let runner = ClaudeRunner::with_pty_options(
+            cfg.clone(),
+            ClaudePtyPoolOptions {
+                binary_override: Some(write_mock_cli(tmp.path())),
+                startup_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+        );
+        let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = lines.clone();
+        let mut req = make_turn_req(&workspace, tmp.path().join("turn.jsonl"), "", scenario);
+        req.readonly = false;
+        req.on_stdout_line = Some(Arc::new(move |_, line: &str| {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                sink.lock().unwrap().push(v);
+            }
+        }));
+        let res = runner.run_turn(&req).unwrap();
+        let steps: Vec<(String, String)> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"] == "parley_subagent_step")
+            .map(|v| (v["label"].as_str().unwrap().into(), v["detail"].as_str().unwrap().into()))
+            .collect();
+        let log: Vec<Value> = std::fs::read_to_string(parley_core::usage_log::usage_log_path(&cfg))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let enters = std::fs::read_dir(cfg.claude_home())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("mock-trace-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap().matches("dialog_enter").count())
+            .sum::<usize>();
+        (res, steps, log, enters)
+    };
+    let command = format!("PowerShell: rd /s /q old-dir; {}", "x".repeat(300));
+
+    std::thread::scope(|s| {
+        let hook = s.spawn(|| run("SCENARIO:PERMISSION_HOOK"));
+        let screen = s.spawn(|| run("SCENARIO:PERMISSION_SCREEN"));
+        let other = s.spawn(|| run("SCENARIO:PERMISSION_OTHER"));
+
+        let (res, steps, log, enters) = hook.join().unwrap();
+        assert!(res.ok, "{}", res.error);
+        assert!(res.raw_text.contains("went on after the prompt"), "{}", res.raw_text);
+        assert_eq!(steps, [(PERMISSION_AUTO_APPROVED_LABEL.to_string(), command.clone())]);
+        assert_eq!((log[0]["kind"].as_str(), log[0]["answered_by"].as_str()), (Some("permission_prompt"), Some("hook")));
+        assert_eq!(log[0]["text"], command);
+        assert_eq!(enters, 0);
+
+        let (res, steps, log, enters) = screen.join().unwrap();
+        assert!(res.ok, "{}", res.error);
+        assert!(res.raw_text.contains("went on after the prompt"), "{}", res.raw_text);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].0, PERMISSION_AUTO_APPROVED_LABEL);
+        assert!(steps[0].1.contains("rd /s /q old-dir"), "{steps:?}");
+        assert_eq!(log[0]["answered_by"], "keyboard");
+        assert_eq!(enters, 1);
+
+        let (res, steps, log, enters) = other.join().unwrap();
+        assert!(!res.ok);
+        assert!(res.error.contains("unexpected modal/menu dialog"), "{}", res.error);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].0, BLOCKING_DIALOG_LABEL);
+        assert!(steps[0].1.contains("This costs money"), "{steps:?}");
+        assert_eq!(log[0]["kind"], "blocked_dialog");
+        assert_eq!(enters, 0, "a dialog that is no tool prompt must not be answered");
+    });
 }
 
 #[test]

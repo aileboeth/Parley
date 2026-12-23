@@ -5825,6 +5825,16 @@ pub(crate) fn is_waiting_queue_step(step: &RoomStepRecord) -> bool {
         || detail_low.starts_with("queued")
 }
 
+/// `(zh, en)` label of the steps core writes for Claude Code's own dialogs.
+fn claude_dialog_label(label: &str) -> Option<(&'static str, &'static str)> {
+    use parley_core::runners::claude_pty::{BLOCKING_DIALOG_LABEL, PERMISSION_AUTO_APPROVED_LABEL};
+    match label {
+        PERMISSION_AUTO_APPROVED_LABEL => Some(("权限确认已自动选 Yes", PERMISSION_AUTO_APPROVED_LABEL)),
+        BLOCKING_DIALOG_LABEL => Some(("被 Claude Code 的弹窗打断", BLOCKING_DIALOG_LABEL)),
+        _ => None,
+    }
+}
+
 /// Format `(label, optional_detail)` for known `"info"` steps (e.g. Agy native context
 /// compaction checkpoint, Claude 5-hour quota) in both Zh and En.
 fn format_info_step_labels(s: &RoomStepRecord, l: Lang) -> (String, Option<String>) {
@@ -5884,6 +5894,10 @@ fn format_info_step_labels(s: &RoomStepRecord, l: Lang) -> (String, Option<Strin
                 (!detail_trim.is_empty()).then(|| detail_trim.to_string()),
             ),
         };
+    }
+
+    if let Some((zh, en)) = claude_dialog_label(label_trim) {
+        return (l.t(zh, en).to_string(), (!detail_trim.is_empty()).then(|| detail_trim.to_string()));
     }
 
     // Orchestrator info steps commonly put Zh in `label` and En in `detail`.
@@ -5972,7 +5986,8 @@ fn format_activity_pill_content(
                 let is_known_localized = label_trim.eq_ignore_ascii_case("Native context compaction")
                     || label_trim == "上下文自动压缩"
                     || detail_trim.eq_ignore_ascii_case("Native context compaction")
-                    || label_trim.eq_ignore_ascii_case("Claude 5-hour quota");
+                    || label_trim.eq_ignore_ascii_case("Claude 5-hour quota")
+                    || claude_dialog_label(label_trim).is_some();
                 if is_known_localized {
                     let (lbl, det) = format_info_step_labels(s, l);
                     let full_tip = match (&lbl, &det) {
@@ -6744,6 +6759,15 @@ mod tests {
             detail: "47% → 48% of the five-hour window during this turn.".into(),
             ts: String::new(),
         };
+        let approved = RoomStepRecord {
+            label: parley_core::runners::claude_pty::PERMISSION_AUTO_APPROVED_LABEL.into(),
+            detail: "PowerShell: rd old".into(),
+            ..quota.clone()
+        };
+        assert_eq!(
+            format_info_step_labels(&approved, Lang::Zh),
+            ("权限确认已自动选 Yes".to_string(), Some("PowerShell: rd old".to_string()))
+        );
         let (ql_zh, qd_zh) = format_info_step_labels(&quota, Lang::Zh);
         assert_eq!(ql_zh, "Claude 5 小时额度");
         assert_eq!(qd_zh.as_deref(), Some("本轮 5 小时窗口 47% → 48%"));

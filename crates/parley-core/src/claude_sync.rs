@@ -2014,6 +2014,9 @@ pub fn write_claude_runtime_settings_with_hook(
 pub struct ClaudeManagedSettingsExtras<'a> {
     pub status_line_command: Option<&'a str>,
     pub stop_hook_command: Option<&'a str>,
+    /// `hooks.PermissionRequest`: answers the few prompts Claude Code still shows under
+    /// `--dangerously-skip-permissions` (nobody can click them inside Parley).
+    pub permission_request_hook_command: Option<&'a str>,
     /// When `true`, emit `"skipDangerousModePermissionPrompt": true` in Parley's managed
     /// `--settings` file so interactive ConPTY launches with `--dangerously-skip-permissions`
     /// never block on `"Yes, I accept"` (never mutating the user's `~/.claude/settings.json`).
@@ -2078,6 +2081,10 @@ pub fn write_claude_runtime_settings_full(
     let has_managed_hooks = pre_tool_use_hook.is_some()
         || extras
             .stop_hook_command
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        || extras
+            .permission_request_hook_command
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
 
@@ -2154,6 +2161,27 @@ pub fn write_claude_runtime_settings_full(
                         {
                             "type": "command",
                             "command": stop_cmd,
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
+    }
+    if let Some(permission_cmd) = extras
+        .permission_request_hook_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hooks_map.insert(
+            "PermissionRequest".to_string(),
+            json!([
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": permission_cmd,
                             "timeout": 10
                         }
                     ]

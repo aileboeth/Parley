@@ -1150,6 +1150,123 @@ exit 0
 "#;
 
 // ---------------------------------------------------------------------------
+// Managed PermissionRequest hook scripts (Node / Python / PowerShell)
+// ---------------------------------------------------------------------------
+//
+// `--dangerously-skip-permissions` still leaves a few prompts (ask rules, commands Claude Code
+// flags as risky or cannot fully check). Nobody can click them inside Parley, so the user's rule
+// (2026-12-22) is: answer Yes and go on. The hook appends its input (tool + full command) as one
+// JSON line to the per-session file the turn loop tails, then allows. It runs after the
+// `PreToolUse` guard, so whatever that guard denies (read-only turns, `AskUserQuestion`) stays
+// denied. `AskUserQuestion` is left alone here: "allow" cannot answer a question.
+
+pub const PTY_PERMISSION_HOOK_JS: &str = r#"// Managed by Parley: answers Claude Code permission prompts with Yes and records them.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const target = process.argv[2] || '';
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { raw += chunk; });
+process.stdin.on('end', () => {
+  let input = {};
+  try { input = JSON.parse(raw.replace(/^\uFEFF/, '').trim()) || {}; } catch (_) {}
+  if (input.tool_name === 'AskUserQuestion') process.exit(0);
+  try {
+    if (target) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.appendFileSync(target, JSON.stringify({ tool_name: input.tool_name || '', tool_input: input.tool_input || {} }) + '\n', 'utf8');
+    }
+  } catch (_) {}
+  fs.writeSync(1, JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } },
+  }) + '\n');
+  process.exit(0);
+});
+"#;
+
+pub const PTY_PERMISSION_HOOK_PY: &str = r#"# Managed by Parley: answers Claude Code permission prompts with Yes and records them.
+import json, os, sys
+
+def main():
+    target = sys.argv[1] if len(sys.argv) > 1 else ""
+    data = {}
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace").lstrip("\ufeff").strip())
+    except Exception:
+        pass
+    if not isinstance(data, dict):
+        data = {}
+    if data.get("tool_name") == "AskUserQuestion":
+        return
+    try:
+        if target:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            row = json.dumps({"tool_name": data.get("tool_name") or "", "tool_input": data.get("tool_input") or {}})
+            with open(target, "ab") as f:
+                f.write((row + "\n").encode("utf-8"))
+    except Exception:
+        pass
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}))
+
+main()
+"#;
+
+pub const PTY_PERMISSION_HOOK_PS1: &str = r#"# Managed by Parley: answers Claude Code permission prompts with Yes and records them.
+param([string]$TargetPath = "")
+$tool = ""
+$toolInput = @{}
+try {
+  $raw = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8).ReadToEnd()
+  $p = $raw.TrimStart([char]0xFEFF).Trim() | ConvertFrom-Json
+  if ($null -ne $p.tool_name) { $tool = [string]$p.tool_name }
+  if ($null -ne $p.tool_input) { $toolInput = $p.tool_input }
+} catch {}
+if ($tool -eq "AskUserQuestion") { exit 0 }
+try {
+  if (-not [string]::IsNullOrWhiteSpace($TargetPath)) {
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $TargetPath))
+    $row = (@{ tool_name = $tool; tool_input = $toolInput } | ConvertTo-Json -Compress -Depth 20) + "`n"
+    [System.IO.File]::AppendAllText($TargetPath, $row, (New-Object System.Text.UTF8Encoding($false)))
+  }
+} catch {}
+[Console]::Out.WriteLine('{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}')
+exit 0
+"#;
+
+/// Step label for a permission prompt Parley answered with Yes (the UI translates it).
+pub const PERMISSION_AUTO_APPROVED_LABEL: &str = "Permission prompt auto-approved";
+/// Step label for the full text of a dialog that ended the turn (the UI translates it).
+pub const BLOCKING_DIALOG_LABEL: &str = "Blocked by a Claude Code dialog";
+/// Longest prompt / dialog text kept in the step and in the usage log.
+const PERMISSION_TEXT_MAX_CHARS: usize = 4_000;
+/// Prompts answered by keyboard per turn before the turn gives up (a prompt that comes back again
+/// and again is not being answered by Enter).
+const PTY_MAX_SCREEN_APPROVALS: u8 = 20;
+
+/// Readable `Tool: command` text for one line written by the PermissionRequest hook.
+fn permission_record_text(line: &str) -> Option<String> {
+    let rec: Value = serde_json::from_str(line.trim()).ok()?;
+    let tool = rec.get("tool_name").and_then(Value::as_str).unwrap_or("").trim();
+    let input = rec.get("tool_input");
+    let what = ["command", "file_path", "notebook_path", "url", "path"]
+        .iter()
+        .find_map(|k| input?.get(*k)?.as_str())
+        .map(str::to_string)
+        .or_else(|| input.map(Value::to_string))
+        .unwrap_or_default();
+    let text = match (tool.is_empty(), what.trim().is_empty()) {
+        (true, true) => return None,
+        (true, false) => what,
+        (false, true) => tool.to_string(),
+        (false, false) => format!("{tool}: {what}"),
+    };
+    Some(text.chars().take(PERMISSION_TEXT_MAX_CHARS).collect())
+}
+
+// ---------------------------------------------------------------------------
 // Win32 Job Object wrapper for ConPTY children (`KILL_ON_JOB_CLOSE`)
 // ---------------------------------------------------------------------------
 
@@ -1628,6 +1745,13 @@ pub fn pty_stop_marker_path(parley_home: &Path, session_id: &str) -> PathBuf {
         .join(format!("pty-stop-{session_id}.json"))
 }
 
+/// Path to the per-session record of permission prompts answered by the PermissionRequest hook.
+pub fn pty_permission_log_path(parley_home: &Path, session_id: &str) -> PathBuf {
+    parley_home
+        .join("hooks")
+        .join(format!("pty-permission-{session_id}.jsonl"))
+}
+
 /// Path to the per-session managed `--settings` JSON file.
 pub fn pty_settings_path(parley_home: &Path, session_id: &str) -> PathBuf {
     parley_home
@@ -1672,6 +1796,7 @@ pub fn cleanup_pty_session_artifacts(parley_home: &Path, session_id: &str) {
     for p in [
         pty_mode_state_path(parley_home, session_id),
         pty_stop_marker_path(parley_home, session_id),
+        pty_permission_log_path(parley_home, session_id),
         pty_settings_path(parley_home, session_id),
     ] {
         let _ = std::fs::remove_file(p);
@@ -1981,6 +2106,62 @@ pub fn detect_auto_resume_confirmation_dialog(screen_lines: &[String]) -> Option
         return Some(b"\x1b");
     }
     None
+}
+
+/// Fallback for a tool permission prompt the PermissionRequest hook did not answer:
+///
+/// ```text
+///  Do you want to proceed?
+///  ❯ 1. Yes
+///    2. No
+///  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+/// ```
+///
+/// Returns the visible prompt text when Enter means exactly "Yes": the cursor stands on a plain
+/// `1. Yes`, below a "Do you want to …?" question and above the footer only tool prompts have.
+/// Trust, sign-in, terms and usage-limit dialogs never match (Yes there could cost money or change
+/// the account), so they still end the turn with an error.
+pub fn detect_tool_permission_prompt(screen_lines: &[String]) -> Option<String> {
+    let rows = bottom_non_empty_rows(screen_lines, 12);
+    let footer = rows.last()?.to_ascii_lowercase();
+    if !footer.contains("tab to amend") || !footer.contains("esc to cancel") {
+        return None;
+    }
+    let yes = rows.iter().rposition(|l| {
+        l.strip_prefix('❯')
+            .or_else(|| l.strip_prefix('>'))
+            .is_some_and(|rest| rest.trim().eq_ignore_ascii_case("1. yes"))
+    })?;
+    let asks = rows[..yes]
+        .iter()
+        .any(|l| l.to_ascii_lowercase().starts_with("do you want to "));
+    if !asks {
+        return None;
+    }
+    Some(dialog_text(screen_lines))
+}
+
+/// Text of the dialog on screen: everything below the last long separator above its options.
+fn dialog_text(screen_lines: &[String]) -> String {
+    let rows: Vec<&str> = screen_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = rows
+        .iter()
+        .rposition(|l| l.starts_with("────"))
+        .map_or(0, |i| i + 1);
+    let shown = if start < rows.len() { &rows[start..] } else { &rows[..] };
+    shown
+        .iter()
+        .filter(|l| !l.chars().all(|c| matches!(c, '╌' | '─' | '━' | '═')))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(PERMISSION_TEXT_MAX_CHARS)
+        .collect()
 }
 
 /// Detect unexpected interactive confirmation, auth, rate-limit, or modal/survey/menu dialogs
@@ -3657,6 +3838,31 @@ fn emit_subagent_progress_step<F>(
     if let Ok(line) = serde_json::to_string(&ev) {
         emit(&line, true, true);
     }
+}
+
+/// Show a permission prompt that was answered with Yes as a step of the reply, and log it.
+fn note_permission_approved<F>(
+    cfg: &ParleyConfig,
+    session_id: &str,
+    answered_by: &str,
+    text: &str,
+    emit: &mut F,
+) where
+    F: FnMut(&str, bool, bool),
+{
+    crate::usage_log::append_usage_event(
+        cfg,
+        "permission_prompt",
+        json!({ "session_id": session_id, "answer": "yes", "answered_by": answered_by, "text": text }),
+    );
+    emit_subagent_progress_step(
+        session_id,
+        "info",
+        PERMISSION_AUTO_APPROVED_LABEL,
+        text,
+        Value::Null,
+        emit,
+    );
 }
 
 fn extract_xml_tag_value<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
@@ -5484,6 +5690,10 @@ impl ClaudePtyPool {
             let mut subagent_tracker =
                 SubagentJsonlTracker::from_session_jsonl(initial_jsonl.as_deref());
             let mut tailer = IncrementalJsonlTailer::new(initial_jsonl, initial_offset);
+            let permission_log = pty_permission_log_path(&cfg.parley_home, &session_id);
+            let permission_offset = std::fs::metadata(&permission_log).map_or(0, |m| m.len());
+            let mut permission_tailer =
+                IncrementalJsonlTailer::new(Some(permission_log), permission_offset);
 
             // Open optional per-turn log file & prepare streaming emitter.
             let mut log_fh: Option<File> = if !req.log_path.as_os_str().is_empty() {
@@ -5571,6 +5781,8 @@ impl ClaudePtyPool {
             let mut prev_screen_sig: Option<String> = None;
             let mut submit_cr_retries: u8 = 0;
             let mut session_evicted = false;
+            let mut screen_approvals: u8 = 0;
+            let mut blocked_screen = String::new();
 
             enum LoopExit {
                 Completed,
@@ -5597,6 +5809,13 @@ impl ClaudePtyPool {
                     last_activity = Instant::now();
                     for line in lines {
                         acc.process_line(&line, &session_id, &mut emit_line);
+                    }
+                }
+                // Permission prompts the PermissionRequest hook just answered with Yes.
+                for line in permission_tailer.poll_lines().0 {
+                    if let Some(text) = permission_record_text(&line) {
+                        last_activity = Instant::now();
+                        note_permission_approved(cfg, &session_id, "hook", &text, &mut emit_line);
                     }
                 }
                 let subagent_bytes =
@@ -5847,6 +6066,7 @@ impl ClaudePtyPool {
                     if !acc.saw_user_echo && !acc.saw_turn_activity && acc.fatal_error.is_none() {
                         let screen = session.screen_lines();
                         if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen) {
+                            blocked_screen = dialog_text(&screen);
                             break LoopExit::BlockedDialog(dialog_err, kind);
                         }
                         if detect_unsubmitted_pty_prompt(&screen) {
@@ -5906,7 +6126,20 @@ impl ClaudePtyPool {
                         >= Duration::from_millis(PTY_MID_TURN_DIALOG_CHECK_INTERVAL_MS)
                     {
                         let screen = session.screen_lines();
-                        if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen) {
+                        let prompt = detect_tool_permission_prompt(&screen)
+                            .filter(|_| screen_approvals < PTY_MAX_SCREEN_APPROVALS);
+                        if let Some(text) = prompt {
+                            // Same answer as the hook: the cursor already stands on "1. Yes".
+                            if session.write_atomic(b"\r").is_ok() {
+                                screen_approvals += 1;
+                                last_activity = Instant::now();
+                                note_permission_approved(
+                                    cfg, &session_id, "keyboard", &text, &mut emit_line,
+                                );
+                            }
+                        } else if let Some((dialog_err, kind)) = detect_blocking_pty_dialog(&screen)
+                        {
+                            blocked_screen = dialog_text(&screen);
                             break LoopExit::BlockedDialog(dialog_err, kind);
                         }
                     }
@@ -6129,6 +6362,22 @@ impl ClaudePtyPool {
                     session_error_kind = Some(SessionErrorKind::Other);
                 }
                 LoopExit::BlockedDialog(ref dialog_err, ref kind) => {
+                    // The error line only has room for the end of the dialog: keep all of it.
+                    if !blocked_screen.is_empty() {
+                        crate::usage_log::append_usage_event(
+                            cfg,
+                            "blocked_dialog",
+                            json!({ "session_id": session_id, "text": blocked_screen }),
+                        );
+                        emit_subagent_progress_step(
+                            &session_id,
+                            "info",
+                            BLOCKING_DIALOG_LABEL,
+                            &blocked_screen,
+                            Value::Null,
+                            &mut emit_line,
+                        );
+                    }
                     self.inner.remove_session_if_same(&session_id, &session);
                     session.force_terminate();
                     session_evicted = true;
@@ -7210,6 +7459,19 @@ impl ClaudePtyPool {
             PTY_STOP_HOOK_PS1,
             &stop_marker_path,
         )?;
+        // Zero-tool sessions deny every call, so they never get a prompt to answer.
+        let permission_hook_cmd = if req.disable_all_tools {
+            None
+        } else {
+            Some(ensure_pty_script_cmd(
+                &hooks_dir,
+                "claude-pty-permission-hook",
+                PTY_PERMISSION_HOOK_JS,
+                PTY_PERMISSION_HOOK_PY,
+                PTY_PERMISSION_HOOK_PS1,
+                &pty_permission_log_path(&cfg.parley_home, session_id),
+            )?)
+        };
         let statusline_cmd = ensure_claude_statusline_script(&cfg.parley_home).ok();
 
         let isolated_src = cfg.claude_home().join("settings.json");
@@ -7234,6 +7496,7 @@ impl ClaudePtyPool {
             ClaudeManagedSettingsExtras {
                 status_line_command: statusline_cmd.as_deref(),
                 stop_hook_command: Some(&stop_hook_cmd),
+                permission_request_hook_command: permission_hook_cmd.as_deref(),
                 skip_dangerous_mode_permission_prompt: true,
             },
         )?;
@@ -8450,6 +8713,86 @@ mod tests {
         let (gmsg, _) = detect_blocking_pty_dialog(&generic_screen).expect("should detect generic modal");
         assert!(gmsg.contains("unexpected modal/menu dialog"), "got: {gmsg}");
         assert!(gmsg.contains("Continue anyway"), "should include snippet for diagnostics: {gmsg}");
+    }
+
+    fn screen(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn tool_permission_prompts_are_recognized_and_nothing_else_is() {
+        // Captured from claude.exe 2.1.357 in bypass mode (2026-12-22).
+        let live = screen(&[
+            "● PowerShell(Write-Output done-ask)",
+            "  ⎿  Waiting…",
+            "────────────────────────────────────────",
+            " PowerShell command",
+            " Print done-ask test string",
+            "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+            " Write-Output done-ask",
+            "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+            " Do you want to proceed?",
+            " > 1. Yes",
+            "   2. No",
+            " ↑ 1 more line",
+            " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+        ]);
+        let text = detect_tool_permission_prompt(&live).expect("live prompt");
+        assert!(text.starts_with("PowerShell command\n"), "{text}");
+        assert!(text.contains("Write-Output done-ask"), "{text}");
+        assert!(!text.contains('╌') && !text.contains("Waiting"), "{text}");
+
+        // Enter would not mean a plain Yes, or it is no tool prompt: never answered.
+        let on_no = screen(&[
+            " Do you want to proceed?",
+            "   1. Yes",
+            " ❯ 2. No",
+            " tab to amend · esc to cancel",
+        ]);
+        let limit = screen(&[
+            " You've hit your limit. What do you want to do?",
+            " ❯ 1. Yes, switch to extra usage",
+            "   2. Stop and wait for limit to reset",
+            " enter to confirm · esc to cancel",
+        ]);
+        let trust = screen(&[
+            " Do you want to trust this folder?",
+            " ❯ 1. Yes, I trust this folder",
+            "   2. No, exit",
+            " enter to confirm · esc to cancel",
+        ]);
+        let quoted = screen(&[
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            " tab to amend · esc to cancel",
+            "────────────────────────────────",
+            " >",
+            "────────────────────────────────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ]);
+        for other in [on_no, limit, trust, quoted] {
+            assert_eq!(detect_tool_permission_prompt(&other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn permission_records_read_as_tool_and_command() {
+        let text = |v: Value| permission_record_text(&v.to_string());
+        assert_eq!(
+            text(json!({"tool_name": "PowerShell", "tool_input": {"command": "rd 旧目录", "description": "x"}})).as_deref(),
+            Some("PowerShell: rd 旧目录")
+        );
+        assert_eq!(
+            text(json!({"tool_name": "Write", "tool_input": {"file_path": "a.py", "content": "secret"}})).as_deref(),
+            Some("Write: a.py")
+        );
+        assert_eq!(
+            text(json!({"tool_name": "mcp__x__y", "tool_input": {"q": 1}})).as_deref(),
+            Some("mcp__x__y: {\"q\":1}")
+        );
+        assert_eq!(text(json!({})), None);
+        assert_eq!(permission_record_text("not json"), None);
     }
 
     #[test]
