@@ -12885,7 +12885,7 @@ async fn arbiter_entry_cancel_and_restart_preempts_stale_turn_and_injects_focus_
 }
 
 #[tokio::test]
-async fn arbiter_mid_batch_direct_stop_loss_cancels_running_sibling_on_parley_choices() {
+async fn arbiter_mid_batch_direct_stop_loss_cancels_running_sibling_on_blocker() {
     use parley_core::config::{ArbiterCliConfig, ArbiterMode};
 
     let tmp = TempDir::new().unwrap();
@@ -12897,7 +12897,7 @@ async fn arbiter_mid_batch_direct_stop_loss_cancels_running_sibling_on_parley_ch
         Ok(ok_turn(
             Vendor::Claude,
             "sid_c_sl",
-            "需要您先确认架构方向：\n```parley-choices\n{\"questions\":[{\"question\":\"选哪个方案？\",\"multi\":false,\"options\":[{\"label\":\"方案 A\",\"desc\":\"轻量\"},{\"label\":\"方案 B\",\"desc\":\"完整\"}]}]}\n```",
+            "无法继续：仓库里没有构建脚本。",
         ))
     });
 
@@ -12940,9 +12940,9 @@ async fn arbiter_mid_batch_direct_stop_loss_cancels_running_sibling_on_parley_ch
         handler: Arc::new(move |sys, usr| {
             if sys.contains("stop-loss") {
                 slc.store(true, Ordering::SeqCst);
-                assert!(usr.contains("has_choice_block=true"), "snapshot={usr}");
+                assert!(usr.contains("has_choice_block=false"), "snapshot={usr}");
                 assert!(usr.contains("agy msg#"), "snapshot={usr}");
-                Ok(r#"{"cancel_vendors":["agy"],"reason":"Claude 已发选择题等用户确认，直接止损取消 Agy"}"#.to_string())
+                Ok(r#"{"cancel_vendors":["agy"],"reason":"缺少构建脚本，Agy 的验证也做不了"}"#.to_string())
             } else {
                 Ok(r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"并行讨论"}"#.to_string())
             }
@@ -13023,6 +13023,197 @@ async fn arbiter_mid_batch_direct_stop_loss_cancels_running_sibling_on_parley_ch
     assert_eq!(sl_ev.payload["cancel_vendors"], json!(["agy"]));
     assert_eq!(sl_ev.payload["cancelled_msg_ids"], json!([agy_msg_id]));
     h.engine.shutdown().await;
+}
+
+const CARD: &str = "我的方案。\n```parley-choices\n{\"questions\":[{\"question\":\"怎么修？\",\"multi\":false,\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}\n```";
+
+/// 2026-12-22: "我不是说了讨论吗，裁判总是想让我回答问题，没回答完就不让 Antigravity 说话". A choice
+/// card holds back edits, not voices: the sibling finishes, the members answer each other read-only,
+/// and a card the user has written past is not open any more.
+#[tokio::test]
+async fn a_choice_card_never_silences_the_other_member() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    let tmp = TempDir::new().unwrap();
+    let claude_turns: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ct = claude_turns.clone();
+    let claude_fn: ScriptFn = Arc::new(move |req, idx| {
+        ct.lock().unwrap().push(req.readonly);
+        let text = match idx {
+            0 => CARD,
+            1 => "看过 Antigravity 的意见了，同意先修缓存。",
+            _ => "好，按 A 做。",
+        };
+        Ok(ok_turn(Vendor::Claude, "sid_card_c", text))
+    });
+    let agy_fn: ScriptFn = Arc::new(|req, _| {
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!req.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)), "must not be cancelled");
+        Ok(ok_turn(Vendor::Agy, "sid_card_a", "我不同意缓存那条。"))
+    });
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.arbiter.mode = ArbiterMode::Cli;
+            cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+        },
+        &[],
+        claude_fn,
+        noop_fn(),
+        agy_fn,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let handoffs = Arc::new(AtomicUsize::new(0));
+    let entries = Arc::new(AtomicUsize::new(0));
+    let (hc, ec) = (handoffs.clone(), entries.clone());
+    h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+        calls: calls.clone(),
+        handler: Arc::new(move |sys, _| {
+            Ok(if sys.contains("mid-batch stop-loss") {
+                r#"{"cancel_vendors":["agy"],"reason":"等用户选"}"#
+            } else if sys.contains("post-batch handoff") {
+                match hc.fetch_add(1, Ordering::SeqCst) {
+                    0 => r#"{"decision":"handoff","next_vendor":"claude","focus_note":"回应 Antigravity 对缓存的意见","reason":"意见不同"}"#,
+                    // Edits have to wait for the card, wherever in this round it was left.
+                    1 => r#"{"decision":"handoff","next_vendor":"claude","allow_write":true,"reason":"开始改"}"#,
+                    _ => r#"{"decision":"done","reason":"完成"}"#,
+                }
+            } else if ec.fetch_add(1, Ordering::SeqCst) == 0 {
+                r#"{"action":"discuss","targets":["claude","agy"],"allow_write":false,"inflight_actions":{},"focus_notes":{},"reason":"讨论"}"#
+            } else {
+                r#"{"action":"single","targets":["claude"],"allow_write":true,"inflight_actions":{},"focus_notes":{},"reason":"动手"}"#
+            }
+            .to_string())
+        }),
+    })));
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Card".to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            auto_chat_max_rounds: Some(0),
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+
+    send_and_wait(&h.engine, &rid, "你们两个讨论一下怎么修复吧").await;
+    let detail = h.engine.get_room_detail(&rid, 30, None).unwrap();
+    let agy = detail.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Agy)).unwrap();
+    assert_eq!(agy.status, RoomMessageStatus::Done);
+    assert_eq!(*claude_turns.lock().unwrap(), [true, true], "one answer to the peer, read-only, no edits");
+    assert_eq!(handoffs.load(Ordering::SeqCst), 2);
+    assert!(
+        !detail.messages.iter().any(|m| m.content_md.contains("等待用户确认")),
+        "the member's card already asks; no second notice"
+    );
+    assert!(!calls.lock().unwrap().iter().any(|(sys, _)| sys.contains("mid-batch stop-loss")));
+
+    // The user writes on without touching the card: it counts as settled, edits may start.
+    send_and_wait(&h.engine, &rid, "就按 A 改").await;
+    assert_eq!(*claude_turns.lock().unwrap(), [true, true, false]);
+    let last_handoff = calls.lock().unwrap().iter().rev().find(|(s, _)| s.contains("post-batch handoff")).unwrap().1.clone();
+    assert!(!last_handoff.contains("HAS_CHOICE_BLOCK"), "{last_handoff}");
+    h.engine.shutdown().await;
+}
+
+/// In a relay that writes, the legs after a choice card still speak, but read-only.
+#[tokio::test]
+async fn a_choice_card_turns_the_remaining_relay_legs_read_only() {
+    use parley_core::config::{ArbiterCliConfig, ArbiterMode};
+
+    let tmp = TempDir::new().unwrap();
+    let agy_turn: Arc<Mutex<Option<(bool, String)>>> = Arc::new(Mutex::new(None));
+    let at = agy_turn.clone();
+    let h = make_harness(
+        tmp.path(),
+        |cfg| {
+            cfg.arbiter.mode = ArbiterMode::Cli;
+            cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Codex);
+        },
+        &[],
+        Arc::new(|_, _| Ok(ok_turn(Vendor::Claude, "sid_leg_c", CARD))),
+        noop_fn(),
+        Arc::new(move |req, _| {
+            *at.lock().unwrap() = Some((req.readonly, req.prompt.clone()));
+            Ok(ok_turn(Vendor::Agy, "sid_leg_a", "复查完了，选 B 更稳。"))
+        }),
+    );
+    h.engine.arbiter().set_mock_transport(Some(Arc::new(ScriptedArbiterMock {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        handler: Arc::new(|sys, _| {
+            Ok(if sys.contains("post-batch handoff") {
+                r#"{"decision":"ask_user","reason":"等用户选"}"#
+            } else {
+                r#"{"action":"sequential_dev","targets":["claude","agy"],"allow_write":true,"inflight_actions":{},"focus_notes":{"agy":"跑全量测试"},"reason":"接力"}"#
+            }
+            .to_string())
+        }),
+    })));
+    let rid = h
+        .engine
+        .create_room(CreateRoomRequest {
+            title: "Legs".to_string(),
+            members: vec![Vendor::Claude, Vendor::Agy],
+            auto_chat_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .room
+        .room_id;
+    send_and_wait(&h.engine, &rid, "删掉群聊，改完互相检查").await;
+    let (readonly, prompt) = agy_turn.lock().unwrap().clone().expect("Antigravity must get its turn");
+    assert!(readonly);
+    assert!(prompt.contains("Do not edit files in this turn") && prompt.contains("跑全量测试"), "{prompt}");
+    let detail = h.engine.get_room_detail(&rid, 30, None).unwrap();
+    let agy = detail.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Agy)).unwrap();
+    assert_eq!((agy.status, agy.mode), (RoomMessageStatus::Done, RoomTurnMode::Readonly));
+    h.engine.shutdown().await;
+}
+
+/// Antigravity can think a whole turn through and then write nothing. It is asked once more, in the
+/// same session; a second empty reply is not chased any further.
+#[tokio::test]
+async fn an_empty_antigravity_reply_is_asked_for_once_more() {
+    for second in ["补上的正文", ""] {
+        let tmp = TempDir::new().unwrap();
+        let turns: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let t = turns.clone();
+        let h = make_harness(
+            tmp.path(),
+            |_| {},
+            &[],
+            noop_fn(),
+            noop_fn(),
+            Arc::new(move |req, idx| {
+                t.lock().unwrap().push((req.session_id.clone(), req.prompt.clone()));
+                Ok(ok_turn(Vendor::Agy, "sid_empty", if idx == 0 { "\n" } else { second }))
+            }),
+        );
+        let rid = h
+            .engine
+            .create_room(CreateRoomRequest {
+                title: "Empty".to_string(),
+                members: vec![Vendor::Agy],
+                ..Default::default()
+            })
+            .unwrap()
+            .room
+            .room_id;
+        send_and_wait(&h.engine, &rid, "你怎么看？").await;
+        let turns = turns.lock().unwrap().clone();
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[1].0, "sid_empty");
+        assert!(turns[1].1.contains("without any visible text") && !turns[1].1.contains("你怎么看"));
+        let detail = h.engine.get_room_detail(&rid, 10, None).unwrap();
+        let agy = detail.messages.iter().find(|m| m.sender == RoomSender::Vendor(Vendor::Agy)).unwrap();
+        assert_eq!((agy.status, agy.content_md.as_str()), (RoomMessageStatus::Done, second));
+        assert_eq!((agy.input_tokens, agy.output_tokens), (200, 80), "both attempts are counted");
+        assert!(agy.steps.iter().any(|s| s.label == "没有写出正文，已让它补写"));
+        h.engine.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -14796,8 +14987,8 @@ async fn arbiter_issue_b_autonomous_discuss_to_write_dev_transitions_and_guardra
             let recs = h.recorded.lock().unwrap();
             assert_eq!(
                 recs.len() - before_count,
-                2,
-                "explicit readonly prompt must block StartParallelDev upgrade"
+                3,
+                "two opinions and one answer to the peer; the readonly prompt must block StartParallelDev"
             );
             assert!(recs[before_count..].iter().all(|r| r.readonly));
         }
@@ -14889,7 +15080,7 @@ async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
     let tmp = TempDir::new().unwrap();
     let long_padding = "中间详细分析段落。".repeat(120); // ~1080 chars
     let claude_reply = format!(
-        "CLAUDE_HEAD_SUMMARY\n{long_padding}\nCLAUDE_TAIL_CONTRACT_QUESTION @Antigravity 请确认 blade_shards.json 命名\n```parley-choices\n{{\"questions\":[{{\"id\":\"q1\",\"title\":\"选择方案\",\"options\":[{{\"label\":\"A\"}},{{\"label\":\"B\"}}]}}]}}\n```"
+        "CLAUDE_HEAD_SUMMARY\n{long_padding}\nCLAUDE_TAIL_CONTRACT_QUESTION @Antigravity 请确认 blade_shards.json 命名，否则无法继续"
     );
     let agy_reply = format!(
         "AGY_HEAD_SUMMARY\n{long_padding}\nAGY_TAIL_CONTRACT_QUESTION @Claude 请确认音效清单"
@@ -14921,7 +15112,7 @@ async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
             cb(3, r#"{"event":"step_update","step_update":{"conversation_id":"sid_v015_a","step_index":12,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":35000,"cache_read_tokens":0,"output_tokens":500}}}"#);
         }
         if idx == 0 {
-            // Give Claude time to finish first with choice block so mid-batch stop_loss runs!
+            // Give Claude time to finish first with a blocker so mid-batch stop_loss runs!
             std::thread::sleep(Duration::from_millis(220));
         }
         Ok(ok_turn(Vendor::Agy, "sid_v015_a", &agy_reply_c))
@@ -14968,7 +15159,7 @@ async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
         .room
         .room_id;
 
-    // Turn 1: triggers entry + stop_loss (Claude finishes fast with choice block while Agy is still running).
+    // Turn 1: triggers entry + stop_loss (Claude finishes fast with a blocker while Agy is still running).
     let seq1 = h.engine.events().head_seq();
     send_and_wait(&h.engine, &rid, "请评估方案").await;
     let evs1 = h.engine.events().replay_since(seq1, Some(&rid)).unwrap();
@@ -15010,7 +15201,7 @@ async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
         .expect("expected stop_loss terminal event");
     assert!(sl_check_pos < sl_done_pos);
 
-    // 3. Stop-loss received BOTH head and tail (`parley-choices` / `CLAUDE_TAIL_CONTRACT_QUESTION`)!
+    // 3. Stop-loss received BOTH head and tail (`CLAUDE_TAIL_CONTRACT_QUESTION`)!
     {
         let prompts = arbiter_prompts.lock().unwrap();
         let (_, sl_user) = prompts
@@ -15019,10 +15210,9 @@ async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
             .expect("expected stop_loss prompt");
         assert!(sl_user.contains("CLAUDE_HEAD_SUMMARY"));
         assert!(sl_user.contains("CLAUDE_TAIL_CONTRACT_QUESTION"));
-        assert!(sl_user.contains("parley-choices"));
     }
 
-    // Turn 2: no choice block -> triggers `handoff_checking` + `handoff` (`done`, persists capsule because of @mentions).
+    // Turn 2: triggers `handoff_checking` + `handoff` (`done`, persists capsule because of @mentions).
     let seq2 = h.engine.events().head_seq();
     send_and_wait(&h.engine, &rid, "继续确认接口细节").await;
     let evs2 = h.engine.events().replay_since(seq2, Some(&rid)).unwrap();
@@ -15051,6 +15241,7 @@ async fn v015_live_run_telemetry_excerpts_quota_step_dead_air_and_preview() {
         let prompts = arbiter_prompts.lock().unwrap();
         let (_, ho_user) = prompts
             .iter()
+            .rev()
             .find(|(sys, _)| sys.contains("handoff"))
             .expect("expected handoff prompt");
         assert!(ho_user.contains("CLAUDE_SECOND_HEAD"));
@@ -15399,11 +15590,11 @@ async fn polish_core_regressions_storage_superseded_busy_delete_stop_loss_handof
 
         let claude_fn: ScriptFn = Arc::new(|_req, idx| {
             if idx == 0 {
-                // Trigger stop_loss via explicit choice block while Agy is still running!
+                // Trigger stop_loss via an explicit blocker while Agy is still running!
                 Ok(ok_turn(
                     Vendor::Claude,
                     "sid_slk_c",
-                    "请确认选项：\n```parley-choices\n{\"questions\":[{\"id\":\"q1\",\"title\":\"选型\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}\n```",
+                    "接口文档缺失，无法继续。",
                 ))
             } else {
                 Ok(ok_turn(Vendor::Claude, "sid_slk_c", "Turn 2 reply"))

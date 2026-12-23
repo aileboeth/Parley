@@ -2484,7 +2484,11 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
     let mut reason = raw_reason.to_string();
 
     let is_zh = prefer_zh_clamp_note(raw_reason, &snapshot.user_message_excerpt);
-    let has_choice_block = snapshot.batch_messages.iter().any(|m| m.has_choice_block);
+    let has_choice_block = snapshot
+        .batch_messages
+        .iter()
+        .chain(&snapshot.recent_messages)
+        .any(|m| m.has_choice_block);
     let forbids_write = snapshot.user_requested_readonly
         || user_request_forbids_write(&snapshot.user_message_excerpt);
 
@@ -2497,15 +2501,13 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
     let mut focus_notes: HashMap<Vendor, String> = HashMap::new();
     let mut clamped = false;
 
-    // Guardrail 1: Choice-card guard — never hand off or launch write dev while any message
-    // in the just-completed batch contains an unanswered `parley-choices` card.
+    // Guardrail 1: Choice-card guard — no edits while a `parley-choices` card waits for the user.
+    // Members may go on talking: a read-only handoff passes.
     if has_choice_block
-        && matches!(
+        && (matches!(
             decision,
-            HandoffAction::StartParallelDev
-                | HandoffAction::StartSequentialDev
-                | HandoffAction::Handoff
-        )
+            HandoffAction::StartParallelDev | HandoffAction::StartSequentialDev
+        ) || (decision == HandoffAction::Handoff && raw_allow_write))
     {
         decision = HandoffAction::AskUser;
         focus_note.clear();
@@ -2743,6 +2745,68 @@ pub fn parse_handoff_decision(raw: &str, snapshot: &HandoffSnapshot) -> Result<H
     })
 }
 
+/// Did the user ask the members to talk it over (and not say to skip that)?
+fn asks_for_discussion(user_message: &str) -> bool {
+    let text = user_message.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    says(&["讨论", "商量", "辩论", "discuss", "debate", "talk it over"])
+        && !says(&[
+            "不用讨论", "不要讨论", "别讨论", "无需讨论", "不需要讨论", "不用商量", "别商量",
+            "don't discuss", "do not discuss", "no discussion", "no need to discuss", "without discuss",
+        ])
+}
+
+/// Members of a parallel batch answered without reading each other, so that alone is no discussion.
+/// When the user asked for one, the first round always gets an answer from the other side: the live
+/// arbiter model closed half of such rounds with a question to the user instead (2026-12-22).
+/// Everything after that first exchange is the arbiter's call.
+fn ensure_first_exchange(decision: &mut HandoffDecision, snapshot: &HandoffSnapshot) {
+    if !matches!(decision.decision, HandoffAction::Done | HandoffAction::AskUser)
+        || decision.blocked_target.is_some()
+        || snapshot.current_round != 0
+        || snapshot.current_mode != RoomTurnMode::Readonly
+        || !asks_for_discussion(&snapshot.user_message_excerpt)
+    {
+        return;
+    }
+    let replies: Vec<(Vendor, &RecentMessageSummary)> = snapshot
+        .batch_messages
+        .iter()
+        .filter_map(|m| Some((m.sender.parse::<Vendor>().ok()?, m)))
+        .collect();
+    let speakers: std::collections::HashSet<Vendor> = replies.iter().map(|(v, _)| *v).collect();
+    if speakers.len() < 2 {
+        return;
+    }
+    // Who answers: a member that wrote nothing, else one that did not put the card on the table,
+    // else whoever was done first.
+    let Some((next, _)) = replies
+        .iter()
+        .filter(|(v, _)| snapshot.enabled_vendors.contains(v) && !snapshot.blocked_vendors.contains(v))
+        .min_by_key(|(_, m)| (!m.content_excerpt.trim().is_empty(), m.has_choice_block))
+    else {
+        return;
+    };
+    let zh = prefer_zh_clamp_note("", &snapshot.user_message_excerpt);
+    decision.decision = HandoffAction::Handoff;
+    decision.next_vendor = Some(*next);
+    decision.next_vendors.clear();
+    decision.allow_write = false;
+    decision.choices = None;
+    decision.focus_notes.clear();
+    decision.focus_note = if zh {
+        "用户要你们互相讨论，你们刚才是各说各的。读完其他成员的回复，直接回应：同意哪些、不同意哪些、理由是什么，还漏了什么。不要重复你说过的清单，不要改文件。"
+    } else {
+        "The user asked you to discuss, and so far each of you answered alone. Read the other members' replies and answer them: what you agree with, what you do not and why, what is missing. Do not repeat your own list and do not edit files."
+    }
+    .to_string();
+    decision.reason = if zh {
+        "先让成员看过对方的意见再回应".to_string()
+    } else {
+        "members answer each other first".to_string()
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Prompt Builders (Concise, Zero-Tool, Strict JSON)
 // ---------------------------------------------------------------------------
@@ -2908,8 +2972,8 @@ You are Parley's mid-batch stop-loss arbiter.
 RULES:
 - Do NOT use any tools, shell commands, or file operations.
 - Output ONLY a single raw JSON object (no markdown fences, no commentary).
-- One vendor just finished early (possibly asking the user to pick an option via parley-choices or reporting a blocker) while sibling vendor(s) from the same batch are still running.
-- Put a sibling vendor in `cancel_vendors` ONLY if its continued execution would be wasted, redundant, or invalidated until the user replies.
+- One vendor just finished early and reported a blocker while sibling vendor(s) from the same batch are still running.
+- Put a sibling vendor in `cancel_vendors` ONLY if the blocker makes its work useless. A question to the user, or a different opinion, is never a reason: the user wants to hear every member.
 - Return `\"cancel_vendors\": []` if running siblings are doing independent useful work that should complete.
 - Only include vendors currently listed in `inflight_siblings`.
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
@@ -2951,12 +3015,13 @@ RULES:
 - Output ONLY a single raw JSON object (no markdown fences, no commentary).
 - Choose one of five decisions:
   - \"done\": all requested work is complete, or no genuinely new concrete work remains.
-  - \"ask_user\": any message has `HAS_CHOICE_BLOCK`, open questions/disagreements need user input, or a combined plan needs sign-off before big edits. Omit `choices` if any batch message already has `HAS_CHOICE_BLOCK`; else you may include `choices` (1-2 questions, 2-4 options, user's language).
-  - \"handoff\": hand off to ONE `next_vendor` with a sharp 1-2 sentence `focus_note` stating exactly what new work to do (and what NOT to repeat). Set `\"allow_write\": true` when upgrading a `current_mode=readonly` discussion into single-vendor code/file edits (only if `user_requested_readonly=false` and zero open user questions remain). When already in `current_mode=write`, edits stay writable.
+  - \"ask_user\": the members have heard each other and the rest is up to the user (`HAS_CHOICE_BLOCK`, open questions, sign-off before big edits). Omit `choices` if a message has `HAS_CHOICE_BLOCK`; else you may include them (1-2 questions, 2-4 options, user's language).
+  - \"handoff\": hand off to ONE `next_vendor` with a sharp 1-2 sentence `focus_note` stating exactly what new work to do (and what NOT to repeat). Set `\"allow_write\": true` to upgrade a `current_mode=readonly` discussion into single-vendor edits (only if `user_requested_readonly=false` and no open user questions). In `current_mode=write`, edits stay writable.
   - \"start_parallel_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into concurrent write-mode coding across `next_vendors` (enabled, non-blocked vendors) ONCE members aligned on a concrete plan, zero `HAS_CHOICE_BLOCK` or open user questions remain, `user_requested_readonly=false`, and the user wants implementation. You MUST assign clear non-overlapping file ownership per vendor in `focus_notes` (especially when `has_repo=false` or using a shared workspace).
   - \"start_sequential_dev\": autonomously upgrade a `current_mode=readonly` discussion batch into ordered write-mode relay across `next_vendors` when edits share files or depend on each other, once aligned with zero open user questions / `HAS_CHOICE_BLOCK` and `user_requested_readonly=false`. Instruct non-final legs in `focus_notes` to run fast compile/unit checks only and defer heavy final packaging, release builds, or full E2E verification to the final leg.
 - Workspace & read-only guardrails: `has_repo=false` uses the room's default workspace (and external paths named by the user) and does NOT forbid write upgrades. When `user_requested_readonly=true` (or the user explicitly asked only to discuss/analyze/plan without edits), NEVER emit `start_parallel_dev`, `start_sequential_dev`, or `allow_write=true`. When `current_mode=write`, NEVER emit `start_parallel_dev` or `start_sequential_dev` (use `handoff` for single-vendor follow-up, `done`, or `ask_user`).
-- ANTI-REWORK: Distinguish hollow mutual echoes from genuine unresolved disagreements. If siblings merely exchanged thank-yous, acknowledgments, or one sibling already answered/resolved what another asked, return `done` (do NOT bounce work back and forth without genuinely new, concrete work remaining). However, if siblings mutually @mentioned each other with conflicting contracts, filenames, interfaces, or open technical questions that have NOT yet been aligned, hand off ONE turn (`handoff`) to reconcile the contract before closing or coding.
+- DISCUSSION: a batch of one that the user addressed alone needs no second opinion. Members of a parallel batch have not read each other: if the user asked them to discuss, or they hold different views or conflicting contracts, `handoff` so one answers the other's points before `ask_user`/`done`; likewise if a member replied with nothing or was @mentioned with a real question. `HAS_CHOICE_BLOCK` never silences a member: it only blocks edits, so such a `handoff` is read-only (`allow_write=false`).
+- ANTI-REWORK: once views are aligned or each side has answered, stop. Never bounce for thank-yous, echoes or points already resolved.
 - VIEWS: say who holds which view only from that member's own words, keeping negations (\"not\", \"先不\"); never guess text marked `characters left out`.
 - Never pick a vendor in `blocked_vendors` or outside `enabled_vendors`. Pick vendors and `next_vendors` order purely by task fit and dependency order (never fixed vendor order).
 - Keep `reason` concise (<= 1 sentence, same language as user_message).
@@ -4591,6 +4656,12 @@ impl ArbiterService {
         &self,
         snapshot: &HandoffSnapshot,
     ) -> ArbiterOutcome<HandoffDecision> {
+        let mut outcome = self.ask_handoff(snapshot).await;
+        ensure_first_exchange(&mut outcome.decision, snapshot);
+        outcome
+    }
+
+    async fn ask_handoff(&self, snapshot: &HandoffSnapshot) -> ArbiterOutcome<HandoffDecision> {
         let started = Instant::now();
         let parley_cfg = self
             .inner

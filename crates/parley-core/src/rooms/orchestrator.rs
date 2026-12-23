@@ -3940,6 +3940,25 @@ fn message_made_code_progress(m: &RoomMessageRecord) -> bool {
         })
 }
 
+/// Sent into the same session when a member finished its turn without writing anything.
+const EMPTY_REPLY_PROMPT: &str = "Your last turn ended without any visible text: the user sees an empty reply. Write your complete reply to the latest messages now, in the user's language. Build on what you already read and worked out; run tools again only if something is really missing.";
+
+/// The reply of the second attempt with the usage of both.
+fn merge_second_attempt(first: TurnResult, second: TurnResult) -> TurnResult {
+    let base = if second.ok { second.clone() } else { first.clone() };
+    TurnResult {
+        input_tokens: first.input_tokens + second.input_tokens,
+        cache_read_tokens: first.cache_read_tokens + second.cache_read_tokens,
+        output_tokens: first.output_tokens + second.output_tokens,
+        duration_sec: first.duration_sec + second.duration_sec,
+        api_calls: match (first.api_calls, second.api_calls) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        },
+        ..base
+    }
+}
+
 fn batch_made_code_progress(batch: &[RoomMessageRecord]) -> bool {
     batch.iter().any(message_made_code_progress)
 }
@@ -5265,6 +5284,7 @@ impl ParleyEngine {
                 remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}.diff")));
                 remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}_blocked.patch")));
                 remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}_revert.json")));
+                remove_file_if_jailed(&room_data_dir.join(format!("msg_{id}_retry_agy.jsonl")));
                 for v in Vendor::ALL {
                     remove_file_if_jailed(
                         &room_data_dir.join(format!("msg_{id}_{}.jsonl", v.as_str())),
@@ -6428,8 +6448,11 @@ impl ParleyEngine {
         head_chars: usize,
         tail_chars: usize,
     ) -> Vec<RecentMessageSummary> {
+        // A card is open until the user writes again, whatever they wrote.
+        let last_user = msgs.iter().rposition(|m| m.sender == RoomSender::User);
         msgs.iter()
-            .filter(|m| {
+            .enumerate()
+            .filter(|(_, m)| {
                 !(m.sender == RoomSender::System
                     && m.attachment.as_ref().is_some_and(|a| {
                         a.kind == "context_compact"
@@ -6437,7 +6460,7 @@ impl ParleyEngine {
                                 && !contains_choice_block(&m.content_md))
                     }))
             })
-            .map(|m| {
+            .map(|(idx, m)| {
                 let mentions = if let Some(speaker) = m.sender.as_vendor() {
                     resolve_auto_chat_targets(&m.content_md, speaker, enabled)
                 } else {
@@ -6456,7 +6479,8 @@ impl ParleyEngine {
                         tail_chars,
                     ),
                     mentions,
-                    has_choice_block: contains_choice_block(&m.content_md),
+                    has_choice_block: last_user.is_none_or(|u| idx > u)
+                        && contains_choice_block(&m.content_md),
                     changed_files: m
                         .attachment
                         .as_ref()
@@ -8088,6 +8112,9 @@ impl ParleyEngine {
             let mut skipped_serial_mids: HashSet<i64> = HashSet::new();
             let empty_stop_set: HashSet<i64> = HashSet::new();
             let total_legs = batch_pairs.len();
+            let mut leg_mode = mode;
+            // Set once a leg left the user a choice card: later legs still speak, read-only.
+            let mut choice_note: Option<String> = None;
             for idx in 0..total_legs {
                 let (vendor, msg_id) = batch_pairs[idx];
                 if skipped_serial_mids.contains(&msg_id) {
@@ -8120,6 +8147,11 @@ impl ParleyEngine {
                     .map(String::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .or(fallback_focus_note);
+                let leg_focus = match (&choice_note, focus_note) {
+                    (Some(note), Some(focus)) => Some(format!("{note} Your part once that is settled: {focus}")),
+                    (Some(note), None) => Some(note.clone()),
+                    (None, focus) => focus.map(str::to_string),
+                };
                 let serial_origin_seq = (idx > 0).then_some(ceiling_display_seq);
                 let Some(done_msg) = self
                     .execute_single_room_turn(
@@ -8132,11 +8164,11 @@ impl ParleyEngine {
                         routed_done_max_seq,
                         serial_origin_seq,
                         &empty_stop_set,
-                        mode,
+                        leg_mode,
                         false,
                         auto_round,
                         effective_collab_mode,
-                        focus_note,
+                        leg_focus.as_deref(),
                         user_msg_excerpt,
                         focus_files,
                         timeout_sec,
@@ -8208,9 +8240,20 @@ impl ParleyEngine {
                     break;
                 }
 
-                // P1 #1(a): Pause / stop-loss remaining serial legs when Leg `idx` requests user
-                // choices or reports an explicit blocker.
-                if has_choice {
+                // A choice card holds back edits, not voices (user, 2026-12-22): with the arbiter
+                // running the room, the remaining legs go on read-only. Manual relays pause.
+                if has_choice && arbiter_managed {
+                    if leg_mode == RoomTurnMode::Write {
+                        leg_mode = RoomTurnMode::Readonly;
+                        for &(_, rmid) in &remaining {
+                            let _ = self.inner.storage.set_room_message_mode(rmid, leg_mode);
+                        }
+                    }
+                    choice_note = Some(format!(
+                        "{} left the user a choice card and waits for the answer. Do not edit files in this turn: check what was done so far and give your own view on the open questions.",
+                        vendor.display_name()
+                    ));
+                } else if has_choice {
                     let detail = format!(
                         "{} #{done_mid} 发起了用户选项确认，已暂停后续顺序接力。",
                         vendor.display_name()
@@ -8222,32 +8265,6 @@ impl ParleyEngine {
                         Some(&detail),
                         "Paused: previous serial step requested user confirmation.",
                     );
-                    if arbiter_managed {
-                        let cancelled_vs: Vec<&str> =
-                            remaining.iter().map(|(v, _)| v.as_str()).collect();
-                        let cancelled_mids: Vec<i64> =
-                            remaining.iter().map(|(_, m)| *m).collect();
-                        let summary = format!("裁判止损：{detail}");
-                        self.emit_arbiter_decision(
-                            room_id,
-                            json!({
-                                "room_id": room_id,
-                                "phase": "stop_loss",
-                                "active": false,
-                                "decision": "cancel",
-                                "summary": summary,
-                                "reason": detail,
-                                "used_fallback": false,
-                                "backend_label": "serial_choice_guard",
-                                "latency_ms": 0,
-                                "trigger_vendor": vendor.as_str(),
-                                "trigger_msg_id": done_mid,
-                                "cancel_vendors": cancelled_vs,
-                                "cancelled_msg_ids": cancelled_mids,
-                            }),
-                            Some(("stop_loss", summary.clone())),
-                        );
-                    }
                     break;
                 } else if has_blocker {
                     if arbiter_managed
@@ -8555,8 +8572,9 @@ impl ParleyEngine {
 
                 // Mid-batch direct stop-loss ("直接止损"):
                 // Only runs when this orchestration is `arbiter_managed` (Auto mode with arbiter on).
-                let has_choice = contains_choice_block(&done_msg.content_md);
-                let is_blocker = has_choice || looks_like_explicit_blocker(&done_msg.content_md);
+                // A choice card is a question to the user, not a reason to silence the others.
+                let is_blocker = !contains_choice_block(&done_msg.content_md)
+                    && looks_like_explicit_blocker(&done_msg.content_md);
                 if arbiter_managed
                     && self.inner.arbiter.is_enabled()
                     && ctrl.generation.load(Ordering::SeqCst) == my_generation
@@ -8579,7 +8597,7 @@ impl ParleyEngine {
                             room_id: room_id.to_string(),
                             trigger_vendor: finished_vendor,
                             trigger_msg_id: done_msg.msg_id,
-                            trigger_has_choice_block: has_choice,
+                            trigger_has_choice_block: false,
                             trigger_content_excerpt: truncate_arbiter_excerpt_head_tail(
                                 &done_msg.content_md,
                                 500,
@@ -8833,6 +8851,12 @@ impl ParleyEngine {
             if m.status != RoomMessageStatus::Done {
                 return false;
             }
+            if contains_choice_block(&m.content_md) {
+                // The arbiter decides whether the members still have something to say to each
+                // other (read-only while the card is open); without it the relay waits here.
+                return !(arbiter_managed && self.inner.arbiter.is_enabled())
+                    || crate::rooms::tasks::contains_task_block(&m.content_md);
+            }
             if ends_relay(&m.content_md) {
                 return true;
             }
@@ -8940,6 +8964,11 @@ impl ParleyEngine {
                     let recent_summaries =
                         self.build_recent_message_summaries(&raw_recent, &enabled, 180, 240);
                     let has_raw_mentions = batch_summaries.iter().any(|m| !m.mentions.is_empty());
+                    // While a choice card waits for the user, members talk but do not edit.
+                    let choice_open = batch_summaries
+                        .iter()
+                        .chain(&recent_summaries)
+                        .any(|m| m.has_choice_block);
 
                     let handoff_snap = HandoffSnapshot {
                         room_id: room_id.clone(),
@@ -9447,8 +9476,9 @@ impl ParleyEngine {
                                 .collect();
                             if done_msgs.is_empty()
                                 || done_msgs.iter().any(|m| {
-                                    ends_relay(&m.content_md)
-                                        || looks_like_explicit_blocker(&m.content_md)
+                                    crate::rooms::tasks::contains_task_block(&m.content_md)
+                                        || (!contains_choice_block(&m.content_md)
+                                            && looks_like_explicit_blocker(&m.content_md))
                                 })
                             {
                                 break;
@@ -9465,8 +9495,11 @@ impl ParleyEngine {
                             // not forbidden by user, NEVER downgrade an existing `Write` session.
                             let upgraded_to_write = current_mode == RoomTurnMode::Readonly
                                 && decision.allow_write
+                                && !choice_open
                                 && !user_requested_readonly;
-                            let next_mode = if upgraded_to_write {
+                            let next_mode = if choice_open {
+                                RoomTurnMode::Readonly
+                            } else if upgraded_to_write {
                                 RoomTurnMode::Write
                             } else {
                                 current_mode
@@ -9758,8 +9791,11 @@ impl ParleyEngine {
                             if let Some(seq) = done_msg.display_seq {
                                 batch_max_display_seq = batch_max_display_seq.max(seq);
                             }
-                            if ends_relay(&done_msg.content_md)
-                                || looks_like_explicit_blocker(&done_msg.content_md)
+                            // In a read-only discussion the arbiter judges "waits for you" itself.
+                            if crate::rooms::tasks::contains_task_block(&done_msg.content_md)
+                                || (auto_mode == RoomTurnMode::Write
+                                    && !contains_choice_block(&done_msg.content_md)
+                                    && looks_like_explicit_blocker(&done_msg.content_md))
                             {
                                 break;
                             }
@@ -9832,8 +9868,9 @@ impl ParleyEngine {
                             } else {
                                 summary.clone()
                             };
-                            let show_capsule = has_raw_mentions
-                                || decision.decision == HandoffAction::AskUser;
+                            // Only a real question gets a notice; a member's own card already asks.
+                            let show_capsule = decision.choices.is_some()
+                                || (has_raw_mentions && !choice_open);
                             self.emit_arbiter_decision(
                                 &room_id,
                                 json!({
@@ -12081,6 +12118,7 @@ impl ParleyEngine {
                 };
 
                 let runner = self.inner.runners[&vendor].clone();
+                let ask_again = (vendor == Vendor::Agy).then(|| (runner.clone(), t_req.clone()));
                 // Move the shared worker permit into `spawn_blocking` so an aborted async task
                 // cannot release the permit before the CLI exits, and return it to the loop
                 // so any 1-shot in-turn retry keeps the permit without re-acquiring under workspace locks.
@@ -12118,7 +12156,39 @@ impl ParleyEngine {
                 let (run_res, returned_permit) = run_outcome
                     .map_err(|e| ParleyError::Runner(format!("room runner join error: {e}")))?;
                 restricted_permit = returned_permit;
-                let res = run_res?;
+                let mut res = run_res?;
+
+                // Antigravity sometimes thinks a turn through and ends it with no text at all
+                // (2026-12-22: 7,286 thinking tokens, then a line break). The thinking is still in
+                // its session, so ask once for the reply itself.
+                let wrote_nothing = res.ok
+                    && res.raw_text.trim().is_empty()
+                    && streamed_buf.lock().expect("streamed_buf lock").trim().is_empty();
+                if let Some((runner, mut again)) = ask_again.filter(|_| {
+                    wrote_nothing
+                        && !res.session_id.is_empty()
+                        && !cancel_flag.load(Ordering::SeqCst)
+                }) {
+                    self.push_info_step(
+                        room_id,
+                        msg_id,
+                        vendor,
+                        &step_counter,
+                        "没有写出正文，已让它补写",
+                        "The reply came back empty; asked once more for the text.",
+                    );
+                    again.prompt = EMPTY_REPLY_PROMPT.to_string();
+                    again.session_id = res.session_id.clone();
+                    again.image_paths.clear();
+                    again.log_path = room_data_dir.join(format!("msg_{msg_id}_retry_agy.jsonl"));
+                    let second = tokio::task::spawn_blocking(move || runner.run_turn(&again))
+                        .await
+                        .map_err(|e| ParleyError::Runner(format!("room runner join error: {e}")))?;
+                    // A second attempt that fails leaves the first, empty result as it was.
+                    if let Ok(second) = second {
+                        res = merge_second_attempt(res, second);
+                    }
+                }
 
                 let can_retry = is_resume
                     && !retried

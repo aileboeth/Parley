@@ -142,6 +142,7 @@ pub fn extract_json_fallback(text: &str) -> Option<Value> {
     None
 }
 
+#[derive(Clone)]
 pub struct TurnRequest {
     pub job_id: String,
     pub turn_no: i64,

@@ -957,6 +957,16 @@ impl Storage {
         Ok(())
     }
 
+    /// Change the mode of a turn that has not started yet.
+    pub fn set_room_message_mode(&self, msg_id: i64, mode: RoomTurnMode) -> Result<()> {
+        let conn = self.conn_lock();
+        conn.execute(
+            "UPDATE room_messages SET mode = ?1 WHERE msg_id = ?2",
+            params![mode.as_str(), msg_id],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_room_message(&self, msg_id: i64, fin: &RoomMessageFinish) -> Result<RoomMessageRecord> {
         let now = utc_now_iso();
         let mentions_json = serde_json::to_string(

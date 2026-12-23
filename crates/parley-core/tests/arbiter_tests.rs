@@ -2485,8 +2485,8 @@ fn audit_68_2_3_5_6_handoff_write_guard_blocked_intent_choice_guard_and_single_n
     assert_eq!(blk_ro_clamped.blocked_target, Some(Vendor::Claude));
     assert!(!blk_ro_clamped.blocked_write_intent);
 
-    // #68 #5: Choice-card Guardrail 1 clamps ANY Handoff (even with omitted/false `allow_write`
-    // in both Write and Readonly modes) to AskUser.
+    // A choice card blocks edits, not talk: a handoff without `allow_write` passes read-only in
+    // both modes, and a card left earlier in the round still holds back a dev batch.
     for mode in [RoomTurnMode::Write, RoomTurnMode::Readonly] {
         let mut choice_snap = base_ro.clone();
         choice_snap.current_mode = mode;
@@ -2496,11 +2496,86 @@ fn audit_68_2_3_5_6_handoff_write_guard_blocked_intent_choice_guard_and_single_n
             &choice_snap,
         )
         .unwrap();
-        assert_eq!(dec.decision, HandoffAction::AskUser);
-        assert_eq!(dec.next_vendor, None);
-        assert!(dec.next_vendors.is_empty());
+        assert_eq!(dec.decision, HandoffAction::Handoff);
+        assert_eq!(dec.next_vendor, Some(Vendor::Agy));
         assert!(!dec.allow_write);
+
+        choice_snap.recent_messages = std::mem::take(&mut choice_snap.batch_messages);
+        let dec = parse_handoff_decision(
+            r#"{"decision":"handoff","next_vendor":"agy","allow_write":true,"reason":"continue"}"#,
+            &choice_snap,
+        )
+        .unwrap();
+        assert_eq!(dec.decision, HandoffAction::AskUser);
         assert!(dec.reason.contains("choice card"));
+    }
+}
+
+/// "你们两个讨论一下" gets one real exchange, whatever the arbiter model says (2026-12-22).
+#[tokio::test]
+async fn a_requested_discussion_always_gets_a_first_exchange() {
+    struct Fixed(&'static str);
+    impl parley_core::arbiter::MockArbiterTransport for Fixed {
+        fn complete<'a>(
+            &'a self,
+            _system: String,
+            _user: String,
+            _timeout: Duration,
+        ) -> parley_core::arbiter::ArbiterFuture<'a, parley_core::Result<String>> {
+            Box::pin(async move { Ok(self.0.to_string()) })
+        }
+    }
+    let reply = |id: i64, sender: &str, text: &str, card: bool| RecentMessageSummary {
+        msg_id: id,
+        sender: sender.to_string(),
+        mode: RoomTurnMode::Readonly,
+        status: RoomMessageStatus::Done,
+        content_excerpt: text.to_string(),
+        mentions: vec![],
+        has_choice_block: card,
+        changed_files: vec![],
+    };
+    let base = HandoffSnapshot {
+        room_id: "rm_talk".to_string(),
+        has_repo: false,
+        collab_mode: RoomCollabMode::Discuss,
+        current_mode: RoomTurnMode::Readonly,
+        user_requested_readonly: false,
+        enabled_vendors: vec![Vendor::Claude, Vendor::Agy],
+        current_round: 0,
+        max_rounds: 0,
+        user_message_excerpt: "你们两个讨论一下怎么修复吧".to_string(),
+        batch_messages: vec![reply(1, "claude", "分两批修", true), reply(2, "agy", "缓存要挪", false)],
+        recent_messages: vec![],
+        blocked_vendors: vec![],
+    };
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ParleyConfig::new(tmp.path().to_path_buf());
+    cfg.arbiter.mode = ArbiterMode::Cli;
+    cfg.arbiter.cli = ArbiterCliConfig::default_for_vendor(Vendor::Agy);
+    let svc = ArbiterService::new(Arc::new(RwLock::new(cfg)), None);
+    svc.set_mock_transport(Some(Arc::new(Fixed(r#"{"decision":"ask_user","reason":"等用户选"}"#))));
+
+    // The one without the card answers; an empty reply goes first; a blocked member is passed over.
+    let d = svc.decide_handoff(&base).await.decision;
+    assert_eq!((d.decision, d.next_vendor, d.allow_write), (HandoffAction::Handoff, Some(Vendor::Agy), false));
+    assert!(d.focus_note.contains("互相讨论"));
+    let mut empty = base.clone();
+    empty.batch_messages = vec![reply(1, "claude", "", false), reply(2, "agy", "缓存要挪", false)];
+    assert_eq!(svc.decide_handoff(&empty).await.decision.next_vendor, Some(Vendor::Claude));
+    empty.blocked_vendors = vec![Vendor::Claude];
+    assert_eq!(svc.decide_handoff(&empty).await.decision.next_vendor, Some(Vendor::Agy));
+
+    // Everything else stays the arbiter's call.
+    let asks_user = [
+        HandoffSnapshot { current_round: 1, ..base.clone() },
+        HandoffSnapshot { current_mode: RoomTurnMode::Write, ..base.clone() },
+        HandoffSnapshot { user_message_excerpt: "你们怎么看？".to_string(), ..base.clone() },
+        HandoffSnapshot { user_message_excerpt: "不用讨论了，直接给结论".to_string(), ..base.clone() },
+        HandoffSnapshot { batch_messages: vec![reply(2, "agy", "缓存要挪", false)], ..base.clone() },
+    ];
+    for snap in asks_user {
+        assert_eq!(svc.decide_handoff(&snap).await.decision.decision, HandoffAction::AskUser, "{snap:?}");
     }
 }
 
